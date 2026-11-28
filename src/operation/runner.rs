@@ -231,6 +231,9 @@ const INACTIVE_STAGE: &str = "source check (inactive)";
 /// closes the connection after a runtime failure (code 3) as well as after a lost one (code 1),
 /// so on RFC-SADT any text with this marker means the session of the cycle is gone.
 const RFC_ERROR_MARKER: &str = "(RFC code ";
+/// The text of an uncaught exception in the SAP class builder (SAP 7.40), seen at the create.
+const CREATE_EXCEPTION: &str = "An exception has occurred that was not caught";
+const CREATE_EXCEPTION_END: &str = "(RFC code 3)";
 /// The shortest and the longest pause before the retry of a disturbed write or activation.
 const PAUSE_MIN_MILLIS: u64 = 1000;
 const PAUSE_SPAN_MILLIS: u64 = 2001;
@@ -523,6 +526,8 @@ pub fn run_cycle_with(
         discovery: None,
         session_dead: false,
         attempts: 0,
+        create_retried: false,
+        proof_error: None,
     };
     let end = match cycle.steps(post, open) {
         Ok(end) | Err(end) => end,
@@ -587,6 +592,10 @@ struct Cycle<'a> {
     session_dead: bool,
     /// How often the write and activation attempt ran (at most twice).
     attempts: u8,
+    /// The create was retried: the one retry of the cycle is spent.
+    create_retried: bool,
+    /// The last error or phrase the cleanup met when it could not prove the class gone.
+    proof_error: Option<String>,
 }
 
 /// Why one attempt to write and activate the class ended.
@@ -603,6 +612,12 @@ impl From<RunnerEnd> for Fail {
     }
 }
 
+/// Why one create attempt ended: a decided end, or a failed call that `create` still judges.
+enum CreateStop {
+    End(RunnerEnd),
+    Failed(TransportError),
+}
+
 /// A retryable failure: the stage and the SAP text on one line.
 struct Retry {
     stage: &'static str,
@@ -617,7 +632,7 @@ impl Cycle<'_> {
     ) -> Result<RunnerEnd, RunnerEnd> {
         self.preflight()?;
         self.checkpoint()?;
-        self.create()?;
+        self.create(open)?;
         self.checkpoint()?;
 
         self.settle(open)?;
@@ -630,13 +645,21 @@ impl Cycle<'_> {
 
     /// Writes the source and activates the class. A write or activation that a parallel session
     /// of the same user disturbed is repeated once, under the same class name, after a short
-    /// pause; the second failure ends the row.
+    /// pause; the second failure ends the row. A cycle that already retried its create has no
+    /// retry left.
     fn settle(&mut self, open: &mut Opener<'_>) -> Result<(), RunnerEnd> {
         let retry = match self.attempt() {
             Ok(()) => return Ok(()),
             Err(Fail::End(end)) => return Err(end),
             Err(Fail::Retry(retry)) => retry,
         };
+
+        if self.create_retried {
+            return Err(RunnerEnd::Rejected(format!(
+                "runner {} failed after one retry: {}",
+                retry.stage, retry.reason
+            )));
+        }
 
         self.prepare_retry(&retry, open)?;
 
@@ -849,9 +872,64 @@ impl Cycle<'_> {
         )
     }
 
+    /// Creates the class. An uncaught exception of the SAP class builder (RFC code 3) is retried
+    /// once under a fresh name, after the first name is proven gone.
+    fn create(&mut self, open: &mut Opener<'_>) -> Result<(), RunnerEnd> {
+        let error = match self.create_once() {
+            Ok(()) => return Ok(()),
+            Err(CreateStop::End(end)) => return Err(end),
+            Err(CreateStop::Failed(error)) => error,
+        };
+
+        if !self.is_create_exception(&error) {
+            return Err(self.create_failure(&error));
+        }
+
+        self.proof_error = None;
+
+        if self.cleanup(open) {
+            let why = self
+                .proof_error
+                .take()
+                .unwrap_or_else(|| "unknown".to_owned());
+
+            self.notes.push(format!(
+                "W: runner create not retried: the first runner class could not be proven gone: {}",
+                self.mask(&why)
+            ));
+
+            return Err(self.create_failure(&error));
+        }
+
+        // The first name is gone; its arm must go before the fresh name is armed.
+        self.arm = None;
+        self.class = Class::Absent;
+        self.directory_left = false;
+        self.create_retried = true;
+
+        let retry = Retry {
+            stage: "create",
+            reason: self.one_line(&self.detail(&error)),
+        };
+
+        self.prepare_retry(&retry, open)?;
+
+        match self.create_once() {
+            Ok(()) => Ok(()),
+            Err(CreateStop::End(end)) => Err(end),
+            Err(CreateStop::Failed(error)) if self.is_create_exception(&error) => {
+                Err(RunnerEnd::Rejected(format!(
+                    "runner create failed after one retry: {}",
+                    self.one_line(&self.detail(&error))
+                )))
+            }
+            Err(CreateStop::Failed(error)) => Err(self.create_failure(&error)),
+        }
+    }
+
     /// Arms the admission for each generated name and creates the class; a taken name is
     /// replaced once.
-    fn create(&mut self) -> Result<(), RunnerEnd> {
+    fn create_once(&mut self) -> Result<(), CreateStop> {
         let armed = RefCell::new(None::<RunnerArm>);
         let refused = RefCell::new(None::<String>);
         let prefix = self.input.prefix;
@@ -882,15 +960,15 @@ impl Cycle<'_> {
         self.arm = armed.into_inner();
 
         if let Some(end) = self.fatal.take() {
-            return Err(end);
+            return Err(CreateStop::End(end));
         }
 
         match result {
             Ok(_) => Ok(()),
-            Err(CreateError::TwoCollisions) => {
-                Err(RunnerEnd::Stop(CreateError::TwoCollisions.to_string()))
-            }
-            Err(CreateError::Failed(error)) => Err(self.create_failure(&error)),
+            Err(CreateError::TwoCollisions) => Err(CreateStop::End(RunnerEnd::Stop(
+                CreateError::TwoCollisions.to_string(),
+            ))),
+            Err(CreateError::Failed(error)) => Err(CreateStop::Failed(error)),
         }
     }
 
@@ -1223,6 +1301,27 @@ impl Cycle<'_> {
             .any(|(name, _)| name == own || (any_class && is_class_name(name)))
     }
 
+    /// Whether a failed create is the uncaught exception of the SAP class builder: RFC only, on
+    /// the raw error text. An HTTP error and an authorization failure never match.
+    fn is_create_exception(&self, error: &TransportError) -> bool {
+        let mut inner = error;
+
+        while let TransportError::Sent(next) = inner {
+            inner = next;
+        }
+
+        if self.input.backend != BackendKind::RfcSadt
+            || matches!(inner, TransportError::Http { .. })
+            || Failure::from(error) == Failure::Authorization
+        {
+            return false;
+        }
+
+        let text = error.to_string();
+
+        text.contains(CREATE_EXCEPTION) && text.trim_end().ends_with(CREATE_EXCEPTION_END)
+    }
+
     /// A failed reply of a stage: retryable when it says the class was disturbed, else the
     /// rejection of the stage.
     fn response_failure(&self, stage: &'static str, response: &Response) -> Fail {
@@ -1402,7 +1501,11 @@ impl Cycle<'_> {
                 Ok(false) if !self.directory_gone(open) => return true,
                 Ok(false) => self.class = Class::Absent,
                 Ok(true) => self.class = Class::Present,
-                Err(_) => return true,
+                Err(reason) => {
+                    self.proof_error = Some(reason);
+
+                    return true;
+                }
             }
         }
 
@@ -1416,6 +1519,7 @@ impl Cycle<'_> {
             match open() {
                 Ok(fresh) => self.swap_session(fresh),
                 Err(error) => {
+                    self.proof_error = Some(error.to_string());
                     self.notes.push(format!(
                         "W: runner cleanup skipped: the cycle session is lost and a new session cannot be opened: {}",
                         self.detail(&error)
@@ -1433,6 +1537,7 @@ impl Cycle<'_> {
         let fresh = match open() {
             Ok(fresh) => fresh,
             Err(error) => {
+                self.proof_error = Some(error.to_string());
                 self.notes.push(format!(
                     "W: runner cleanup retry failed: cannot open a new session: {error}"
                 ));
@@ -1455,6 +1560,7 @@ impl Cycle<'_> {
         match self.exists(open) {
             Ok(false) => self.directory_gone(open),
             Ok(true) => {
+                self.proof_error = Some("the runner class remains".to_owned());
                 self.notes.push(
                     "W: runner cleanup proof: the class still exists in a new session".to_owned(),
                 );
@@ -1464,6 +1570,7 @@ impl Cycle<'_> {
             Err(reason) => {
                 self.notes
                     .push(format!("W: runner cleanup proof failed: {reason}"));
+                self.proof_error = Some(reason);
 
                 false
             }
@@ -1476,6 +1583,7 @@ impl Cycle<'_> {
         let mut fresh = match open() {
             Ok(fresh) => fresh,
             Err(error) => {
+                self.proof_error = Some(error.to_string());
                 self.notes.push(format!(
                     "W: runner cleanup proof failed: TADIR cannot open a new session: {error}"
                 ));
@@ -1493,6 +1601,7 @@ impl Cycle<'_> {
             Ok(false) => true,
             Ok(true) => {
                 self.directory_left = true;
+                self.proof_error = Some("directory entry remains".to_owned());
                 self.notes
                     .push("W: runner cleanup proof: TADIR still holds the class".to_owned());
 
@@ -1501,6 +1610,7 @@ impl Cycle<'_> {
             Err(reason) => {
                 self.notes
                     .push(format!("W: runner cleanup proof failed: {reason}"));
+                self.proof_error = Some(reason);
 
                 false
             }
