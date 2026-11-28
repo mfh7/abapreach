@@ -6,8 +6,8 @@
 use abapreach::backend::BackendKind;
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::runner::{
-    CycleExtras, CycleInput, PostRoute, PostTransport, Row, RunnerEnd, RunnerRun, post_transport,
-    run_cycle, run_cycle_with, run_rows,
+    CycleExtras, CycleInput, PostRoute, PostTransport, Row, RunnerEnd, RunnerRun, leftover_lines,
+    post_transport, run_cycle, run_cycle_with, run_rows,
 };
 use abapreach::operation::runner_template::OutType;
 use abapreach::transport::http::HttpTransport;
@@ -99,6 +99,12 @@ enum Fault {
     /// The request fails with an RFC error text after it was sent, and the session is dead from
     /// then on; `<N>` is the runner name.
     Rfc(&'static str),
+    /// Like `Rfc`, but the request runs first: a create makes its class, a delete removes it.
+    RfcAfter(&'static str),
+    /// A protocol error that never left the process; the session is not dead on the fake side.
+    RfcUnsent(&'static str),
+    /// The transport answers with an authorization failure that carries this text.
+    Denied(&'static str),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -144,6 +150,8 @@ struct Sap {
     tadir_row: bool,
     /// The discovery document; `None` is a document without classrun.
     discovery: Option<&'static str>,
+    /// The class name of every create request, in order, whatever its reply.
+    creates: Vec<String>,
 }
 
 type Shared = Rc<RefCell<Sap>>;
@@ -206,6 +214,18 @@ impl Sap {
                 .push(request.headers.get("Accept").cloned());
         }
 
+        if step == Step::Create {
+            let body = String::from_utf8_lossy(&request.body);
+
+            if let Some(name) = body
+                .split("adtcore:name=\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+            {
+                self.creates.push(name.to_owned());
+            }
+        }
+
         let seen = {
             let count = self.counts.entry(format!("{step:?}")).or_default();
 
@@ -262,6 +282,19 @@ impl Sap {
                 self.dead.push(session);
 
                 return Err(TransportError::Protocol(text.replace("<N>", &name)).after_send());
+            }
+            Some(Fault::RfcAfter(text)) => {
+                let _ = self.execute(step, &request);
+
+                self.dead.push(session);
+
+                return Err(TransportError::Protocol(text.to_owned()).after_send());
+            }
+            Some(Fault::RfcUnsent(text)) => {
+                return Err(TransportError::Protocol(text.to_owned()));
+            }
+            Some(Fault::Denied(text)) => {
+                return Err(TransportError::Authorization(text.to_owned()));
             }
             _ => {}
         }
@@ -3345,4 +3378,632 @@ fn a_refused_logon_at_any_stage_carries_the_hint_and_a_lost_reply_does_not() {
 
         assert!(!rejected(&run).contains(HINT), "{step:?}: {:?}", run.end);
     }
+}
+
+// --- the one retry of a runner create that fails with RFC code 3 -----------------------------
+
+/// The text of the SAP 7.40 failure; the transport adds `protocol error: `.
+const CREATE_EXCEPTION: &str =
+    "RfcInvoke: An exception has occurred that was not caught. (RFC code 3)";
+const RETRY_NOTE: &str = "W: runner create retried once: ";
+const NOT_RETRIED_NOTE: &str =
+    "W: runner create not retried: the first runner class could not be proven gone: ";
+const CREATE_URI: &str = "POST /sap/bc/adt/oo/classes";
+
+/// One RFC row whose opener fails the opens listed in `fail`. Opens count from 1; open 1 is the
+/// cycle session.
+fn rfc_row_failing_opens(sap: &Shared, fail: &[usize]) -> RunnerRun {
+    let calls = Cell::new(0);
+    let mut open = || -> Opened {
+        calls.set(calls.get() + 1);
+
+        if fail.contains(&calls.get()) {
+            return Err(TransportError::PreSendConnectivity("no route".to_owned()));
+        }
+
+        rfc_session(sap)
+    };
+
+    run_cycle_with(
+        &input(BackendKind::RfcSadt, true),
+        &mut open,
+        PostRoute::Cycle,
+        &CancelFlag::new(),
+        &extras(),
+    )
+}
+
+fn count_notes(run: &RunnerRun, prefix: &str) -> usize {
+    run.notes
+        .iter()
+        .filter(|note| note.starts_with(prefix))
+        .count()
+}
+
+/// The session of every create request, in order.
+fn create_sessions(sap: &Shared) -> Vec<usize> {
+    sap.borrow()
+        .log
+        .iter()
+        .filter(|(_, line)| line == CREATE_URI)
+        .map(|(session, _)| *session)
+        .collect()
+}
+
+/// The session and the line of every request that went out before the second create.
+fn before_second_create(sap: &Shared) -> Vec<(usize, String)> {
+    let state = sap.borrow();
+    let mut seen = 0;
+
+    state
+        .log
+        .iter()
+        .take_while(|(_, line)| {
+            if line == CREATE_URI {
+                seen += 1;
+            }
+
+            seen < 2
+        })
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_create_rfc_code_3_is_retried_once_with_a_fresh_name_and_one_warning() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::Rfc(CREATE_EXCEPTION));
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+    let state = sap.borrow();
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1, "{:?}", run.notes);
+    assert_eq!(count_notes(&run, NOT_RETRIED_NOTE), 0);
+    assert!(
+        run.notes.iter().all(|note| !note.contains("already armed")),
+        "{:?}",
+        run.notes
+    );
+    assert_eq!(state.creates.len(), 2);
+    assert_eq!(state.count(Step::Create), 2);
+    assert_eq!(pauses(), 1);
+    assert_eq!(
+        run.name.as_deref(),
+        state.creates.last().map(String::as_str)
+    );
+
+    let sessions = create_sessions(&sap);
+
+    assert_ne!(sessions[0], sessions[1], "the retry runs on a new session");
+
+    // The final cleanup works on the second name only.
+    let second = state.creates[1].to_ascii_lowercase();
+
+    for (_, line) in state
+        .log
+        .iter()
+        .filter(|(_, line)| line.starts_with("DELETE "))
+    {
+        assert!(line.contains(&second), "{line}");
+    }
+
+    drop(state);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_create_rfc_code_3_twice_is_rejected_after_one_retry() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::Rfc(CREATE_EXCEPTION));
+    fault(&sap, Step::Create, 2, Fault::Rfc(CREATE_EXCEPTION));
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+    let text = rejected(&run);
+
+    assert!(
+        text.starts_with(
+            "runner create failed after one retry: protocol error: RfcInvoke: An exception has occurred"
+        ),
+        "{text}"
+    );
+    assert_eq!(sap.borrow().count(Step::Create), 2, "no third create");
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1);
+    assert_eq!(
+        count_notes(&run, "W: runner create failed after one retry: "),
+        1,
+        "{:?}",
+        run.notes
+    );
+    assert_eq!(pauses(), 1);
+    assert_eq!(run.exit_code(0), 1);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_create_error_that_is_not_the_rfc_code_3_exception_is_not_retried() {
+    let xml = "<exc:exception xmlns:exc=\"x\"><localizedMessage>An exception has occurred that was not caught. (RFC code 3)</localizedMessage></exc:exception>";
+    let xml_message = "<exc:exception xmlns:exc=\"x\"><message>An exception has occurred that was not caught. (RFC code 3)</message></exc:exception>";
+    let cases = [
+        Fault::Rfc("RfcInvoke: Internal error: something else (RFC code 3)"),
+        Fault::Rfc("RfcInvoke: An exception has occurred that was not caught. (RFC code 4)"),
+        Fault::Rfc("RfcInvoke: Internal error: something else (RFC code 1)"),
+        Fault::Status(500, "x"),
+        Fault::Status(500, xml),
+        Fault::Status(400, xml_message),
+        Fault::Denied(CREATE_EXCEPTION),
+    ];
+
+    for case in cases {
+        PAUSES.with(|pauses| pauses.set(0));
+
+        let sap = new_sap(false);
+
+        fault(&sap, Step::Create, 1, case.clone());
+
+        let run = rfc_row(&sap, &CancelFlag::new());
+        let text = rejected(&run);
+
+        assert!(
+            text.starts_with("runner create failed: "),
+            "{case:?}: {text}"
+        );
+        assert_eq!(sap.borrow().count(Step::Create), 1, "{case:?}");
+        assert_eq!(count_notes(&run, RETRY_NOTE), 0, "{case:?}");
+        assert_eq!(pauses(), 0, "{case:?}");
+        assert_clean(&sap, &run);
+    }
+}
+
+#[test]
+fn an_adt_create_is_not_retried_and_keeps_its_text() {
+    for case in [Fault::Status(500, "x"), Fault::Rfc(CREATE_EXCEPTION)] {
+        PAUSES.with(|pauses| pauses.set(0));
+
+        let sap = new_sap(true);
+
+        fault(&sap, Step::Create, 1, case.clone());
+
+        let run = http_row(&sap, &CancelFlag::new());
+
+        assert!(
+            rejected(&run).starts_with("runner create failed: "),
+            "{case:?}: {:?}",
+            run.end
+        );
+        assert_eq!(sap.borrow().count(Step::Create), 1, "{case:?}");
+        assert_eq!(count_notes(&run, RETRY_NOTE), 0, "{case:?}");
+        assert_eq!(pauses(), 0, "{case:?}");
+        assert_clean(&sap, &run);
+    }
+}
+
+#[test]
+fn the_first_class_name_of_a_retried_create_is_cleaned_up() {
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::RfcAfter(CREATE_EXCEPTION));
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+    let state = sap.borrow();
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1, "{:?}", run.notes);
+    assert_eq!(state.creates.len(), 2);
+
+    let first = state.creates[0].to_ascii_lowercase();
+    let first_class = format!("GET /sap/bc/adt/oo/classes/{first}");
+    let second_create = state
+        .log
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, line))| line == CREATE_URI)
+        .nth(1)
+        .map(|(at, _)| at)
+        .expect("a second create");
+    let deleted_first = state
+        .log
+        .iter()
+        .position(|(_, line)| line.starts_with("DELETE ") && line.contains(&first))
+        .expect("the first class is deleted");
+
+    assert!(deleted_first < second_create, "deleted before the retry");
+
+    // The class read of the first name, before and after its delete, and the directory proof:
+    // all on sessions that are not the cycle session.
+    let reads: Vec<usize> = state
+        .log
+        .iter()
+        .take(second_create)
+        .filter(|(_, line)| line.starts_with(&first_class))
+        .map(|(session, _)| *session)
+        .collect();
+
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert!(reads.iter().all(|session| *session != 1), "{reads:?}");
+    assert_ne!(reads[0], reads[1]);
+    assert_eq!(
+        state.count(Step::Proof),
+        3,
+        "two for the first name, one for the second"
+    );
+    assert_eq!(
+        state.count(Step::Preview),
+        5,
+        "three preflight previews and one directory proof per name"
+    );
+    drop(state);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_first_name_that_is_not_proven_gone_is_not_retried() {
+    // Transient: the class-read open of the in-create proof fails once; the final cleanup proves
+    // the first name gone.
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::RfcAfter(CREATE_EXCEPTION));
+
+    let run = rfc_row_failing_opens(&sap, &[2]);
+    let text = rejected(&run);
+
+    assert!(
+        text.starts_with("runner create failed: protocol error: RfcInvoke: An exception"),
+        "{text}"
+    );
+    assert_eq!(sap.borrow().count(Step::Create), 1);
+    assert_eq!(count_notes(&run, RETRY_NOTE), 0);
+    assert_eq!(count_notes(&run, NOT_RETRIED_NOTE), 1, "{:?}", run.notes);
+    assert!(
+        run.notes
+            .iter()
+            .any(|note| note.starts_with(NOT_RETRIED_NOTE) && note.contains("no route")),
+        "{:?}",
+        run.notes
+    );
+    assert_clean(&sap, &run);
+
+    // Persistent: the directory row stays; the first name is the leftover.
+    let sap = new_sap(false);
+
+    sap.borrow_mut().tadir_row = true;
+    fault(&sap, Step::Create, 1, Fault::RfcAfter(CREATE_EXCEPTION));
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+    let name = run.name.clone().expect("the first name");
+
+    assert!(
+        rejected(&run).starts_with("runner create failed: protocol error: RfcInvoke: An exception"),
+        "{:?}",
+        run.end
+    );
+    assert_eq!(sap.borrow().count(Step::Create), 1);
+    assert_eq!(count_notes(&run, RETRY_NOTE), 0);
+    assert_eq!(count_notes(&run, NOT_RETRIED_NOTE), 1, "{:?}", run.notes);
+    assert!(
+        run.notes
+            .iter()
+            .any(|note| note.starts_with(NOT_RETRIED_NOTE)
+                && note.ends_with("directory entry remains")),
+        "{:?}",
+        run.notes
+    );
+    assert_eq!(run.leftover.as_deref(), Some(name.as_str()));
+    assert_eq!(
+        run.leftover_text().as_deref(),
+        Some(leftover_lines(&name, "dev", true).as_str())
+    );
+
+    // The class stays after the delete and the proof.
+    let sap = new_sap(false);
+
+    sap.borrow_mut().delete_is_ignored = true;
+    fault(&sap, Step::Create, 1, Fault::RfcAfter(CREATE_EXCEPTION));
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+
+    assert_eq!(sap.borrow().count(Step::Create), 1);
+    assert_eq!(count_notes(&run, NOT_RETRIED_NOTE), 1, "{:?}", run.notes);
+    assert!(
+        run.notes
+            .iter()
+            .any(|note| note.starts_with(NOT_RETRIED_NOTE)
+                && note.ends_with("the runner class remains")),
+        "{:?}",
+        run.notes
+    );
+    assert_eq!(run.leftover, run.name);
+}
+
+#[test]
+fn a_session_that_cannot_be_opened_for_the_create_retry_ends_without_leftover() {
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::Rfc(CREATE_EXCEPTION));
+
+    // Open 1 is the cycle, 2 the class read and 3 the directory read of the proof, 4 the retry.
+    let run = rfc_row_failing_opens(&sap, &[4]);
+    let text = rejected(&run);
+
+    assert!(
+        text.starts_with(
+            "runner create failed after one retry: protocol error: RfcInvoke: An exception"
+        ) && text.contains("(RFC code 3); a new session could not be opened: ")
+            && text.contains("no route"),
+        "{text}"
+    );
+
+    let state = sap.borrow();
+
+    assert_eq!(state.count(Step::Create), 1);
+    assert_eq!(
+        state.count(Step::Proof),
+        1,
+        "the first name is proven once, never again"
+    );
+    assert_eq!(
+        state.count(Step::Preview),
+        4,
+        "three preflight previews and one directory proof"
+    );
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1);
+    drop(state);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_create_rfc_code_3_then_a_collision_on_the_fresh_name_is_still_retried() {
+    // RFC code 3, then 409 on the fresh name, then success.
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::Rfc(CREATE_EXCEPTION));
+    fault(&sap, Step::Create, 2, Fault::Status(409, "exists"));
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(sap.borrow().count(Step::Create), 3);
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1, "{:?}", run.notes);
+    assert_clean(&sap, &run);
+
+    // 409 first, then RFC code 3, then success.
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::Status(409, "exists"));
+    fault(&sap, Step::Create, 2, Fault::Rfc(CREATE_EXCEPTION));
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(sap.borrow().count(Step::Create), 3);
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1, "{:?}", run.notes);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_create_error_text_longer_than_the_message_limit_still_matches() {
+    let text: &'static str = Box::leak(
+        format!(
+            "RfcInvoke: {} An exception has occurred that was not caught. (RFC code 3)",
+            "x".repeat(300)
+        )
+        .into_boxed_str(),
+    );
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::Rfc(text));
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(sap.borrow().count(Step::Create), 2);
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_create_retry_leaves_no_activation_retry() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::Rfc(CREATE_EXCEPTION));
+    fault(&sap, Step::Activate, 1, Fault::Rfc(CLASS_MISSING));
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+
+    assert!(
+        rejected(&run).starts_with("runner activate failed after one retry: protocol error: "),
+        "{:?}",
+        run.end
+    );
+    assert_eq!(
+        sap.borrow().count(Step::Activate),
+        1,
+        "no second activation"
+    );
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1);
+    assert_eq!(count_notes(&run, "W: runner activate retried once: "), 0);
+    assert_eq!(pauses(), 1);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_proof_that_needs_cleanups_own_delete_retry_still_allows_the_create_retry() {
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::RfcAfter(CREATE_EXCEPTION));
+    fault(
+        &sap,
+        Step::Delete,
+        1,
+        Fault::Rfc("RfcInvoke: connection closed (RFC code 1)"),
+    );
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+    let state = sap.borrow();
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1, "{:?}", run.notes);
+    assert_eq!(count_notes(&run, NOT_RETRIED_NOTE), 0, "{:?}", run.notes);
+
+    let deletes: Vec<usize> = state
+        .log
+        .iter()
+        .filter(|(_, line)| line.starts_with("DELETE "))
+        .map(|(session, _)| *session)
+        .collect();
+    let creates = create_sessions(&sap);
+
+    // The first delete runs on the session the cleanup swapped in, never the dead cycle session.
+    assert_ne!(deletes[0], 1);
+    assert_ne!(
+        deletes[0], deletes[1],
+        "cleanup's own retry opens another session"
+    );
+    assert_ne!(
+        creates[1], deletes[0],
+        "the retry is not on the session that lost its delete"
+    );
+    assert_ne!(creates[1], 1);
+    drop(state);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_logon_failure_of_the_retry_session_surfaces_at_the_retry_create() {
+    // The transport logs on at its first request: the create of the retry.
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::Rfc(CREATE_EXCEPTION));
+    fault(&sap, Step::Create, 2, Fault::Denied("logon failed"));
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+    let text = rejected(&run);
+
+    assert!(
+        text.starts_with("runner create failed: authorization failed: logon failed")
+            && text.ends_with(HINT),
+        "{text}"
+    );
+    assert!(!text.contains("a new session could not be opened"));
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1, "{:?}", run.notes);
+    assert_eq!(sap.borrow().count(Step::Create), 2);
+    assert_clean(&sap, &run);
+
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::Rfc(CREATE_EXCEPTION));
+    fault(&sap, Step::Create, 2, Fault::NotSent);
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+
+    assert!(
+        matches!(&run.end, RunnerEnd::NotStarted(error) if error.to_string().contains("unreachable")),
+        "{:?}",
+        run.end
+    );
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1, "{:?}", run.notes);
+    assert_eq!(count_notes(&run, "W: runner start failed: "), 1);
+    assert!(
+        run.notes
+            .iter()
+            .all(|note| !note.contains("a new session could not be opened")),
+        "{:?}",
+        run.notes
+    );
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_session_that_died_during_a_successful_cleanup_is_not_reused_for_the_retry() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::RfcAfter(CREATE_EXCEPTION));
+    fault(
+        &sap,
+        Step::Delete,
+        1,
+        Fault::RfcAfter("RfcInvoke: connection closed (RFC code 1)"),
+    );
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+    let state = sap.borrow();
+
+    // The delete took effect and lost its reply; both probes find the class and the row gone.
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1, "{:?}", run.notes);
+    assert_eq!(count_notes(&run, NOT_RETRIED_NOTE), 0);
+    assert_eq!(pauses(), 1);
+
+    let delete_session = state
+        .log
+        .iter()
+        .find(|(_, line)| line.starts_with("DELETE "))
+        .map(|(session, _)| *session)
+        .expect("a delete");
+    let creates = create_sessions(&sap);
+
+    assert_ne!(creates[1], delete_session, "never on the dead session");
+    assert_ne!(creates[1], 1);
+    drop(state);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_matching_create_error_that_was_not_sent_is_retried_without_probes() {
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::RfcUnsent(CREATE_EXCEPTION));
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1, "{:?}", run.notes);
+
+    let before = before_second_create(&sap);
+
+    assert!(
+        before
+            .iter()
+            .all(|(_, line)| !line.starts_with("GET /sap/bc/adt/oo/classes/")
+                && !line.contains("TADIR")
+                && !line.starts_with("DELETE ")),
+        "{before:?}"
+    );
+    assert!(
+        before.iter().all(|(session, _)| *session == 1),
+        "{before:?}"
+    );
+    assert_eq!(
+        create_sessions(&sap),
+        [1, 2],
+        "the retry opens a new session"
+    );
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_proof_session_open_that_cleanup_recovers_from_still_allows_the_create_retry() {
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::RfcAfter(CREATE_EXCEPTION));
+
+    // Open 1 is the cycle, 2 the class read, 3 the swapped-in session of the delete, 4 the proof
+    // read after it (fails); cleanup's own retry opens 5 and proves the class and the row gone.
+    let run = rfc_row_failing_opens(&sap, &[4]);
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(count_notes(&run, RETRY_NOTE), 1, "{:?}", run.notes);
+    assert_eq!(count_notes(&run, NOT_RETRIED_NOTE), 0, "{:?}", run.notes);
+    assert_eq!(sap.borrow().count(Step::Create), 2);
+    assert_clean(&sap, &run);
 }
