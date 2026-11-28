@@ -14,6 +14,17 @@ internal repository where that implementation was developed. See the
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-11-29
+
+### Fixed
+- A runner is a temporary helper class ABAPReach creates in SAP to run one step, then removes.
+  If runner creation over RFC fails with
+  `protocol error: RfcInvoke: An exception has occurred that was not caught. (RFC code 3)`,
+  ABAPReach retries once with a fresh class name after confirming that the first class is gone.
+  The error was observed only on SAP 7.40. The retry applies to matching RFC errors on any SAP
+  release and leaves ADT HTTP unchanged. See
+  [runner creation and rejection messages](docs/behavior-differences.md#sap-740-runner-creation).
+
 ## [0.18.1] - 2026-11-28
 
 ### Fixed

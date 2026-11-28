@@ -890,11 +890,17 @@ authorizations are in [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-t
 type takes on the 7.50 and 7.40 systems is in
 [Behavior differences: Access path comparison](behavior-differences.md#access-path-comparison-0160-rc6).
 
-On SAP 7.40 with ABAPReach 0.18.1, concurrent commands for the same SAP user can report
-`runner create failed: protocol error: RfcInvoke: An exception has occurred that was not caught. (RFC code 3)`.
-The prefix [depends on the command](behavior-differences.md#sap-740-runner-creation). The requested
-operation never ran. Run DDIC, `TRAN`, `run PROG` and `run SNIPPET` operations for that SAP user one at
-a time, or rerun the rejected command.
+Starting with ABAPReach 0.18.2, if runner creation over RFC fails with
+`protocol error: RfcInvoke: An exception has occurred that was not caught. (RFC code 3)`,
+ABAPReach retries once under a fresh class name after confirming that the first class is gone.
+The command prints `W: runner create retried once: <reason>` for the retry. This error was
+observed only on SAP 7.40, but the retry applies to matching RFC errors on any SAP release.
+
+If the same error happens twice, the rejection reason is
+`runner create failed after one retry: <reason>`. See the
+[rejection output for each command](behavior-differences.md#sap-740-runner-creation).
+You no longer need to run commands one at a time to work around this error. Rerun the command only
+if it ends in a rejection.
 
 ## Run a class, a report or a snippet
 
