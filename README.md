@@ -239,6 +239,8 @@ For 0.18.1, the full matrix ran on rc.1: 1046 `PASS`, 92 `UNSUPPORTED`, 3 `FAIL`
 system, a [runner creation error](docs/behavior-differences.md#sap-740-runner-creation) stopped one
 transaction-code read on rc.2 and two of six RFC runs of two DDIC cells on rc.3. Every failed rc.3 cell
 passed when rerun one lane at a time (20 `PASS`, 0 `FAIL`, including setup and cleanup).
+Starting with 0.18.2, ABAPReach retries runner creation once for that RFC error after confirming
+that the first class is gone.
 See [Behavior differences: 0.18.1 release checks](docs/behavior-differences.md#0181-release-checks-rc1-to-rc3).
 
 An explicit `ABAPREACH_RFC_LIBRARY` that cannot be loaded stops the command with an

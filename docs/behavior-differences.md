@@ -618,33 +618,55 @@ The second rerun paired `m8-dumps-list` and `m8-dump-show` on macos-arm64 `rfc-g
 
 #### SAP 7.40 runner creation
 
-The 0.18.1 live acceptance check for runners under parallel load was not fully met. On the 7.40
-system, four rc.3 lanes ran as one SAP user with the runner lock off. Two of the six RFC runs of
-`m6-dtel-base-mismatch` and `m6-stru-text-mismatch` ended `REJECTED` during runner creation. Each
-scenario ran on three RFC lanes; the ADT lane does not run them on this release.
+Starting with 0.18.2, if runner creation over RFC fails with
+`protocol error: RfcInvoke: An exception has occurred that was not caught. (RFC code 3)`,
+ABAPReach checks that the first runner class is gone before retrying once with a fresh class name.
+The retry matches the exception text and RFC code 3 on any SAP release. The error was observed only
+on SAP 7.40. ADT HTTP is unaffected.
 
-Both failures reported `runner create failed: protocol error: RfcInvoke: An exception has occurred that was not caught. (RFC code 3)`.
-The SAP short-dump log (`ST22`) showed `UNCAUGHT_EXCEPTION` in the SAP standard class
-`CL_OO_CLIF_SOURCE`. Version 0.18.1 does not retry this error. The other four RFC runs passed, and both
-failed cells passed in the serial rerun with a clean sweep. The same error had already stopped a
-`TRAN` read in the rc.2 `m6-tran-lifecycle` cell on macos-arm64 `rfc-sdk` with parallel lanes.
+The command prints `W: runner create retried once: <reason>` for the retry. If runner creation
+fails again with the same exception, ABAPReach rejects the operation with the reason
+`runner create failed after one retry: <reason>` and prints
+`W: runner create failed after one retry: <reason>`. The rejection itself depends on the command:
 
-On SAP 7.40, the error can occur when several ABAPReach processes for the same SAP user create
-runner classes at the same time. The prefix depends on the command:
+| Command | Rejection output |
+| :--- | :--- |
+| DDIC or `TRAN` create | `CREATE: REJECTED` on one line, then the reason on the next |
+| DDIC deploy or read | `REJECTED: <reason>` |
+| `TRAN` read, `run PROG`, or `run SNIPPET` | `ERROR: <reason>` |
 
-- DDIC create (observed on rc.3): `CREATE: REJECTED` and `runner create failed: ...` on separate
-  lines (`CREATE: REJECTED | runner create failed: ...` in the test record), followed by a
-  `W: runner create failed: ...` warning.
-- DDIC deploy (observed on rc.3): `REJECTED: runner create failed: ...`, followed by a
-  `W: runner create failed: ...` warning.
-- `TRAN` read (observed on rc.2): `ERROR: runner create failed: ...`.
-- `run PROG` and `run SNIPPET`: the code prints `ERROR: runner create failed: ...` for this rejection;
-  the release checks did not observe it on those commands.
+If opening a new session for the retry fails, the rejection reason is
+`runner create failed after one retry: <reason>; a new session could not be opened: <error>`.
+Without proof that the first class is gone, ABAPReach skips the retry and prints
+`W: runner create not retried: the first runner class could not be proven gone: <error>`.
+The error in that warning can be `unknown`.
 
-The requested DDIC write, `TRAN` operation or program run never ran. The failed creation can leave a
-temporary class behind; ABAPReach runs its usual runner cleanup. On 7.40, run DDIC, `TRAN`,
-`run PROG` and `run SNIPPET` operations for one SAP user one at a time, or rerun the rejected command.
-A retry is planned for [0.18.2](roadmap.md#milestones).
+Version 0.18.1 added one retry for certain failures when writing the runner source or activating
+the runner class. In 0.18.2, runner creation shares that retry. If creation uses it and a later
+write or activation fails in a way that would normally qualify for a retry, ABAPReach rejects the
+operation with `runner <stage> failed after one retry: <reason>`, where `<stage>` is the failed step.
+
+##### What happened in 0.18.1
+
+Version 0.18.1 did not retry this error. In the rc.3 check on SAP 7.40, four lanes ran at once as the
+same SAP user with the test harness's runner lock turned off. Each DDIC test case,
+`m6-dtel-base-mismatch` and `m6-stru-text-mismatch`, ran on three RFC lanes. The ADT HTTP lane did
+not run either case on this release.
+
+Two of the six RFC runs failed during runner creation. The SAP short-dump log (`ST22`) showed
+`UNCAUGHT_EXCEPTION` in the SAP standard class `CL_OO_CLIF_SOURCE`. The other four runs passed, and
+both failed runs passed when rerun one at a time, with no classes left behind. The same error had
+stopped a `TRAN` read in `m6-tran-lifecycle` on the macOS arm64 `rfc-sdk` lane in the rc.2 parallel
+check.
+
+- DDIC create (rc.3) printed `CREATE: REJECTED` and `runner create failed: <reason>` on separate lines.
+- DDIC deploy (rc.3) printed `REJECTED: runner create failed: <reason>`.
+- `TRAN` read (rc.2) printed `ERROR: runner create failed: <reason>`. `run PROG` and `run SNIPPET` use
+  the same form, though neither hit this error in the 0.18.1 checks.
+
+The DDIC commands also printed `W: runner create failed: <reason>`. The requested operation never
+ran. ABAPReach tried to clean up the temporary class after the failure. The workaround in 0.18.1
+was to run the commands one at a time for each SAP user or to rerun the rejected command.
 
 ## `create PROG` operation (0.15.0)
 
