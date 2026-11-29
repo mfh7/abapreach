@@ -243,6 +243,15 @@ Starting with 0.18.2, ABAPReach retries runner creation once for that RFC error 
 that the first class is gone.
 See [Behavior differences: 0.18.1 release checks](docs/behavior-differences.md#0181-release-checks-rc1-to-rc3).
 
+For 0.18.2, the full matrix ran on rc.1 on the 7.40 system only. In `PASS` / `UNSUPPORTED` / `FAIL`
+order, the counts were 71 / 217 / 0 for Linux arm64 `adt`, 241 / 44 / 0 for Linux arm64 `rfc-sdk`,
+240 / 44 / 1 for macOS arm64 `rfc-gui`, and 241 / 44 / 0 for macOS arm64 `rfc-sdk`. The only `FAIL`
+was `m6-dtel-read` on macOS arm64 `rfc-gui`: it failed once under parallel load (`read --force`
+exited 1) and passed in a serial rerun; the harness kept no error output, so the cause is unknown.
+No RFC code 3 error occurred in any lane, so the 0.18.2 runner creation retry did not run live;
+its evidence is the offline tests. See
+[Behavior differences: 0.18.2 release checks](docs/behavior-differences.md#0182-release-checks-rc1).
+
 An explicit `ABAPREACH_RFC_LIBRARY` that cannot be loaded stops the command with an
 error. ABAPReach does not fall back to another library in that case.
 
