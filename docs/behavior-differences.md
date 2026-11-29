@@ -571,6 +571,29 @@ and 14 UNSUPPORTED. All of them ran on rc.3. The per-difference results are unde
   library loader (7).
 - The 758 system ran on macOS arm64 and Linux x64 only; Linux arm64 and Windows x64 had no run on it.
 
+### 0.18.2 release checks (rc.1)
+
+The access paths are ADT HTTP (`adt`), RFC through the SAP GUI library (`rfc-gui`), and RFC through
+the NW RFC SDK (`rfc-sdk`).
+
+| System | Release candidate and scope | Hosts and access paths | `PASS` | `UNSUPPORTED` | `FAIL` |
+| :--- | :--- | :--- | ---: | ---: | ---: |
+| 7.40 | rc.1, full matrix | Linux arm64: `adt` | 71 | 217 | 0 |
+| 7.40 | rc.1, full matrix | Linux arm64: `rfc-sdk` | 241 | 44 | 0 |
+| 7.40 | rc.1, full matrix | macOS arm64: `rfc-gui` | 240 | 44 | 1 |
+| 7.40 | rc.1, full matrix | macOS arm64: `rfc-sdk` | 241 | 44 | 0 |
+
+All four lanes ran at the same time on `v0.18.2-rc.1` (commit `2a5e717`). The final check on the
+7.40 system found no test objects left by any lane. There were no runs on the 7.50 or 758 systems
+for `v0.18.2-rc.1`. Version 0.18.2 changes only the RFC runner creation path.
+
+The only `FAIL` was `m6-dtel-read` on macOS arm64 `rfc-gui`: it failed once under parallel load
+(`read --force` exited 1) and passed in a serial rerun; the harness kept no error output, so the
+cause is unknown. The serial rerun recorded 5 `PASS`, 0 `FAIL`, including setup and cleanup.
+
+No RFC code 3 error occurred in any lane, so the 0.18.2 runner creation retry did not run live;
+its evidence is the offline tests in [`tests/runner_cycle_test.rs`](../tests/runner_cycle_test.rs).
+
 ### 0.18.1 release checks (rc.1 to rc.3)
 
 The access paths are ADT HTTP (`adt`), RFC through the SAP GUI library (`rfc-gui`), and RFC through
