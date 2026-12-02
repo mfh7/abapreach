@@ -522,7 +522,7 @@ fn a_new_client_of_a_write_enabled_server_cannot_write() {
 }
 
 #[test]
-fn a_second_entry_with_a_known_system_id_is_not_reachable() {
+fn a_second_entry_with_a_known_system_id_stops_the_connection_resolve() {
     let token = r#","policies":{"mcp_write":"token"}"#;
     let rig = rig(&[clients("DEV", "example.com", r#""100""#, token)], "");
     let mut fake = Fake::default();
@@ -537,17 +537,32 @@ fn a_second_entry_with_a_known_system_id_is_not_reachable() {
         "",
     );
 
-    // The first entry of a system id wins at resolution, so the second one is not reachable at
-    // all; it can neither write nor connect.
-    let result = call(
-        &mut tools,
-        &mut session,
-        "abap_simulate",
-        json!({"conn": "DEV_200", "type": "PROG", "name": "YTEST", "source": "REPORT ytest."}),
-    );
+    // The reload of every call that resolves a connection refuses the duplicate, whichever
+    // entry the call names.
+    for conn in ["DEV_200", "DEV_100"] {
+        let result = call(
+            &mut tools,
+            &mut session,
+            "abap_simulate",
+            json!({"conn": conn, "type": "PROG", "name": "YTEST", "source": "REPORT ytest."}),
+        );
 
-    assert!(result.is_error);
-    assert_eq!(result.text, "STOP: client 200 not configured for DEV");
+        assert!(result.is_error, "{}: {}", conn, result.text);
+        assert!(
+            result.text.starts_with("STOP: "),
+            "{}: {}",
+            conn,
+            result.text
+        );
+        assert!(
+            result
+                .text
+                .contains("duplicate systemId DEV in servers[0] and servers[1]"),
+            "{}: {}",
+            conn,
+            result.text
+        );
+    }
 }
 
 #[test]

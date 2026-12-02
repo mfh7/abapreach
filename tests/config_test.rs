@@ -212,6 +212,57 @@ fn local_file_is_optional_but_an_unreadable_one_stops() {
 }
 
 #[test]
+fn a_duplicate_system_id_stops_the_load_and_names_both_entries() {
+    let directory = tempfile::tempdir().unwrap();
+    let connections = directory.path().join("connections.json");
+    let paths = ConfigPaths {
+        connections: connections.clone(),
+        local: directory.path().join("connections.local.json"),
+    };
+    let env = BTreeMap::new();
+    let write = |ids: &[&str]| {
+        let servers: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                format!(
+                    r#"{{"systemId":"{id}","host":"example.com","port":443,"clients":["100"]}}"#
+                )
+            })
+            .collect();
+
+        fs::write(
+            &connections,
+            format!(r#"{{"servers":[{}]}}"#, servers.join(",")),
+        )
+        .unwrap();
+    };
+
+    write(&["HD1", "QAS", "HD1"]);
+    let duplicate = Config::load(paths.clone(), &env).unwrap_err();
+
+    assert!(
+        duplicate.ends_with("duplicate systemId HD1 in servers[0] and servers[2]"),
+        "{duplicate}"
+    );
+    assert!(
+        duplicate.starts_with(&connections.display().to_string()),
+        "{duplicate}"
+    );
+
+    // The policy keys and `parse_id` are case-insensitive, so ids that differ only in case clash.
+    write(&["dev", "DEV"]);
+    let mixed_case = Config::load(paths.clone(), &env).unwrap_err();
+
+    assert!(
+        mixed_case.ends_with("duplicate systemId DEV in servers[0] and servers[1]"),
+        "{mixed_case}"
+    );
+
+    write(&["HD1", "HD2"]);
+    Config::load(paths, &env).unwrap();
+}
+
+#[test]
 fn stops_for_bad_ids_and_missing_credentials() {
     assert_eq!(
         Config::parse_id("dev_land_100").unwrap(),

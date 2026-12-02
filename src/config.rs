@@ -291,10 +291,20 @@ pub struct Config {
 impl Config {
     pub fn load(paths: ConfigPaths, _env: &BTreeMap<String, String>) -> Result<Self, String> {
         let connections = read_json::<ConfigFile>(&paths.connections)?;
+        let mut first_index: BTreeMap<String, usize> = BTreeMap::new();
         for (index, server) in connections.servers.iter().enumerate() {
             if server.system_id.is_empty() {
                 return Err(format!(
                     "{}: servers[{index}].systemId",
+                    paths.connections.display()
+                ));
+            }
+            // Case-insensitive, like the policy keys and `parse_id`: two ids that differ only in
+            // case would share the policies and the credential keys of one connection.
+            let key = server.system_id.to_ascii_uppercase();
+            if let Some(first) = first_index.insert(key.clone(), index) {
+                return Err(format!(
+                    "{}: duplicate systemId {key} in servers[{first}] and servers[{index}]",
                     paths.connections.display()
                 ));
             }
