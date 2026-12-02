@@ -27,7 +27,17 @@ fn run(
     Result<abapreach::domain::Outcome, QualityError>,
     ScriptedTransport,
 ) {
-    let mut transport = ScriptedTransport::replies(vec![reply]);
+    run_replies(vec![reply], query)
+}
+
+fn run_replies(
+    replies: Vec<Result<Response, TransportError>>,
+    query: &Query,
+) -> (
+    Result<abapreach::domain::Outcome, QualityError>,
+    ScriptedTransport,
+) {
+    let mut transport = ScriptedTransport::replies(replies);
     let outcome = search::run(&mut transport, query);
 
     (outcome, transport)
@@ -554,4 +564,170 @@ fn each_type_filter_drops_a_reply_object_of_another_type() {
             "{token}"
         );
     }
+}
+
+fn reference(kind: &str, name: &str, package: Option<&str>, description: Option<&str>) -> String {
+    let mut attributes = format!("adtcore:type=\"{kind}\" adtcore:name=\"{name}\"");
+
+    if let Some(package) = package {
+        attributes.push_str(&format!(" adtcore:packageName=\"{package}\""));
+    }
+
+    if let Some(description) = description {
+        attributes.push_str(&format!(" adtcore:description=\"{description}\""));
+    }
+
+    format!("<adtcore:objectReference {attributes}/>")
+}
+
+fn references(references: &[String]) -> String {
+    format!(
+        "<adtcore:objectReferences xmlns:adtcore=\"http://www.sap.com/adt/core\">{}</adtcore:objectReferences>",
+        references.concat()
+    )
+}
+
+/// A `PROG/P` reply of the shape a subtype-filtered quick search answers today: no package and no
+/// description.
+fn prog_without_package() -> String {
+    references(&[reference("PROG/P", "RSPARAM", None, None)])
+}
+
+/// The main-type search that names the package and the description, and a same-name object of
+/// another type first.
+fn prog_main_type_lookup() -> String {
+    references(&[
+        reference("TABL/DS", "RSPARAM", Some("SEUA"), Some("Structure")),
+        reference("PROG/P", "RSPARAM", Some("STUN"), Some("Program")),
+    ])
+}
+
+#[test]
+fn a_typed_reply_without_package_is_filled_from_the_main_type_search() {
+    let (outcome, transport) = run_replies(
+        vec![ok(prog_without_package()), ok(prog_main_type_lookup())],
+        &query("RSPARAM", Some("PROG"), 50),
+    );
+    let outcome = outcome.unwrap();
+
+    assert_eq!(
+        outcome.stdout,
+        "PROG/P RSPARAM package=STUN Program\nSEARCH: 1 object"
+    );
+    assert_eq!(outcome.stderr, "");
+    assert_eq!(transport.calls.len(), 2);
+    assert_eq!(
+        transport.calls[1].uri,
+        format!("{SEARCH}?operation=quickSearch&query=RSPARAM&maxResults=1000&objectType=PROG")
+    );
+}
+
+#[test]
+fn a_failed_package_lookup_keeps_the_result_and_warns() {
+    let (outcome, transport) = run_replies(
+        vec![ok(prog_without_package()), Ok(Response::text(500, ""))],
+        &query("RSPARAM", Some("PROG"), 50),
+    );
+    let outcome = outcome.unwrap();
+
+    assert_eq!(outcome.stdout, "PROG/P RSPARAM package=?\nSEARCH: 1 object");
+    assert_eq!(outcome.exit, 0);
+    assert_eq!(
+        outcome.stderr,
+        "W: the package lookup failed (HTTP 500); package=? stays"
+    );
+    assert_eq!(transport.calls.len(), 2);
+}
+
+#[test]
+fn a_lookup_without_reply_or_with_an_empty_body_keeps_package_unknown() {
+    let (outcome, transport) = run_replies(
+        vec![
+            ok(prog_without_package()),
+            Err(TransportError::NoResponse("operation timed out".to_owned())),
+        ],
+        &query("RSPARAM", Some("PROG"), 50),
+    );
+    let outcome = outcome.unwrap();
+
+    assert_eq!(outcome.stdout, "PROG/P RSPARAM package=?\nSEARCH: 1 object");
+    assert_eq!(outcome.exit, 0);
+    assert_eq!(
+        outcome.stderr,
+        "W: the package lookup failed (no response to a read-only request: operation timed out); package=? stays"
+    );
+    assert_eq!(transport.calls.len(), 2);
+
+    let (outcome, transport) = run_replies(
+        vec![
+            ok(prog_without_package()),
+            Ok(Response::text(200, String::new())),
+        ],
+        &query("RSPARAM", Some("PROG"), 50),
+    );
+    let outcome = outcome.unwrap();
+
+    assert_eq!(outcome.stdout, "PROG/P RSPARAM package=?\nSEARCH: 1 object");
+    assert_eq!(outcome.stderr, "");
+    assert_eq!(transport.calls.len(), 2);
+
+    let (outcome, transport) = run_replies(
+        vec![
+            ok(prog_without_package()),
+            Err(TransportError::Protocol(format!(
+                "first line\r\nsecond\tline {}",
+                "x".repeat(300)
+            ))),
+        ],
+        &query("RSPARAM", Some("PROG"), 50),
+    );
+    let outcome = outcome.unwrap();
+
+    assert_eq!(outcome.stdout, "PROG/P RSPARAM package=?\nSEARCH: 1 object");
+    assert_eq!(transport.calls.len(), 2);
+    assert_eq!(outcome.stderr.lines().count(), 1, "{}", outcome.stderr);
+    assert!(
+        outcome
+            .stderr
+            .starts_with("W: the package lookup failed (protocol error: first line second line x"),
+        "{}",
+        outcome.stderr
+    );
+
+    let reason = outcome
+        .stderr
+        .strip_prefix("W: the package lookup failed (")
+        .and_then(|rest| rest.strip_suffix("); package=? stays"))
+        .unwrap_or_else(|| panic!("{}", outcome.stderr));
+
+    assert_eq!(reason.chars().count(), 200, "{reason}");
+}
+
+#[test]
+fn no_lookup_runs_when_every_object_has_a_package_or_the_type_has_none() {
+    let (outcome, transport) = run(
+        ok(reply_of(&[("PROG/P", "ZFOO")])),
+        &query("ZFOO", Some("PROG"), 50),
+    );
+
+    assert_eq!(
+        outcome.unwrap().stdout,
+        "PROG/P ZFOO package=ZP d\nSEARCH: 1 object"
+    );
+    assert_eq!(transport.calls.len(), 1);
+
+    let reply = references(&[reference("FUGR/FF", "ZFM", None, None)]);
+    let (outcome, transport) = run(ok(reply), &query("ZFM", Some("FUNC"), 50));
+    let outcome = outcome.unwrap();
+
+    assert_eq!(outcome.stdout, "FUGR/FF ZFM package=?\nSEARCH: 1 object");
+    assert_eq!(outcome.stderr, "");
+    assert_eq!(transport.calls.len(), 1);
+
+    let (outcome, transport) = run(ok(prog_without_package()), &query("RSPARAM", None, 50));
+    let outcome = outcome.unwrap();
+
+    assert_eq!(outcome.stdout, "PROG/P RSPARAM package=?\nSEARCH: 1 object");
+    assert_eq!(outcome.stderr, "");
+    assert_eq!(transport.calls.len(), 1);
 }
