@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<atom:feed xmlns:atom="http://www.w3.org/2005/Atom" xmlns:adtcore="http://www.sap.com/adt/core">
+  <atom:title>Version List of YCL_UTILS_SOURCE_DEPLOY (CLAS)</atom:title>
+  <atom:updated>2026-10-31T12:37:16Z</atom:updated>
+  <atom:entry>
+    <atom:author><atom:name>HR_ABAP</atom:name></atom:author>
+    <atom:content type="text/plain" src="/sap/bc/adt/oo/classes/ycl_utils_source_deploy/includes/main/versions/20261031130640/00071/content"/>
+    <atom:id>00071</atom:id>
+    <atom:updated>2026-10-31T12:37:16Z</atom:updated>
+  </atom:entry>
+  <atom:entry>
+    <atom:author><atom:name>HR_ABAP</atom:name></atom:author>
+    <atom:content type="text/plain" src="/sap/bc/adt/oo/classes/ycl_utils_source_deploy/includes/main/versions/20261030090000/00070/content"/>
+    <atom:id>00070</atom:id>
+    <atom:updated>2026-10-30T09:00:00Z</atom:updated>
+  </atom:entry>
+</atom:feed>

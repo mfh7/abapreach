@@ -1,0 +1,14 @@
+Lists the version history of an object, newest first
+
+Usage: abapreach versions [OPTIONS] --conn <CONN> <KIND> <NAME>
+
+Arguments:
+  <KIND>  [possible values: PROG, FUNC, CLAS, INTF]
+  <NAME>  
+
+Options:
+      --include <INCLUDE>  [possible values: CCIMP, CCDEF, CCMAC, CCAU]
+      --fugr <FUGR>        The function group of a FUNC, checked against the group the search answers
+      --backend <BACKEND>  [possible values: adt, rfc]
+      --conn <CONN>        
+  -h, --help               Print help

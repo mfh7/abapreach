@@ -181,6 +181,24 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Lists the version history of an object, newest first
+    Versions {
+        kind: ObjectKind,
+        name: String,
+
+        #[arg(long)]
+        include: Option<IncludeKind>,
+
+        /// The function group of a FUNC, checked against the group the search answers
+        #[arg(long)]
+        fugr: Option<String>,
+
+        #[arg(long)]
+        backend: Option<Backend>,
+
+        #[arg(long)]
+        conn: String,
+    },
     /// Lists the ST22 short dumps from table SNAP, newest first, one line each
     Dumps {
         /// List the dumps from this day on, written YYYYMMDD; without it the last 7 days and one more day for the time zone

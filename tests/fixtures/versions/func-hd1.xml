@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<atom:feed xmlns:atom="http://www.w3.org/2005/Atom" xmlns:adtcore="http://www.sap.com/adt/core">
+  <atom:title>Version List of ZHRFM_GET_APPROVER_TRAVEL (FUNC)</atom:title>
+  <atom:updated>2026-12-01T12:12:12Z</atom:updated>
+  <atom:entry>
+    <atom:author><atom:name>HR_ABAP</atom:name></atom:author>
+    <atom:content type="text/plain" src="/sap/bc/adt/functions/groups/zfg_hrfiori/fmodules/zhrfm_get_approver_travel/source/main/versions/20261201121202/00000/content"/>
+    <atom:id>00000</atom:id>
+    <atom:link adtcore:name="HD1K917902" href="/sap/bc/adt/vit/wb/object_type/%20%20%20%20rq/object_name/HD1K917902" rel="http://www.sap.com/adt/relations/transport/request" type="application/vnd.sap.sapgui" title="AB1-HCM: [8000040563] HR-CR MLA BIB SITE (TRAVEL) Nov 26"/>
+    <atom:title>AB1-HCM: [8000040563] HR-CR MLA BIB SITE (TRAVEL) Nov 26</atom:title>
+    <atom:updated>2026-12-01T12:12:02Z</atom:updated>
+  </atom:entry>
+  <atom:entry>
+    <atom:author><atom:name>HR_ABAP</atom:name></atom:author>
+    <atom:content type="text/plain" src="/sap/bc/adt/functions/groups/zfg_hrfiori/fmodules/zhrfm_get_approver_travel/source/main/versions/20251016104131/00013/content"/>
+    <atom:id>00013</atom:id>
+    <atom:link adtcore:name="HD1K915607" href="/sap/bc/adt/vit/wb/object_type/%20%20%20%20rq/object_name/HD1K915607" rel="http://www.sap.com/adt/relations/transport/request" type="application/vnd.sap.sapgui" title="AB5-HCM : [8000036408] FM Get Approver Travel for Remote"/>
+    <atom:title>AB5-HCM : [8000036408] FM Get Approver Travel for Remote</atom:title>
+    <atom:updated>2025-10-16T10:41:31Z</atom:updated>
+  </atom:entry>
+</atom:feed>

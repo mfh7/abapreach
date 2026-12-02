@@ -1,0 +1,329 @@
+//! `versions`: the lines it prints for a function module, a class and its include, a program and
+//! feeds with missing, empty or messy entries, and each refusal and error with its exit code.
+
+mod common;
+
+use abapreach::config::Connection;
+use abapreach::operation::deploy::CancelFlag;
+use abapreach::transport::{Request, Response, SadtTransport, TransportError};
+use abapreach::{Exit, Factories, RfcLibraryInfo, run};
+use common::{ScriptedTransport, fixture_path_in};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::rc::Rc;
+
+type Opened = Result<Box<dyn SadtTransport>, TransportError>;
+type Replies = Vec<Result<Response, TransportError>>;
+type Script = Rc<RefCell<ScriptedTransport>>;
+
+/// A scripted transport whose calls stay readable after the run.
+struct Shared(Script);
+
+impl SadtTransport for Shared {
+    fn request(&mut self, request: Request) -> Result<Response, TransportError> {
+        self.0.borrow_mut().request(request)
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        self.0.borrow_mut().close()
+    }
+}
+
+/// Both sessions answer from their script; a script without replies fails any request.
+struct Fake {
+    adt: Script,
+    rfc: Script,
+    opened: (usize, usize),
+}
+
+impl Factories for Fake {
+    fn adt(&mut self, _: &Connection) -> Opened {
+        self.opened.0 += 1;
+        Ok(Box::new(Shared(self.adt.clone())))
+    }
+
+    fn rfc(&mut self, _: &Connection) -> Opened {
+        self.opened.1 += 1;
+        Ok(Box::new(Shared(self.rfc.clone())))
+    }
+
+    fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
+        panic!("unexpected RFC library probe")
+    }
+
+    fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> {
+        panic!("unexpected RFC ping")
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        CancelFlag::default()
+    }
+}
+
+/// What one `versions` run did: its exit, the connections it opened and the ADT calls it sent.
+struct Run {
+    exit: Exit,
+    opened: (usize, usize),
+    calls: Vec<Request>,
+}
+
+/// Runs `abapreach versions <rest> --conn dev_100` against the scripted ADT and RFC replies.
+fn versions(rest: &[&str], adt: Replies, rfc: Replies) -> Run {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("connections.json");
+    let config = concat!(
+        r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"#,
+        r#""rfc":{"ashost":"example.com","sysnr":"00"}}]}"#,
+    );
+
+    fs::write(&path, config).unwrap();
+
+    let env = BTreeMap::from([
+        ("ABAP_CONNECTIONS".to_owned(), path.display().to_string()),
+        ("DEV_100_USER".to_owned(), "user".to_owned()),
+        ("DEV_100_PASS".to_owned(), "secret-pw".to_owned()),
+    ]);
+    let script = |replies| Rc::new(RefCell::new(ScriptedTransport::replies(replies)));
+    let mut fake = Fake {
+        adt: script(adt),
+        rfc: script(rfc),
+        opened: (0, 0),
+    };
+    let args = ["abapreach", "versions"]
+        .iter()
+        .chain(rest)
+        .chain(&["--conn", "dev_100"])
+        .map(|arg| (*arg).to_owned());
+    let exit = run(args.collect(), env, &mut fake);
+    let calls = fake.adt.borrow().calls.clone();
+
+    Run {
+        exit,
+        opened: fake.opened,
+        calls,
+    }
+}
+
+fn feed(name: &str) -> Response {
+    let text = fs::read_to_string(fixture_path_in("versions", name)).unwrap();
+
+    Response::text(200, text)
+}
+
+/// The group search answer for the function module `module` of `group`.
+fn namespaced_group(group: &str, module: &str) -> String {
+    format!(
+        "<adtcore:objectReferences xmlns:adtcore=\"http://www.sap.com/adt/core\">\
+         <adtcore:objectReference adtcore:uri=\"/sap/bc/adt/functions/groups/{group}/fmodules/\
+         {}\" adtcore:type=\"FUGR/FF\" adtcore:name=\"{module}\"/></adtcore:objectReferences>",
+        module.to_lowercase()
+    )
+}
+
+const FEED_NS: &str = "<atom:feed xmlns:atom=\"http://www.w3.org/2005/Atom\">";
+const STANDARD_LINES: &str = "VERSION 00000 2024-05-06T07:08:09Z SAP -\nVERSIONS: 1\n";
+const SEARCH_URI: &str = "/sap/bc/adt/repository/informationsystem/search?operation=quickSearch&\
+    query=ZHRFM_GET_APPROVER_TRAVEL&maxResults=10&objectType=FUGR%2FFF";
+const LOST: &str = "connection closed before message completed";
+
+#[test]
+fn a_function_module_prints_the_version_lines_of_its_feed() {
+    let module = "ZHRFM_GET_APPROVER_TRAVEL";
+    let run = versions(
+        &["FUNC", module, "--fugr", "ZFG_HRFIORI"],
+        vec![
+            Ok(Response::text(200, namespaced_group("zfg_hrfiori", module))),
+            Ok(feed("func-hd1.xml")),
+        ],
+        vec![],
+    );
+
+    assert_eq!(run.exit.code, 0, "{}", run.exit.stderr);
+    assert_eq!(
+        run.exit.stdout,
+        concat!(
+            "VERSION 00000 2026-12-01T12:12:02Z HR_ABAP HD1K917902 ",
+            "AB1-HCM: [8000040563] HR-CR MLA BIB SITE (TRAVEL) Nov 26\n",
+            "VERSION 00013 2025-10-16T10:41:31Z HR_ABAP HD1K915607 ",
+            "AB5-HCM : [8000036408] FM Get Approver Travel for Remote\n",
+            "VERSIONS: 2\n",
+        )
+    );
+    assert_eq!(run.exit.stderr, "");
+    assert_eq!(run.opened, (1, 0));
+    assert_eq!(run.calls.len(), 2, "the group search, then the feed");
+    assert_eq!(run.calls[0].uri, SEARCH_URI);
+
+    let get = &run.calls[1];
+
+    assert_eq!(get.method, "GET");
+    assert_eq!(
+        get.uri,
+        "/sap/bc/adt/functions/groups/zfg_hrfiori/fmodules/zhrfm_get_approver_travel/\
+         source/main/versions"
+    );
+    assert_eq!(
+        get.headers.get("Accept").map(String::as_str),
+        Some("application/atom+xml;type=feed")
+    );
+}
+
+#[test]
+fn a_class_reads_the_feed_of_its_main_and_of_a_named_include() {
+    for (include, segment) in [(None, "main"), (Some("CCIMP"), "implementations")] {
+        let mut rest = vec!["CLAS", "YCL_UTILS_SOURCE_DEPLOY"];
+
+        if let Some(include) = include {
+            rest.extend(["--include", include]);
+        }
+
+        let run = versions(&rest, vec![Ok(feed("clas-hd1.xml"))], vec![]);
+
+        assert_eq!(run.exit.code, 0, "{}", run.exit.stderr);
+        assert_eq!(
+            run.exit.stdout,
+            "VERSION 00071 2026-10-31T12:37:16Z HR_ABAP -\n\
+             VERSION 00070 2026-10-30T09:00:00Z HR_ABAP -\nVERSIONS: 2\n"
+        );
+        assert!(run.exit.stdout.lines().all(|line| !line.ends_with(' ')));
+        assert_eq!(run.calls.len(), 1);
+        assert!(
+            run.calls[0]
+                .uri
+                .ends_with(&format!("/includes/{segment}/versions")),
+            "{}",
+            run.calls[0].uri
+        );
+    }
+}
+
+#[test]
+fn feeds_with_missing_empty_and_messy_entries_print_one_clean_line_each() {
+    let skipped = "W: 1 version entries without an id skipped";
+    let blank_id = format!(
+        "{FEED_NS}<atom:entry><atom:id>  </atom:id></atom:entry>\
+         <atom:entry><atom:id>00001</atom:id></atom:entry></atom:feed>"
+    );
+    let messy = format!(
+        "{FEED_NS}<atom:entry/><atom:entry><atom:id>00002</atom:id>\
+         <atom:author><atom:name>HR\n  ABAP</atom:name></atom:author>\
+         <atom:updated>2025-01-02T03:04\n05Z</atom:updated></atom:entry></atom:feed>"
+    );
+    let cases = [
+        (feed("prog-standard.xml"), STANDARD_LINES, ""),
+        (feed("empty.xml"), "VERSIONS: 0\n", ""),
+        (
+            Response::text(200, blank_id),
+            "VERSION 00001 - - -\nVERSIONS: 1\n",
+            skipped,
+        ),
+        (
+            Response::text(200, messy),
+            "VERSION 00002 2025-01-02T03:04 05Z HR ABAP -\nVERSIONS: 1\n",
+            skipped,
+        ),
+    ];
+
+    for (response, stdout, stderr) in cases {
+        let run = versions(&["PROG", "RSPARAM"], vec![Ok(response)], vec![]);
+
+        assert_eq!(run.exit.code, 0, "{}", run.exit.stderr);
+        assert_eq!(run.exit.stdout, stdout);
+        assert_eq!(run.exit.stderr, stderr);
+    }
+}
+
+#[test]
+fn a_feed_that_cannot_be_read_is_an_error_with_exit_1() {
+    let html = "<html><body>login</body></html>";
+    let unclosed = format!("{FEED_NS}<atom:entry>");
+    let cannot = "ERROR: cannot read the version list: not an Atom feed: ";
+    let cases = [
+        (404, "", "ERROR: PROG ZNOPE not found".to_owned()),
+        (
+            500,
+            "",
+            "ERROR: the version list answered HTTP 500".to_owned(),
+        ),
+        (200, html, format!("{cannot}root html")),
+        (200, "not xml", format!("{cannot}text outside the feed")),
+        (200, &unclosed, format!("{cannot}the feed is not closed")),
+    ];
+
+    for (status, body, stderr) in cases {
+        let reply = vec![Ok(Response::text(status, body))];
+        let run = versions(&["PROG", "ZNOPE"], reply, vec![]);
+
+        assert_eq!(run.exit.code, 1, "{stderr}");
+        assert_eq!(run.exit.stdout, "", "{stderr}");
+        assert_eq!(run.exit.stderr, stderr);
+        assert_eq!(run.opened, (1, 0), "{stderr}");
+    }
+}
+
+#[test]
+fn a_function_group_that_cannot_be_used_ends_after_the_group_search() {
+    let module = "ZHRFM_GET_APPROVER_TRAVEL";
+    let hrfiori = namespaced_group("zfg_hrfiori", module);
+    let namespaced = "ERROR: a namespaced FUNC name has no verified source path yet: /NS/ZFG";
+    let cases = [
+        (vec!["FUNC", module, "--fugr", "ZOTHER"], hrfiori, 2),
+        (
+            vec!["FUNC", "ZFM_NS"],
+            namespaced_group("/NS/ZFG", "ZFM_NS"),
+            1,
+        ),
+    ];
+
+    for (rest, search, code) in cases {
+        let run = versions(&rest, vec![Ok(Response::text(200, search))], vec![]);
+
+        assert_eq!(run.exit.code, code, "{}", run.exit.stderr);
+        assert_eq!(run.exit.stdout, "");
+        assert_eq!(run.calls.len(), 1, "only the group search ran");
+
+        if code == 1 {
+            assert_eq!(run.exit.stderr, namespaced);
+        } else {
+            assert!(run.exit.stderr.starts_with("STOP: "), "{}", run.exit.stderr);
+        }
+    }
+}
+
+#[test]
+fn a_lost_feed_reply_falls_back_to_rfc_unless_the_backend_is_pinned() {
+    let lost = || vec![Err(TransportError::NoResponse(LOST.to_owned()))];
+    let rfc = vec![Ok(feed("prog-standard.xml"))];
+    let free = versions(&["PROG", "RSPARAM"], lost(), rfc);
+
+    assert_eq!(free.exit.code, 0, "{}", free.exit.stderr);
+    assert_eq!(free.exit.stdout, STANDARD_LINES);
+    assert!(free.exit.stderr.contains("falling back to RFC SADT"));
+    assert_eq!(free.opened, (1, 1));
+
+    let pinned = versions(&["PROG", "RSPARAM", "--backend", "adt"], lost(), vec![]);
+
+    assert_eq!(pinned.exit.code, 1);
+    let stderr = &pinned.exit.stderr;
+
+    assert!(stderr.starts_with("ERROR: "), "{stderr}");
+    assert_eq!(pinned.opened, (1, 0));
+}
+
+#[test]
+fn a_refused_command_opens_no_connection() {
+    let include = "STOP: --include is only valid for CLAS";
+    let cases = [
+        (vec!["DTEL", "ZDTEL"], "invalid value 'DTEL'"),
+        (vec!["FUNC", "ZFM", "--include", "CCIMP"], include),
+    ];
+
+    for (rest, stderr) in cases {
+        let run = versions(&rest, vec![], vec![]);
+
+        assert_eq!(run.exit.code, 2);
+        assert!(run.exit.stderr.contains(stderr), "{}", run.exit.stderr);
+        assert_eq!(run.opened, (0, 0));
+    }
+}
