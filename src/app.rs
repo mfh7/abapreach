@@ -42,6 +42,7 @@ use crate::operation::runner_tran::{self, TranCreate, TranRead};
 use crate::operation::search::{self, Query as SearchQuery};
 use crate::operation::simulate_ddic::{self, DdicSimulate, Simulation};
 use crate::operation::sql::{self, Query as SqlQuery, TEXT_MAX};
+use crate::operation::versions;
 use crate::operation::where_used::{self, Query as WhereUsedQuery};
 use crate::policy::{RunPolicy, Terminal};
 use crate::runner_cli::{self, CreateOptions, SourceOptions};
@@ -397,6 +398,7 @@ fn connection_id(command: &Command) -> Option<&str> {
         | Command::ReadTable { conn, .. }
         | Command::Sql { conn, .. }
         | Command::Search { conn, .. }
+        | Command::Versions { conn, .. }
         | Command::Dumps { conn, .. }
         | Command::Dump { conn, .. }
         | Command::WhereUsed { conn, .. }
@@ -1005,6 +1007,62 @@ fn execute(
             };
 
             run_search(connection, factories, &query, &mut None)
+        }
+        Command::Versions {
+            kind,
+            name,
+            include,
+            fugr,
+            backend,
+            ..
+        } => {
+            if let Err(message) = check_read(
+                kind,
+                &name,
+                Path::new("-"),
+                include,
+                fugr.as_deref(),
+                None,
+                None,
+            ) {
+                return stop(message);
+            }
+
+            route(
+                OperationKind::Versions,
+                backend.map(backend_kind),
+                false,
+                connection,
+                factories,
+                |transport, _, _, _| {
+                    let listed = versions::list(transport, kind, &name, fugr.as_deref(), include);
+
+                    // A read holds no lock, so a failed session end is only a note.
+                    let note = end_session(transport);
+                    let attempt = match listed {
+                        Ok(outcome) => Attempt {
+                            outcome,
+                            failure: None,
+                            fallback_allowed: false,
+                            detail: None,
+                        },
+                        Err(error) if error.stop => Attempt {
+                            outcome: Outcome {
+                                status: None,
+                                exit: 2,
+                                stdout: String::new(),
+                                stderr: format!("STOP: {}", error.message),
+                            },
+                            failure: None,
+                            fallback_allowed: false,
+                            detail: None,
+                        },
+                        Err(error) => Attempt::failed(error.message, error.failure),
+                    };
+
+                    attempt.noted(note)
+                },
+            )
         }
         Command::Dumps {
             date,
