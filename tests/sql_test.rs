@@ -2,7 +2,9 @@ use abapreach::operation::dictionary::{
     BaseRow, CheckError, ClassRow, Dictionary, GeneratedViewRow,
 };
 use abapreach::operation::read_table::CLI_MAX_ROWS;
-use abapreach::operation::sql::{BODY_MAX, ENTITIES_MAX, Query, Select, TEXT_MAX, validate_body};
+use abapreach::operation::sql::{
+    BODY_MAX, ENTITIES_MAX, LINE_MAX, Query, Select, TEXT_MAX, validate_body,
+};
 use abapreach::policy::{DEFAULT_READ_TABLE_DENIED, Policies};
 
 fn body(text: &str) -> String {
@@ -36,6 +38,68 @@ fn policies_denying(tables: &[&str]) -> Policies {
 
 fn query(text: &str) -> Result<Query, String> {
     Query::new(text, 10, CLI_MAX_ROWS, &Policies::default())
+}
+
+/// The statement of issue #22: twelve items over `T000`, 412 characters on one line.
+fn wide_statement() -> String {
+    let mut text = String::from("SELECT ");
+
+    for index in 0..12 {
+        if index > 0 {
+            text.push_str(", ");
+        }
+
+        text.push_str(&format!("T000~MTEXT AS COLUMN_ALIAS_{index:02}"));
+    }
+
+    text.push_str(" FROM T000 WHERE T000~MANDT = '120'");
+
+    text
+}
+
+fn lines(body: &str) -> Vec<&str> {
+    body.split("\r\n").collect()
+}
+
+fn line_widths(body: &str) -> Vec<usize> {
+    lines(body)
+        .iter()
+        .map(|line| line.encode_utf16().count())
+        .collect()
+}
+
+fn assert_crlf_only(body: &str) {
+    let mut previous = None;
+
+    for character in body.chars() {
+        if character == '\n' {
+            assert_eq!(previous, Some('\r'), "{body:?}");
+        }
+
+        previous = Some(character);
+    }
+}
+
+/// Greedy wrapping at `LINE_MAX` units and CRLF, for the chain below whose literals hold no
+/// space and whose only `*` follows `SELECT` on the first line.
+fn wrapped(one_line: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+
+    for token in one_line.split(' ') {
+        if line.is_empty() {
+            line.push_str(token);
+        } else if line.encode_utf16().count() + 1 + token.encode_utf16().count() <= LINE_MAX {
+            line.push(' ');
+            line.push_str(token);
+        } else {
+            lines.push(std::mem::take(&mut line));
+            line.push_str(token);
+        }
+    }
+
+    lines.push(line);
+    lines.join("\r\n")
 }
 
 #[test]
@@ -419,6 +483,97 @@ fn statement_and_entity_counts_are_bounded() {
 }
 
 #[test]
+fn a_canonical_body_over_255_characters_is_wrapped_with_crlf() {
+    let select = Select::parse(&wide_statement()).unwrap();
+    let one_line = select.to_string();
+    let body = select.body();
+
+    assert_eq!(one_line.len(), 412);
+    assert_eq!(lines(&body).len(), 2);
+    assert_eq!(line_widths(&body), [254, 157]);
+    assert_eq!(body.replace("\r\n", " "), one_line);
+    assert_crlf_only(&body);
+    assert_eq!(validate_body(&body), Ok(()));
+
+    // The boundary is counted in UTF-16 units, not bytes: 255 units stay on one line, 256 wrap.
+    let ascii = |length: usize| format!("SELECT * FROM t WHERE a = '{}'", "x".repeat(length));
+    let shortest = Select::parse(&ascii(227)).unwrap().body();
+
+    assert_eq!(shortest.len(), 255);
+    assert!(!shortest.contains("\r\n"));
+    assert_eq!(lines(&Select::parse(&ascii(228)).unwrap().body()).len(), 2);
+
+    let emoji = format!("SELECT * FROM T WHERE A = '{}😀'", "x".repeat(226));
+
+    assert_eq!(emoji.chars().count(), 255);
+    assert_eq!(emoji.encode_utf16().count(), 256);
+
+    let body = Select::parse(&emoji).unwrap().body();
+
+    assert_eq!(lines(&body).len(), 2);
+    assert_eq!(body.replace("\r\n", " "), emoji);
+    assert_eq!(validate_body(&body), Ok(()));
+}
+
+#[test]
+fn a_literal_with_spaces_is_never_split() {
+    // A naive `split(' ')` would cut this literal at one of its inner spaces.
+    let content = format!("{}tail", "a b ".repeat(49));
+
+    assert_eq!(content.len(), 200);
+
+    let literal = format!("'{content}'");
+    let text = format!("SELECT A, B, C, D, E, F, G, H, I, J, K, L FROM T WHERE A = {literal}");
+    let body = Select::parse(&text).unwrap().body();
+
+    assert!(lines(&body).len() > 1);
+    assert!(body.contains(&literal), "{body:?}");
+    assert_eq!(validate_body(&body), Ok(()));
+}
+
+#[test]
+fn a_token_longer_than_a_line_is_refused_before_sending() {
+    let text = |content: String| format!("SELECT * FROM t WHERE a = '{content}'");
+
+    assert!(query(&text("x".repeat(253))).is_ok());
+
+    let refused = query(&text("x".repeat(254))).unwrap_err();
+
+    assert!(
+        refused.contains("sql: a token is longer than 255 characters (UTF-16 code units)"),
+        "{refused}"
+    );
+
+    assert!(query(&text(format!("{}😀", "x".repeat(251)))).is_ok());
+
+    let refused = query(&text(format!("{}😀", "x".repeat(252)))).unwrap_err();
+
+    assert!(
+        refused.contains("sql: a token is longer than 255 characters (UTF-16 code units)"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_star_never_starts_a_wrapped_line() {
+    // The first line would end with `COUNT(` and leave `* )` at the next line start, which the
+    // grammar reads as a comment.
+    let mut text = String::from("SELECT ");
+
+    for _ in 0..79 {
+        text.push_str("A, ");
+    }
+
+    text.push_str("BBB, COUNT( * ) FROM T");
+
+    let body = Select::parse(&text).unwrap().body();
+
+    assert_eq!(line_widths(&body), [248, 17], "{body:?}");
+    assert!(lines(&body).iter().all(|line| !line.starts_with('*')));
+    assert_eq!(validate_body(&body), Ok(()));
+}
+
+#[test]
 fn a_literal_of_255_characters_is_the_longest() {
     assert!(Select::parse(&format!("SELECT * FROM t WHERE a = '{}'", "x".repeat(255))).is_ok());
     refused_with(
@@ -730,23 +885,40 @@ fn validate_refuses_every_form_the_grammar_refuses() {
 
 #[test]
 fn validate_allows_a_body_up_to_the_body_limit_only() {
-    // Many short predicates reach the body limit without meeting the literal limit.
+    // A wrapped body near the body limit cannot come from `Select::parse`: the text limit is
+    // 4000 bytes. So the chain is built on one line and wrapped here by the same rule.
     let predicate = "A = 'xxxxxxxxxxxxxxxxxxxx'";
     let mut text = format!("SELECT * FROM T WHERE {predicate}");
 
-    while text.len() + 5 + predicate.len() <= BODY_MAX {
-        text.push_str(" AND ");
-        text.push_str(predicate);
+    loop {
+        let mut next = text.clone();
+        next.push_str(" AND ");
+        next.push_str(predicate);
+
+        if wrapped(&next).len() > BODY_MAX {
+            break;
+        }
+
+        text = next;
     }
 
-    assert!(text.len() <= BODY_MAX);
-    assert_eq!(validate_body(&text), Ok(()), "{}", text.len());
+    let accepted = wrapped(&text);
 
-    text.push_str(" AND ");
-    text.push_str(predicate);
+    assert!(accepted.len() <= BODY_MAX, "{}", accepted.len());
+    assert_eq!(validate_body(&accepted), Ok(()));
 
-    assert!(text.len() > BODY_MAX);
-    assert!(validate_body(&text).is_err());
+    let mut over = text.clone();
+    over.push_str(" AND ");
+    over.push_str(predicate);
+
+    let over = wrapped(&over);
+
+    assert!(over.len() > BODY_MAX, "{}", over.len());
+    assert!(validate_body(&over).is_err());
+    assert!(
+        validate_body(&text).is_err(),
+        "the one-line form is not canonical"
+    );
 }
 
 /// A small deterministic generator: the tests need variety, not randomness.
@@ -1071,9 +1243,25 @@ fn generated_statements_round_trip_to_a_fixpoint() {
         let canonical = select.body();
 
         assert!(
-            !canonical.contains(['\n', '\r', '\t']) && !canonical.contains("  "),
+            !canonical.contains('\t') && !canonical.contains("  "),
             "{canonical:?}"
         );
+
+        let mut previous = None;
+
+        for character in canonical.chars() {
+            if character == '\n' {
+                assert_eq!(previous, Some('\r'), "{canonical:?}");
+            }
+
+            previous = Some(character);
+        }
+
+        for line in canonical.split("\r\n") {
+            assert!(line.encode_utf16().count() <= LINE_MAX, "{canonical:?}");
+            assert!(!line.starts_with('*'), "{canonical:?}");
+        }
+
         assert_eq!(validate_body(&canonical), Ok(()), "{canonical}");
 
         let again = Select::parse(&canonical).unwrap();

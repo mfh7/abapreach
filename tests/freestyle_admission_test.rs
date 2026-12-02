@@ -4,7 +4,7 @@
 mod common;
 
 use abapreach::operation::read_table::{CLI_MAX_ROWS, preview_request};
-use abapreach::operation::sql::{self, FREESTYLE_URI, Query};
+use abapreach::operation::sql::{self, FREESTYLE_URI, Query, Select};
 use abapreach::policy::Policies;
 use abapreach::transport::{
     Request, Response, SadtTransport, TransportError,
@@ -122,6 +122,44 @@ fn a_canonical_body_on_a_denied_table_is_admitted_because_the_deny_list_is_not_h
 #[test]
 fn the_exact_shape_is_admitted() {
     assert!(admits(&freestyle(JOIN)));
+}
+
+/// The statement of issue #22: twelve items over `T000`, 412 characters on one line.
+fn wide_statement() -> String {
+    let mut text = String::from("SELECT ");
+
+    for index in 0..12 {
+        if index > 0 {
+            text.push_str(", ");
+        }
+
+        text.push_str(&format!("T000~MTEXT AS COLUMN_ALIAS_{index:02}"));
+    }
+
+    text.push_str(" FROM T000 WHERE T000~MANDT = '120'");
+
+    text
+}
+
+#[test]
+fn a_wrapped_canonical_body_is_admitted_and_its_lf_form_is_not() {
+    let body = Select::parse(&wide_statement()).unwrap().body();
+
+    assert!(body.contains("\r\n"));
+    assert!(admits(&freestyle(&body)));
+    assert_refused(&[
+        freestyle(&body.replace("\r\n", "\n")),
+        freestyle(&body.replace("\r\n", " ")),
+    ]);
+
+    // A 254-character literal is a token of 256 units: the canonical body puts it on a line of
+    // its own, which the admission refuses.
+    let long_literal = Select::parse(&format!("SELECT * FROM t WHERE a = '{}'", "x".repeat(254)))
+        .unwrap()
+        .body();
+
+    assert!(sql::validate_body(&long_literal).is_err());
+    assert_refused(&[freestyle(&long_literal)]);
 }
 
 #[test]
