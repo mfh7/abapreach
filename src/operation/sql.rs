@@ -1,10 +1,12 @@
 //! `sql`: the grammar of a read-only SELECT with joins.
 //!
 //! The ADT freestyle data preview runs its body as SAP reads it. So the user text is never sent.
-//! It is parsed into a [`Select`], and the only thing that may reach SAP is the single-line
-//! canonical rendering of that tree ([`Select::body`]). [`validate_body`] re-parses a body and
-//! refuses it unless it equals its own canonical rendering. The freestyle transport admission
-//! boundary calls it, like `read_table::validate_preview_body`.
+//! It is parsed into a [`Select`], and the only thing that may reach SAP is the canonical
+//! rendering of that tree ([`Select::body`]): one line while it fits, otherwise wrapped into
+//! lines of at most [`LINE_MAX`] UTF-16 code units. [`validate_body`] re-parses a body and
+//! refuses it unless it equals its own canonical rendering and no line is wider than
+//! [`LINE_MAX`]. The freestyle transport admission boundary calls it, like
+//! `read_table::validate_preview_body`.
 //!
 //! Accepted:
 //!
@@ -47,6 +49,8 @@ pub const TEXT_MAX: usize = 4000;
 pub const BODY_MAX: usize = 2 * TEXT_MAX;
 /// The most entities in `FROM` and `JOIN` together.
 pub const ENTITIES_MAX: usize = 10;
+/// The longest line the 7.50 freestyle preview takes, in UTF-16 code units.
+pub const LINE_MAX: usize = 255;
 /// Words that are SQL syntax of this grammar and never a table, alias or field.
 const SQL_RESERVED: [&str; 10] = [
     "DISTINCT",
@@ -206,9 +210,17 @@ impl Select {
         parse_select(text, TEXT_MAX)
     }
 
-    /// The canonical single-line rendering: the only text that may be sent to SAP.
+    /// The canonical rendering: the only text that may be sent to SAP. One line while it has at
+    /// most [`LINE_MAX`] UTF-16 code units; otherwise greedily wrapped at the single spaces
+    /// outside string literals and joined with CRLF.
     pub fn body(&self) -> String {
-        self.to_string()
+        let one_line = self.to_string();
+
+        if width(&one_line) <= LINE_MAX {
+            return one_line;
+        }
+
+        wrap(&one_line)
     }
 
     /// The entities of `FROM` and `JOIN`, each once, in statement order.
@@ -326,9 +338,10 @@ impl Display for Select {
     }
 }
 
-/// Re-parses a freestyle body and requires its exact canonical rendering. The freestyle
-/// transport admission boundary is to call this without a deny list: policy belongs to the operation layer, while
-/// every admitted statement must still come from this grammar.
+/// Re-parses a freestyle body and requires its exact canonical rendering and lines of at most
+/// [`LINE_MAX`] UTF-16 code units. The freestyle transport admission boundary is to call this
+/// without a deny list: policy belongs to the operation layer, while every admitted statement
+/// must still come from this grammar.
 pub fn validate_body(body: &str) -> Result<(), String> {
     let select = parse_select(body, BODY_MAX)
         .map_err(|error| format!("freestyle body refused: {error}; refusing to send it"))?;
@@ -337,7 +350,109 @@ pub fn validate_body(body: &str) -> Result<(), String> {
         return Err("freestyle body is not the canonical rendering of its own statement: refusing to send it".to_owned());
     }
 
+    if let Some(line) = over_wide_line(body) {
+        return Err(format!(
+            "freestyle body refused: {error}; refusing to send it",
+            error = wide_line_error(line)
+        ));
+    }
+
     Ok(())
+}
+
+/// The width of `text` in UTF-16 code units, the unit ABAP counts: a character outside the BMP
+/// is two units.
+fn width(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// Splits a one-line rendering at the single spaces outside string literals: a `'` opens and
+/// closes a literal, and a doubled `''` inside stays inside.
+fn split_tokens(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    let mut in_literal = false;
+    let mut chars = text.char_indices().peekable();
+
+    while let Some((index, character)) = chars.next() {
+        match character {
+            '\'' => {
+                if in_literal && chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                    chars.next();
+                } else {
+                    in_literal = !in_literal;
+                }
+            }
+            ' ' if !in_literal => {
+                if start < index {
+                    tokens.push(&text[start..index]);
+                }
+
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+
+    if start < text.len() {
+        tokens.push(&text[start..]);
+    }
+
+    tokens
+}
+
+/// Greedily wraps a one-line rendering into lines of at most [`LINE_MAX`] UTF-16 code units,
+/// joined with CRLF. A token starting with `*` never starts a line, because the grammar reads
+/// such a line as a comment: the star moves with the token before it. A unit wider than
+/// [`LINE_MAX`] goes on a line of its own.
+fn wrap(one_line: &str) -> String {
+    let mut units: Vec<String> = Vec::new();
+
+    for token in split_tokens(one_line) {
+        match units.last_mut() {
+            Some(unit) if token.starts_with('*') => {
+                unit.push(' ');
+                unit.push_str(token);
+            }
+            _ => units.push(token.to_owned()),
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+
+    for unit in units {
+        if line.is_empty() {
+            line.push_str(&unit);
+        } else if width(&line) + 1 + width(&unit) <= LINE_MAX {
+            line.push(' ');
+            line.push_str(&unit);
+        } else {
+            lines.push(std::mem::take(&mut line));
+            line.push_str(&unit);
+        }
+    }
+
+    if !line.is_empty() {
+        lines.push(line);
+    }
+
+    lines.join("\r\n")
+}
+
+/// The first line wider than [`LINE_MAX`] UTF-16 code units.
+fn over_wide_line(body: &str) -> Option<&str> {
+    body.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .find(|line| width(line) > LINE_MAX)
+}
+
+fn wide_line_error(line: &str) -> String {
+    // The first 30 characters name the line without repeating the whole body in the refusal.
+    format!(
+        "a token is longer than {LINE_MAX} characters (UTF-16 code units), the longest line SAP takes: {}...",
+        line.chars().take(30).collect::<String>()
+    )
 }
 
 /// A statement that passed the grammar and the direct deny list. Its body is not exposed: it
@@ -350,8 +465,9 @@ pub struct Query {
 }
 
 impl Query {
-    /// Validates the text, the row count, the canonical body length and every `FROM`/`JOIN`
-    /// entity against the deny list. Any `Err` is a `STOP` and no connection is opened.
+    /// Validates the text, the row count, the canonical body (its byte length and its line
+    /// widths) and every `FROM`/`JOIN` entity against the deny list. Any `Err` is a `STOP` and no
+    /// connection is opened.
     pub fn new(text: &str, rows: u32, max_rows: u32, policies: &Policies) -> Result<Self, String> {
         let select = Select::parse(text)?;
 
@@ -373,6 +489,10 @@ impl Query {
             return Err(error(&format!(
                 "the canonical statement is longer than {BODY_MAX} characters"
             )));
+        }
+
+        if let Some(line) = over_wide_line(&body) {
+            return Err(error(&wide_line_error(line)));
         }
 
         Ok(Self {
