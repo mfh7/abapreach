@@ -290,11 +290,19 @@ fn is_member_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'/')
 }
 
-/// One entry of `GET <source>/versions`: the version number and the user who wrote it.
+/// One entry of `GET <source>/versions`: the version number, the user who wrote it, the time
+/// and transport request of the change, and the source of this version.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VersionEntry {
     pub id: String,
     pub author: String,
+    pub updated: String,
+    /// The `adtcore:name` of the `atom:link` to the transport request, empty when there is none.
+    pub request: String,
+    /// The `title` of that link.
+    pub request_text: String,
+    /// The `src` of `atom:content`: the source URI of this version.
+    pub content: String,
 }
 
 impl VersionEntry {
@@ -305,6 +313,10 @@ impl VersionEntry {
     fn trimmed(mut self) -> Self {
         self.id = self.id.trim().to_owned();
         self.author = self.author.trim().to_owned();
+        self.updated = self.updated.trim().to_owned();
+        self.request = self.request.trim().to_owned();
+        self.request_text = self.request_text.trim().to_owned();
+        self.content = self.content.trim().to_owned();
 
         self
     }
@@ -319,15 +331,78 @@ impl VersionEntry {
     }
 }
 
-/// The `atom:entry` elements of a version list by local name: `atom:id` and
-/// `atom:author/atom:name`. A body that is not XML is an error, never an empty list. The values
-/// are trimmed, because a pretty-printed feed puts the indentation of the element in the text.
+/// The first value of an attribute by local name that decodes. Namespace declarations are not
+/// attributes of the element and an attribute the iterator reports as an error is skipped.
+fn attribute_value(element: &BytesStart<'_>, name: &str) -> Option<String> {
+    for attribute in element.attributes() {
+        let Ok(attribute) = attribute else {
+            continue;
+        };
+        let key: &str = attribute.key.as_ref();
+
+        if key == "xmlns" || key.starts_with("xmlns:") {
+            continue;
+        }
+
+        if attribute.key.local_name().into_inner() != name {
+            continue;
+        }
+
+        if let Ok(value) = attribute.normalized_value(XmlVersion::Implicit1_0) {
+            return Some(value.into_owned());
+        }
+    }
+
+    None
+}
+
+/// The `src` of an `atom:content` element, when it decodes to a value that is not blank.
+fn content_source(element: &BytesStart<'_>) -> Option<String> {
+    let value = attribute_value(element, "src")?;
+    let value = value.trim();
+
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// The request name and text of an `atom:link` to a transport request. The two come from the same
+/// element, and both are absent when the element is not such a link.
+fn request_of(element: &BytesStart<'_>) -> Option<(String, String)> {
+    let rel = attribute_value(element, "rel")?;
+
+    if !rel.ends_with("/transport/request") {
+        return None;
+    }
+
+    let name = attribute_value(element, "name")?;
+    let name = name.trim();
+
+    if name.is_empty() {
+        return None;
+    }
+
+    let title = attribute_value(element, "title").unwrap_or_default();
+
+    Some((name.to_owned(), title.trim().to_owned()))
+}
+
+/// The `atom:entry` elements of a version list by local name: `atom:id`,
+/// `atom:author/atom:name`, `atom:updated`, the `atom:link` to the transport request and the `src`
+/// of `atom:content`. The values are trimmed, because a pretty-printed feed puts the indentation
+/// of the element in the text. A body the XML reader cannot read is an error; plain text outside
+/// an entry is read without an entry.
+///
+/// The `updated` field takes the first non-blank value in document order. An `updated` element
+/// nested in an open `id` or `author/name` belongs to that field, not to the entry.
 pub fn parse_versions(xml: &str) -> Result<Vec<VersionEntry>, String> {
     let mut reader = Reader::from_str(xml);
     let mut entries = Vec::new();
     let mut open: Option<VersionEntry> = None;
     let mut field: Option<Field> = None;
     let mut in_author = false;
+    let mut updated_depth: Option<usize> = None;
+    let mut updated_done = false;
+    let mut request_done = false;
+    let mut content_done = false;
 
     loop {
         match reader.read_event().map_err(|error| error.to_string())? {
@@ -336,37 +411,210 @@ pub fn parse_versions(xml: &str) -> Result<Vec<VersionEntry>, String> {
                     open = Some(VersionEntry::default());
                     field = None;
                     in_author = false;
+                    updated_depth = None;
+                    updated_done = false;
+                    request_done = false;
+                    content_done = false;
                 }
                 "id" if open.is_some() => field = Some(Field::Id),
                 "author" => in_author = open.is_some(),
                 "name" if in_author => field = Some(Field::Author),
+                "updated" if open.is_some() => {
+                    if updated_depth.is_some() {
+                        updated_depth = updated_depth.map(|depth| depth + 1);
+                    } else if field.is_none() && !updated_done {
+                        updated_depth = Some(1);
+                    }
+                }
+                "content" if open.is_some() && field.is_none() && !content_done => {
+                    if let (Some(entry), Some(value)) = (open.as_mut(), content_source(&element)) {
+                        entry.content = value;
+                        content_done = true;
+                    }
+                }
+                "link" if open.is_some() && field.is_none() && !request_done => {
+                    if let (Some(entry), Some((request, request_text))) =
+                        (open.as_mut(), request_of(&element))
+                    {
+                        entry.request = request;
+                        entry.request_text = request_text;
+                        request_done = true;
+                    }
+                }
+                _ => {}
+            },
+            Event::Empty(element) => match local_name(&element) {
+                "content" if open.is_some() && field.is_none() && !content_done => {
+                    if let (Some(entry), Some(value)) = (open.as_mut(), content_source(&element)) {
+                        entry.content = value;
+                        content_done = true;
+                    }
+                }
+                "link" if open.is_some() && field.is_none() && !request_done => {
+                    if let (Some(entry), Some((request, request_text))) =
+                        (open.as_mut(), request_of(&element))
+                    {
+                        entry.request = request;
+                        entry.request_text = request_text;
+                        request_done = true;
+                    }
+                }
                 _ => {}
             },
             Event::Text(text) => {
-                if let (Some(entry), Some(field)) = (open.as_mut(), field) {
-                    entry.push(field, &text.xml_content(XmlVersion::Implicit1_0));
+                if let Some(entry) = open.as_mut() {
+                    if let Some(field) = field {
+                        entry.push(field, &text.xml_content(XmlVersion::Implicit1_0));
+                    } else if updated_depth.is_some() {
+                        entry
+                            .updated
+                            .push_str(&text.xml_content(XmlVersion::Implicit1_0));
+                    }
                 }
             }
             Event::CData(text) => {
-                if let (Some(entry), Some(field)) = (open.as_mut(), field) {
-                    entry.push(field, &text.into_inner());
+                if let Some(entry) = open.as_mut() {
+                    if let Some(field) = field {
+                        entry.push(field, &text.into_inner());
+                    } else if updated_depth.is_some() {
+                        entry.updated.push_str(&text.into_inner());
+                    }
                 }
             }
             Event::GeneralRef(reference) => {
-                if let (Some(entry), Some(field)) = (open.as_mut(), field) {
-                    entry.push(field, &reference_text(&reference)?);
+                if let Some(entry) = open.as_mut() {
+                    if let Some(field) = field {
+                        entry.push(field, &reference_text(&reference)?);
+                    } else if updated_depth.is_some()
+                        && let Ok(text) = reference_text(&reference)
+                    {
+                        entry.updated.push_str(&text);
+                    }
                 }
             }
             Event::End(element) => match element.local_name().into_inner() {
                 "id" | "name" => field = None,
                 "author" => in_author = false,
-                "entry" => entries.extend(open.take().map(VersionEntry::trimmed)),
+                "updated" => match updated_depth {
+                    Some(depth) if depth > 1 => updated_depth = Some(depth - 1),
+                    Some(_) => {
+                        updated_depth = None;
+
+                        if let Some(entry) = open.as_mut() {
+                            let value = entry.updated.trim();
+
+                            if value.is_empty() {
+                                entry.updated.clear();
+                            } else {
+                                entry.updated = value.to_owned();
+                                updated_done = true;
+                            }
+                        }
+                    }
+                    None => {}
+                },
+                "entry" => {
+                    entries.extend(open.take().map(VersionEntry::trimmed));
+                    updated_depth = None;
+                    updated_done = false;
+                    request_done = false;
+                    content_done = false;
+                }
                 _ => {}
             },
             Event::Eof => break,
             _ => {}
         }
     }
+
+    Ok(entries)
+}
+
+/// Whether text is XML whitespace: space, tab, CR and LF, and no other Unicode space.
+fn is_xml_whitespace(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
+/// The entries of a version feed body. The document must be one closed `feed` root, and only XML
+/// whitespace, the XML declaration, comments, processing instructions and a doctype may stand
+/// outside it. A self-closing `entry` is one more entry, because [`parse_versions`] opens an entry
+/// only on a start tag.
+pub fn parse_version_feed(xml: &str) -> Result<Vec<VersionEntry>, String> {
+    let mut reader = Reader::from_str(xml);
+    let mut depth: usize = 0;
+    let mut root_seen = false;
+    let mut root_closed = false;
+    let mut empty_entries = 0usize;
+
+    loop {
+        match reader.read_event().map_err(|error| error.to_string())? {
+            Event::Start(element) => {
+                if !root_seen {
+                    if local_name(&element) != "feed" {
+                        return Err(format!("not an Atom feed: root {}", local_name(&element)));
+                    }
+
+                    root_seen = true;
+                    depth = 1;
+                } else if root_closed {
+                    return Err("not an Atom feed: an element follows the feed".to_owned());
+                } else {
+                    depth += 1;
+                }
+            }
+            Event::Empty(element) => {
+                if !root_seen {
+                    if local_name(&element) != "feed" {
+                        return Err(format!("not an Atom feed: root {}", local_name(&element)));
+                    }
+
+                    root_seen = true;
+                    root_closed = true;
+                } else if root_closed {
+                    return Err("not an Atom feed: an element follows the feed".to_owned());
+                } else if local_name(&element) == "entry" {
+                    empty_entries += 1;
+                }
+            }
+            Event::End(_) => {
+                if !root_seen || root_closed {
+                    return Err("not an Atom feed: an element follows the feed".to_owned());
+                }
+
+                depth -= 1;
+
+                if depth == 0 {
+                    root_closed = true;
+                }
+            }
+            Event::Text(text) => {
+                if (!root_seen || root_closed) && !is_xml_whitespace(text.as_ref()) {
+                    return Err("not an Atom feed: text outside the feed".to_owned());
+                }
+            }
+            Event::CData(_) | Event::GeneralRef(_) => {
+                if !root_seen || root_closed {
+                    return Err("not an Atom feed: text outside the feed".to_owned());
+                }
+            }
+            Event::Eof => {
+                if !root_seen {
+                    return Err("not an Atom feed: no root element".to_owned());
+                }
+
+                if !root_closed {
+                    return Err("not an Atom feed: the feed is not closed".to_owned());
+                }
+
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let mut entries = parse_versions(xml)?;
+    entries.resize(entries.len() + empty_entries, VersionEntry::default());
 
     Ok(entries)
 }
