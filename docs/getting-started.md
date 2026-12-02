@@ -212,6 +212,16 @@ A4H_001
 ```
 
 `--conn` accepts the SID in either case; `systemId` in the file must be upper case.
+Each `systemId` must also be unique. Entries such as `dev` and `DEV` count as the same
+system, so ABAPReach stops loading the file at the second entry. For example, the CLI
+exits with code 2 and prints:
+
+```text
+STOP: /example/connections.json: duplicate systemId DEV in servers[0] and servers[1]
+```
+
+The MCP server re-reads the file and returns the same `STOP:` message on the next call
+that looks up a connection.
 
 Example `connections.json` for an ADT HTTP and RFC-capable system:
 
@@ -554,10 +564,20 @@ Give the statement as one argument, or in a file with `--file` (at most 4000 cha
 command takes exactly one of the two). `--rows` takes 1 to 5000 (default 100). The columns of a
 joined table are written `alias~field`.
 
-SAP runs a freestyle body as written, so ABAPReach never sends your text. It parses the statement
-with its own grammar and sends only the single-line canonical rendering of the parsed tree (upper
-case names, one space between tokens, string literals unchanged). A body that is not canonical is
-refused before it leaves the process.
+SAP runs a freestyle body as written. ABAPReach parses your statement and rebuilds it with upper
+case names, one space between tokens and string literals unchanged. It sends one line if the result
+fits in 255 UTF-16 code units. For longer statements, it fits as many tokens as it can on each
+line, wrapping only at spaces outside string literals. The lines are joined with CRLF. Each line
+is at most 255 units long and none starts with a `*` token. Before sending a request, ABAPReach
+checks that its body matches this rendering.
+
+A token wider than 255 UTF-16 code units stops `sql` before it connects to SAP. A string literal
+can contain at most 253 units between its surrounding quotes, counting doubled quotes as written.
+For example, a literal of 254 lowercase `x` characters produces:
+
+```text
+STOP: sql: a token is longer than 255 characters (UTF-16 code units), the longest line SAP takes: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxx...
+```
 
 Accepted:
 
@@ -626,9 +646,23 @@ SEARCH: 1 object
 ```
 
 The first field is the ADT object type as SAP names it (`PROG/P`, `FUGR/FF` for a function module,
-`CLAS/OC`, `TABL/DS` for a structure). A missing package prints as `package=?`. Without `--type`,
-the search also returns structures and other types; `--type TABL` returns transparent tables only.
-Exit 0 also when nothing matches (`SEARCH: 0 objects`).
+`CLAS/OC`, `TABL/DS` for a structure). Without `--type`, the search also returns structures and
+other types; `--type TABL` returns transparent tables only. Exit 0 also when nothing matches
+(`SEARCH: 0 objects`).
+
+If any result in a typed search lacks a package, `search` makes one extra quick search with the
+main type for `PROG/P`, `FUGR/F`, `DTEL/DE`, `DOMA/DD`, `TABL/DT`, `TTYP/DA`, `TRAN/T`, `DDLS/DF`
+or `MSAG/N`. For each match without a package, the lookup fills in the package and any missing
+description it finds. Classes (`CLAS/OC`) and interfaces (`INTF/OI`) report their packages in the
+first reply. There is no extra lookup for function modules (`FUGR/FF`), so a missing package
+stays `package=?`.
+
+If the extra lookup fails, the package stays `package=?` and `search` prints a warning to stderr.
+For example, if the lookup returns HTTP 500:
+
+```text
+W: the package lookup failed (HTTP 500); package=? stays
+```
 
 A release that ignores the type filter answers objects of other types. ABAPReach drops them, and
 every object whose name does not match the pattern, and says so on stderr:
@@ -763,10 +797,14 @@ os Linux
 round trip 142 ms (includes logon)
 ```
 
-Without `--backend`, ABAPReach tries ADT HTTP first and moves to RFC only when nothing was sent,
-as for every command; the first line names the backend that answered. `--backend adt` and
-`--backend rfc` pin the path (`rfc` is the SAP GUI library or the NW RFC SDK), so you can see the
-instance each path reaches. A line with no value on a path is left out.
+Without `--backend`, `ping` tries ADT HTTP first and moves to RFC only if the ping request was not
+sent. The first line names the backend that answered. `--backend adt` and `--backend rfc` pin the
+path (`rfc` is the SAP GUI library or the NW RFC SDK), so you can see the instance each path
+reaches. A line with no value on a path is left out.
+
+`read-table`, `sql`, `search`, `where-used` and `delete` do not currently accept `--backend`.
+When both paths are configured, they start on ADT HTTP and move to RFC only if the read or delete
+request has not been sent. `doctor` probes every configured path.
 
 | | ADT HTTP | RFC |
 | :--- | :--- | :--- |

@@ -14,6 +14,15 @@ internal repository where that implementation was developed. See the
 
 ## [Unreleased]
 
+### Fixed
+- ABAPReach refuses to load `connections.json` when two `systemId` entries match, even if their
+  case differs (#28). See [Configure a connection](docs/getting-started.md#configure-a-connection).
+- When a typed search reply omits a package, `search` looks it up for supported object types and
+  fills in a missing description if the lookup supplies one (#24). See
+  [Search objects](docs/getting-started.md#search-objects).
+- `sql` wraps long statements to fit SAP's limit of 255 UTF-16 code units per line and refuses
+  tokens longer than that limit (#22). See [Run SQL with joins](docs/getting-started.md#run-sql-with-joins).
+
 ## [0.18.2] - 2026-11-29
 
 ### Fixed
