@@ -69,6 +69,33 @@ pub fn is_encoded_type(value: &str) -> bool {
     TYPES.iter().any(|(_, adt)| encoded(adt) == value)
 }
 
+/// The main `objectType` whose quick search answers the package and the description of the
+/// objects of `adt_type`, for the ADT types whose own reply leaves them out. A function module
+/// has no main type that answers it, and `CLAS/OC` and `INTF/OI` answer the package themselves.
+pub fn lookup_type(adt_type: &str) -> Option<&'static str> {
+    Some(match adt_type {
+        "PROG/P" => "PROG",
+        "FUGR/F" => "FUGR",
+        "DTEL/DE" => "DTEL",
+        "DOMA/DD" => "DOMA",
+        "TABL/DT" => "TABL",
+        "TTYP/DA" => "TTYP",
+        "TRAN/T" => "TRAN",
+        "DDLS/DF" => "DDLS",
+        "MSAG/N" => "MSAG",
+        _ => return None,
+    })
+}
+
+/// Whether `value` is one of the main `objectType`s [`lookup_type`] answers with; the RFC SADT
+/// admission also lets these through on the search shape.
+pub fn is_lookup_type(value: &str) -> bool {
+    [
+        "PROG", "FUGR", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "DDLS", "MSAG",
+    ]
+    .contains(&value)
+}
+
 /// The pattern in its canonical form (upper case), or why it is not one: upper-case letters,
 /// digits, `_` and `*`, at most 40 characters, and either no `/` or a namespace `/NS/` at the
 /// start followed by a name. Nothing else is a pattern, so nothing needs encoding in a query.
@@ -155,6 +182,16 @@ impl Query {
 
     pub fn max(&self) -> u32 {
         self.max
+    }
+
+    /// The main-type search that fills the packages a typed reply leaves out: the same shape as
+    /// [`Query::uri`], with the whole `maxResults` range asked for and `main` as the type.
+    fn lookup_uri(&self, main: &str) -> String {
+        format!(
+            "{SEARCH_URI}?operation=quickSearch&query={}&maxResults={}&objectType={main}",
+            self.pattern,
+            MAX_RESULTS.end()
+        )
     }
 
     /// `search?operation=quickSearch&query=<pattern>&maxResults=<max>[&objectType=<type>]`, the
@@ -335,6 +372,12 @@ pub fn list(transport: &mut dyn SadtTransport, query: &Query) -> Result<Found, Q
 
     objects.truncate(query.max as usize);
 
+    if let Some(main) = query.object_type.and_then(lookup_type)
+        && objects.iter().any(|object| !has_package(object))
+    {
+        fill_packages(transport, query, main, &mut objects, &mut warnings);
+    }
+
     let before = objects.len();
     let mut entries: Vec<Entry> = objects.iter().map(Entry::of).collect();
 
@@ -351,6 +394,85 @@ pub fn list(transport: &mut dyn SadtTransport, query: &Query) -> Result<Found, Q
     }
 
     Ok(Found { entries, warnings })
+}
+
+/// Whether the reply named a package for the object: a package that is blank after the same
+/// squeeze [`Entry::of`] applies counts as absent.
+fn has_package(object: &ObjectRef) -> bool {
+    object
+        .package
+        .as_deref()
+        .is_some_and(|package| !squeeze(package).is_empty())
+}
+
+/// Whether the reply named a description for the object, by the rule of [`has_package`].
+fn has_description(object: &ObjectRef) -> bool {
+    object
+        .description
+        .as_deref()
+        .is_some_and(|description| !squeeze(description).is_empty())
+}
+
+/// The one-line warning of a package lookup that failed, `reason` cut to its first 200 characters
+/// after [`squeeze`] so that an RFC message with line breaks still fits on one line.
+fn lookup_failed(reason: &str) -> String {
+    let reason: String = squeeze(reason).chars().take(200).collect();
+
+    format!("W: the package lookup failed ({reason}); package=? stays")
+}
+
+/// Fills the package, and a missing description, of the objects of a typed search from the main
+/// type search of `main`. A failure of this optional request adds one warning and leaves the
+/// entries as they are.
+fn fill_packages(
+    transport: &mut dyn SadtTransport,
+    query: &Query,
+    main: &str,
+    objects: &mut [ObjectRef],
+    warnings: &mut Vec<String>,
+) {
+    let response = match transport.request(Request::get(query.lookup_uri(main))) {
+        Ok(response) => response,
+        Err(error) => {
+            warnings.push(lookup_failed(&error.to_string()));
+
+            return;
+        }
+    };
+
+    if response.status != 200 {
+        warnings.push(lookup_failed(&format!("HTTP {}", response.status)));
+
+        return;
+    }
+
+    let found = match parse_search_refs(&String::from_utf8_lossy(&response.body)) {
+        Ok(found) => found,
+        Err(message) => {
+            warnings.push(lookup_failed(&message));
+
+            return;
+        }
+    };
+
+    for object in objects.iter_mut() {
+        if has_package(object) {
+            continue;
+        }
+
+        let name = object.name.trim().to_ascii_uppercase();
+        let Some(found) = found.iter().find(|found| {
+            found.kind == object.kind && found.name.trim().to_ascii_uppercase() == name
+        }) else {
+            continue;
+        };
+
+        object.package = found.package.clone();
+
+        if !has_description(object) {
+            object.description = found.description.clone();
+        }
+    }
 }
 
 /// The `search` command as the CLI prints it.

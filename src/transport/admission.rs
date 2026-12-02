@@ -11,7 +11,7 @@ use crate::adt::{
 use crate::operation::ping::{SYSTEM_INFORMATION_ACCEPT, SYSTEM_INFORMATION_URI};
 use crate::operation::read_table::validate_preview_body;
 use crate::operation::runner::{RUNNER_CLASS_REFUSED, is_runner_class};
-use crate::operation::search::{MAX_RESULTS, is_encoded_type, validate_pattern};
+use crate::operation::search::{MAX_RESULTS, is_encoded_type, is_lookup_type, validate_pattern};
 use crate::operation::sql::{FREESTYLE_URI, validate_body};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -935,7 +935,7 @@ fn is_testable_object(uri: &str) -> bool {
 /// group resolver (`<NAME>&maxResults=10&objectType=FUGR%2FFF`) and of the `doctor` leftover search
 /// (`<PREFIX>*&maxResults=<n>&objectType=CLAS%2FOC`). The pattern is the canonical form of
 /// `validate_pattern` (upper case, no encoding), and the type one of the encoded ADT types the
-/// command knows.
+/// command knows, or one of the main types of its optional package lookup.
 fn is_pattern_search(query: &str) -> bool {
     let Some((pattern, rest)) = query
         .strip_prefix(QUICK_SEARCH)
@@ -950,7 +950,7 @@ fn is_pattern_search(query: &str) -> bool {
 
     validate_pattern(pattern).is_ok_and(|canonical| canonical == pattern)
         && is_plain_number_in(limit, &MAX_RESULTS)
-        && object_type.is_none_or(is_encoded_type)
+        && object_type.is_none_or(|t| is_encoded_type(t) || is_lookup_type(t))
 }
 
 /// A decimal number without a sign, a leading zero or an encoding, inside `range`.

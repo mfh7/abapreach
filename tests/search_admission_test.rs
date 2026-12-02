@@ -6,7 +6,7 @@
 
 use abapreach::adt::function_group_search_uri;
 use abapreach::operation::doctor_runner::{SEARCH_LIMIT, search_uri};
-use abapreach::operation::search::{Query, TYPES};
+use abapreach::operation::search::{Query, TYPES, is_lookup_type, lookup_type};
 use abapreach::transport::{
     Request, SadtTransport, TransportError,
     rfc::{FakeRfcApi, RfcTransport},
@@ -181,6 +181,39 @@ fn an_object_type_outside_the_closed_list_or_not_encoded_the_same_way_is_refused
     ] {
         let query =
             format!("operation=quickSearch&query=Z*&maxResults=50&objectType={object_type}");
+
+        assert!(!admits(&search(&query)), "{query}");
+    }
+}
+
+#[test]
+fn the_main_type_package_lookup_is_admitted_for_its_nine_types_only() {
+    let mains: Vec<&str> = TYPES
+        .iter()
+        .filter_map(|(_, adt)| lookup_type(adt))
+        .collect();
+
+    assert_eq!(
+        mains,
+        [
+            "PROG", "FUGR", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "DDLS", "MSAG"
+        ]
+    );
+
+    for object_type in mains {
+        assert!(is_lookup_type(object_type), "{object_type}");
+
+        let query =
+            format!("operation=quickSearch&query=Z*&maxResults=1000&objectType={object_type}");
+
+        assert!(admits(&search(&query)), "{query}");
+    }
+
+    for object_type in ["CLAS", "INTF", "FUGR%2FI", "prog", "PROG%2F", "PROGX"] {
+        assert!(!is_lookup_type(object_type), "{object_type}");
+
+        let query =
+            format!("operation=quickSearch&query=Z*&maxResults=1000&objectType={object_type}");
 
         assert!(!admits(&search(&query)), "{query}");
     }
