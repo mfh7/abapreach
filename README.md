@@ -173,8 +173,11 @@ before it locks and deploys over RFC instead.
 
 RFC sends the ADT requests through `SADT_REST_RFC_ENDPOINT` and keeps lock, write and
 activation on one connection. The RFC library is loaded at run time and is not included
-in ABAPReach; installing and licensing it is up to you. Pick a backend with `--backend adt|rfc`; without it ADT HTTP runs
-first, and a connection without `host` and `port` runs on RFC only. `FUNC`, `CLAS` and `INTF`
+in ABAPReach; installing and licensing it is up to you. Where supported, `--backend adt|rfc`
+pins the backend. `read-table`, `sql`, `search`, `where-used` and `delete` do not currently accept
+this option: when both paths are configured, they start on ADT HTTP and move to RFC only if the
+read or delete request has not been sent. `doctor` probes every configured path.
+A connection without `host` and `port` runs on RFC only. `FUNC`, `CLAS` and `INTF`
 use the same two paths; the result of each path is in
 [Getting started: Tested environment](docs/getting-started.md#tested-environment).
 The DDIC types and `TRAN` use a runner, a temporary helper class ABAPReach creates in SAP in `$TMP`

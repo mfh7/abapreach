@@ -24,6 +24,7 @@ release (0.12.0, 0.13.0, ...); 1.0.0 follows when every feature below is release
 | 0.18.0 | MCP deploy by `edits` and `base`, with the whole-source hash on a partial read; `sql` (read-only SELECT with joins), `search`, `where-used`, `dumps` and `dump`, `ping` and the instance line in `doctor`; `read-table` checks views and refuses with exit 2 |
 | 0.18.1 | Inactive source check and one retry for certain write or activation failures of the temporary SAP helper class (runner); see the [7.40 limitation](behavior-differences.md#sap-740-runner-creation) (released) |
 | 0.18.2 | [Retry runner creation](behavior-differences.md#sap-740-runner-creation) once with a fresh class name after confirming the first class is gone, for the matching RFC code 3 exception on any SAP release (released) |
+| 0.18.3 | Duplicate `systemId` entries stop configuration loading; `search` fills in missing packages for supported types; `sql` wraps long statements |
 | later | The remaining features below, one milestone at a time |
 
 Platforms come before new features, so every feature after 0.12.0 is built and tested on
@@ -152,6 +153,8 @@ earlier tooling are in [Getting started](getting-started.md), [MCP server](mcp.m
 | Package export and drift | `export`, `drift` | standard? |
 | Own locks (SM12), unlock | `locks`, `unlock` | standard? |
 | ATC | `atc` | ADT |
+| `check`: syntax-check ABAP source files without writing, even for objects that do not exist yet (#21) | new | ADT? |
+| Create a transport request (#23) | new | ADT? |
 
 ### SAP_BASIS 758 follow-ups
 
@@ -188,6 +191,7 @@ decided later.
 | Feature | Reference command | Path |
 | :--- | :--- | :--- |
 | `doctor`: installed objects, capabilities | new | ADT, RFC |
+| Connection ID prefix per server so systems with the same SID can share one configuration file (#29) | new | none (configuration) |
 
 ## Shipped in 0.14.0
 

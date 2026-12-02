@@ -156,9 +156,12 @@ on Linux arm64 (4 cells).
 
 There is no reference command: the earlier tooling reads one table at a time. The ADT freestyle data
 preview runs open SQL as written, so ABAPReach does not pass your text on. It accepts one `SELECT`
-(joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, five aggregates), parses it, and sends only its
-canonical single-line rendering; the freestyle request is refused at the transport boundary
-unless it equals the canonical rendering of its own parse. Subqueries, `UNION`, `EXISTS`, `WITH`,
+(joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, five aggregates), parses it, and checks that the
+request body matches the statement rebuilt from that parse. In 0.18.3, the rebuilt statement
+stays on one line if it fits in 255 UTF-16 code units; longer statements wrap at spaces outside
+string literals into lines of at most 255 units joined with CRLF, with no `*` token starting a line.
+ABAPReach refuses tokens wider than 255 units before connecting, so a string literal can hold at
+most 253 units between its surrounding quotes. Subqueries, `UNION`, `EXISTS`, `WITH`,
 `INTO`, `UP TO`, host variables, path expressions, comments, `RIGHT` and `CROSS` joins and the client
 options are refused with `STOP` (exit 2). Every entity in `FROM` and `JOIN` passes the
 `read_table_denied` list and the dictionary check of difference 15. Matrix: `m8-sql-join-sap`,
