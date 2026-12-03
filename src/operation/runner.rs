@@ -1261,12 +1261,15 @@ impl Cycle<'_> {
     }
 
     /// Whether a SAP text says that a parallel session disturbed the class: a method without
-    /// its implementation, one of the runner's own methods that the class does not declare, or
-    /// a class not known to the work process. Only the missing-class rule takes `any_class`: a
+    /// its implementation, one of the runner's own methods that the class does not declare, a
+    /// class not known to the work process, or the runner's own class that no longer contains
+    /// `IF_OO_ADT_CLASSRUN`. Only the missing-class rule takes `any_class`: a
     /// standard SAP activation work area that a parallel activation of the same user disturbs
     /// reports its own class, not the runner's. Only the failure of the activation call itself
     /// passes `any_class`; the compile messages of the activation result do not, because a
-    /// class missing there is a defect of the template.
+    /// class missing there is a defect of the template. The missing-interface rule never takes
+    /// `any_class` and names the interface exactly: a foreign class or another interface name
+    /// stays a defect of the template.
     fn is_disturbed(&self, any_class: bool, text: &str) -> bool {
         let text = text.to_ascii_lowercase();
 
@@ -1287,6 +1290,21 @@ impl Cycle<'_> {
         });
 
         if own_method_missing {
+            return true;
+        }
+
+        // Under parallel load the activation sometimes reports the runner's own class without
+        // the classrun interface, although the source was verified just before it.
+        let own_without_classrun = text.match_indices("class ").any(|(at, word)| {
+            let bounded = !text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|before| before.is_ascii_alphanumeric() || before == '_');
+
+            bounded && lacks_classrun(&text[at + word.len()..], &own)
+        });
+
+        if own_without_classrun {
             return true;
         }
 
@@ -1763,6 +1781,40 @@ impl Cycle<'_> {
             .into_iter()
             .fold(text.to_owned(), |text, handle| text.replace(&handle, MASK))
     }
+}
+
+/// Whether a text says that `own` does not contain `IF_OO_ADT_CLASSRUN`: `class <own> does not
+/// contain an interface <IF_OO_ADT_CLASSRUN>`, the class and the interface each quoted or
+/// unquoted, `text` lower-cased and `own` too.
+fn lacks_classrun(text: &str, own: &str) -> bool {
+    const INTERFACE: &str = "if_oo_adt_classrun";
+
+    let Some((name, after)) = text.split_once(" does not contain an interface ") else {
+        return false;
+    };
+    let name = name
+        .strip_prefix('"')
+        .and_then(|name| name.strip_suffix('"'))
+        .unwrap_or(name);
+
+    if name != own {
+        return false;
+    }
+
+    let rest = match after.strip_prefix('"') {
+        Some(quoted) => match quoted.split_once('"') {
+            Some((interface, rest)) if interface == INTERFACE => rest,
+            _ => return false,
+        },
+        None => match after.strip_prefix(INTERFACE) {
+            Some(rest) => rest,
+            None => return false,
+        },
+    };
+
+    rest.chars()
+        .next()
+        .is_none_or(|next| !(next.is_alphanumeric() || next == '_' || next == '~'))
 }
 
 /// An activation error that says the classrun interface itself is unknown: the system does not
