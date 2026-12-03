@@ -1,3 +1,4 @@
+use abapreach::cli::Owner;
 use abapreach::operation::payload::{Kind, MAX_XML_BYTES, Mode, Request, encode};
 
 const NONCE: &str = "0123456789ABCDEF0123456789ABCDEF";
@@ -105,7 +106,7 @@ fn ddic_xml(kind: Kind, name: &str, text: &str) -> String {
         Kind::Doma => ("DD01V", "DOMNAME"),
         Kind::Tabl => ("DD02V", "TABNAME"),
         Kind::Ttyp => ("DD40V", "TYPENAME"),
-        Kind::Tran => panic!("TRAN has no XML"),
+        Kind::Tran | Kind::Text => panic!("{kind:?} has no XML"),
     };
     let rows = if kind == Kind::Tabl {
         format!(
@@ -259,6 +260,7 @@ fn every_valid_mode_and_kind_encodes_into_the_safe_alphabet_and_round_trips() {
             Kind::Tabl => "TABL",
             Kind::Ttyp => "TTYP",
             Kind::Tran => "TRAN",
+            Kind::Text => "TEXT",
         };
         assert_eq!(one(&doc, "TYPE"), kind_token);
         assert_eq!(one(&doc, "NAME"), "ZOBJ");
@@ -1226,4 +1228,60 @@ fn object_names_in_errors_do_not_carry_control_characters() {
     r.xml = Some(&xml);
 
     assert_eq!(err(&r), "XML file is for Z?[2JX, not DTEL ZOBJ");
+}
+
+// ---------------------------------------------------------------------------------------------
+// TEXT: a read-only type with an optional owner.
+
+#[test]
+fn a_text_read_carries_the_name_and_the_owner_only_when_given() {
+    assert_eq!((Kind::Text.token(), Kind::Text.max_name()), ("TEXT", 40));
+
+    let doc = decode(&encoded(&Request::new(
+        Mode::Read,
+        Kind::Text,
+        "/ui2/sdtx",
+        NONCE,
+    )));
+
+    assert_eq!(
+        (one(&doc, "TYPE"), one(&doc, "NAME")),
+        ("TEXT".into(), "/UI2/SDTX".into())
+    );
+    assert!(values(&doc, "OWNER").is_empty());
+
+    let name = "Z".repeat(40);
+    let mut request = Request::new(Mode::Read, Kind::Text, &name, NONCE);
+    request.owner = Some(Owner::Fugr);
+
+    assert_eq!(one(&decode(&encoded(&request)), "OWNER"), "FUGR");
+
+    let long = "Z".repeat(41);
+
+    assert_eq!(
+        err(&Request::new(Mode::Read, Kind::Text, &long, NONCE)),
+        format!("object name > 40 characters: {long}")
+    );
+}
+
+#[test]
+fn the_owner_is_refused_outside_a_text_read() {
+    // None of these modes takes an XML file.
+    let mut others = vec![
+        valid(Mode::Read, Kind::Dtel, ""),
+        valid(Mode::Delete, Kind::Dtel, ""),
+    ];
+
+    others.extend(
+        ALL_MODES
+            .into_iter()
+            .filter(|mode| *mode != Mode::Read)
+            .map(|mode| Request::new(mode, Kind::Text, "ZPROG", NONCE)),
+    );
+
+    for mut request in others {
+        request.owner = Some(Owner::Prog);
+
+        assert_eq!(err(&request), "--owner does not apply to this operation");
+    }
 }

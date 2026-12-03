@@ -216,7 +216,7 @@
           APPEND ls_pair-pvalue TO mt_xml.
         WHEN `FORMAT` OR `NONCE` OR `MODE` OR `TYPE` OR `NAME` OR `PACKAGE` OR `TR` OR `BASE`
           OR `PLAN` OR `REPORT` OR `TEXT` OR `XMLROWS` OR `USER` OR `EXPIRES` OR `MAXBYTES`
-          OR `VARIANT` OR `ALV` OR `ALVCOLS`.
+          OR `VARIANT` OR `ALV` OR `ALVCOLS` OR `OWNER`.
           IF line_exists( lt_seen[ table_line = ls_pair-pname ] ).
             reject( `A payload value is repeated` ).
             RETURN.
@@ -230,6 +230,11 @@
 
     IF value_of( `FORMAT` ) <> `1`.
       reject( `The payload format is not supported` ).
+      RETURN.
+    ENDIF.
+    IF line_exists( mt_pairs[ pname = `OWNER` ] )
+       AND ( mv_mode <> `READ` OR value_of( `TYPE` ) <> `TEXT` ).
+      reject( `OWNER applies only to reading TEXT` ).
       RETURN.
     ENDIF.
     IF mv_mode = `RUN_PROG` OR mv_mode = `RUN_SNIPPET`.
@@ -246,14 +251,21 @@
     mv_text = value_of( `TEXT` ).
 
     CASE mv_type.
-      WHEN `DTEL` OR `DOMA` OR `TABL` OR `TTYP` OR `TRAN`.
+      WHEN `DTEL` OR `DOMA` OR `TABL` OR `TTYP` OR `TRAN` OR `TEXT`.
       WHEN OTHERS.
         reject( `The object type is not supported` ).
         RETURN.
     ENDCASE.
-    IF NOT matches( val = mv_name regex = `[0-9A-Z/_]{1,30}` )
+    IF NOT matches( val = mv_name regex = `[0-9A-Z/_]{1,40}` )
+       OR ( mv_type <> `TEXT` AND strlen( mv_name ) > 30 )
        OR ( mv_type = `TRAN` AND strlen( mv_name ) > 20 ).
       reject( `The object name is not valid` ).
+      RETURN.
+    ENDIF.
+    " An absent OWNER means none given; an empty or unknown one is not valid.
+    IF line_exists( mt_pairs[ pname = `OWNER` ] )
+       AND NOT ( value_of( `OWNER` ) = `PROG` OR value_of( `OWNER` ) = `CLAS` OR value_of( `OWNER` ) = `FUGR` ).
+      reject( `The owner is not valid` ).
       RETURN.
     ENDIF.
     IF mv_mode <> `READ`.

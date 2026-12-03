@@ -1,7 +1,7 @@
 Usage: abapreach read [OPTIONS] --conn <CONN> <KIND> <NAME> <OUT>
 
 Arguments:
-  <KIND>  [possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN]
+  <KIND>  [possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT]
   <NAME>  
   <OUT>   
 
@@ -11,8 +11,9 @@ Options:
       --fugr <FUGR>        
       --lines <LINES>      
       --main <MAIN>        The main program of a `PROG` include, as `INCLUDE <NAME>.` names it
+      --owner <OWNER>      A `TEXT` read only: the owner of the pool when several objects share the name [possible values: PROG, CLAS, FUGR]
       --backend <BACKEND>  [possible values: adt, rfc]
       --conn <CONN>        
   -h, --help               Print help
 
-DTEL, DOMA, TABL, TTYP and TRAN are read through a temporary class that the command creates in $TMP and deletes again.
+DTEL, DOMA, TABL, TTYP, TRAN and TEXT are read through a temporary class that the command creates in $TMP and deletes again.

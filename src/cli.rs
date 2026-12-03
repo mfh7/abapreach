@@ -22,11 +22,11 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     #[command(
-        after_help = "DTEL, DOMA, TABL, TTYP and TRAN are read through a temporary class that the \
-                      command creates in $TMP and deletes again."
+        after_help = "DTEL, DOMA, TABL, TTYP, TRAN and TEXT are read through a temporary class \
+                      that the command creates in $TMP and deletes again."
     )]
     Read {
-        #[arg(value_parser = standard_type::<ObjectKind>())]
+        #[arg(value_parser = read_type::<ObjectKind>())]
         kind: TypeArg<ObjectKind>,
         name: String,
         out: PathBuf,
@@ -46,6 +46,10 @@ pub enum Command {
         /// The main program of a `PROG` include, as `INCLUDE <NAME>.` names it.
         #[arg(long)]
         main: Option<String>,
+
+        /// A `TEXT` read only: the owner of the pool when several objects share the name.
+        #[arg(long)]
+        owner: Option<Owner>,
 
         #[arg(long)]
         backend: Option<Backend>,
@@ -461,6 +465,17 @@ impl AlvColumns {
 /// lists them.
 pub const RUNNER_KINDS: [Kind; 5] = [Kind::Dtel, Kind::Doma, Kind::Tabl, Kind::Ttyp, Kind::Tran];
 
+/// The types `read` takes through the temporary class: [`RUNNER_KINDS`] and the text pool, which
+/// has no deploy, create or delete.
+pub const READ_RUNNER_KINDS: [Kind; 6] = [
+    Kind::Dtel,
+    Kind::Doma,
+    Kind::Tabl,
+    Kind::Ttyp,
+    Kind::Tran,
+    Kind::Text,
+];
+
 /// The `kind` values of `create` that need `--text`: a DDIC object takes its description from the
 /// XML file, every other type has none.
 const TEXT_REQUIRED: [(&str, &str); 6] = [
@@ -598,22 +613,25 @@ impl<K: PartialEq> PartialEq<K> for TypeArg<K> {
 /// The standard types plus the DDIC and transaction types.
 fn standard_type<K: ValueEnum + Clone + Send + Sync + 'static>()
 -> impl TypedValueParser<Value = TypeArg<K>> {
-    extended_type::<K>(Vec::new())
+    extended_type::<K>(&RUNNER_KINDS, Vec::new())
 }
 
-/// The standard types, the DDIC and transaction types, and `extensions`, for a registered
-/// extension. The help of a type shows in the long `--help`.
+/// [`standard_type`] for `read`, which also takes `TEXT`.
+fn read_type<K: ValueEnum + Clone + Send + Sync + 'static>()
+-> impl TypedValueParser<Value = TypeArg<K>> {
+    extended_type::<K>(&READ_RUNNER_KINDS, Vec::new())
+}
+
+/// The standard types, the `runners` types, and `extensions`, for a registered extension. The
+/// help of a type shows in the long `--help`.
 fn extended_type<K: ValueEnum + Clone + Send + Sync + 'static>(
+    runners: &'static [Kind],
     extensions: Vec<ExtensionKind>,
 ) -> impl TypedValueParser<Value = TypeArg<K>> {
     let values = K::value_variants()
         .iter()
         .filter_map(ValueEnum::to_possible_value)
-        .chain(
-            RUNNER_KINDS
-                .iter()
-                .map(|kind| PossibleValue::new(kind.token())),
-        )
+        .chain(runners.iter().map(|kind| PossibleValue::new(kind.token())))
         .chain(extensions.iter().map(|kind| {
             let value = PossibleValue::new(kind.token());
 
@@ -627,7 +645,7 @@ fn extended_type<K: ValueEnum + Clone + Send + Sync + 'static>(
     PossibleValuesParser::new(values).map(move |token| {
         K::from_str(&token, false).map_or_else(
             |_| {
-                RUNNER_KINDS
+                runners
                     .iter()
                     .find(|kind| kind.token() == token)
                     .map_or_else(
@@ -679,19 +697,19 @@ pub fn command(registry: &Registry) -> clap::Command {
         .mut_subcommand("read", positional(["kind", "name", "out"]))
         .mut_subcommand("read", |sub| {
             sub.mut_arg("kind", |arg| {
-                arg.value_parser(extended_type::<ObjectKind>(reads))
+                arg.value_parser(extended_type::<ObjectKind>(&READ_RUNNER_KINDS, reads))
             })
         })
         .mut_subcommand("deploy", positional(["kind", "name", "file"]))
         .mut_subcommand("deploy", |sub| {
             sub.mut_arg("kind", |arg| {
-                arg.value_parser(extended_type::<ObjectKind>(deploys))
+                arg.value_parser(extended_type::<ObjectKind>(&RUNNER_KINDS, deploys))
             })
         })
         .mut_subcommand("create", positional(["kind", "name", "file"]))
         .mut_subcommand("create", |sub| {
             sub.mut_arg("kind", |arg| {
-                arg.value_parser(extended_type::<CreateKind>(creates.clone()))
+                arg.value_parser(extended_type::<CreateKind>(&RUNNER_KINDS, creates.clone()))
             })
         })
         // An extension type has no XML description either: its create needs `--text`.
@@ -795,6 +813,27 @@ pub enum Subc {
     Program,
     #[value(name = "I")]
     Include,
+}
+
+/// `--owner` of a `TEXT` read: the kind of object whose program carries the text pool.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum Owner {
+    #[value(name = "PROG")]
+    Prog,
+    #[value(name = "CLAS")]
+    Clas,
+    #[value(name = "FUGR")]
+    Fugr,
+}
+
+impl Owner {
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Prog => "PROG",
+            Self::Clas => "CLAS",
+            Self::Fugr => "FUGR",
+        }
+    }
 }
 
 /// A local include of a class: `CCIMP`, `CCDEF`, `CCMAC` or `CCAU`.

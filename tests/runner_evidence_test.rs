@@ -74,6 +74,7 @@ fn definition_columns(kind: Kind) -> (&'static str, &'static str) {
         Kind::Tabl => ("DD02L", "TABNAME"),
         Kind::Ttyp => ("DD40L", "TYPENAME"),
         Kind::Tran => ("TSTC", "TCODE"),
+        Kind::Text => panic!("TEXT has no definition table"),
     }
 }
 

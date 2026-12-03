@@ -628,7 +628,7 @@ fn the_unknown_type_texts_list_the_extension_type() {
 
     assert!(
         read.contains(
-            "[possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, XTEST]"
+            "[possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, XTEST]"
         ),
         "{read}"
     );
@@ -657,7 +657,9 @@ fn without_an_extension_the_type_is_an_unknown_type() {
 
     assert!(read.contains("invalid value 'XTEST'"), "{read}");
     assert!(
-        read.contains("[possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN]"),
+        read.contains(
+            "[possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT]"
+        ),
         "{read}"
     );
     assert!(

@@ -347,7 +347,7 @@ fn an_unknown_type_lists_the_new_types() {
     for (verb, values) in [
         (
             "read",
-            "PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN",
+            "PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT",
         ),
         (
             "deploy",
@@ -391,8 +391,8 @@ fn the_help_of_read_states_the_temporary_class() {
 
     assert!(
         text.contains(
-            "DTEL, DOMA, TABL, TTYP and TRAN are read through a temporary class that the command \
-             creates in $TMP and deletes again"
+            "DTEL, DOMA, TABL, TTYP, TRAN and TEXT are read through a temporary class that the \
+             command creates in $TMP and deletes again"
         ),
         "{text}"
     );

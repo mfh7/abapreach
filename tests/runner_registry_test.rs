@@ -131,6 +131,7 @@ static DTEL: KindSpec = spec("DTEL", &[]);
 static DOMA: KindSpec = spec("DOMA", &[]);
 static TABL: KindSpec = spec("TABL", &[]);
 static TTYP: KindSpec = spec("TTYP", &[]);
+static TEXT: KindSpec = spec("TEXT", &[]);
 static PROG_OPTION: [OptionSpec; 1] = [option("prog", "prog")];
 static PROG_LONG: [OptionSpec; 1] = [option("report", "prog")];
 static WITH_PROG: KindSpec = spec("YKIND", &PROG_OPTION);
@@ -140,6 +141,7 @@ static DTEL_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&DTEL)];
 static DOMA_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&DOMA)];
 static TABL_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&TABL)];
 static TTYP_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&TTYP)];
+static TEXT_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&TEXT)];
 static PROG_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&WITH_PROG)];
 static PROG_LONG_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&WITH_PROG_LONG)];
 
@@ -171,6 +173,12 @@ fn an_extension_that_defines_tabl_is_refused() {
 #[should_panic(expected = "extension type TTYP is a standard type")]
 fn an_extension_that_defines_ttyp_is_refused() {
     let _ = Registry::new().with(Colliding { kinds: &TTYP_KINDS });
+}
+
+#[test]
+#[should_panic(expected = "extension type TEXT is a standard type")]
+fn an_extension_that_defines_text_is_refused() {
+    let _ = Registry::new().with(Colliding { kinds: &TEXT_KINDS });
 }
 
 #[test]

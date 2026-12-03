@@ -1281,9 +1281,15 @@ fn execute(
             fugr,
             lines,
             main,
+            owner,
             backend,
             ..
         } => {
+            // Before the type split: standard, runner and extension types all refuse it.
+            if owner.is_some() && !matches!(kind, TypeArg::Runner(Kind::Text)) {
+                return stop("--owner applies only to TEXT");
+            }
+
             let kind = match kind {
                 TypeArg::Standard(kind) => kind,
                 TypeArg::Runner(kind) => {
@@ -1316,6 +1322,7 @@ fn execute(
                             name: &name,
                             out: &out,
                             force,
+                            owner,
                         };
 
                         return read_ddic::read(

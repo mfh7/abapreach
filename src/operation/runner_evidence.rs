@@ -138,6 +138,8 @@ fn definition_of(kind: Kind) -> (Table, &'static str, &'static str) {
         Kind::Tabl => (Table::Dd02l, "TABNAME", "TABNAME"),
         Kind::Ttyp => (Table::Dd40l, "TYPENAME", "TYPENAME"),
         Kind::Tran => (Table::Tstc, "TCODE", "TCODE, PGMNA"),
+        // A text pool has no definition table and is never read back; `read` of TEXT skips this.
+        Kind::Text => unreachable!("TEXT has no definition table"),
     }
 }
 

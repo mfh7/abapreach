@@ -222,6 +222,7 @@ impl<G: WriteGate> McpTools<'_, G> {
                     name,
                     out: &out,
                     force: false,
+                    owner: None,
                 },
                 &mut factories,
             )
