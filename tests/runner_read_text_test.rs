@@ -1,0 +1,500 @@
+//! `read TEXT` over the temporary runner class (issue #27, ticket 1), driven through the command
+//! line against a fake SAP as `runner_read_ddic_test.rs` does. The fake answers the classrun POST
+//! with a run bound to the nonce of the generated payload. The fixtures are written to the layout
+//! of the serializer, not recorded from a system. No SAP.
+
+mod common;
+
+use abapreach::config::Connection;
+use abapreach::operation::deploy::CancelFlag;
+use abapreach::transport::{Request, Response, SadtTransport, TransportError};
+use abapreach::{Exit, Factories, RfcLibraryInfo, run};
+use common::runner_fake::{PostReply, Shared, World, http_session, new_sap, rfc_session};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::fs;
+use std::rc::Rc;
+use std::time::Duration;
+
+type Opened = Result<Box<dyn SadtTransport>, TransportError>;
+type Script = Rc<dyn Fn(&str) -> PostReply>;
+
+const PAYLOAD_PREFIX: &str = "    lv_b64 = lv_b64 && '";
+const PREFLIGHT: &str =
+    "RUNNER: preflight T000 CCCATEGORY=C CCCORACTIV=1 CCNOCLIIND=- TRNSPACE /0CUST/ EDITFLAG=X";
+/// Two previews for the preflight, one for the `OUT` type, one for the directory proof of the
+/// runner. A DDIC read adds three for the evidence; a text pool has none.
+const PREVIEWS: usize = 4;
+
+/// A title and a selection text whose entry starts with eight blanks and holds an escaped `&`.
+const POOL_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<abapGit version="v1.0.0" serializer="LCL_OBJECT_TEXT" serializer_version="v1.0.0">
+ <asx:abap xmlns:asx="http://www.sap.com/abapxml" version="1.0">
+  <asx:values>
+   <TPOOL>
+    <item>
+     <ID>R</ID>
+     <ENTRY>Test program</ENTRY>
+     <LENGTH>12</LENGTH>
+    </item>
+    <item>
+     <ID>S</ID>
+     <KEY>P_NAME</KEY>
+     <ENTRY>        Name &amp; kind</ENTRY>
+     <LENGTH>20</LENGTH>
+    </item>
+   </TPOOL>
+  </asx:values>
+ </asx:abap>
+</abapGit>
+"#;
+/// SHA-256 of the rows of each fixture joined by line feeds, computed outside the product.
+const POOL_HASH: &str = "86560a381bc733bd5e3a72482b04d869512dd309da3214442d34ce204c7a4f5b";
+
+/// The envelope of a program with no text rows.
+const EMPTY_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<abapGit version="v1.0.0" serializer="LCL_OBJECT_TEXT" serializer_version="v1.0.0">
+ <asx:abap xmlns:asx="http://www.sap.com/abapxml" version="1.0">
+  <asx:values>
+   <TPOOL/>
+  </asx:values>
+ </asx:abap>
+</abapGit>
+"#;
+const EMPTY_HASH: &str = "dfdccf362e391db828adc66a5e99dd19c1296bb1484528c6a4555bd8e7420c10";
+
+// ---- the runner output and the payload ---------------------------------------------------------
+
+fn hex(text: &str) -> String {
+    text.bytes().map(|byte| format!("{byte:02X}")).collect()
+}
+
+/// A whole run: BEGIN, the body, the status, and the closing count, as the classrun frames it.
+fn run_output(nonce: &str, body: &[String], status: &str) -> String {
+    let mut lines = vec!["BEGIN:READ".to_owned()];
+
+    lines.extend(body.iter().cloned());
+    lines.push(format!("STATUS:{status}"));
+    lines.push(format!("END:{}", lines.len()));
+
+    lines
+        .iter()
+        .map(|rest| format!("ABAPREACH:{nonce}:{rest}\n\n"))
+        .collect()
+}
+
+fn ok_run(nonce: &str, xml: &str, hash: &str) -> String {
+    let mut body: Vec<String> = xml
+        .trim_end_matches('\n')
+        .split('\n')
+        .map(|row| format!("LINE:{}", hex(row)))
+        .collect();
+
+    body.push(format!("FACT:HASH:{}", hex(hash)));
+
+    run_output(nonce, &body, "OK")
+}
+
+fn base64_decode(text: &str) -> String {
+    let value = |byte: u8| -> u32 {
+        u32::from(match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("not base64: {byte}"),
+        })
+    };
+    let mut out = Vec::new();
+
+    for chunk in text.trim_end_matches('=').as_bytes().chunks(4) {
+        let bits = chunk.iter().enumerate().fold(0u32, |bits, (index, byte)| {
+            bits | value(*byte) << (18 - 6 * index)
+        });
+
+        out.extend((0..chunk.len() - 1).map(|index| (bits >> (16 - 8 * index)) as u8));
+    }
+
+    String::from_utf8(out).unwrap()
+}
+
+/// The decoded payload document of a generated class source.
+fn payload_text(source: &str) -> String {
+    let encoded: String = source
+        .lines()
+        .filter_map(|line| line.strip_prefix(PAYLOAD_PREFIX)?.strip_suffix("'."))
+        .collect();
+
+    base64_decode(&encoded)
+}
+
+fn nonce_of(payload: &str) -> String {
+    payload
+        .lines()
+        .find_map(|line| line.strip_prefix("NONCE="))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The payload of a read of `name`: the five keys of a read, then `tail`.
+fn expected(nonce: &str, name: &str, tail: &str) -> String {
+    format!("FORMAT=1\nNONCE={nonce}\nMODE=READ\nTYPE=TEXT\nNAME={name}\n{tail}")
+}
+
+// ---- the fake system ---------------------------------------------------------------------------
+
+/// A session that, on the classrun POST, decodes the payload of the class source the product
+/// wrote, keeps it, and queues the scripted reply for its nonce.
+struct Responder {
+    inner: Box<dyn SadtTransport>,
+    sap: Shared,
+    script: Script,
+    seen: Rc<RefCell<Vec<String>>>,
+}
+
+impl SadtTransport for Responder {
+    fn request(&mut self, request: Request) -> Result<Response, TransportError> {
+        if request.method == "POST"
+            && let Some(name) = request.uri.strip_prefix("/sap/bc/adt/oo/classrun/")
+        {
+            let source = self
+                .sap
+                .borrow()
+                .classes
+                .get(&name.to_ascii_uppercase())
+                .cloned();
+            let payload = payload_text(&source.unwrap_or_default());
+            let reply = (self.script)(&nonce_of(&payload));
+
+            self.seen.borrow_mut().push(payload);
+            self.sap.borrow_mut().post_replies.push_back(reply);
+        }
+
+        self.inner.request(request)
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        self.inner.close()
+    }
+
+    fn stateful_supported(&self) -> Option<bool> {
+        self.inner.stateful_supported()
+    }
+}
+
+/// The factory set; with `open` unset any connection fails the test: the command must stop first.
+struct Fake {
+    open: bool,
+    sap: Shared,
+    script: Script,
+    seen: Rc<RefCell<Vec<String>>>,
+    opens: (usize, usize),
+}
+
+impl Fake {
+    fn session(&mut self, rfc: bool) -> Opened {
+        assert!(self.open, "this command opens no connection");
+
+        let inner = if rfc {
+            self.opens.1 += 1;
+            rfc_session(&self.sap)
+        } else {
+            self.opens.0 += 1;
+            http_session(&self.sap)
+        };
+
+        Ok(Box::new(Responder {
+            inner: inner?,
+            sap: self.sap.clone(),
+            script: self.script.clone(),
+            seen: self.seen.clone(),
+        }))
+    }
+}
+
+impl Factories for Fake {
+    fn adt(&mut self, _: &Connection) -> Opened {
+        self.session(false)
+    }
+
+    fn rfc(&mut self, _: &Connection) -> Opened {
+        self.session(true)
+    }
+
+    fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
+        panic!("a read probes no library")
+    }
+
+    fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> {
+        panic!("a read pings nothing")
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        CancelFlag::new()
+    }
+}
+
+struct Done {
+    exit: Exit,
+    fake: Fake,
+    out: std::path::PathBuf,
+    _directory: tempfile::TempDir,
+}
+
+impl Done {
+    fn file(&self) -> Option<String> {
+        fs::read_to_string(&self.out).ok()
+    }
+
+    fn payloads(&self) -> Vec<String> {
+        self.fake.seen.borrow().clone()
+    }
+
+    #[track_caller]
+    fn assert_clean(&self) {
+        assert!(
+            self.fake.sap.borrow().classes.is_empty(),
+            "a runner class was left"
+        );
+    }
+}
+
+/// `abapreach <args> --conn DEV_100` against a fake SAP that answers the POST with `script`;
+/// `open` says whether the command may connect.
+fn command(args: &[&str], open: bool, script: Script) -> Done {
+    let directory = tempfile::tempdir().unwrap();
+    let config = r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"}}]}"#;
+    let path = directory.path().join("connections.json");
+
+    fs::write(&path, config).unwrap();
+
+    let env = BTreeMap::from([
+        ("ABAP_CONNECTIONS".to_owned(), path.display().to_string()),
+        ("DEV_100_USER".to_owned(), "user".to_owned()),
+        ("DEV_100_PASS".to_owned(), "secret-pw".to_owned()),
+    ]);
+    let out = directory.path().join("out.xml");
+    let mut all = vec!["abapreach".to_owned()];
+
+    all.extend(
+        args.iter()
+            .map(|arg| arg.replace("OUT", &out.display().to_string())),
+    );
+    all.extend(["--conn".to_owned(), "DEV_100".to_owned()]);
+
+    let world = World {
+        definition: true,
+        directory: true,
+        inactive: false,
+        broken: false,
+    };
+    let mut fake = Fake {
+        open,
+        sap: new_sap(
+            true,
+            &Rc::new(Cell::new(Duration::ZERO)),
+            Box::new(move |_| world),
+        ),
+        script,
+        seen: Rc::default(),
+        opens: (0, 0),
+    };
+    let exit = run(all, env, &mut fake);
+
+    Done {
+        exit,
+        fake,
+        out,
+        _directory: directory,
+    }
+}
+
+fn read_text(name: &str, extra: &[&str], script: Script) -> Done {
+    let mut args = vec!["read", "TEXT", name, "OUT"];
+
+    args.extend(extra);
+
+    command(&args, true, script)
+}
+
+fn reply(make: impl Fn(&str) -> String + 'static) -> Script {
+    Rc::new(move |nonce| PostReply::Output(make(nonce)))
+}
+
+fn pool() -> Script {
+    reply(|nonce| ok_run(nonce, POOL_XML, POOL_HASH))
+}
+
+fn refused(args: &[&str]) -> Exit {
+    command(args, false, pool()).exit
+}
+
+// ---- a successful read -------------------------------------------------------------------------
+
+#[test]
+fn a_text_read_writes_the_pool_on_adt_http_and_on_rfc() {
+    for (extra, post, opens) in [
+        (&[][..], "http", (true, false)),
+        (&["--backend", "rfc"][..], "sadt", (false, true)),
+    ] {
+        let done = read_text("zprog", extra, pool());
+        let stdout = &done.exit.stdout;
+        let payloads = done.payloads();
+
+        assert_eq!(done.exit.code, 0, "{post}: {}", done.exit.stderr);
+        assert_eq!(done.exit.stderr, "", "{post}");
+        assert_eq!(done.file().as_deref(), Some(POOL_XML), "{post}");
+        assert_eq!(payloads.len(), 1, "{post}");
+        assert_eq!(
+            payloads[0],
+            expected(&nonce_of(&payloads[0]), "ZPROG", ""),
+            "{post}"
+        );
+        assert_eq!(nonce_of(&payloads[0]).len(), 32, "{post}");
+
+        let (runner, rest) = stdout.split_once('\n').unwrap();
+
+        assert!(runner.starts_with("RUNNER: YCL_ABAPREACH_RUN_"), "{runner}");
+        assert!(
+            runner.ends_with(&format!(
+                "(temporary, $TMP, post via {post}, removed after the run)"
+            )),
+            "{runner}"
+        );
+        assert_eq!(
+            rest,
+            format!(
+                "{PREFLIGHT}\n{} lines -> {}\nhash {POOL_HASH}",
+                POOL_XML.lines().count(),
+                done.out.display()
+            ),
+            "{post}"
+        );
+        // No evidence read follows a text pool: no definition table is named.
+        assert_eq!(done.fake.sap.borrow().previews, PREVIEWS, "{post}");
+        assert_eq!(done.fake.sap.borrow().posts, 1, "{post}");
+        assert_eq!(
+            (done.fake.opens.0 > 0, done.fake.opens.1 > 0),
+            opens,
+            "{post}"
+        );
+        done.assert_clean();
+    }
+}
+
+#[test]
+fn the_owner_is_sent_in_the_payload() {
+    let done = read_text("/UI2/ZFG", &["--owner", "FUGR"], pool());
+    let payloads = done.payloads();
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert_eq!(
+        payloads[0],
+        expected(&nonce_of(&payloads[0]), "/UI2/ZFG", "OWNER=FUGR\n")
+    );
+}
+
+#[test]
+fn a_pool_without_rows_is_a_result_and_not_a_missing_object() {
+    let done = read_text(
+        "ZEMPTY",
+        &[],
+        reply(|nonce| ok_run(nonce, EMPTY_XML, EMPTY_HASH)),
+    );
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert_eq!(done.file().as_deref(), Some(EMPTY_XML));
+}
+
+// ---- what the run answers instead of the pool --------------------------------------------------
+
+fn status_reply(status: &'static str, text: &'static str) -> Script {
+    let body = format!("MSG:E:{}", hex(text));
+
+    reply(move |nonce| run_output(nonce, std::slice::from_ref(&body), status))
+}
+
+#[test]
+fn a_name_without_an_owner_is_not_found_with_no_file() {
+    let text = "TEXT ZNOPE: no program, class or function group of that name";
+    let done = read_text("ZNOPE", &[], status_reply("NOT_FOUND", text));
+
+    assert_eq!(done.exit.code, 1);
+    assert!(
+        done.exit
+            .stderr
+            .contains(&format!("read TEXT ZNOPE: NOT_FOUND ({text})")),
+        "{}",
+        done.exit.stderr
+    );
+    assert!(done.file().is_none());
+    done.assert_clean();
+}
+
+#[test]
+fn an_ambiguous_name_and_a_wide_row_are_rejected_with_no_file() {
+    for text in [
+        "TEXT ZBOTH names more than one owner: PROG, CLAS; give --owner",
+        "XML row longer than 255 characters (row 7)",
+    ] {
+        let done = read_text("ZBOTH", &[], status_reply("REJECTED", text));
+
+        assert_eq!(done.exit.code, 1, "{text}");
+        assert!(
+            done.exit.stderr.contains(&format!("REJECTED: {text}")),
+            "{}",
+            done.exit.stderr
+        );
+        assert!(done.file().is_none(), "{text}");
+        done.assert_clean();
+    }
+}
+
+// ---- refused before any connection -------------------------------------------------------------
+
+#[test]
+fn owner_on_another_type_and_a_long_name_stop_before_a_connection() {
+    for args in [
+        &["read", "PROG", "ZP", "OUT", "--owner", "FUGR"],
+        &["read", "DTEL", "ZD", "OUT", "--owner", "PROG"],
+    ] {
+        let exit = refused(args);
+
+        assert_eq!(exit.code, 2, "{args:?}");
+        assert_eq!(
+            exit.stderr, "STOP: --owner applies only to TEXT",
+            "{args:?}"
+        );
+    }
+
+    let long = "Z".repeat(41);
+    let exit = refused(&["read", "TEXT", &long, "OUT"]);
+
+    assert_eq!(exit.code, 2);
+    assert_eq!(
+        exit.stderr,
+        format!("STOP: object name > 40 characters: {long}")
+    );
+}
+
+#[test]
+fn text_is_a_type_of_read_only() {
+    for args in [
+        &["deploy", "TEXT", "ZP", "OUT"][..],
+        &["create", "TEXT", "ZP", "--text", "t"][..],
+        &["delete", "TEXT:ZP", "--plan", "p"][..],
+    ] {
+        let exit = refused(args);
+
+        assert_eq!(exit.code, 2, "{args:?}");
+        assert!(
+            exit.stderr.contains("invalid value 'TEXT'")
+                || exit
+                    .stderr
+                    .contains("TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN)"),
+            "{args:?}: {}",
+            exit.stderr
+        );
+    }
+}

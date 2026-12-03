@@ -8,7 +8,7 @@
 //! `KEY=VALUE` lines.
 
 use crate::adt::reference_text;
-use crate::cli::{AlvColumns, AlvMode};
+use crate::cli::{AlvColumns, AlvMode, Owner};
 use crate::hash::{MAX_LINE, local_source_lines, normalize, validate_name_within};
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
@@ -75,6 +75,8 @@ pub enum Kind {
     Tabl,
     Ttyp,
     Tran,
+    /// The text pool of a program, class or function group; `read` only.
+    Text,
 }
 
 impl Kind {
@@ -85,11 +87,17 @@ impl Kind {
             Self::Tabl => "TABL",
             Self::Ttyp => "TTYP",
             Self::Tran => "TRAN",
+            Self::Text => "TEXT",
         }
     }
 
     pub fn max_name(self) -> usize {
-        if self == Self::Tran { 20 } else { 30 }
+        match self {
+            Self::Tran => 20,
+            // The longest owner is a program.
+            Self::Text => 40,
+            _ => 30,
+        }
     }
 
     /// The record element of the abapGit-like XML and its element that names the object.
@@ -99,7 +107,8 @@ impl Kind {
             Self::Doma => ("DD01V", "DOMNAME"),
             Self::Tabl => ("DD02V", "TABNAME"),
             Self::Ttyp => ("DD40V", "TYPENAME"),
-            Self::Tran => ("", ""),
+            // A TEXT file is not scanned.
+            Self::Tran | Self::Text => ("", ""),
         }
     }
 }
@@ -123,6 +132,8 @@ pub struct Request<'a> {
     pub batch: &'a [(&'a str, &'a str)],
     /// The text of the XML file of a DDIC object.
     pub xml: Option<&'a str>,
+    /// Read of `TEXT` only: the owner of the text pool, when the name is ambiguous.
+    pub owner: Option<Owner>,
 }
 
 impl<'a> Request<'a> {
@@ -140,6 +151,7 @@ impl<'a> Request<'a> {
             text: None,
             batch: &[],
             xml: None,
+            owner: None,
         }
     }
 }
@@ -156,6 +168,12 @@ pub fn encode(request: &Request<'_>) -> Result<Vec<String>, String> {
 
     let name = object_name(request.name, kind.max_name(), mode != Mode::Read)?;
     let nonce = nonce(request.nonce)?;
+    let owner = applies(
+        "--owner",
+        request.owner.map(Owner::token),
+        mode == Mode::Read && kind == Kind::Text,
+        false,
+    )?;
     let package = applies("--package", request.package, mode.creates(), false)?
         .map(|value| {
             token("--package", value, MAX_PACKAGE, "A-Z 0-9 _ $ /", |c| {
@@ -215,6 +233,7 @@ pub fn encode(request: &Request<'_>) -> Result<Vec<String>, String> {
         ("PLAN", plan),
         ("REPORT", report),
         ("TEXT", text),
+        ("OWNER", owner.map(str::to_owned)),
     ];
 
     lines.extend(

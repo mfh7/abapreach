@@ -2,6 +2,7 @@
 //! safety scanner. The ABAP cannot be compiled offline; compile and activation on 740 and 750 are
 //! proven live. These tests pin everything that can be checked without a SAP system.
 
+use abapreach::cli::Owner;
 use abapreach::operation::payload::{Kind, Mode, Request, encode};
 use abapreach::operation::runner_scan::{
     ALLOWED_CLASSES, ALLOWED_FUNCTIONS, ScanMode, scan, scan_as,
@@ -21,35 +22,35 @@ const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab
 const PINNED: [(&str, &str); 8] = [
     (
         "CORE",
-        "c46de5889e8dad7a4270b711f64ef2329e32dee85f8ee2e352ffa9e8c076cd2b",
+        "c3047eaa21f6848d3163f0a9b51e955e6eeeb0517e50db843d7be81a2ffe8009",
     ),
     (
         "TRAN",
-        "c1bac263713b53f50ace5e500d4b0b4ecac0fc1c7e5f255bbf021d91888379f9",
+        "038e445b0392f2847850dd5cc74baf7e89319f5857598903c2f7c87766b1d3fa",
     ),
     (
         "DTEL",
-        "25b111de2bc2f48566d256176d2e69423f426e6977b767fe834d9923764f6a55",
+        "ea72edf94a1fe3ec85765d63a44b0b8de1cc4416823fb7f24a26df3cb23e8a58",
     ),
     (
         "DOMA",
-        "25b111de2bc2f48566d256176d2e69423f426e6977b767fe834d9923764f6a55",
+        "ea72edf94a1fe3ec85765d63a44b0b8de1cc4416823fb7f24a26df3cb23e8a58",
     ),
     (
         "TABL",
-        "25b111de2bc2f48566d256176d2e69423f426e6977b767fe834d9923764f6a55",
+        "ea72edf94a1fe3ec85765d63a44b0b8de1cc4416823fb7f24a26df3cb23e8a58",
     ),
     (
         "TTYP",
-        "25b111de2bc2f48566d256176d2e69423f426e6977b767fe834d9923764f6a55",
+        "ea72edf94a1fe3ec85765d63a44b0b8de1cc4416823fb7f24a26df3cb23e8a58",
     ),
     (
         "RUN_PROG",
-        "8f7d6b09910d8208d283a9e23510c609639b45f4a96247ba55035d26163e457f",
+        "9c7daa925f2747d94b382a52e467e7781d88e5a63ed3044c6bb5643afe18fa1a",
     ),
     (
         "SNIPPET",
-        "fe6c7da81eaf2435d16d8a701fd7bfb79b8a3cc86a522cd3b237aa03fe4c6da9",
+        "d72553e8dc6001a6a77e552ad16056141e4ae9bab13a351cebd6513d75c4989e",
     ),
 ];
 
@@ -58,35 +59,35 @@ const PINNED: [(&str, &str); 8] = [
 const GENERATED: [(&str, &str); 8] = [
     (
         "CORE",
-        "ef83dd89a1a1d9bdb231f285ac537bd5e3081900ac29fb576ab59df665432dd5",
+        "a89f04db0167719c0100634c32386f1580dd3f4d324d8136e4513a9e21c42e6f",
     ),
     (
         "TRAN",
-        "81e6fb90b96fdff13282b894fd95624712a08939102e6f74113fefb801797995",
+        "6fadd614440fce01e56921edbf157ae527e26e4eb784ebca43b4b6876ab398a6",
     ),
     (
         "DTEL",
-        "5955a3240f7f2243d637f175b1d32e3d6a1d1dbd6b08f3f05ff81b3b44955156",
+        "e2126544de12fd8bce338923db7cbe05fb4710301ce2980616a482c9bfd8b258",
     ),
     (
         "DOMA",
-        "5955a3240f7f2243d637f175b1d32e3d6a1d1dbd6b08f3f05ff81b3b44955156",
+        "e2126544de12fd8bce338923db7cbe05fb4710301ce2980616a482c9bfd8b258",
     ),
     (
         "TABL",
-        "5955a3240f7f2243d637f175b1d32e3d6a1d1dbd6b08f3f05ff81b3b44955156",
+        "e2126544de12fd8bce338923db7cbe05fb4710301ce2980616a482c9bfd8b258",
     ),
     (
         "TTYP",
-        "5955a3240f7f2243d637f175b1d32e3d6a1d1dbd6b08f3f05ff81b3b44955156",
+        "e2126544de12fd8bce338923db7cbe05fb4710301ce2980616a482c9bfd8b258",
     ),
     (
         "RUN_PROG",
-        "bf9414aa0f9730cbf908af096fd9d4e307c7a534be5200fe6e2965d10d05736a",
+        "86bdfb65a82e5450ff47b790fee57f3986d0f1bd1ae7d9ce51fdd6dfd4bc6125",
     ),
     (
         "SNIPPET",
-        "e17b8c2eb438cffa84bafef955a31eb6744c35ff3778bfa2bc91f46b3e80d1cd",
+        "2e4c0de96a6bb988ab17c1ad5b5e81e0305f5b5c31ca6a97707764a161d428db",
     ),
 ];
 
@@ -266,6 +267,16 @@ fn a_payload_line_holds_only_what_the_encoder_may_produce() {
 
         assert_eq!(found, lines.iter().map(String::as_str).collect::<Vec<_>>());
     }
+
+    let mut text = Request::new(Mode::Read, Kind::Text, "/UI2/SDTX", NONCE);
+
+    text.owner = Some(Owner::Fugr);
+
+    let lines = encode(&text).expect("encoded");
+    let output = generate(&CORE_ONLY, NAME, &lines).expect("generated");
+    let found: Vec<&str> = output.lines().filter_map(payload_line_shape).collect();
+
+    assert_eq!(found, lines.iter().map(String::as_str).collect::<Vec<_>>());
 }
 
 // ---- the pinned hash ---------------------------------------------------------------------------
@@ -540,9 +551,20 @@ fn every_payload_key_the_encoder_writes_is_known_to_the_template() {
             .lines()
             .map(|l| l.split_once('=').unwrap().0.to_owned()),
     );
+
+    let mut request = Request::new(Mode::Read, Kind::Text, "YPROG", NONCE);
+
+    request.owner = Some(Owner::Prog);
+    keys.extend(
+        String::from_utf8(base64_decode(&encode(&request).unwrap().concat()))
+            .unwrap()
+            .lines()
+            .map(|l| l.split_once('=').unwrap().0.to_owned()),
+    );
     keys.sort_unstable();
     keys.dedup();
 
+    assert!(keys.contains(&"OWNER".to_owned()), "{keys:?}");
     assert!(keys.len() >= 12, "{keys:?}");
 
     for template in TEMPLATES {

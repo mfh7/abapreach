@@ -18,6 +18,7 @@
 
 use crate::app::{Exit, Factories, Opened, stop};
 use crate::backend::{BackendKind, Failure};
+use crate::cli::Owner;
 use crate::config::Connection;
 use crate::hash::{normalize, source_hash};
 use crate::operation::deploy::CancelFlag;
@@ -41,6 +42,8 @@ pub struct DdicRead<'a> {
     pub name: &'a str,
     pub out: &'a Path,
     pub force: bool,
+    /// `TEXT` only: the owner of the text pool, when more than one object bears the name.
+    pub owner: Option<Owner>,
 }
 
 pub fn read(
@@ -55,7 +58,7 @@ pub fn read(
     };
 
     // The payload refuses a value before any connection is opened.
-    if let Err(message) = payload(request.kind, &name, CHECK_NONCE) {
+    if let Err(message) = payload(request.kind, &name, request.owner, CHECK_NONCE) {
         return stop(message);
     }
 
@@ -88,12 +91,24 @@ pub(crate) fn template_of(kind: Kind) -> Option<&'static TypeTemplate> {
         Kind::Doma => Some(&DOMA_TEMPLATE),
         Kind::Tabl => Some(&TABL_TEMPLATE),
         Kind::Ttyp => Some(&TTYP_TEMPLATE),
+        // The text pool runs the shared DDIC body; the payload names the type, so any of the
+        // four DDIC entries is the same class.
+        Kind::Text => Some(&DTEL_TEMPLATE),
         Kind::Tran => None,
     }
 }
 
-fn payload(kind: Kind, name: &str, nonce: &str) -> Result<Vec<String>, String> {
-    encode(&Request::new(Mode::Read, kind, name, nonce))
+fn payload(
+    kind: Kind,
+    name: &str,
+    owner: Option<Owner>,
+    nonce: &str,
+) -> Result<Vec<String>, String> {
+    let mut request = Request::new(Mode::Read, kind, name, nonce);
+
+    request.owner = owner;
+
+    encode(&request)
 }
 
 // --- one attempt -------------------------------------------------------------------------------
@@ -117,7 +132,7 @@ fn run_attempt(attempt: &Attempt<'_>, nonce: &mut dyn FnMut() -> String) -> Done
         Ok(nonce) => nonce,
         Err(message) => return refusal(&message),
     };
-    let lines = match payload(kind, attempt.name, &text) {
+    let lines = match payload(kind, attempt.name, attempt.request.owner, &text) {
         Ok(lines) => lines,
         Err(message) => return refusal(&message),
     };
@@ -375,8 +390,9 @@ fn ok_done(attempt: &Attempt<'_>, run: &RunnerRun, report: &Report, mut print: P
         );
     }
 
-    // A class that stays would make the evidence disagree for a reason that is not the read.
-    if let (None, Some(runner)) = (&run.leftover, &run.name) {
+    // A class that stays would make the evidence disagree for a reason that is not the read. A
+    // text pool has no definition table to confirm.
+    if let (None, Some(runner), false) = (&run.leftover, &run.name, kind == Kind::Text) {
         let open = attempt.open;
         let evidence = read_evidence(&mut || open(), kind, attempt.name, runner);
 

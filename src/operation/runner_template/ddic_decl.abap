@@ -45,6 +45,12 @@
     DATA:
       mv_serial_failed TYPE abap_bool.
 
+    " TEXT only: the active text pool, and set once the read has written its own message and
+    " status, so `do_read` adds nothing.
+    DATA:
+      mt_tpool     TYPE STANDARD TABLE OF textpool WITH DEFAULT KEY,
+      mv_text_done TYPE abap_bool.
+
     METHODS do_read.
 
     METHODS do_deploy.
@@ -92,6 +98,10 @@
         ct_rows TYPE string_table.
 
     METHODS read_live
+      RETURNING
+        VALUE(rv_ok) TYPE abap_bool.
+
+    METHODS read_text_pool
       RETURNING
         VALUE(rv_ok) TYPE abap_bool.
 

@@ -3,6 +3,10 @@
       reject( `This runner has no template for the requested type` ).
       RETURN.
     ENDIF.
+    IF mv_type = `TEXT` AND mv_mode <> `READ`.
+      reject( |TEXT has no { mv_mode } mode| ).
+      RETURN.
+    ENDIF.
     mv_ddname = mv_name.
     CASE mv_mode.
       WHEN `READ`.
@@ -22,6 +26,10 @@
   METHOD do_read.
     " The active definition as the canonical XML rows, any name, any table class.
     IF read_live( ) = abap_false.
+      IF mv_text_done = abap_true.
+        " A TEXT read has written its message and status.
+        RETURN.
+      ENDIF.
       IF mv_serial_failed = abap_true.
         " The error message of the failed transformation is already written.
         finish( `REJECTED` ).
@@ -396,6 +404,10 @@
             CALL TRANSFORMATION id OPTIONS initial_components = 'suppress' xml_header = 'no'
               SOURCE dd40v = is_def-dd40v dd42v = is_def-dd42v dd43v = is_def-dd43v
               RESULT XML lv_xml.
+          WHEN `TEXT`.
+            CALL TRANSFORMATION id OPTIONS initial_components = 'suppress' xml_header = 'no'
+              SOURCE tpool = mt_tpool
+              RESULT XML lv_xml.
         ENDCASE.
       CATCH cx_root INTO lx_error.
         mv_serial_failed = abap_true.
@@ -516,11 +528,99 @@
     DATA:
       lv_found TYPE abap_bool.
 
+    IF mv_type = `TEXT`.
+      rv_ok = read_text_pool( ).
+      RETURN.
+    ENDIF.
     get_def( EXPORTING iv_type = mv_type iv_name = mv_name IMPORTING es_def = ms_live ev_found = lv_found ).
     IF lv_found = abap_false.
       RETURN.
     ENDIF.
     canonicalize( CHANGING cs_def = ms_live ).
+    mt_rows = serialize( ms_live ).
+    IF mt_rows IS INITIAL.
+      RETURN.
+    ENDIF.
+    normalize_rows( CHANGING ct_rows = mt_rows ).
+    mv_live_hash = rows_hash( mt_rows ).
+    rv_ok = abap_true.
+  ENDMETHOD.
+
+
+  METHOD read_text_pool.
+    " The active text pool of the program, class or function group of that name, in the logon
+    " language, sorted by id and key, as the canonical XML rows with their hash. The owner decides
+    " which program carries the pool; an empty pool is a result, a missing owner or program is not.
+    DATA:
+      lt_owners TYPE string_table.
+
+    DATA:
+      lv_given   TYPE string,
+      lv_owner   TYPE string,
+      lv_list    TYPE string,
+      lv_class   TYPE seoclsname,
+      lv_area    TYPE rs38l_area,
+      lv_prog    TYPE progname,
+      lv_program TYPE progname,
+      lv_count   TYPE i,
+      lv_second  TYPE i.
+
+    lv_given = value_of( `OWNER` ).
+    IF lv_given IS INITIAL OR lv_given = `PROG`.
+      lv_prog = mv_name.
+      SELECT COUNT(*) FROM trdir WHERE name = @lv_prog INTO @lv_count.
+      IF lv_count > 0.
+        APPEND `PROG` TO lt_owners.
+        lv_owner = `PROG`.
+        lv_program = lv_prog.
+      ENDIF.
+    ENDIF.
+    IF ( lv_given IS INITIAL OR lv_given = `CLAS` ) AND strlen( mv_name ) <= 30.
+      lv_class = mv_name.
+      SELECT COUNT(*) FROM seoclass WHERE clsname = @lv_class INTO @lv_count.
+      IF lv_count > 0.
+        APPEND `CLAS` TO lt_owners.
+        lv_owner = `CLAS`.
+        " The class pool: the class name padded with `=` to 30 characters, then CP.
+        lv_program = |{ mv_name WIDTH = 30 PAD = '=' }CP|.
+      ENDIF.
+    ENDIF.
+    IF ( lv_given IS INITIAL OR lv_given = `FUGR` ) AND strlen( mv_name ) <= 26.
+      lv_area = mv_name.
+      SELECT COUNT(*) FROM tlibg WHERE area = @lv_area INTO @lv_count.
+      IF lv_count > 0.
+        APPEND `FUGR` TO lt_owners.
+        lv_owner = `FUGR`.
+        " The main program: SAPL<group>, or /NS/SAPL<rest> for the group /NS/<rest>.
+        lv_second = find( val = mv_name sub = `/` off = 1 ).
+        IF substring( val = mv_name len = 1 ) = `/` AND lv_second > 0.
+          lv_program = |{ substring( val = mv_name len = lv_second + 1 ) }SAPL{ substring( val = mv_name off = lv_second + 1 ) }|.
+        ELSE.
+          lv_program = |SAPL{ mv_name }|.
+        ENDIF.
+      ENDIF.
+    ENDIF.
+    IF lt_owners IS INITIAL.
+      mv_text_done = abap_true.
+      msg( iv_level = `E` iv_text = |TEXT { mv_name }: no program, class or function group of that name| ).
+      finish( `NOT_FOUND` ).
+      RETURN.
+    ENDIF.
+    IF lines( lt_owners ) > 1.
+      mv_text_done = abap_true.
+      lv_list = concat_lines_of( table = lt_owners sep = `, ` ).
+      reject( |TEXT { mv_name } names more than one owner: { lv_list }; give --owner| ).
+      RETURN.
+    ENDIF.
+    SELECT COUNT(*) FROM trdir WHERE name = @lv_program INTO @lv_count.
+    IF lv_count = 0.
+      mv_text_done = abap_true.
+      msg( iv_level = `E` iv_text = |TEXT { mv_name }: program { lv_program } of the { lv_owner } does not exist| ).
+      finish( `NOT_FOUND` ).
+      RETURN.
+    ENDIF.
+    READ TEXTPOOL lv_program INTO mt_tpool LANGUAGE sy-langu STATE 'A'.
+    SORT mt_tpool BY id key.
     mt_rows = serialize( ms_live ).
     IF mt_rows IS INITIAL.
       RETURN.
