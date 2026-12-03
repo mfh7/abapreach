@@ -58,6 +58,20 @@ const MESSAGES_FOREIGN_CLASS_MISSING: &str = r#"<chkl:messages xmlns:chkl="x"><m
 const MESSAGES_OWN_METHOD_NOT_DECLARED: &str = r#"<chkl:messages xmlns:chkl="x"><msg type="E" line="2205"><shortText><txt>Method "." is not declared or inherited in class "<N>".</txt></shortText></msg></chkl:messages>"#;
 /// The same sentence for a foreign class: no disturbance of this run.
 const MESSAGES_FOREIGN_METHOD_NOT_DECLARED: &str = r#"<chkl:messages xmlns:chkl="x"><msg type="E" line="2205"><shortText><txt>Method "ACTION_ALLOWED" is not declared or inherited in class "ZOTHER".</txt></shortText></msg></chkl:messages>"#;
+/// The live matrix failure under parallel load: the activation says the runner's own class no
+/// longer contains the classrun interface, although the inactive source was verified before it.
+const MESSAGES_OWN_CLASS_NO_INTERFACE: &str = r#"<chkl:messages xmlns:chkl="x"><msg type="E" line="209"><shortText><txt>Class "<N>" does not contain an interface "IF_OO_ADT_CLASSRUN".</txt></shortText></msg></chkl:messages>"#;
+/// The same sentence without the double quotes.
+const MESSAGES_OWN_CLASS_NO_INTERFACE_UNQUOTED: &str = r#"<chkl:messages xmlns:chkl="x"><msg type="E" line="209"><shortText><txt>Class <N> does not contain an interface IF_OO_ADT_CLASSRUN.</txt></shortText></msg></chkl:messages>"#;
+/// The same sentence for a foreign class: no disturbance of this run.
+const MESSAGES_FOREIGN_CLASS_NO_INTERFACE: &str = r#"<chkl:messages xmlns:chkl="x"><msg type="E" line="209"><shortText><txt>Class "ZOTHER" does not contain an interface "IF_OO_ADT_CLASSRUN".</txt></shortText></msg></chkl:messages>"#;
+/// The own class missing another interface: not the classrun disturbance.
+const MESSAGES_OWN_CLASS_OTHER_INTERFACE: &str = r#"<chkl:messages xmlns:chkl="x"><msg type="E" line="209"><shortText><txt>Class "<N>" does not contain an interface "ZIF_OTHER".</txt></shortText></msg></chkl:messages>"#;
+/// The own class missing a longer name that only starts with the classrun interface.
+const MESSAGES_OWN_CLASS_LONGER_INTERFACE: &str = r#"<chkl:messages xmlns:chkl="x"><msg type="E" line="209"><shortText><txt>Class "<N>" does not contain an interface "IF_OO_ADT_CLASSRUN_X".</txt></shortText></msg></chkl:messages>"#;
+/// The own class missing an unquoted longer interface that ends in a non-ASCII letter: only an
+/// ASCII boundary test would read this as the classrun interface.
+const MESSAGES_OWN_CLASS_UNQUOTED_LONGER_INTERFACE: &str = r#"<chkl:messages xmlns:chkl="x"><msg type="E" line="209"><shortText><txt>Class <N> does not contain an interface IF_OO_ADT_CLASSRUNé.</txt></shortText></msg></chkl:messages>"#;
 /// A longer token that ends in `method`: not the Method sentence.
 const MESSAGES_SUBMETHOD_NOT_DECLARED: &str = r#"<chkl:messages xmlns:chkl="x"><msg type="E" line="2205"><shortText><txt>Submethod "ACTION_ALLOWED" is not declared or inherited in class "<N>".</txt></shortText></msg></chkl:messages>"#;
 const METHOD_NOT_DECLARED: &str = "RfcInvoke: Internal error: Method \"ACTION_ALLOWED\" is not declared or inherited in class \"<N>\" (RFC code 3)";
@@ -1689,6 +1703,242 @@ fn a_foreign_class_in_the_not_declared_activation_message_is_a_template_defect_a
         "{:?}",
         run.notes
     );
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn an_own_class_without_the_classrun_interface_in_an_activation_message_is_retried_on_the_same_session()
+ {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(true);
+
+    fault(
+        &sap,
+        Step::Activate,
+        1,
+        Fault::Status(200, MESSAGES_OWN_CLASS_NO_INTERFACE),
+    );
+
+    let run = http_row(&sap, &CancelFlag::new());
+    let name = run.name.clone().expect("a runner name");
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(sap.borrow().on_session(1, Step::Activate), 2);
+    assert_eq!(sap.borrow().on_session(2, Step::Activate), 0);
+    assert_eq!(pauses(), 1);
+    assert_eq!(
+        run.notes
+            .iter()
+            .filter(|note| note.starts_with("W: runner activate retried once: "))
+            .count(),
+        1,
+        "{:?}",
+        run.notes
+    );
+    assert!(
+        run.notes.iter().any(|note| note
+            == &format!(
+                "W: runner activate retried once: E row 209: Class \"{name}\" does not contain an interface \"IF_OO_ADT_CLASSRUN\"."
+            )),
+        "{:?}",
+        run.notes
+    );
+    assert!(
+        run.notes
+            .iter()
+            .all(|note| !note.contains("please report this as a bug")),
+        "{:?}",
+        run.notes
+    );
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn an_unquoted_own_class_without_the_classrun_interface_is_retried_on_the_same_session() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(true);
+
+    fault(
+        &sap,
+        Step::Activate,
+        1,
+        Fault::Status(200, MESSAGES_OWN_CLASS_NO_INTERFACE_UNQUOTED),
+    );
+
+    let run = http_row(&sap, &CancelFlag::new());
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(sap.borrow().on_session(1, Step::Activate), 2);
+    assert_eq!(sap.borrow().on_session(2, Step::Activate), 0);
+    assert_eq!(pauses(), 1);
+    assert_eq!(
+        run.notes
+            .iter()
+            .filter(|note| note.starts_with("W: runner activate retried once: "))
+            .count(),
+        1,
+        "{:?}",
+        run.notes
+    );
+    assert!(
+        run.notes
+            .iter()
+            .any(|note| note.contains("does not contain an interface")),
+        "{:?}",
+        run.notes
+    );
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_foreign_class_without_the_classrun_interface_is_a_template_defect_and_not_retried() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(true);
+
+    sap.borrow_mut().activation = Some(MESSAGES_FOREIGN_CLASS_NO_INTERFACE);
+
+    let run = http_row(&sap, &CancelFlag::new());
+
+    assert!(
+        rejected(&run).starts_with("runner activate failed: "),
+        "{:?}",
+        run.end
+    );
+    assert_eq!(sap.borrow().count(Step::Activate), 1);
+    assert_eq!(pauses(), 0);
+    assert!(
+        run.notes
+            .iter()
+            .any(|note| note.contains("please report this as a bug")),
+        "{:?}",
+        run.notes
+    );
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn an_own_class_without_the_classrun_interface_twice_is_rejected_after_one_retry() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(true);
+
+    for nth in [1, 2, 3] {
+        fault(
+            &sap,
+            Step::Activate,
+            nth,
+            Fault::Status(200, MESSAGES_OWN_CLASS_NO_INTERFACE),
+        );
+    }
+
+    let run = http_row(&sap, &CancelFlag::new());
+
+    assert!(
+        rejected(&run).starts_with("runner activate failed after one retry: E row 209: Class "),
+        "{:?}",
+        run.end
+    );
+    assert_eq!(sap.borrow().count(Step::Activate), 2);
+    assert_eq!(pauses(), 1);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn an_own_class_without_another_interface_is_a_template_defect_and_not_retried() {
+    for activation in [
+        MESSAGES_OWN_CLASS_OTHER_INTERFACE,
+        MESSAGES_OWN_CLASS_LONGER_INTERFACE,
+        MESSAGES_OWN_CLASS_UNQUOTED_LONGER_INTERFACE,
+    ] {
+        PAUSES.with(|pauses| pauses.set(0));
+
+        let sap = new_sap(true);
+
+        fault(&sap, Step::Activate, 1, Fault::Status(200, activation));
+
+        let run = http_row(&sap, &CancelFlag::new());
+
+        assert!(
+            rejected(&run).starts_with("runner activate failed: "),
+            "{activation}: {:?}",
+            run.end
+        );
+        assert_eq!(sap.borrow().count(Step::Activate), 1, "{activation}");
+        assert_eq!(pauses(), 0, "{activation}");
+        assert!(
+            run.notes
+                .iter()
+                .any(|note| note.contains("please report this as a bug")),
+            "{activation}: {:?}",
+            run.notes
+        );
+        assert_clean(&sap, &run);
+    }
+}
+
+#[test]
+fn an_own_class_without_the_classrun_interface_in_a_failed_inactive_read_is_retried() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(true);
+
+    fault(
+        &sap,
+        Step::GetInactive,
+        1,
+        Fault::Status(
+            500,
+            "<exc:exception xmlns:exc=\"x\"><message>Class \"<N>\" does not contain an interface \"IF_OO_ADT_CLASSRUN\".</message></exc:exception>",
+        ),
+    );
+
+    let run = http_row(&sap, &CancelFlag::new());
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(sap.borrow().count(Step::GetInactive), 2);
+    assert_eq!(sap.borrow().count(Step::Put), 2);
+    assert_eq!(pauses(), 1);
+    assert_eq!(
+        run.notes
+            .iter()
+            .filter(|note| note.starts_with("W: runner source check (inactive) retried once: "))
+            .count(),
+        1,
+        "{:?}",
+        run.notes
+    );
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn an_own_class_without_the_classrun_interface_in_a_failed_put_is_not_retried() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(true);
+
+    fault(
+        &sap,
+        Step::Put,
+        1,
+        Fault::Status(
+            500,
+            "<exc:exception xmlns:exc=\"x\"><message>Class \"<N>\" does not contain an interface \"IF_OO_ADT_CLASSRUN\".</message></exc:exception>",
+        ),
+    );
+
+    let run = http_row(&sap, &CancelFlag::new());
+
+    assert!(
+        rejected(&run).starts_with("runner PUT failed: "),
+        "{:?}",
+        run.end
+    );
+    assert_eq!(sap.borrow().count(Step::Put), 1);
+    assert_eq!(sap.borrow().count(Step::Activate), 0);
+    assert_eq!(pauses(), 0);
     assert_clean(&sap, &run);
 }
 
