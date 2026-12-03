@@ -1,7 +1,7 @@
-//! `read TEXT` over the temporary runner class (issue #27, ticket 1), driven through the command
-//! line against a fake SAP as `runner_read_ddic_test.rs` does. The fake answers the classrun POST
-//! with a run bound to the nonce of the generated payload. The fixtures are written to the layout
-//! of the serializer, not recorded from a system. No SAP.
+//! `read TEXT` over the temporary runner class, driven through the command line against a fake
+//! SAP as `runner_read_ddic_test.rs` does. The fake answers the classrun POST with a run bound to
+//! the nonce of the generated payload. Each row takes the shape of the live runner output, a
+//! `<TEXTPOOL>` element inside `<TPOOL>`, with values that are made up. No SAP.
 
 mod common;
 
@@ -32,24 +32,24 @@ const POOL_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
  <asx:abap xmlns:asx="http://www.sap.com/abapxml" version="1.0">
   <asx:values>
    <TPOOL>
-    <item>
+    <TEXTPOOL>
      <ID>R</ID>
      <ENTRY>Test program</ENTRY>
      <LENGTH>12</LENGTH>
-    </item>
-    <item>
+    </TEXTPOOL>
+    <TEXTPOOL>
      <ID>S</ID>
      <KEY>P_NAME</KEY>
      <ENTRY>        Name &amp; kind</ENTRY>
      <LENGTH>20</LENGTH>
-    </item>
+    </TEXTPOOL>
    </TPOOL>
   </asx:values>
  </asx:abap>
 </abapGit>
 "#;
 /// SHA-256 of the rows of each fixture joined by line feeds, computed outside the product.
-const POOL_HASH: &str = "86560a381bc733bd5e3a72482b04d869512dd309da3214442d34ce204c7a4f5b";
+const POOL_HASH: &str = "7d1dc81a0255649c33abbbe84750620d79a54231dce3f3a3b5cf38c8c1e2705b";
 
 /// The envelope of a program with no text rows.
 const EMPTY_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
