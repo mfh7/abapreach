@@ -577,6 +577,36 @@ and 14 UNSUPPORTED. All of them ran on rc.3. The per-difference results are unde
   library loader (7).
 - The 758 system ran on macOS arm64 and Linux x64 only; Linux arm64 and Windows x64 had no run on it.
 
+### 0.18.3 release checks (rc.2 and rc.3)
+
+All lanes of the full matrix ran in parallel on `v0.18.3-rc.2` (commit `a68acb7`);
+`v0.18.3-rc.3` (commit `899537c`) adds only the `CHANGELOG.md` entry and had no matrix run.
+
+The access paths are ADT HTTP (`adt`), RFC through the SAP GUI library (`rfc-gui`), and RFC through
+the NW RFC SDK (`rfc-sdk`).
+
+| System | Hosts and access paths | `PASS` | `UNSUPPORTED` | `FAIL` | `PENDING` |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| 7.50 | Windows x64 native: `adt` | 247 | 35 | 4 | 0 |
+| 7.50 | Windows x64 native: `rfc-gui` | 261 | 19 | 5 | 0 |
+| 7.50 | Windows x64 native: `rfc-sdk` | 258 | 19 | 8 | 0 |
+| 7.50 | Windows x64 emulated on arm64: `rfc-sdk` | 266 | 19 | 0 | 0 |
+| 7.40 | Linux arm64: `adt` | 71 | 217 | 0 | 0 |
+| 7.40 | Linux arm64: `rfc-sdk` | 241 | 44 | 0 | 0 |
+| 7.40 | macOS arm64: `rfc-gui` | 241 | 44 | 0 | 0 |
+| 7.40 | macOS arm64: `rfc-sdk` | 241 | 44 | 0 | 0 |
+| 758 | Linux x64: `adt` | 221 | 64 | 0 | 3 |
+| 758 | Linux x64: `rfc-gui` | 238 | 44 | 0 | 3 |
+| 758 | Linux x64: `rfc-sdk` | 236 | 44 | 0 | 5 |
+| 7.50 | serial rerun of the 17 `FAIL` cells (setup and cleanup cells included) | 36 | 0 | 0 | 0 |
+| 758 | serial rerun of the 11 `PENDING` cells (setup and cleanup cells included) | 22 | 6 | 0 | 0 |
+
+GitHub has the release CI runs for [rc.2](https://github.com/mfh7/abapreach/actions/runs/47355204571)
+and [rc.3](https://github.com/mfh7/abapreach/actions/runs/47424302413), and the release pages for
+[rc.2](https://github.com/mfh7/abapreach/releases/tag/v0.18.3-rc.2) and
+[rc.3](https://github.com/mfh7/abapreach/releases/tag/v0.18.3-rc.3).
+The live test logs are private.
+
 ### 0.18.2 release checks (rc.1)
 
 The access paths are ADT HTTP (`adt`), RFC through the SAP GUI library (`rfc-gui`), and RFC through
