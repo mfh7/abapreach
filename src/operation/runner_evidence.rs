@@ -64,10 +64,10 @@ pub type Row = BTreeMap<String, String>;
 /// What one preview saw: no row, a row, or why it could not tell.
 pub type Probe = Result<Option<Row>, String>;
 
-/// An upper-case DDIC name of at most 30 characters, as a literal for a preview condition.
-fn literal(value: &str) -> Result<&str, String> {
+/// An upper-case DDIC name of at most `max` characters, as a literal for a preview condition.
+fn literal_within(value: &str, max: usize) -> Result<&str, String> {
     let valid = !value.is_empty()
-        && value.len() <= NAME_MAX
+        && value.len() <= max
         && value.bytes().all(|byte| {
             byte.is_ascii_uppercase() || byte.is_ascii_digit() || b"_/".contains(&byte)
         });
@@ -79,6 +79,11 @@ fn literal(value: &str) -> Result<&str, String> {
             "{value:?} is not an object name for an evidence preview"
         ))
     }
+}
+
+/// An upper-case DDIC name of at most 30 characters, as a literal for a preview condition.
+fn literal(value: &str) -> Result<&str, String> {
+    literal_within(value, NAME_MAX)
 }
 
 fn read(
@@ -457,6 +462,66 @@ fn pool_name(runner: &str) -> String {
     pool.extend(std::iter::repeat_n('=', NAME_MAX - pool.len()));
 
     pool
+}
+
+/// The directory row of `name` under the object type `object` (`CLAS` or `PROG`), from one
+/// preview. [`runner_directory_row`] matches on `OBJ_NAME` alone, so a class and a program of the
+/// same name answer for each other; this read names the type. `Err` is the reason it could not be
+/// read, starting with `TADIR`.
+pub fn directory_row(
+    transport: &mut dyn SadtTransport,
+    object: &str,
+    name: &str,
+) -> Result<bool, String> {
+    let object = literal(object)?;
+    // SAP names are upper-case; a caller that sends another case still names the same object.
+    let upper = name.to_ascii_uppercase();
+    // The name limit of the type: a program name may be 40 characters, a class name 30.
+    let max = if object == "PROG" { 40 } else { NAME_MAX };
+    let name = literal_within(&upper, max)?;
+    let condition = format!("PGMID = 'R3TR' AND OBJECT = '{object}' AND OBJ_NAME = '{name}'");
+
+    match read(
+        transport,
+        Table::Tadir,
+        "PGMID, OBJECT, OBJ_NAME",
+        &condition,
+    ) {
+        Ok(None) => Ok(false),
+        Ok(Some(row))
+            if row
+                .get("OBJ_NAME")
+                .is_some_and(|got| got.eq_ignore_ascii_case(name)) =>
+        {
+            Ok(true)
+        }
+        Ok(Some(_)) => Err("TADIR returned a different object".to_owned()),
+        Err(ReadTableError::Rejected(message) | ReadTableError::Failed { message, .. }) => {
+            Err(format!("TADIR {message}"))
+        }
+    }
+}
+
+/// Whether `REPOSRC` still holds a source row of the program `name`, from one preview: the row an
+/// inactive-only program keeps after its `TRDIR` row is gone. `Err` is the reason it could not be
+/// read, starting with `REPOSRC`.
+pub fn program_source_rows(transport: &mut dyn SadtTransport, name: &str) -> Result<bool, String> {
+    let upper = name.to_ascii_uppercase();
+    let name = literal_within(&upper, 40)?;
+    let condition = format!("PROGNAME = '{name}'");
+
+    match read(transport, Table::Reposrc, "PROGNAME", &condition) {
+        Ok(None) => Ok(false),
+        Ok(Some(row)) => match row.get("PROGNAME") {
+            None => Err(NO_PROGRAM.to_owned()),
+            Some(got) if got.eq_ignore_ascii_case(name) => Ok(true),
+            Some(got) if got.is_empty() => Err(NO_PROGRAM.to_owned()),
+            Some(_) => Err("REPOSRC returned a different program".to_owned()),
+        },
+        Err(ReadTableError::Rejected(message) | ReadTableError::Failed { message, .. }) => {
+            Err(format!("REPOSRC {message}"))
+        }
+    }
 }
 
 /// Whether `rest` is the suffix of a class-pool include: two characters starting with `C` (`CP`,

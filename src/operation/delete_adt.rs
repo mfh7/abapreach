@@ -22,6 +22,9 @@ use crate::operation::deploy::{
 };
 use crate::operation::include::{ProgTarget, ResolveError, locate_properties};
 use crate::operation::read::resolve_group;
+use crate::operation::runner_evidence::{
+    Includes, directory_row, program_source_rows, runner_class_includes,
+};
 use crate::operation::transport_request::check_open_request;
 use crate::transport::{Request, Response, SadtTransport, TransportError};
 use std::collections::HashMap;
@@ -39,6 +42,25 @@ const INCLUDES: [(IncludeKind, &str); 4] = [
 ];
 /// The width of a class name inside its include names.
 const CLASS_INCLUDE_WIDTH: usize = 30;
+/// The include names a remains line names before it says that there are more.
+const INCLUDES_SHOWN: usize = 8;
+
+/// The first include names of a remains line, `, ...` only when there are more than
+/// [`INCLUDES_SHOWN`].
+fn include_list(names: &[String]) -> String {
+    let shown = names
+        .iter()
+        .take(INCLUDES_SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    if names.len() > INCLUDES_SHOWN {
+        format!("{shown}, ...")
+    } else {
+        shown
+    }
+}
 
 /// Opens a new session for the read-only look that follows a delete.
 pub type Opener<'a> = dyn FnMut() -> Result<Box<dyn SadtTransport>, TransportError> + 'a;
@@ -442,6 +464,26 @@ impl<'a> AdtDelete<'a> {
         }
     }
 
+    /// The class-pool includes of `name` that `REPOSRC` still holds, as the remains line; `None`
+    /// when it holds none. A preview that reached its row limit without keeping an include proves
+    /// nothing and is an `Err`.
+    fn class_includes_remains(&mut self, name: &str) -> Result<Option<String>, String> {
+        let (count, names) = match runner_class_includes(self.active(), name)? {
+            Includes::Found(names) => (names.len().to_string(), names),
+            Includes::Incomplete(names) if names.is_empty() => {
+                return Err(format!(
+                    "REPOSRC reached the row limit {} without a class-pool include of {name}; the \
+                     includes are unknown",
+                    Includes::LIMIT
+                ));
+            }
+            Includes::Incomplete(names) => (format!("{} or more", names.len()), names),
+        };
+
+        Ok((!names.is_empty())
+            .then(|| format!("{} class-pool includes ({})", count, include_list(&names))))
+    }
+
     fn resolve_failure(&mut self, error: ResolveError) -> String {
         match error {
             ResolveError::Transport(error) => {
@@ -559,6 +601,44 @@ impl<'a> AdtDelete<'a> {
 }
 
 impl DeleteBackend for AdtDelete<'_> {
+    /// What is left of a half-deleted class or program: the reads that the object `GET` can no
+    /// longer answer for. Best effort, one after the other on the session of the batch; nothing is
+    /// written, so a change by another session between them only changes the reported status.
+    fn half_deleted(&mut self, kind: DeleteKind, name: &str) -> Result<Option<String>, String> {
+        if !matches!(kind, DeleteKind::Clas | DeleteKind::Prog) {
+            return Ok(None);
+        }
+
+        self.ensure_session()?;
+
+        // SAP names are upper-case, and the include preview compares them as they are stored.
+        let name = name.to_ascii_uppercase();
+        let directory = match kind {
+            DeleteKind::Clas => directory_row(self.active(), "CLAS", &name)?,
+            _ => directory_row(self.active(), "PROG", &name)?,
+        };
+        let mut remains = Vec::new();
+
+        if directory {
+            remains.push("object directory entry (TADIR)".to_owned());
+        }
+
+        match kind {
+            DeleteKind::Clas => {
+                if let Some(includes) = self.class_includes_remains(&name)? {
+                    remains.push(includes);
+                }
+            }
+            _ => {
+                if program_source_rows(self.active(), &name)? {
+                    remains.push("source rows (REPOSRC)".to_owned());
+                }
+            }
+        }
+
+        Ok((!remains.is_empty()).then(|| remains.join(" and ")))
+    }
+
     fn inspect(&mut self, kind: DeleteKind, name: &str) -> Result<Option<ObjectFacts>, String> {
         self.ensure_session()?;
 
