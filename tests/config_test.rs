@@ -249,16 +249,77 @@ fn a_duplicate_system_id_stops_the_load_and_names_both_entries() {
         "{duplicate}"
     );
 
-    // The policy keys and `parse_id` are case-insensitive, so ids that differ only in case clash.
+    // Per entry: empty, then case, then duplicate (the index order of the loop). A lower-case id
+    // answers the case error at its own index before the duplicate check sees the clash.
     write(&["dev", "DEV"]);
-    let mixed_case = Config::load(paths.clone(), &env).unwrap_err();
+    let lower_first = Config::load(paths.clone(), &env).unwrap_err();
 
     assert!(
-        mixed_case.ends_with("duplicate systemId DEV in servers[0] and servers[1]"),
-        "{mixed_case}"
+        lower_first.ends_with("systemId dev in servers[0] must be upper case"),
+        "{lower_first}"
+    );
+
+    write(&["DEV", "dev"]);
+    let lower_second = Config::load(paths.clone(), &env).unwrap_err();
+
+    assert!(
+        lower_second.ends_with("systemId dev in servers[1] must be upper case"),
+        "{lower_second}"
     );
 
     write(&["HD1", "HD2"]);
+    Config::load(paths, &env).unwrap();
+}
+
+#[test]
+fn a_lower_case_system_id_stops_at_load_naming_the_file_and_the_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let connections = directory.path().join("connections.json");
+    let paths = ConfigPaths {
+        connections: connections.clone(),
+        local: directory.path().join("connections.local.json"),
+    };
+    let env = BTreeMap::new();
+    let write = |ids: &[&str]| {
+        let servers: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                format!(
+                    r#"{{"systemId":"{id}","host":"example.com","port":443,"clients":["100"]}}"#
+                )
+            })
+            .collect();
+
+        fs::write(
+            &connections,
+            format!(r#"{{"servers":[{}]}}"#, servers.join(",")),
+        )
+        .unwrap();
+    };
+
+    write(&["HD1", "dev"]);
+    let second = Config::load(paths.clone(), &env).unwrap_err();
+
+    assert!(
+        second.starts_with(&connections.display().to_string()),
+        "{second}"
+    );
+    assert!(
+        second.ends_with(": systemId dev in servers[1] must be upper case"),
+        "{second}"
+    );
+
+    // Mixed case is lower case too, and the message shows the id as written.
+    write(&["Hd1"]);
+    let mixed = Config::load(paths.clone(), &env).unwrap_err();
+
+    assert!(
+        mixed.ends_with("systemId Hd1 in servers[0] must be upper case"),
+        "{mixed}"
+    );
+
+    // Digits and `_` are upper case already.
+    write(&["S4D"]);
     Config::load(paths, &env).unwrap();
 }
 

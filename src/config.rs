@@ -299,6 +299,15 @@ impl Config {
                     paths.connections.display()
                 ));
             }
+            // `parse_id` upper-cases the id of `--conn` and `resolve` compares it exactly, so a
+            // lower-case entry could never be reached.
+            if server.system_id != server.system_id.to_ascii_uppercase() {
+                return Err(format!(
+                    "{}: systemId {} in servers[{index}] must be upper case",
+                    paths.connections.display(),
+                    server.system_id
+                ));
+            }
             // Case-insensitive, like the policy keys and `parse_id`: two ids that differ only in
             // case would share the policies and the credential keys of one connection.
             let key = server.system_id.to_ascii_uppercase();
