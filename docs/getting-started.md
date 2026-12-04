@@ -1319,6 +1319,18 @@ which cleared 11 of the 16. No product defect is open. The 5 FAIL cells that rem
 The per-difference results are in
 [Behavior differences: 0.18.0 release checks](behavior-differences.md#0180-release-checks-0180-rc2-and-rc3).
 
+### Results of the 0.18.3 release checks
+
+These counts are from the parallel matrix run on `v0.18.3-rc.2`.
+
+| System | Hosts | `PASS` | `UNSUPPORTED` | `FAIL` | `PENDING` |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| SAP 7.50 system | Windows x64 native, Windows x64 emulated on arm64 | 1032 | 92 | 17 | 0 |
+| SAP 7.40 system | Linux arm64, macOS arm64 | 794 | 349 | 0 | 0 |
+| SAP 758 system | Linux x64 | 695 | 152 | 0 | 11 |
+
+See [Behavior differences: 0.18.3 release checks](behavior-differences.md#0183-release-checks-rc2-and-rc3) for results by access path and the serial reruns.
+
 ### Unsupported cells
 
 An UNSUPPORTED cell has one of these reasons:
