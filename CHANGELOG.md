@@ -14,6 +14,8 @@ internal repository where that implementation was developed. See the
 
 ## [Unreleased]
 
+## [0.18.3] - 2026-12-05
+
 ### Fixed
 - ABAPReach refuses to load `connections.json` when two `systemId` entries match, even if their
   case differs (#28). See [Configure a connection](docs/getting-started.md#configure-a-connection).
@@ -32,6 +34,16 @@ internal repository where that implementation was developed. See the
   ABAPReach finds its directory entry or source remains (#33). See [Delete](docs/deploy-safety.md#delete).
 - A data preview reply cut short inside an XML element now returns an error instead of partial
   rows (#33). See [data preview behavior](docs/behavior-differences.md#read-table-against-the-reference-rfc-read-table).
+
+### Known limitation
+
+ABAPReach reports `HALF_DELETED` only for classes and programs in `delete --simulate` and
+[`delete`](docs/deploy-safety.md#delete). For an interface whose SAP object directory entry is gone
+but whose source remains, ABAPReach reports `REJECTED` with
+`ERROR: cannot read INTF <NAME>: package is unknown` if SAP returns metadata without a package,
+or `NOT_FOUND` if SAP returns HTTP 404 instead of metadata. In either case, ABAPReach sends no
+delete request and writes nothing to SAP for that interface; ask your SAP administrator to remove
+the remains.
 
 ## [0.18.2] - 2026-11-29
 
