@@ -26,12 +26,15 @@ impl Confirmer for Yes {
 struct Fake {
     facts: BTreeMap<String, Option<ObjectFacts>>,
     replies: BTreeMap<String, DeleteReply>,
+    /// What remains of a row whose object is not found, or why that read could not tell.
+    half: BTreeMap<String, Result<Option<String>, String>>,
     reconcile: Option<Reconcile>,
     inspected: Vec<String>,
     deleted: Vec<(String, Option<String>)>,
     reconciled: Vec<String>,
     includes: BTreeSet<String>,
     include_asked: Vec<String>,
+    half_asked: Vec<String>,
 }
 
 impl Fake {
@@ -55,6 +58,12 @@ impl Fake {
 
     fn reply(mut self, name: &str, reply: DeleteReply) -> Self {
         self.replies.insert(name.to_owned(), reply);
+
+        self
+    }
+
+    fn half(mut self, name: &str, remains: Result<Option<String>, String>) -> Self {
+        self.half.insert(name.to_owned(), remains);
 
         self
     }
@@ -88,6 +97,12 @@ impl DeleteBackend for Fake {
         self.include_asked.push(name.to_owned());
 
         self.includes.contains(name)
+    }
+
+    fn half_deleted(&mut self, _kind: DeleteKind, name: &str) -> Result<Option<String>, String> {
+        self.half_asked.push(name.to_owned());
+
+        self.half.get(name).cloned().unwrap_or(Ok(None))
     }
 
     fn reconcile(&mut self, _kind: DeleteKind, name: &str) -> Reconcile {
@@ -1197,6 +1212,78 @@ fn absent_object_at_delete_time_is_not_found_without_a_delete_call() {
     assert_eq!(fake.names_deleted(), ["ZCL_B"]);
     assert_eq!(status_of(&report, "ZCL_A"), DeleteStatus::NotFound);
     assert_eq!(report.outcome.exit, 1);
+}
+
+const HALF_REMAINS: &str = "object directory entry (TADIR)";
+
+#[test]
+fn a_half_deleted_class_is_half_deleted_in_simulate_and_delete() {
+    let texts = ["CLAS:ZCL_HALF", "CLAS:ZCL_OK"];
+    // Both existed when the plan was written.
+    let plan = plan_of(&sim(&mut Fake::default(), &texts, None));
+    let mut fake = Fake::default()
+        .absent("ZCL_HALF")
+        .half("ZCL_HALF", Ok(Some(HALF_REMAINS.to_owned())));
+    let report = sim(&mut fake, &texts, None);
+
+    assert_eq!(status_of(&report, "ZCL_HALF"), DeleteStatus::HalfDeleted);
+    assert_eq!(status_of(&report, "ZCL_OK"), DeleteStatus::SimulatedOk);
+    assert!(report.outcome.stdout.contains("DELETE_SIM: HALF_DELETED"));
+    assert!(report.outcome.stdout.contains(&format!(
+        "ERROR: CLAS ZCL_HALF is half-deleted: {HALF_REMAINS}; ABAPReach cannot remove a \
+         half-deleted object yet; ask your SAP administrator to remove the remains"
+    )));
+    assert_eq!(
+        report.plan.as_ref().expect("plan").objects.len(),
+        1,
+        "a half-deleted row is never planned"
+    );
+    assert_eq!(report.outcome.exit, 1);
+
+    // It goes half-deleted between the simulation and the delete.
+    let report = exec(&mut fake, &texts, None, &plan);
+
+    assert_eq!(status_of(&report, "ZCL_HALF"), DeleteStatus::HalfDeleted);
+    assert_eq!(fake.names_deleted(), ["ZCL_OK"]);
+    assert_eq!(status_of(&report, "ZCL_OK"), DeleteStatus::Deleted);
+    assert!(report.outcome.stdout.contains("DELETE: HALF_DELETED"));
+    assert_eq!(report.outcome.exit, 1);
+}
+
+#[test]
+fn a_missing_object_with_no_remains_stays_not_found() {
+    let mut fake = Fake::default().absent("ZCL_C").half("ZCL_C", Ok(None));
+    let report = sim(&mut fake, &["CLAS:ZCL_C"], None);
+
+    assert_eq!(status_of(&report, "ZCL_C"), DeleteStatus::NotFound);
+    assert!(report.outcome.stdout.contains("DELETE_SIM: NOT_FOUND"));
+    assert_eq!(report.outcome.exit, 1);
+}
+
+#[test]
+fn a_failed_remains_read_stays_not_found_with_a_warning() {
+    let mut fake = Fake::default()
+        .absent("ZCL_C")
+        .half("ZCL_C", Err("TADIR refused".to_owned()));
+    let report = sim(&mut fake, &["CLAS:ZCL_C"], None);
+
+    assert_eq!(status_of(&report, "ZCL_C"), DeleteStatus::NotFound);
+    assert!(
+        report
+            .outcome
+            .stdout
+            .contains("W: cannot tell whether CLAS ZCL_C is half-deleted: TADIR refused")
+    );
+    assert_eq!(report.outcome.exit, 1);
+}
+
+#[test]
+fn a_missing_function_module_never_asks_for_remains() {
+    let mut fake = Fake::default().absent("ZFM_GONE");
+    let report = sim(&mut fake, &["FUNC:ZFM_GONE"], None);
+
+    assert_eq!(status_of(&report, "ZFM_GONE"), DeleteStatus::NotFound);
+    assert!(fake.half_asked.is_empty());
 }
 
 // ---------- Task 10: safe points and contents ----------

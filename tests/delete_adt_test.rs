@@ -2182,3 +2182,236 @@ fn a_new_session_that_cannot_be_opened_stops_the_batch_after_the_row() {
     assert_eq!(main_log.closes(), 1);
     assert_eq!(count(&main_log.calls, "DELETE"), 1);
 }
+
+const TADIR_ONE: &str = "/sap/bc/adt/datapreview/ddic?rowNumber=1&ddicEntityName=TADIR";
+const REPOSRC_ONE: &str = "/sap/bc/adt/datapreview/ddic?rowNumber=1&ddicEntityName=REPOSRC";
+const REPOSRC_LIMIT: &str = "/sap/bc/adt/datapreview/ddic?rowNumber=100&ddicEntityName=REPOSRC";
+
+fn tadir_row(object: &str, name: &str) -> String {
+    common::preview(&[
+        ("PGMID", &[Some("R3TR")]),
+        ("OBJECT", &[Some(object)]),
+        ("OBJ_NAME", &[Some(name)]),
+    ])
+}
+
+fn empty_preview(column: &str) -> String {
+    common::preview(&[(column, &[])])
+}
+
+/// The include name of `class`: its name right-padded with `=` to 30 characters, then the suffix.
+fn include_name(class: &str, suffix: &str) -> String {
+    let mut pool = class.to_owned();
+
+    pool.push_str(&"=".repeat(30 - class.len()));
+
+    format!("{pool}{suffix}")
+}
+
+fn include_row(names: &[String]) -> String {
+    let values: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
+
+    common::preview(&[("PROGNAME", &values)])
+}
+
+/// The error of a remains read that could not tell; a remainder is a failed test.
+fn read_error(result: Result<Option<String>, String>) -> String {
+    match result {
+        Err(error) => error,
+        Ok(remains) => panic!("expected a read error, got {remains:?}"),
+    }
+}
+
+/// The request body of the one preview whose entity is `entity`.
+fn preview_body(calls: &Calls, entity: &str) -> String {
+    let calls = calls.borrow();
+    let call = calls
+        .iter()
+        .find(|call| {
+            call.uri.contains("datapreview")
+                && call.uri.ends_with(&format!("ddicEntityName={entity}"))
+        })
+        .unwrap_or_else(|| panic!("no {entity} preview"));
+
+    String::from_utf8_lossy(&call.body).into_owned()
+}
+
+#[test]
+fn a_class_without_metadata_but_with_tadir_and_includes_is_half_deleted() {
+    let includes = [
+        include_name("ZCL_A", "CP"),
+        include_name("ZCL_A", "CU"),
+        include_name("ZCL_A", "CCDEF"),
+        include_name("ZCL_A", "CP"),
+    ];
+    let main = Fake::default()
+        .get(CLAS, 404, "<exc/>")
+        .post(TADIR_ONE, 200, &tadir_row("CLAS", "ZCL_A"))
+        .post(REPOSRC_LIMIT, 200, &include_row(&includes));
+    let (result, calls, _) = with_backend(main, vec![], |backend| {
+        assert!(
+            backend
+                .inspect(DeleteKind::Clas, "ZCL_A")
+                .unwrap()
+                .is_none(),
+            "the class itself is gone"
+        );
+
+        backend.half_deleted(DeleteKind::Clas, "ZCL_A")
+    });
+    let (ccdef, cp, cu) = (
+        include_name("ZCL_A", "CCDEF"),
+        include_name("ZCL_A", "CP"),
+        include_name("ZCL_A", "CU"),
+    );
+
+    assert_eq!(
+        result,
+        Ok(Some(format!(
+            "object directory entry (TADIR) and 3 class-pool includes ({ccdef}, {cp}, {cu})"
+        )))
+    );
+    assert_eq!(
+        uris(&calls),
+        [
+            format!("GET {CLAS}"),
+            format!("POST {TADIR_ONE}"),
+            format!("POST {REPOSRC_LIMIT}")
+        ]
+    );
+}
+
+#[test]
+fn a_program_without_trdir_but_with_tadir_and_source_rows_is_half_deleted() {
+    let name = format!("Z{}", "X".repeat(39));
+    let main = Fake::default()
+        .post(TADIR_ONE, 200, &tadir_row("PROG", &name))
+        .post(
+            REPOSRC_ONE,
+            200,
+            &common::preview(&[("PROGNAME", &[Some(name.as_str())])]),
+        );
+    let (result, calls, _) = with_backend(main, vec![], |backend| {
+        backend.half_deleted(DeleteKind::Prog, &name)
+    });
+
+    assert_eq!(
+        result,
+        Ok(Some(
+            "object directory entry (TADIR) and source rows (REPOSRC)".to_owned()
+        ))
+    );
+
+    let directory = preview_body(&calls, "TADIR");
+    let source = preview_body(&calls, "REPOSRC");
+
+    assert!(directory.contains(&name), "{directory}");
+    assert!(source.contains(&name), "the inactive-only row: {source}");
+    assert!(!source.contains("R3STATE"), "{source}");
+}
+
+#[test]
+fn a_class_with_neither_row_is_not_half_deleted() {
+    let main = Fake::default()
+        .post(TADIR_ONE, 200, &empty_preview("OBJ_NAME"))
+        .post(REPOSRC_LIMIT, 200, &empty_preview("PROGNAME"));
+    let (result, _, _) = with_backend(main, vec![], |backend| {
+        backend.half_deleted(DeleteKind::Clas, "ZCL_A")
+    });
+
+    assert_eq!(result, Ok(None));
+}
+
+#[test]
+fn the_directory_read_names_the_object_type() {
+    let cases = [
+        (DeleteKind::Clas, "CLAS", "ZCL_A", REPOSRC_LIMIT),
+        (DeleteKind::Prog, "PROG", "ZPROG", REPOSRC_ONE),
+    ];
+
+    for (kind, object, name, source_uri) in cases {
+        let main = Fake::default()
+            .post(TADIR_ONE, 200, &empty_preview("OBJ_NAME"))
+            .post(source_uri, 200, &empty_preview("PROGNAME"));
+        let (result, calls, _) =
+            with_backend(main, vec![], |backend| backend.half_deleted(kind, name));
+
+        assert_eq!(result, Ok(None));
+
+        let directory = preview_body(&calls, "TADIR");
+
+        assert!(
+            directory.contains(&format!("OBJECT = '{object}'")),
+            "{directory}"
+        );
+        assert!(
+            directory.contains(&format!("OBJ_NAME = '{name}'")),
+            "{directory}"
+        );
+    }
+}
+
+#[test]
+fn a_mixed_case_name_is_upper_cased_for_the_reads() {
+    let main = Fake::default()
+        .post(TADIR_ONE, 200, &empty_preview("OBJ_NAME"))
+        .post(REPOSRC_ONE, 200, &empty_preview("PROGNAME"));
+    let (result, calls, _) = with_backend(main, vec![], |backend| {
+        backend.half_deleted(DeleteKind::Prog, "zprog")
+    });
+
+    assert_eq!(result, Ok(None));
+    assert!(preview_body(&calls, "TADIR").contains("OBJ_NAME = 'ZPROG'"));
+    assert!(preview_body(&calls, "REPOSRC").contains("PROGNAME = 'ZPROG'"));
+}
+
+#[test]
+fn a_blank_program_name_in_the_source_read_is_an_error() {
+    let main = Fake::default()
+        .post(TADIR_ONE, 200, &tadir_row("PROG", "ZPROG"))
+        .post(REPOSRC_ONE, 200, &common::preview(&[("PROGNAME", &[None])]));
+    let (result, _, _) = with_backend(main, vec![], |backend| {
+        backend.half_deleted(DeleteKind::Prog, "ZPROG")
+    });
+    let error = read_error(result);
+
+    assert!(
+        error.contains("REPOSRC answered without a program name"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_class_at_the_include_row_limit_says_or_more() {
+    let kept = include_row(
+        &[include_name("ZCL_A", "CP"), include_name("ZCL_A", "CU")]
+            .iter()
+            .cycle()
+            .take(100)
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    let main = Fake::default()
+        .post(TADIR_ONE, 200, &empty_preview("OBJ_NAME"))
+        .post(REPOSRC_LIMIT, 200, &kept);
+    let (result, _, _) = with_backend(main, vec![], |backend| {
+        backend.half_deleted(DeleteKind::Clas, "ZCL_A")
+    });
+    let remains = result.unwrap().expect("remains");
+
+    assert!(
+        remains.contains("2 or more class-pool includes"),
+        "{remains}"
+    );
+
+    let other = include_row(&vec!["ZOTHER_PROGRAM".to_owned(); 100]);
+    let main = Fake::default()
+        .post(TADIR_ONE, 200, &empty_preview("OBJ_NAME"))
+        .post(REPOSRC_LIMIT, 200, &other);
+    let (result, _, _) = with_backend(main, vec![], |backend| {
+        backend.half_deleted(DeleteKind::Clas, "ZCL_A")
+    });
+    let error = read_error(result);
+
+    assert!(error.contains("the includes are unknown"), "{error}");
+}

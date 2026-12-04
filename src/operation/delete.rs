@@ -199,6 +199,13 @@ pub trait DeleteBackend {
     /// `Ok(None)` is an object that does not exist.
     fn inspect(&mut self, kind: DeleteKind, name: &str) -> Result<Option<ObjectFacts>, String>;
 
+    /// What remains of a half-deleted `CLAS` or `PROG`: SAP kept its directory row or its source
+    /// rows after the object itself was gone. `Ok(Some(remains))` is a one-line description of
+    /// what remains, `Ok(None)` is nothing, and `Err` is a read that could not tell.
+    fn half_deleted(&mut self, _kind: DeleteKind, _name: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
     /// One delete request, never repeated by the caller.
     fn delete(&mut self, kind: DeleteKind, name: &str, tr: Option<&str>) -> DeleteReply;
 
@@ -314,6 +321,8 @@ pub enum DeleteStatus {
     /// The reply was lost, but a new session no longer finds the object. Still exit 1.
     DeletedReconciled,
     NotFound,
+    /// The object is gone but SAP left something of it behind: a directory entry, source rows.
+    HalfDeleted,
     Rejected,
     Skipped,
     Partial,
@@ -326,6 +335,7 @@ impl DeleteStatus {
             Self::Deleted => "DELETED",
             Self::DeletedReconciled => "DELETED (reconciled)",
             Self::NotFound => "NOT_FOUND",
+            Self::HalfDeleted => "HALF_DELETED",
             Self::Rejected => "REJECTED",
             Self::Skipped => "SKIPPED",
             Self::Partial => "PARTIAL",
@@ -477,7 +487,42 @@ fn in_scope(name: &str) -> bool {
 enum Eval {
     Rejected(String),
     NotFound,
+    /// The object is gone and what remains of it, one line.
+    HalfDeleted(String),
     Ready(Ready),
+}
+
+/// A row whose object the backend does not find. A class or a program can be half-deleted: SAP
+/// removed the object but kept its directory row or its source rows, and that is reported instead
+/// of "not found". A read that cannot tell adds a warning and stays `NOT_FOUND`.
+fn missing(
+    backend: &mut dyn DeleteBackend,
+    kind: DeleteKind,
+    name: &str,
+    warnings: &mut Vec<String>,
+) -> Eval {
+    if !matches!(kind, DeleteKind::Clas | DeleteKind::Prog) {
+        return Eval::NotFound;
+    }
+
+    match backend.half_deleted(kind, name) {
+        Ok(Some(remains)) => Eval::HalfDeleted(remains),
+        Ok(None) => Eval::NotFound,
+        Err(reason) => {
+            warnings.push(format!(
+                "W: cannot tell whether {kind} {name} is half-deleted: {reason}"
+            ));
+
+            Eval::NotFound
+        }
+    }
+}
+
+fn half_deleted_reason(kind: DeleteKind, name: &str, remains: &str) -> String {
+    format!(
+        "{kind} {name} is half-deleted: {remains}; ABAPReach cannot remove a half-deleted object \
+         yet; ask your SAP administrator to remove the remains"
+    )
 }
 
 struct Ready {
@@ -588,6 +633,7 @@ fn evaluate(
     row: &Row,
     tr: Option<&str>,
     batch: &[Row],
+    warnings: &mut Vec<String>,
 ) -> Eval {
     let (kind, name) = (row.0, row.1.as_str());
 
@@ -615,7 +661,7 @@ fn evaluate(
 
     let facts = match backend.inspect(kind, name) {
         Ok(Some(facts)) => facts,
-        Ok(None) => return Eval::NotFound,
+        Ok(None) => return missing(backend, kind, name, warnings),
         Err(error) => return Eval::Rejected(format!("cannot read {kind} {name}: {error}")),
     };
 
@@ -740,7 +786,7 @@ impl Batch {
     }
 
     fn fail(&mut self, row: &Row, status: DeleteStatus, reason: String) {
-        if status == DeleteStatus::Rejected {
+        if matches!(status, DeleteStatus::Rejected | DeleteStatus::HalfDeleted) {
             self.out.push(format!("ERROR: {reason}"));
         }
 
@@ -884,13 +930,20 @@ pub fn simulate(
             batch.out.push(format!("backend: {label}"));
         }
 
-        let eval = evaluate(backend, context, row, tr.as_deref(), &rows);
+        let mut warnings = Vec::new();
+        let eval = evaluate(backend, context, row, tr.as_deref(), &rows, &mut warnings);
 
         batch.out.extend(backend.take_lines());
+        batch.out.extend(warnings);
 
         match eval {
             Eval::Rejected(reason) => batch.fail(row, DeleteStatus::Rejected, reason),
             Eval::NotFound => batch.finish(row, DeleteStatus::NotFound, None, None),
+            Eval::HalfDeleted(remains) => batch.fail(
+                row,
+                DeleteStatus::HalfDeleted,
+                half_deleted_reason(row.0, &row.1, &remains),
+            ),
             Eval::Ready(ready) => {
                 batch.out.extend(ready.lines);
                 plan.objects
@@ -1025,7 +1078,12 @@ pub fn execute_until(
             continue;
         }
 
-        let ready = match evaluate(backend, context, row, tr.as_deref(), &rows) {
+        let mut warnings = Vec::new();
+        let evaluated = evaluate(backend, context, row, tr.as_deref(), &rows, &mut warnings);
+
+        batch.out.extend(warnings);
+
+        let ready = match evaluated {
             Eval::Rejected(reason) => {
                 batch.fail(row, DeleteStatus::Rejected, reason);
 
@@ -1038,6 +1096,14 @@ pub fn execute_until(
             }
             Eval::NotFound => {
                 batch.finish(row, DeleteStatus::NotFound, None, None);
+                continue;
+            }
+            Eval::HalfDeleted(remains) => {
+                batch.fail(
+                    row,
+                    DeleteStatus::HalfDeleted,
+                    half_deleted_reason(row.0, &row.1, &remains),
+                );
                 continue;
             }
             Eval::Ready(ready) => ready,
