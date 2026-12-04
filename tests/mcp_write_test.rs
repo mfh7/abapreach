@@ -790,8 +790,9 @@ fn a_delete_simulation_sends_the_requests_of_the_cli() {
         ],
     );
 
-    // A PROG missing from `programs/programs` is asked of `programs/includes` too.
-    assert_eq!(mcp.len(), 3);
+    // A PROG missing from `programs/programs` is asked of `programs/includes` too; a missing class
+    // or program also asks `TADIR` what remains, and here its 404 fails that read before `REPOSRC`.
+    assert_eq!(mcp.len(), 5);
     assert_eq!(mcp, command);
 }
 
