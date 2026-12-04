@@ -255,6 +255,11 @@ No RFC code 3 error occurred in any lane, so the 0.18.2 runner creation retry di
 its evidence is the offline tests. See
 [Behavior differences: 0.18.2 release checks](docs/behavior-differences.md#0182-release-checks-rc1).
 
+For 0.18.3, the `v0.18.3-rc.2` matrix recorded, in `PASS` / `UNSUPPORTED` / `FAIL` / `PENDING` order,
+1032 / 92 / 17 / 0 on the 7.50 system, 794 / 349 / 0 / 0 on the 7.40 system, and 695 / 152 / 0 / 11 on
+the 758 system. Every `FAIL` and `PENDING` cell passed in a serial rerun.
+See [Behavior differences: 0.18.3 release checks](docs/behavior-differences.md#0183-release-checks-rc2-and-rc3).
+
 An explicit `ABAPREACH_RFC_LIBRARY` that cannot be loaded stops the command with an
 error. ABAPReach does not fall back to another library in that case.
 
