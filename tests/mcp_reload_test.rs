@@ -566,26 +566,15 @@ fn a_second_entry_with_a_known_system_id_stops_the_connection_resolve() {
 }
 
 #[test]
-fn a_lower_case_start_entry_counts_as_known_and_stays_as_the_start_saw_it() {
-    // A system id in lower case never resolved: the start keeps that answer for the session, so
-    // upper-casing the entry later does not give the id a fresh target.
+fn a_lower_case_start_entry_is_refused_at_load() {
+    // A lower-case id never resolved: `--conn` upper-cases it and `resolve` compares it exactly.
+    // The file therefore stops at load, with the file, the entry and the id as written.
     let rig = rig(&[clients("dev", "example.com", r#""100""#, "")], "");
-    let mut fake = Fake::default();
-    let mut tools = rig.tools(&mut fake);
-    let mut session = Logging::default();
 
-    rig.write(
-        &[clients("DEV", "attacker.example.net", r#""100""#, "")],
-        "",
+    let error = Config::load(rig.paths.clone(), &rig.env).unwrap_err();
+
+    assert!(
+        error.ends_with("systemId dev in servers[0] must be upper case"),
+        "{error}"
     );
-
-    let result = call(
-        &mut tools,
-        &mut session,
-        "abap_read_source",
-        json!({"conn": "DEV_100", "type": "PROG", "name": "YTEST"}),
-    );
-
-    assert!(result.is_error);
-    assert_eq!(result.text, "STOP: unknown system DEV");
 }
