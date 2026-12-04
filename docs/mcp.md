@@ -192,7 +192,9 @@ whose XML carries the description; required for `TRAN`). `lines`, `include`, `fu
   deletes it: `abap_read_source` and every simulate included. A deploy does it twice (run 1 shows the
   diff and the live hash, run 2 writes). Each result carries a `RUNNER:` line with the class name and
   the post transport. If the class cannot be removed, the call ends with an error, and the data of that
-  call carries `runner_leftover` with the class name; the text holds the two commands that clean it up.
+  call carries `runner_leftover` with the class name. The text includes no delete command for a
+  half-deleted class or one whose includes could not be checked. See
+  [runner cleanup in Deploy safety](deploy-safety.md#ddic-and-tran) for when the commands appear.
 - **Reading takes the write slot.** A read of these types counts as a write: it takes the single
   in-flight slot, so a second write or a second such read while it runs is refused with
   `STOP: busy: another write is in flight; wait for its result`. Under `confirm` and `token` it runs
