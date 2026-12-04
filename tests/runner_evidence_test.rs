@@ -221,7 +221,7 @@ fn every_kind_reads_its_definition_table_the_directory_and_the_runner_in_one_new
 
 #[test]
 fn no_preview_names_a_table_outside_the_fixed_list_and_the_counts_stay_bounded() {
-    assert_eq!(FIXED_TABLES.len(), 10);
+    assert_eq!(FIXED_TABLES.len(), 11);
 
     for kind in KINDS {
         let log = scripted(vec![
