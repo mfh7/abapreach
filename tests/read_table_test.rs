@@ -1169,6 +1169,70 @@ fn a_reply_without_a_root_columns_or_column_names_is_no_table() {
     assert!(parse_preview(&format!("{PREVIEW_OPEN}{column}</dataPreview:tableData>")).is_ok());
 }
 
+const CUT_REPLY: &str = "the reply ends inside an element";
+
+#[test]
+fn a_reply_cut_inside_a_value_is_an_error() {
+    let xml = format!(
+        "{PREVIEW_OPEN}<dataPreview:columns>\
+         <dataPreview:metadata dataPreview:name=\"PROGNAME\"/>\
+         <dataPreview:dataSet><dataPreview:data>YTEST_ABAP"
+    );
+
+    assert_eq!(parse_preview(&xml), Err(CUT_REPLY.to_owned()));
+}
+
+#[test]
+fn a_reply_cut_after_a_complete_column_is_an_error() {
+    let xml = format!(
+        "{PREVIEW_OPEN}<dataPreview:columns>\
+         <dataPreview:metadata dataPreview:name=\"PROGNAME\"/>\
+         <dataPreview:dataSet><dataPreview:data>YTEST_ABAP</dataPreview:data>\
+         </dataPreview:dataSet></dataPreview:columns>"
+    );
+
+    assert_eq!(parse_preview(&xml), Err(CUT_REPLY.to_owned()));
+}
+
+#[test]
+fn a_reply_cut_between_values_is_an_error() {
+    let xml = format!(
+        "{PREVIEW_OPEN}<dataPreview:columns>\
+         <dataPreview:metadata dataPreview:name=\"PROGNAME\"/>\
+         <dataPreview:dataSet><dataPreview:data>YTEST_ABAP</dataPreview:data>\
+         <dataPreview:data>TADIR</dataPreview:data>"
+    );
+
+    assert_eq!(parse_preview(&xml), Err(CUT_REPLY.to_owned()));
+}
+
+#[test]
+fn a_cut_preview_reply_fails_the_read() {
+    let cut = format!(
+        "{PREVIEW_OPEN}<dataPreview:columns>\
+         <dataPreview:metadata dataPreview:name=\"PROGNAME\"/>\
+         <dataPreview:dataSet><dataPreview:data>YTEST_ABAP"
+    );
+    let mut transport = ScriptedTransport::replies(vec![transparent("T001"), ok(cut)]);
+    let error = run(
+        &mut transport,
+        &request("T001", &[], None, 5),
+        &Policies::default(),
+    )
+    .unwrap_err();
+
+    match error {
+        PreviewError::Failed { failure, message } => {
+            assert_eq!(failure, Failure::Validation);
+            assert_eq!(
+                message,
+                format!("cannot read the data preview reply: {CUT_REPLY}")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn a_generated_cds_sql_view_is_rejected_before_its_base_tables_and_the_read() {
     let generated = ok(preview(&[

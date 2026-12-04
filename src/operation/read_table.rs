@@ -938,19 +938,24 @@ pub fn parse_preview(xml: &str) -> Result<TableData, String> {
     let mut columns: Vec<Vec<String>> = Vec::new();
     let mut value: Option<String> = None;
     let mut root = false;
+    let mut depth: usize = 0;
 
     loop {
         match reader.read_event().map_err(|error| error.to_string())? {
-            Event::Start(element) => match element.local_name().into_inner() {
-                "tableData" => root = true,
-                "columns" => {
-                    names.push(String::new());
-                    columns.push(Vec::new());
+            Event::Start(element) => {
+                depth += 1;
+
+                match element.local_name().into_inner() {
+                    "tableData" => root = true,
+                    "columns" => {
+                        names.push(String::new());
+                        columns.push(Vec::new());
+                    }
+                    "metadata" => set_name(&element, &mut names)?,
+                    "data" => value = Some(String::new()),
+                    _ => {}
                 }
-                "metadata" => set_name(&element, &mut names)?,
-                "data" => value = Some(String::new()),
-                _ => {}
-            },
+            }
             Event::Empty(element) => match element.local_name().into_inner() {
                 "metadata" => set_name(&element, &mut names)?,
                 "data" => columns
@@ -979,15 +984,20 @@ pub fn parse_preview(xml: &str) -> Result<TableData, String> {
                     value.push_str(&resolved);
                 }
             }
-            Event::End(element) if element.local_name().into_inner() == "data" => {
-                let done = value.take().unwrap_or_default();
+            Event::End(element) => {
+                depth = depth.saturating_sub(1);
 
-                columns
-                    .last_mut()
-                    .ok_or("a value outside a column")?
-                    .push(done);
+                if element.local_name().into_inner() == "data" {
+                    let done = value.take().unwrap_or_default();
+
+                    columns
+                        .last_mut()
+                        .ok_or("a value outside a column")?
+                        .push(done);
+                }
             }
-            Event::Eof => break,
+            Event::Eof if depth == 0 && value.is_none() => break,
+            Event::Eof => return Err("the reply ends inside an element".to_owned()),
             _ => {}
         }
     }
