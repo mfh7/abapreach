@@ -24,7 +24,7 @@ release (0.12.0, 0.13.0, ...); 1.0.0 follows when every feature below is release
 | 0.18.0 | MCP deploy by `edits` and `base`, with the whole-source hash on a partial read; `sql` (read-only SELECT with joins), `search`, `where-used`, `dumps` and `dump`, `ping` and the instance line in `doctor`; `read-table` checks views and refuses with exit 2 |
 | 0.18.1 | Inactive source check and one retry for certain write or activation failures of the temporary SAP helper class (runner); see the [7.40 limitation](behavior-differences.md#sap-740-runner-creation) (released) |
 | 0.18.2 | [Retry runner creation](behavior-differences.md#sap-740-runner-creation) once with a fresh class name after confirming the first class is gone, for the matching RFC code 3 exception on any SAP release (released) |
-| 0.18.3 | Duplicate `systemId` entries stop configuration loading; `search` fills in missing packages for supported types; `sql` wraps long statements |
+| 0.18.3 | Duplicate `systemId` entries stop configuration loading; `search` fills in missing packages for supported types; `sql` wraps long statements; the runner retries another activation error; `delete` reports half-deleted classes and programs as `HALF_DELETED`; a data preview reply cut short inside an XML element returns an error (released) |
 | later | The remaining features below, one milestone at a time |
 
 Platforms come before new features, so every feature after 0.12.0 is built and tested on
