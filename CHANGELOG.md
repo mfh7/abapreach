@@ -22,6 +22,16 @@ internal repository where that implementation was developed. See the
   [Search objects](docs/getting-started.md#search-objects).
 - `sql` wraps long statements to fit SAP's limit of 255 UTF-16 code units per line and refuses
   tokens longer than that limit (#22). See [Run SQL with joins](docs/getting-started.md#run-sql-with-joins).
+- The runner activation retry now covers a message that the temporary class itself does not
+  contain `IF_OO_ADT_CLASSRUN`. One retry may not be enough under heavy parallel load (#33). See
+  [runner retries](docs/behavior-differences.md#sap-740-runner-creation).
+- If the temporary runner class is gone but its directory entry remains, ABAPReach checks for
+  leftover class-pool includes and reports what it finds (#33). See
+  [runner cleanup](docs/deploy-safety.md#ddic-and-tran).
+- `delete --simulate` and `delete` report `HALF_DELETED` when a class or program is missing but
+  ABAPReach finds its directory entry or source remains (#33). See [Delete](docs/deploy-safety.md#delete).
+- A data preview reply cut short inside an XML element now returns an error instead of partial
+  rows (#33). See [data preview behavior](docs/behavior-differences.md#read-table-against-the-reference-rfc-read-table).
 
 ## [0.18.2] - 2026-11-29
 
