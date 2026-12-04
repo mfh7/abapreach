@@ -1001,6 +1001,10 @@ impl DeleteBackend for Adt {
         Reconcile::Failed("not asked".to_owned())
     }
 
+    fn half_deleted(&mut self, _: DeleteKind, name: &str) -> Result<Option<String>, String> {
+        Ok((name == "ZCL_HALF").then(|| "remains".to_owned()))
+    }
+
     fn begin(&mut self, rows: &[(DeleteKind, String)], tr: Option<&str>) -> Result<(), String> {
         self.begun.push((
             rows.iter()
@@ -1087,6 +1091,16 @@ fn status_of(report: &abapreach::operation::delete::DeleteReport, name: &str) ->
         .find(|result| result.name == name)
         .unwrap_or_else(|| panic!("no result for {name}"))
         .status
+}
+
+#[test]
+fn a_mixed_delete_forwards_the_half_deleted_question_to_the_adt_side() {
+    let mut rig = Rig::new();
+    let answer = rig.run("adt", |mixed| {
+        mixed.half_deleted(DeleteKind::Clas, "ZCL_HALF")
+    });
+
+    assert_eq!(answer, Ok(Some("remains".to_owned())));
 }
 
 #[test]

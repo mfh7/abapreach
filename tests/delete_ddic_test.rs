@@ -1017,6 +1017,10 @@ impl DeleteBackend for Adt {
     fn reconcile(&mut self, _kind: DeleteKind, _name: &str) -> Reconcile {
         Reconcile::Gone
     }
+
+    fn half_deleted(&mut self, _kind: DeleteKind, name: &str) -> Result<Option<String>, String> {
+        Ok((name == "ZCL_HALF").then(|| "remains".to_owned()))
+    }
 }
 
 #[test]
@@ -1972,6 +1976,19 @@ fn a_mixed_batch_asks_the_adt_side_whether_a_program_is_an_include() {
 
     assert!(mixed.is_include(DeleteKind::Prog, "ZINCL"));
     assert!(!mixed.is_include(DeleteKind::Prog, "ZMAIN"));
+}
+
+#[test]
+fn a_runner_batch_forwards_the_half_deleted_question_to_the_adt_side() {
+    let mut adt = Adt::default();
+    let mut runner = Side::default();
+    let mut mixed = RunnerBatch::new(&mut adt, &mut runner);
+
+    assert_eq!(
+        mixed.half_deleted(DeleteKind::Clas, "ZCL_HALF"),
+        Ok(Some("remains".to_owned()))
+    );
+    assert_eq!(mixed.half_deleted(DeleteKind::Clas, "ZCL_OK"), Ok(None));
 }
 
 #[test]

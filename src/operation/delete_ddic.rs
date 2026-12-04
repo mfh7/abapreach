@@ -501,6 +501,10 @@ impl DeleteBackend for RunnerBatch<'_> {
         self.owner(kind).inspect(kind, name)
     }
 
+    fn half_deleted(&mut self, kind: DeleteKind, name: &str) -> Result<Option<String>, String> {
+        self.owner(kind).half_deleted(kind, name)
+    }
+
     fn delete(&mut self, kind: DeleteKind, name: &str, tr: Option<&str>) -> DeleteReply {
         self.owner(kind).delete(kind, name, tr)
     }
