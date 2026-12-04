@@ -228,7 +228,10 @@ the 0.16.0 contract settled. Operations and their footprint are in
   refuses repository changes (see [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran)). The
   reference `read` runs there.
 - **f. Leftover runner class.** When the temporary class cannot be removed, the result carries the
-  token `RUNNER_LEFTOVER` and exits 1. The text names the class and the two commands that remove it.
+  token `RUNNER_LEFTOVER` and exits 1. The text prints both delete commands if the class still
+  exists, if cleanup could not check the class or its directory entry, or if only the directory
+  entry remains. A half-deleted class or a class whose includes could not be checked gets a hint
+  without a command; see [runner cleanup in Deploy safety](deploy-safety.md#ddic-and-tran).
 - **g. Access paths.** ADT HTTP is `UNSUPPORTED` on the 7.40 system for these types: the temporary class
   needs a stateful session, and that system keeps none (`ADT HTTP session is stateless on this release;
   the temporary runner class needs a stateful session (use the RFC path)`). The RFC backend posts the
@@ -672,6 +675,9 @@ the runner class. In 0.18.2, runner creation shares that retry. If creation uses
 write or activation fails in a way that would normally qualify for a retry, ABAPReach rejects the
 operation with `runner <stage> failed after one retry: <reason>`, where `<stage>` is the failed step.
 
+From 0.18.3, that same retry also covers an activation message that says the runner's own class
+does not contain `IF_OO_ADT_CLASSRUN`. One retry may not be enough under heavy parallel load.
+
 ##### What happened in 0.18.1
 
 Version 0.18.1 did not retry this error. In the rc.3 check on SAP 7.40, four lanes ran at once as the
@@ -912,6 +918,9 @@ request is reported as the SAP answer.
   (`DD26S`) is on the `read_table_denied` list. A name missing from `DD02L`,
   a failed dictionary lookup, a CDS/DDLS entity or another view type is
   `REJECTED` (exit 1) and nothing is read.
+- If a data preview reply ends inside an XML element, ABAPReach returns
+  `cannot read the data preview reply: the reply ends inside an element` instead of partial rows.
+  The same check applies to `sql` and to previews used for repository checks, including runner cleanup.
 - Each command uses a fresh connection; the data preview over RFC fails on
   the 37th call of one connection.
 

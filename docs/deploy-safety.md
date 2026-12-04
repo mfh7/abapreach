@@ -283,6 +283,17 @@ their transport request and where-used references; no object is changed.
   - `PARTIAL`: the status is unknown. The object still exists, or the check failed. The message
     names a possible remaining lock. Read the object before any retry.
   The objects after the uncertain one are `SKIPPED`; the batch stops.
+- **Half-deleted objects (0.18.3).** If ADT does not find a class (`CLAS`) or program (`PROG`),
+  `delete --simulate` and `delete` check for its object directory entry in `TADIR` and source
+  remnants in `REPOSRC`. If the checks find either, the row reports `HALF_DELETED`, counts as
+  `FAILED`, and makes the command exit with code 1. MCP reports the same status in `objects[].status`.
+  The checks are read-only: ABAPReach sends no delete request and writes nothing to SAP for that
+  row. It continues with the rest of the batch. ABAPReach cannot remove the remains yet. The error is:
+
+  `ERROR: <KIND> <NAME> is half-deleted: <remains>; ABAPReach cannot remove a half-deleted object yet; ask your SAP administrator to remove the remains`
+
+  If a check fails, the row reports `NOT_FOUND` with the warning
+  `W: cannot tell whether <KIND> <NAME> is half-deleted: <reason>`.
 - **Backend.** ADT HTTP runs first. When ADT fails before anything is sent (connect, DNS, TLS),
   the batch runs again on RFC SADT with the usual note. After the first LOCK or DELETE is sent,
   there is no fallback. An MCP `plan_token` pins its backend and never falls back.
@@ -310,8 +321,25 @@ and 7.40 systems through a temporary class (classrun). Nothing is installed on t
 temporary class in `$TMP`, runs it and deletes it. The `TADIR` entry of that class is created and
 removed; no transport request entry is written for it. A deploy does it twice: run 1 shows the diff
 and the live hash, run 2 writes. Each result prints a `RUNNER:` line with the class name and the
-transport. If the class cannot be removed, the result carries `RUNNER_LEFTOVER` and exits 1; the text
-names the class and the two commands that remove it.
+transport. If cleanup cannot confirm that the class and its directory entry are gone, the result
+carries `RUNNER_LEFTOVER` with the class name and exits 1. If cleanup finds the class gone but its
+`TADIR` entry still present, ABAPReach checks `REPOSRC` for the class-pool includes (the class's
+source programs). The output depends on what the checks find:
+
+- **Class still present or cleanup unconfirmed.** The text prints both `abapreach delete` commands
+  if the class still exists or cleanup could not check the class or its directory entry.
+- **Directory entry only.** The text still prints both commands, but they do not remove a directory
+  entry on its own. The hint says:
+  `hint: only the object directory entry (TADIR) is left; remove it in SE03 (Change Object Directory Entries) or SE80`
+- **Half-deleted class.** The text prints no delete command and lists up to eight include names:
+  `hint: the class is half-deleted: its object directory entry (TADIR) and <count> class-pool includes remain<list>; ABAPReach cannot remove a half-deleted class yet; ask your SAP administrator to remove them`
+  The warning is `W: runner cleanup proof: <n> class-pool includes remain without the class`.
+  At the row limit, the count in the hint is `<n> or more`, and the warning is
+  `W: runner cleanup proof: class-pool includes remain without the class (row limit 100 reached, <n> names seen)`.
+- **Includes unknown.** If the include check cannot tell what remains, the text prints no delete
+  command. The warning `W: runner cleanup proof failed: <reason>` gives the `REPOSRC` error.
+  The hint says:
+  `hint: the object directory entry (TADIR) remains and whether class-pool includes remain is unknown (<reason>); remove the entry in SE03 (Change Object Directory Entries) or SE80, or ask your SAP administrator`
 
 If a run dumps on the server, the short dump stays in transaction `ST22`. The result reports the
 failure. Read the dump in `ST22` before any retry. The rc.6 access path comparison counted no new dump on
