@@ -11,7 +11,8 @@ use crate::operation::deploy::{
     encode_lock_handle, known_lock_handles, leaf_texts, parse_lock,
 };
 use crate::operation::runner_evidence::{
-    OutTypeError, classrun_out_type, preflight, runner_directory_row,
+    Includes, OutTypeError, classrun_out_type, preflight, runner_class_includes,
+    runner_directory_row,
 };
 use crate::operation::runner_template::OutType;
 use crate::transport::{
@@ -240,6 +241,11 @@ const PAUSE_SPAN_MILLIS: u64 = 2001;
 /// Added to the leftover text when only the object directory entry stays.
 const DIRECTORY_HINT: &str = "\nhint: only the object directory entry (TADIR) is left; remove it \
                               in SE03 (Change Object Directory Entries) or SE80";
+/// How many names of a half-deleted class the leftover hint lists before it elides the rest.
+const INCLUDE_NAMES_SHOWN: usize = 8;
+/// The reason the unknown leftover text names when `REPOSRC` was never read: no delete command
+/// over a class that may be half-deleted.
+const NO_INCLUDE_READ: &str = "REPOSRC was not read";
 /// The most of a SAP message that reaches a diagnostic.
 const MESSAGE_LIMIT: usize = 200;
 
@@ -338,6 +344,26 @@ pub enum RunnerEnd {
     NotStarted(TransportError),
 }
 
+/// What the last cleanup proof found where the runner class should be gone.
+#[derive(Clone, Debug)]
+enum Remains {
+    /// No directory row was proven left behind: the plain leftover text and its delete commands.
+    Class,
+    /// The `TADIR` row alone stays: the class and its class-pool includes are gone.
+    DirectoryOnly,
+    /// The `TADIR` row and class-pool includes stay: the class was removed halfway.
+    HalfDeleted { names: Vec<String>, complete: bool },
+    /// The `TADIR` row stays and whether class-pool includes remain could not be read.
+    DirectoryUnknownIncludes(String),
+}
+
+impl Remains {
+    /// A boxed value: a [`RunnerRun`] rides in [`Row::Ran`], and clippy caps a run at 200 bytes.
+    fn boxed(self) -> Box<Self> {
+        Box::new(self)
+    }
+}
+
 /// The outcome of one row's cycle.
 #[derive(Clone, Debug)]
 pub struct RunnerRun {
@@ -355,8 +381,8 @@ pub struct RunnerRun {
     pub interrupted: bool,
     /// The status of the POST is unknown and is reconciled, never resent (the batch stops).
     pub uncertain: bool,
-    /// The leftover is the `TADIR` row alone: the class itself is proven gone.
-    directory_only: bool,
+    /// What the last cleanup proof found where the class should be gone; the leftover text says it.
+    remains: Box<Remains>,
     conn: String,
 }
 
@@ -371,11 +397,18 @@ impl RunnerRun {
         })
     }
 
-    /// `RUNNER_LEFTOVER` and the two exact cleanup commands, for the stderr.
+    /// `RUNNER_LEFTOVER` and the cleanup hint, for the stderr.
     pub fn leftover_text(&self) -> Option<String> {
         self.leftover
             .as_ref()
-            .map(|name| leftover_lines(name, &self.conn, self.directory_only))
+            .map(|name| match self.remains.as_ref() {
+                Remains::Class => leftover_lines(name, &self.conn, false),
+                Remains::DirectoryOnly => leftover_lines(name, &self.conn, true),
+                Remains::HalfDeleted { names, complete } => {
+                    half_deleted_lines(name, names, *complete)
+                }
+                Remains::DirectoryUnknownIncludes(reason) => unknown_includes_lines(name, reason),
+            })
     }
 
     /// Whether the later rows of a batch are skipped: a class that stays, a signal, or a stop.
@@ -414,6 +447,72 @@ pub fn leftover_lines(name: &str, conn: &str, directory_only: bool) -> String {
          abapreach delete CLAS:{name} --plan <FILE> --conn {conn}{hint}",
         hint = if directory_only { DIRECTORY_HINT } else { "" }
     )
+}
+
+/// `RUNNER_LEFTOVER` and what a half-deleted class leaves: no command, because `abapreach delete`
+/// refuses a class whose `SEOCLASS` row is gone. At most [`INCLUDE_NAMES_SHOWN`] names are listed.
+fn half_deleted_lines(name: &str, names: &[String], complete: bool) -> String {
+    let count = if complete {
+        names.len().to_string()
+    } else {
+        format!("{} or more", names.len())
+    };
+    let shown = names
+        .iter()
+        .take(INCLUDE_NAMES_SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let list = if names.len() > INCLUDE_NAMES_SHOWN {
+        format!(" ({shown}, ...)")
+    } else {
+        format!(" ({shown})")
+    };
+
+    format!(
+        "RUNNER_LEFTOVER: {name}\n\
+         hint: the class is half-deleted: its object directory entry (TADIR) and {count} \
+         class-pool includes remain{list}; ABAPReach cannot remove a half-deleted class yet; ask \
+         your SAP administrator to remove them"
+    )
+}
+
+/// `text` on one line: a SAP message can carry a newline, and a hint is two lines.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `RUNNER_LEFTOVER` and the unknown state of a class whose `TADIR` row stays and whose
+/// class-pool includes could not be read: no command, which would refuse a half-deleted class.
+fn unknown_includes_lines(name: &str, reason: &str) -> String {
+    format!(
+        "RUNNER_LEFTOVER: {name}\n\
+         hint: the object directory entry (TADIR) remains and whether class-pool includes remain \
+         is unknown ({}); remove the entry in SE03 (Change Object Directory Entries) or \
+         SE80, or ask your SAP administrator",
+        one_line(reason)
+    )
+}
+
+/// The `W:` line of the include read, or none when no include is left behind.
+fn include_note(found: &Result<Includes, String>) -> Option<String> {
+    match found {
+        Ok(Includes::Found(names)) if names.is_empty() => None,
+        Ok(Includes::Found(names)) => Some(format!(
+            "W: runner cleanup proof: {} class-pool includes remain without the class",
+            names.len()
+        )),
+        Ok(Includes::Incomplete(names)) => Some(format!(
+            "W: runner cleanup proof: class-pool includes remain without the class (row limit {} \
+             reached, {} names seen)",
+            Includes::LIMIT,
+            names.len()
+        )),
+        Err(reason) => Some(format!(
+            "W: runner cleanup proof failed: {}",
+            one_line(reason)
+        )),
+    }
 }
 
 /// A row of a batch: it ran, or an earlier row stopped the batch.
@@ -487,7 +586,7 @@ pub fn run_cycle_with(
         preflight: None,
         interrupted: false,
         uncertain: false,
-        directory_only: false,
+        remains: Remains::Class.boxed(),
         conn: input.conn.to_owned(),
     };
 
@@ -522,6 +621,7 @@ pub fn run_cycle_with(
         expected: None,
         out: OutType::default(),
         directory_left: false,
+        class_includes: None,
         extras: *extras,
         discovery: None,
         session_dead: false,
@@ -560,7 +660,7 @@ pub fn run_cycle_with(
     run.preflight = cycle.preflight.take();
     run.interrupted = cancel.is_set();
     run.uncertain = matches!(run.end, RunnerEnd::PostUncertain(_));
-    run.directory_only = run.leftover.is_some() && cycle.directory_left;
+    run.remains = cycle.remains().boxed();
 
     run
 }
@@ -585,6 +685,8 @@ struct Cycle<'a> {
     out: OutType,
     /// The last proof found the class gone and `TADIR` still holding its row.
     directory_left: bool,
+    /// What that same proof read from `REPOSRC`, when `TADIR` had a row.
+    class_includes: Option<Result<Includes, String>>,
     extras: CycleExtras,
     /// The ADT discovery document the session probe read, for the classrun check of a POST 404.
     discovery: Option<String>,
@@ -905,6 +1007,7 @@ impl Cycle<'_> {
         self.arm = None;
         self.class = Class::Absent;
         self.directory_left = false;
+        self.class_includes = None;
         self.create_retried = true;
 
         let retry = Retry {
@@ -1573,6 +1676,7 @@ impl Cycle<'_> {
     /// proof finds the class gone. Every failure leaves its reason in the notes.
     fn delete_and_prove(&mut self, open: &mut Opener<'_>) -> bool {
         self.directory_left = false;
+        self.class_includes = None;
         self.delete_class();
 
         match self.exists(open) {
@@ -1596,7 +1700,10 @@ impl Cycle<'_> {
     }
 
     /// Whether the repository directory no longer holds the class, read from a new session. A
-    /// row left behind and a read that fails both count as a leftover.
+    /// row left behind and a read that fails both count as a leftover. When the row stays, the
+    /// same session reads the class-pool includes from `REPOSRC`, so the leftover can say whether
+    /// the class is half-deleted. The proof is best effort: two previews on one session are no
+    /// snapshot, and a change by another session between them is not seen.
     fn directory_gone(&mut self, open: &mut Opener<'_>) -> bool {
         let mut fresh = match open() {
             Ok(fresh) => fresh,
@@ -1610,6 +1717,10 @@ impl Cycle<'_> {
             }
         };
         let found = runner_directory_row(&mut *fresh, self.name());
+        let includes = match &found {
+            Ok(true) => Some(runner_class_includes(&mut *fresh, self.name())),
+            Ok(false) | Err(_) => None,
+        };
 
         if let Err(error) = fresh.close() {
             self.notes.push(format!("W: session close failed: {error}"));
@@ -1623,6 +1734,12 @@ impl Cycle<'_> {
                 self.notes
                     .push("W: runner cleanup proof: TADIR still holds the class".to_owned());
 
+                if let Some(note) = includes.as_ref().and_then(include_note) {
+                    self.notes.push(note);
+                }
+
+                self.class_includes = includes;
+
                 false
             }
             Err(reason) => {
@@ -1632,6 +1749,28 @@ impl Cycle<'_> {
 
                 false
             }
+        }
+    }
+
+    /// What the last proof found, for the leftover text. The include read always follows the
+    /// `TADIR` row that sets `directory_left`; a missing result still never prints a command.
+    fn remains(&self) -> Remains {
+        if !self.directory_left {
+            return Remains::Class;
+        }
+
+        match &self.class_includes {
+            Some(Ok(Includes::Found(names))) if names.is_empty() => Remains::DirectoryOnly,
+            Some(Ok(Includes::Found(names))) => Remains::HalfDeleted {
+                names: names.clone(),
+                complete: true,
+            },
+            Some(Ok(Includes::Incomplete(names))) => Remains::HalfDeleted {
+                names: names.clone(),
+                complete: false,
+            },
+            Some(Err(reason)) => Remains::DirectoryUnknownIncludes(reason.clone()),
+            None => Remains::DirectoryUnknownIncludes(NO_INCLUDE_READ.to_owned()),
         }
     }
 
@@ -1880,7 +2019,7 @@ fn cut(text: &str) -> String {
 /// lives here because only this module can build a `RunnerRun` without running a whole cycle.
 #[cfg(test)]
 mod run_mapping_tests {
-    use super::{PostTransport, RunnerEnd, RunnerRun};
+    use super::{PostTransport, Remains, RunnerEnd, RunnerRun};
     use crate::backend::Failure;
     use crate::cli::AlvColumns;
     use crate::operation::run_runner::map_run;
@@ -1900,7 +2039,7 @@ mod run_mapping_tests {
             preflight: None,
             interrupted: false,
             uncertain: false,
-            directory_only: false,
+            remains: Remains::Class.boxed(),
             conn: "DEV_100".to_owned(),
         }
     }

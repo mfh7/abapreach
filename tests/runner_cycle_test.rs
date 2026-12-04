@@ -162,6 +162,12 @@ struct Sap {
     put_accepts: Vec<Option<String>>,
     /// `TADIR` still holds a row for the runner after its delete.
     tadir_row: bool,
+    /// The program names `REPOSRC` answers, versions included. `<POOL>` is the runner's class pool
+    /// (its name padded with `=`), `<POOL_X>` the same with its first `_` replaced by `X`: matched
+    /// by the preview pattern, owned by another class.
+    reposrc_rows: Vec<String>,
+    /// The preview of `REPOSRC` fails.
+    reposrc_refused: bool,
     /// The discovery document; `None` is a document without classrun.
     discovery: Option<&'static str>,
     /// The class name of every create request, in order, whatever its reply.
@@ -367,6 +373,32 @@ impl Sap {
                     } else {
                         preview(&[("PGMID", none), ("OBJECT", none), ("OBJ_NAME", none)])
                     }
+                } else if body.contains(" FROM REPOSRC ") {
+                    let runner = self.creates.last().cloned().unwrap_or_default();
+                    let pool = format!("{runner:=<30}");
+                    let pool_x = pool.replacen('_', "X", 1);
+
+                    assert_eq!(
+                        body,
+                        format!("SELECT PROGNAME FROM REPOSRC WHERE PROGNAME LIKE '{pool}%'")
+                    );
+
+                    if self.reposrc_refused {
+                        return self.reply(Response::text(
+                            500,
+                            "<exc:exception><localizedMessage>line one\nline two</localizedMessage></exc:exception>",
+                        ));
+                    }
+
+                    let names: Vec<String> = self
+                        .reposrc_rows
+                        .iter()
+                        .map(|row| row.replace("<POOL_X>", &pool_x).replace("<POOL>", &pool))
+                        .collect();
+                    let rows: Vec<Option<&str>> =
+                        names.iter().map(|name| Some(name.as_str())).collect();
+
+                    preview(&[("PROGNAME", &rows)])
                 } else if body.contains(" FROM SEOSUBCODF ") {
                     match self.out_type {
                         Some(found) => preview(&[
@@ -915,7 +947,7 @@ fn a_class_that_is_gone_but_still_has_a_directory_row_is_a_leftover() {
         );
         assert_eq!(run.exit_code(0), 1);
         // Only the directory row is left: the delete commands cannot remove it, so the text says
-        // where to.
+        // where to. No `REPOSRC` row answers, so no class-pool include is left.
         assert_eq!(
             run.leftover_text(),
             Some(format!(
@@ -927,6 +959,250 @@ fn a_class_that_is_gone_but_still_has_a_directory_row_is_a_leftover() {
             )),
             "{backend:?}"
         );
+    }
+}
+
+#[test]
+fn a_half_deleted_runner_class_names_its_remaining_includes_and_prints_no_delete_command() {
+    for backend in [BackendKind::AdtHttp, BackendKind::RfcSadt] {
+        let sap = new_sap(backend == BackendKind::AdtHttp);
+
+        {
+            let mut state = sap.borrow_mut();
+
+            state.tadir_row = true;
+            state.reposrc_rows = [
+                "<POOL>CP",
+                "<POOL>CU",
+                "<POOL>CO",
+                "<POOL>CI",
+                "<POOL>CCDEF",
+                "<POOL>CCIMP",
+                "<POOL>CCMAC",
+                // The same include again: the table keeps one row per version.
+                "<POOL>CP",
+                // The preview pattern matches both; neither is an include of the class.
+                "<POOL_X>CP",
+                "<POOL>ZZZ",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+        }
+
+        let run = match backend {
+            BackendKind::AdtHttp => http_row(&sap, &CancelFlag::new()),
+            BackendKind::RfcSadt => rfc_row(&sap, &CancelFlag::new()),
+        };
+        let name = run.name.clone().unwrap();
+        let text = run.leftover_text().expect("a leftover text");
+
+        assert_eq!(run.leftover.as_deref(), Some(name.as_str()), "{backend:?}");
+        assert_eq!(run.exit_code(0), 1);
+        assert!(
+            run.notes.iter().any(|note| note
+                == "W: runner cleanup proof: 7 class-pool includes remain without the class"),
+            "{backend:?}: {:?}",
+            run.notes
+        );
+        assert_eq!(
+            text,
+            format!(
+                "RUNNER_LEFTOVER: {name}\n\
+                 hint: the class is half-deleted: its object directory entry (TADIR) and 7 \
+                 class-pool includes remain ({pool}CCDEF, {pool}CCIMP, {pool}CCMAC, {pool}CI, \
+                 {pool}CO, {pool}CP, {pool}CU); ABAPReach cannot remove a half-deleted class \
+                 yet; ask your SAP administrator to remove them",
+                pool = format!("{name:=<30}")
+            ),
+            "{backend:?}"
+        );
+        assert!(!text.contains("abapreach delete"), "{backend:?}");
+        assert!(
+            sap.borrow().lines().contains(
+                &"POST /sap/bc/adt/datapreview/ddic?rowNumber=100&ddicEntityName=REPOSRC"
+                    .to_owned()
+            ),
+            "{backend:?}: {:?}",
+            sap.borrow().lines()
+        );
+    }
+}
+
+#[test]
+fn a_half_deleted_runner_class_with_more_than_eight_includes_lists_eight() {
+    for backend in [BackendKind::AdtHttp, BackendKind::RfcSadt] {
+        let sap = new_sap(backend == BackendKind::AdtHttp);
+
+        {
+            let mut state = sap.borrow_mut();
+
+            state.tadir_row = true;
+            state.reposrc_rows = [
+                "<POOL>CCDEF",
+                "<POOL>CCIMP",
+                "<POOL>CCMAC",
+                "<POOL>CI",
+                "<POOL>CM001",
+                "<POOL>CM002",
+                "<POOL>CM003",
+                "<POOL>CO",
+                "<POOL>CP",
+                "<POOL>CU",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+        }
+
+        let run = match backend {
+            BackendKind::AdtHttp => http_row(&sap, &CancelFlag::new()),
+            BackendKind::RfcSadt => rfc_row(&sap, &CancelFlag::new()),
+        };
+        let name = run.name.clone().unwrap();
+
+        assert_eq!(
+            run.notes
+                .iter()
+                .find(|note| note.contains("class-pool includes")),
+            Some(
+                &"W: runner cleanup proof: 10 class-pool includes remain without the class"
+                    .to_owned()
+            ),
+            "{backend:?}: {:?}",
+            run.notes
+        );
+        assert_eq!(
+            run.leftover_text(),
+            Some(format!(
+                "RUNNER_LEFTOVER: {name}\n\
+                 hint: the class is half-deleted: its object directory entry (TADIR) and 10 \
+                 class-pool includes remain ({pool}CCDEF, {pool}CCIMP, {pool}CCMAC, {pool}CI, \
+                 {pool}CM001, {pool}CM002, {pool}CM003, {pool}CO, ...); ABAPReach cannot remove \
+                 a half-deleted class yet; ask your SAP administrator to remove them",
+                pool = format!("{name:=<30}")
+            )),
+            "{backend:?}"
+        );
+    }
+}
+
+#[test]
+fn a_half_deleted_runner_class_at_the_row_limit_is_reported_as_incomplete() {
+    for backend in [BackendKind::AdtHttp, BackendKind::RfcSadt] {
+        let sap = new_sap(backend == BackendKind::AdtHttp);
+
+        {
+            let mut state = sap.borrow_mut();
+
+            state.tadir_row = true;
+            // 100 rows, three includes: the row limit is reached, so the proof cannot be sure.
+            state.reposrc_rows = vec!["<POOL>CCDEF".to_owned(); 98];
+            state.reposrc_rows.push("<POOL>CP".to_owned());
+            state.reposrc_rows.push("<POOL>CU".to_owned());
+        }
+
+        let run = match backend {
+            BackendKind::AdtHttp => http_row(&sap, &CancelFlag::new()),
+            BackendKind::RfcSadt => rfc_row(&sap, &CancelFlag::new()),
+        };
+        let name = run.name.clone().unwrap();
+
+        assert!(
+            run.notes.iter().any(|note| note
+                == "W: runner cleanup proof: class-pool includes remain without the class (row \
+                    limit 100 reached, 3 names seen)"),
+            "{backend:?}: {:?}",
+            run.notes
+        );
+        assert_eq!(
+            run.leftover_text(),
+            Some(format!(
+                "RUNNER_LEFTOVER: {name}\n\
+                 hint: the class is half-deleted: its object directory entry (TADIR) and 3 or \
+                 more class-pool includes remain ({pool}CCDEF, {pool}CP, {pool}CU); ABAPReach \
+                 cannot remove a half-deleted class yet; ask your SAP administrator to remove \
+                 them",
+                pool = format!("{name:=<30}")
+            )),
+            "{backend:?}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_include_read_says_the_includes_are_unknown() {
+    for backend in [BackendKind::AdtHttp, BackendKind::RfcSadt] {
+        let sap = new_sap(backend == BackendKind::AdtHttp);
+
+        {
+            let mut state = sap.borrow_mut();
+
+            state.tadir_row = true;
+            state.reposrc_refused = true;
+        }
+
+        let run = match backend {
+            BackendKind::AdtHttp => http_row(&sap, &CancelFlag::new()),
+            BackendKind::RfcSadt => rfc_row(&sap, &CancelFlag::new()),
+        };
+        let name = run.name.clone().unwrap();
+        let text = run.leftover_text().expect("a leftover text");
+
+        assert!(
+            run.notes
+                .iter()
+                .any(|note| note.starts_with("W: runner cleanup proof failed: REPOSRC")),
+            "{backend:?}: {:?}",
+            run.notes
+        );
+        assert_eq!(
+            text,
+            format!(
+                "RUNNER_LEFTOVER: {name}\n\
+                 hint: the object directory entry (TADIR) remains and whether class-pool \
+                 includes remain is unknown (REPOSRC: HTTP 500: line one line two); remove the \
+                 entry in SE03 (Change Object Directory Entries) or SE80, or ask your SAP \
+                 administrator"
+            ),
+            "{backend:?}"
+        );
+        // A SAP message can span lines; the hint stays at two.
+        assert_eq!(text.lines().count(), 2, "{backend:?}: {text:?}");
+        assert!(!text.contains("abapreach delete"), "{backend:?}");
+    }
+}
+
+#[test]
+fn a_blank_program_name_says_the_includes_are_unknown() {
+    for backend in [BackendKind::AdtHttp, BackendKind::RfcSadt] {
+        let sap = new_sap(backend == BackendKind::AdtHttp);
+
+        {
+            let mut state = sap.borrow_mut();
+
+            state.tadir_row = true;
+            // A blank program name leaves the include state unknown.
+            state.reposrc_rows = vec![String::new()];
+        }
+
+        let run = match backend {
+            BackendKind::AdtHttp => http_row(&sap, &CancelFlag::new()),
+            BackendKind::RfcSadt => rfc_row(&sap, &CancelFlag::new()),
+        };
+        let name = run.name.clone().unwrap();
+        let text = run.leftover_text().expect("a leftover text");
+
+        assert_eq!(
+            text,
+            format!(
+                "RUNNER_LEFTOVER: {name}\n\
+                 hint: the object directory entry (TADIR) remains and whether class-pool \
+                 includes remain is unknown (REPOSRC answered without a program name); remove \
+                 the entry in SE03 (Change Object Directory Entries) or SE80, or ask your SAP \
+                 administrator"
+            ),
+            "{backend:?}"
+        );
+        assert!(!text.contains("abapreach delete"), "{backend:?}");
     }
 }
 

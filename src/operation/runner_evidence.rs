@@ -16,7 +16,7 @@ use crate::transport::{SadtTransport, TransportError};
 use std::collections::BTreeMap;
 
 /// The only tables a preview of this module reads, in the order of [`Table`].
-pub const FIXED_TABLES: [&str; 10] = [
+pub const FIXED_TABLES: [&str; 11] = [
     "DD01L",
     "DD04L",
     "DD02L",
@@ -27,6 +27,7 @@ pub const FIXED_TABLES: [&str; 10] = [
     "T000",
     "TRNSPACE",
     "SEOSUBCODF",
+    "REPOSRC",
 ];
 /// The most previews one operation sends, far below the 35 per connection of the RFC route.
 pub const PREVIEWS_MAX: usize = 6;
@@ -48,6 +49,7 @@ enum Table {
     T000,
     Trnspace,
     Seosubcodf,
+    Reposrc,
 }
 
 impl Table {
@@ -427,6 +429,106 @@ pub fn runner_directory_row(
     }
 }
 
+/// The most rows of one class-pool include preview.
+const INCLUDE_ROWS: u32 = 100;
+
+/// An answer of `REPOSRC` that names no program: no include proof either way.
+const NO_PROGRAM: &str = "REPOSRC answered without a program name";
+
+/// What the class-pool include preview found.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Includes {
+    /// Fewer rows than the limit came back: these are all the includes the repository holds.
+    Found(Vec<String>),
+    /// The preview returned the row limit: the names seen are kept, the list may miss some.
+    Incomplete(Vec<String>),
+}
+
+impl Includes {
+    /// The row limit of one include preview, as printed.
+    pub const LIMIT: u32 = INCLUDE_ROWS;
+}
+
+/// The class pool of `runner`: its name right-padded with `=` to 30 characters, the prefix every
+/// class-pool include of the class carries. `runner` passed [`literal`], so it fits.
+fn pool_name(runner: &str) -> String {
+    let mut pool = runner.to_owned();
+
+    pool.extend(std::iter::repeat_n('=', NAME_MAX - pool.len()));
+
+    pool
+}
+
+/// Whether `rest` is the suffix of a class-pool include: two characters starting with `C` (`CP`,
+/// `CU`, `CO`, `CI`, `CT`, `CS`), `CCAU` (the local types of the class), or five starting with
+/// `CC` (`CCDEF`, `CCIMP`, `CCMAC`) or `CM` (`CM001`, ...).
+fn is_include_suffix(rest: &str) -> bool {
+    if !rest.is_ascii() {
+        return false;
+    }
+
+    let alphanumeric = |text: &str| {
+        text.bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    };
+
+    match rest.len() {
+        2 => rest.starts_with('C') && rest[1..].bytes().all(|byte| byte.is_ascii_uppercase()),
+        4 => rest == "CCAU",
+        5 => (rest.starts_with("CC") || rest.starts_with("CM")) && alphanumeric(&rest[2..]),
+        _ => false,
+    }
+}
+
+/// The class-pool includes of `runner` that `REPOSRC` still holds, from one preview. The table
+/// keeps one row per version, so only distinct names are returned. A name that does not start
+/// with the pool literally is dropped: a preview `LIKE` treats `_` as one arbitrary character, so
+/// the pattern also matches another program. `Err` is why the includes are unknown and starts with
+/// `REPOSRC`; a deny list that refuses this table lands there too.
+pub fn runner_class_includes(
+    transport: &mut dyn SadtTransport,
+    runner: &str,
+) -> Result<Includes, String> {
+    let runner = literal(runner)?;
+    let pool = pool_name(runner);
+    let body = format!("SELECT PROGNAME FROM REPOSRC WHERE PROGNAME LIKE '{pool}%'");
+    let data = fetch(transport, Table::Reposrc.name(), &body, INCLUDE_ROWS)
+        .map_err(|error| describe(Table::Reposrc, &error))?;
+    // A reply that does not say which program each row is could not prove an include gone.
+    let Some(column) = data.columns.iter().position(|column| column == "PROGNAME") else {
+        return Err(NO_PROGRAM.to_owned());
+    };
+    let mut names: Vec<String> = Vec::new();
+
+    for row in &data.rows {
+        let Some(value) = row.get(column) else {
+            return Err(NO_PROGRAM.to_owned());
+        };
+        let name = value.trim().to_ascii_uppercase();
+
+        if name.is_empty() {
+            return Err(NO_PROGRAM.to_owned());
+        }
+
+        let Some(rest) = name.strip_prefix(pool.as_str()) else {
+            continue;
+        };
+
+        if is_include_suffix(rest) {
+            names.push(name);
+        }
+    }
+
+    names.sort_unstable();
+    names.dedup();
+
+    Ok(if data.rows.len() >= INCLUDE_ROWS as usize {
+        Includes::Incomplete(names)
+    } else {
+        Includes::Found(names)
+    })
+}
+
 /// The most rows of one orphan preview.
 const ORPHAN_ROWS: u32 = 50;
 
@@ -652,4 +754,37 @@ pub fn preflight(
         refusal,
         notes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_include_suffix, pool_name};
+
+    #[test]
+    fn the_pool_name_pads_the_class_name_to_thirty_characters() {
+        assert_eq!(
+            pool_name("YTEST_ABAPREACH_RUN_AA"),
+            "YTEST_ABAPREACH_RUN_AA========"
+        );
+        // A 30-character class name is the pool itself: no padding.
+        assert_eq!(
+            pool_name("YTEST_ABAPREACH_RUN_ABCDEFGHIJ"),
+            "YTEST_ABAPREACH_RUN_ABCDEFGHIJ"
+        );
+    }
+
+    #[test]
+    fn only_a_known_pool_suffix_is_an_include() {
+        for suffix in [
+            "CP", "CU", "CZ", "CCAU", "CCDEF", "CCIMP", "CCMAC", "CM001", "CM00Z",
+        ] {
+            assert!(is_include_suffix(suffix), "{suffix}");
+        }
+
+        for suffix in [
+            "", "C", "cP", "PZ", "CCD", "CCDE", "CCA", "CM00", "MC001", "CPX",
+        ] {
+            assert!(!is_include_suffix(suffix), "{suffix}");
+        }
+    }
 }
