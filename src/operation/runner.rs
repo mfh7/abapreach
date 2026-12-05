@@ -15,11 +15,12 @@ use crate::operation::runner_evidence::{
     runner_directory_row,
 };
 use crate::operation::runner_template::OutType;
+use crate::operation::runner_trace::{self, TraceLog};
 use crate::transport::{
     Request, Response, RunnerArm, SadtTransport, TransportError, runner_verdict,
 };
 use std::cell::RefCell;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The product default; the live test harness selects its own prefix through `runner_prefix`.
 pub const DEFAULT_RUNNER_PREFIX: &str = "YCL_ABAPREACH_RUN_";
@@ -324,6 +325,9 @@ pub struct CycleExtras {
     /// the growing schedule ([`random_pause_for`]). `None` is the schedule: 1 to 3, 2 to 4, then 3
     /// to 5 seconds. Tests pass a function that does not sleep.
     pub pause: Option<fn()>,
+    /// Whether the cycle appends the `RUNNER_TRACE` lines to its notes. `None` reads the env var
+    /// `ABAPREACH_RUNNER_TRACE` once for the cycle; `Some` overrides it.
+    pub trace: Option<bool>,
 }
 
 /// The start of the `STOP` text that is no stop but the error of a snippet: the operation prints
@@ -577,6 +581,60 @@ pub fn run_cycle_with(
     cancel: &CancelFlag,
     extras: &CycleExtras,
 ) -> RunnerRun {
+    if !runner_trace::wanted(extras.trace) {
+        return cycle_body(input, open, post, cancel, extras, None);
+    }
+
+    let trace = TraceLog::new();
+    let cycle = Instant::now();
+    // Every session the cycle opens, from either opener, is timed and traced, so every request of
+    // the cycle is counted once and the wrapped session changes nothing else.
+    let mut traced_open = traced(&trace, open);
+    let mut traced_post;
+    let post = match post {
+        PostRoute::Http(open_post) => {
+            traced_post = traced(&trace, open_post);
+
+            PostRoute::Http(&mut traced_post)
+        }
+        PostRoute::Cycle => PostRoute::Cycle,
+    };
+    let mut run = cycle_body(input, &mut traced_open, post, cancel, extras, Some(&trace));
+    // After cleanup, so every count of the summary is final.
+    let summary = trace.summary(input.backend, run.post, &run.end, cycle.elapsed());
+
+    run.notes.push(summary);
+    run.notes.extend(trace.step_lines());
+
+    run
+}
+
+/// The opener of a traced cycle: it times the open and counts it whether it failed or not, and it
+/// wraps the session it returns, so that session's requests and close are counted too.
+fn traced<'a>(
+    log: &TraceLog,
+    open: &'a mut Opener<'a>,
+) -> impl FnMut() -> Result<Box<dyn SadtTransport>, TransportError> + 'a {
+    let log = log.clone();
+
+    move || {
+        let started = Instant::now();
+        let opened = open();
+
+        log.opened(started.elapsed());
+
+        opened.map(|session| log.wrap(session))
+    }
+}
+
+fn cycle_body(
+    input: &CycleInput<'_>,
+    open: &mut Opener<'_>,
+    post: PostRoute<'_>,
+    cancel: &CancelFlag,
+    extras: &CycleExtras,
+    trace: Option<&TraceLog>,
+) -> RunnerRun {
     let post_via = match post {
         PostRoute::Http(_) => PostTransport::Http,
         PostRoute::Cycle => post_transport(input.backend, true),
@@ -627,6 +685,7 @@ pub fn run_cycle_with(
         directory_left: false,
         class_includes: None,
         extras: *extras,
+        trace: trace.cloned(),
         discovery: None,
         session_dead: false,
         attempts: 0,
@@ -692,6 +751,8 @@ struct Cycle<'a> {
     /// What that same proof read from `REPOSRC`, when `TADIR` had a row.
     class_includes: Option<Result<Includes, String>>,
     extras: CycleExtras,
+    /// The times and counts of a traced cycle; `None` leaves the cycle untraced.
+    trace: Option<TraceLog>,
     /// The ADT discovery document the session probe read, for the classrun check of a POST 404.
     discovery: Option<String>,
     /// The cycle session is gone (an RFC error closed it): a retry and the cleanup use a new one.
@@ -821,10 +882,17 @@ impl Cycle<'_> {
         self.notes.push(note);
         self.checkpoint()?;
 
+        let started = Instant::now();
+
         match self.extras.pause {
             Some(pause) => pause(),
             None => random_pause_for(retry_no.unwrap_or(1)),
         }
+
+        if let Some(trace) = self.trace.as_ref() {
+            trace.paused(started.elapsed());
+        }
+
         self.checkpoint()?;
 
         if self.session_dead {
@@ -1074,11 +1142,18 @@ impl Cycle<'_> {
         let armed = RefCell::new(None::<RunnerArm>);
         let refused = RefCell::new(None::<String>);
         let prefix = self.input.prefix;
+        // The trace learns a name where the cycle makes it, so a name an admission refuses, which
+        // never reaches a request, still appears in the summary.
+        let trace = self.trace.clone();
         let result = create_with_fresh_name(
             || {
                 armed.borrow_mut().take();
 
                 let name = runner_name(prefix);
+
+                if let Some(trace) = trace.as_ref() {
+                    trace.name(&name);
+                }
 
                 match RunnerArm::arm(&name) {
                     Ok(arm) => *armed.borrow_mut() = Some(arm),
