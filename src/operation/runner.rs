@@ -235,9 +235,12 @@ const RFC_ERROR_MARKER: &str = "(RFC code ";
 /// The text of an uncaught exception in the SAP class builder (SAP 7.40), seen at the create.
 const CREATE_EXCEPTION: &str = "An exception has occurred that was not caught";
 const CREATE_EXCEPTION_END: &str = "(RFC code 3)";
-/// The shortest and the longest pause before the retry of a disturbed write or activation.
+/// The shortest pause of the first retry of a disturbed write or activation, and the span every
+/// retry adds to it: retry `n` pauses `1000 * n` to `1000 * n + 2000` ms.
 const PAUSE_MIN_MILLIS: u64 = 1000;
 const PAUSE_SPAN_MILLIS: u64 = 2001;
+/// How many retries one settle allows after its first attempt, shared by both retryable stages.
+const MAX_SETTLE_RETRIES: u32 = 3;
 /// Added to the leftover text when only the object directory entry stays.
 const DIRECTORY_HINT: &str = "\nhint: only the object directory entry (TADIR) is left; remove it \
                               in SE03 (Change Object Directory Entries) or SE80";
@@ -317,8 +320,9 @@ pub struct CycleExtras {
     /// Where a snippet stands in the class source: its first line (from 1) and its line count. An
     /// activation error inside it is the snippet's own error, not a bug of the template.
     pub snippet: Option<(usize, usize)>,
-    /// The pause before the one retry of a disturbed write or activation. `None` is a random
-    /// 1 to 3 seconds ([`random_pause`]); tests pass a function that does not sleep.
+    /// The pause before a retry of a disturbed write or activation, which replaces every pause of
+    /// the growing schedule ([`random_pause_for`]). `None` is the schedule: 1 to 3, 2 to 4, then 3
+    /// to 5 seconds. Tests pass a function that does not sleep.
     pub pause: Option<fn()>,
 }
 
@@ -702,8 +706,8 @@ struct Cycle<'a> {
 
 /// Why one attempt to write and activate the class ended.
 enum Fail {
-    /// A write or activation that a parallel session of the same user may have disturbed; one
-    /// retry may cure it.
+    /// A write or activation that a parallel session of the same user may have disturbed; a
+    /// later retry may cure it.
     Retry(Retry),
     End(RunnerEnd),
 }
@@ -746,11 +750,12 @@ impl Cycle<'_> {
     }
 
     /// Writes the source and activates the class. A write or activation that a parallel session
-    /// of the same user disturbed is repeated once, under the same class name, after a short
-    /// pause; the second failure ends the row. A cycle that already retried its create has no
-    /// retry left.
+    /// of the same user disturbed is repeated, under the same class name, after a pause that grows
+    /// with each retry: `MAX_SETTLE_RETRIES` retries at most, one budget for both retryable stages.
+    /// The first failure that is no disturbance ends the row at once. A cycle that already retried
+    /// its create has no retry left here.
     fn settle(&mut self, open: &mut Opener<'_>) -> Result<(), RunnerEnd> {
-        let retry = match self.attempt() {
+        let mut retry = match self.attempt() {
             Ok(()) => return Ok(()),
             Err(Fail::End(end)) => return Err(end),
             Err(Fail::Retry(retry)) => retry,
@@ -763,16 +768,20 @@ impl Cycle<'_> {
             )));
         }
 
-        self.prepare_retry(&retry, open)?;
+        for retry_no in 1..=MAX_SETTLE_RETRIES {
+            self.prepare_retry(Some(retry_no), &retry, open)?;
 
-        match self.attempt() {
-            Ok(()) => Ok(()),
-            Err(Fail::End(end)) => Err(end),
-            Err(Fail::Retry(retry)) => Err(RunnerEnd::Rejected(format!(
-                "runner {} failed after one retry: {}",
-                retry.stage, retry.reason
-            ))),
+            match self.attempt() {
+                Ok(()) => return Ok(()),
+                Err(Fail::End(end)) => return Err(end),
+                Err(Fail::Retry(next)) => retry = next,
+            }
         }
+
+        Err(RunnerEnd::Rejected(format!(
+            "runner {} failed after {MAX_SETTLE_RETRIES} retries: {}",
+            retry.stage, retry.reason
+        )))
     }
 
     /// Lock, write, unlock, check the inactive source, activate.
@@ -792,13 +801,30 @@ impl Cycle<'_> {
     }
 
     /// The note, the pause, and a new session when the old one is gone.
-    fn prepare_retry(&mut self, retry: &Retry, open: &mut Opener<'_>) -> Result<(), RunnerEnd> {
-        self.notes.push(format!(
-            "W: runner {} retried once: {}",
-            retry.stage, retry.reason
-        ));
+    ///
+    /// `retry_no` is the retry of the settle path (1 to `MAX_SETTLE_RETRIES`); `None` is the one
+    /// retry of the create, which keeps its own note, pause and failure text.
+    fn prepare_retry(
+        &mut self,
+        retry_no: Option<u32>,
+        retry: &Retry,
+        open: &mut Opener<'_>,
+    ) -> Result<(), RunnerEnd> {
+        let note = match retry_no {
+            Some(retry_no) => format!(
+                "W: runner {} retry {retry_no} of {MAX_SETTLE_RETRIES}: {}",
+                retry.stage, retry.reason
+            ),
+            None => format!("W: runner {} retried once: {}", retry.stage, retry.reason),
+        };
+
+        self.notes.push(note);
         self.checkpoint()?;
-        (self.extras.pause.unwrap_or(random_pause))();
+
+        match self.extras.pause {
+            Some(pause) => pause(),
+            None => random_pause_for(retry_no.unwrap_or(1)),
+        }
         self.checkpoint()?;
 
         if self.session_dead {
@@ -808,12 +834,24 @@ impl Cycle<'_> {
                     // The cycle session stays dead: cleanup must start on a new one.
                     self.held = None;
 
-                    return Err(RunnerEnd::Rejected(format!(
-                        "runner {} failed after one retry: {}; a new session could not be opened: {}",
-                        retry.stage,
-                        retry.reason,
-                        self.detail(&error)
-                    )));
+                    let text = match retry_no {
+                        Some(retry_no) => format!(
+                            "runner {} failed at retry {retry_no} of {MAX_SETTLE_RETRIES}: {}; \
+                             a new session could not be opened: {}",
+                            retry.stage,
+                            retry.reason,
+                            self.detail(&error)
+                        ),
+                        None => format!(
+                            "runner {} failed after one retry: {}; a new session could not be \
+                             opened: {}",
+                            retry.stage,
+                            retry.reason,
+                            self.detail(&error)
+                        ),
+                    };
+
+                    return Err(RunnerEnd::Rejected(text));
                 }
             }
         }
@@ -1015,7 +1053,7 @@ impl Cycle<'_> {
             reason: self.one_line(&self.detail(&error)),
         };
 
-        self.prepare_retry(&retry, open)?;
+        self.prepare_retry(None, &retry, open)?;
 
         match self.create_once() {
             Ok(()) => Ok(()),
@@ -1970,21 +2008,28 @@ fn interface_unknown(text: &str) -> bool {
             .any(|marker| text.contains(marker))
 }
 
-/// A random pause of 1 to 3 seconds before the retry of a disturbed write or activation, so a
-/// parallel activation of the same user can finish. A failed random source pauses the minimum.
-pub fn random_pause() {
+/// A random pause before retry `retry` (1 to `MAX_SETTLE_RETRIES`) of a disturbed write or
+/// activation, so a parallel activation of the same user can finish: 1 to 3 seconds for the first
+/// retry, 2 to 4 for the second, 3 to 5 for the third. A failed random source pauses the minimum.
+pub fn random_pause_for(retry: u32) {
     let mut bytes = [0u8; 2];
     let extra = match getrandom::fill(&mut bytes) {
         Ok(()) => u16::from_le_bytes(bytes),
         Err(_) => 0,
     };
 
-    std::thread::sleep(Duration::from_millis(pause_millis(extra)));
+    std::thread::sleep(Duration::from_millis(pause_millis_for(retry, extra)));
 }
 
-/// The pause for one random draw: `PAUSE_MIN_MILLIS` to `PAUSE_MIN_MILLIS + PAUSE_SPAN_MILLIS - 1`.
-fn pause_millis(draw: u16) -> u64 {
-    PAUSE_MIN_MILLIS + u64::from(draw) % PAUSE_SPAN_MILLIS
+/// A random pause of 1 to 3 seconds: the first step of the schedule, kept as the public entry
+/// point of the old name.
+pub fn random_pause() {
+    random_pause_for(1);
+}
+
+/// The pause for one random draw at retry `retry`: `1000 * retry` to `1000 * retry + 2000` ms.
+fn pause_millis_for(retry: u32, draw: u16) -> u64 {
+    PAUSE_MIN_MILLIS * u64::from(retry) + u64::from(draw) % PAUSE_SPAN_MILLIS
 }
 
 fn ok(response: &Response) -> bool {
@@ -2144,19 +2189,28 @@ mod run_mapping_tests {
 
 #[cfg(test)]
 mod pause_and_interface_tests {
-    use super::{PAUSE_MIN_MILLIS, interface_unknown, pause_millis};
+    use super::{MAX_SETTLE_RETRIES, interface_unknown, pause_millis_for};
 
     #[test]
-    fn the_pause_stays_between_one_and_three_seconds_for_every_draw() {
-        assert_eq!(pause_millis(0), 1000);
-        assert_eq!(pause_millis(2000), 3000);
-        assert_eq!(pause_millis(2001), 1000, "the span wraps, never exceeds");
+    fn the_pause_grows_with_each_retry_and_stays_in_range() {
+        assert_eq!(pause_millis_for(1, 0), 1000);
+        assert_eq!(pause_millis_for(3, 2000), 5000);
+        assert_eq!(
+            pause_millis_for(2, 2001),
+            2000,
+            "the span wraps, never exceeds"
+        );
 
         for draw in 0..=u16::MAX {
-            let millis = pause_millis(draw);
+            for retry in 1..=MAX_SETTLE_RETRIES {
+                let millis = pause_millis_for(retry, draw);
+                let low = 1000 * u64::from(retry);
 
-            assert!((1000..=3000).contains(&millis), "{draw} -> {millis}");
-            assert!(millis >= PAUSE_MIN_MILLIS);
+                assert!(
+                    (low..=low + 2000).contains(&millis),
+                    "retry {retry}, draw {draw} -> {millis}"
+                );
+            }
         }
     }
 

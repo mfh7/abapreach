@@ -1437,7 +1437,10 @@ fn an_activation_error_on_the_template_asks_for_a_bug_report() {
 
 #[test]
 fn a_source_hash_mismatch_stops_before_the_post() {
-    // The corrupt source is already wrong in the inactive version: one retry, then the stop.
+    // The corrupt source is already wrong in the inactive version: every retry fails, then the
+    // stop.
+    PAUSES.with(|pauses| pauses.set(0));
+
     let sap = new_sap(true);
 
     sap.borrow_mut().corrupt_source = true;
@@ -1445,10 +1448,11 @@ fn a_source_hash_mismatch_stops_before_the_post() {
     let run = http_row(&sap, &CancelFlag::new());
 
     assert!(
-        rejected(&run).starts_with("runner source check (inactive) failed after one retry:"),
+        rejected(&run).starts_with("runner source check (inactive) failed after 3 retries:"),
         "{:?}",
         run.end
     );
+    assert_eq!(pauses(), 3);
     assert_eq!(sap.borrow().count(Step::Post), 0);
     assert_clean(&sap, &run);
 }
@@ -1508,7 +1512,7 @@ fn an_inactive_source_that_differs_is_written_again_once() {
         assert_eq!(
             run.notes
                 .iter()
-                .filter(|note| note.starts_with("W: runner source check (inactive) retried once: "))
+                .filter(|note| note.starts_with("W: runner source check (inactive) retry 1 of 3: "))
                 .count(),
             1,
             "{:?}",
@@ -1545,7 +1549,7 @@ fn a_404_on_the_inactive_read_is_retried_once() {
         assert_eq!(pauses(), 1, "{backend:?}");
         assert!(
             run.notes.iter().any(|note| note
-                == "W: runner source check (inactive) retried once: the class has no inactive source"),
+                == "W: runner source check (inactive) retry 1 of 3: the class has no inactive source"),
             "{backend:?}: {:?}",
             run.notes
         );
@@ -1555,33 +1559,8 @@ fn a_404_on_the_inactive_read_is_retried_once() {
 }
 
 #[test]
-fn a_missing_implementation_is_retried_once_and_then_rejected_without_a_bug_note() {
-    // One disturbed activation: the retry succeeds.
-    PAUSES.with(|pauses| pauses.set(0));
-
-    let sap = new_sap(true);
-
-    fault(
-        &sap,
-        Step::Activate,
-        1,
-        Fault::Status(200, MESSAGES_IMPLEMENTATION_MISSING),
-    );
-
-    let run = http_row(&sap, &CancelFlag::new());
-
-    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
-    assert_eq!(sap.borrow().count(Step::Activate), 2);
-    assert_eq!(pauses(), 1);
-    assert!(
-        run.notes.iter().any(|note| note
-            == "W: runner activate retried once: E row 134: Implementation missing for method \"CHECK_BASE\""),
-        "{:?}",
-        run.notes
-    );
-    assert_clean(&sap, &run);
-
-    // Two in a row: one retry only, then the clear rejection.
+fn a_disturbed_activation_is_retried_up_to_three_times_and_then_runs() {
+    // Three disturbed activations, then the fourth activates the same class.
     PAUSES.with(|pauses| pauses.set(0));
 
     let sap = new_sap(true);
@@ -1597,18 +1576,60 @@ fn a_missing_implementation_is_retried_once_and_then_rejected_without_a_bug_note
 
     let run = http_row(&sap, &CancelFlag::new());
 
-    assert_eq!(
-        rejected(&run),
-        "runner activate failed after one retry: E row 134: Implementation missing for method \"CHECK_BASE\""
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(sap.borrow().count(Step::Activate), 4);
+    assert_eq!(sap.borrow().count(Step::Put), 4, "every retry writes again");
+    assert_eq!(sap.borrow().count(Step::Post), 1);
+    assert_eq!(pauses(), 3);
+
+    for retry in 1..=3 {
+        assert_eq!(
+            run.notes
+                .iter()
+                .filter(|note| note
+                    .starts_with(&format!("W: runner activate retry {retry} of 3: ")))
+                .count(),
+            1,
+            "retry {retry}: {:?}",
+            run.notes
+        );
+    }
+
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_disturbed_activation_four_times_is_rejected_after_three_retries_and_never_posted() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(true);
+
+    for nth in [1, 2, 3, 4] {
+        fault(
+            &sap,
+            Step::Activate,
+            nth,
+            Fault::Status(200, MESSAGES_IMPLEMENTATION_MISSING),
+        );
+    }
+
+    let run = http_row(&sap, &CancelFlag::new());
+
+    assert!(
+        rejected(&run).starts_with(
+            "runner activate failed after 3 retries: E row 134: Implementation missing"
+        ),
+        "{:?}",
+        run.end
     );
     assert_eq!(run.exit_code(0), 1);
     assert_eq!(
         sap.borrow().count(Step::Activate),
-        2,
-        "never a second retry"
+        4,
+        "never a fourth retry"
     );
     assert_eq!(sap.borrow().count(Step::Post), 0);
-    assert_eq!(pauses(), 1);
+    assert_eq!(pauses(), 3);
     assert!(
         run.notes.iter().all(|note| !note.contains("report")),
         "{:?}",
@@ -1618,7 +1639,7 @@ fn a_missing_implementation_is_retried_once_and_then_rejected_without_a_bug_note
 }
 
 #[test]
-fn any_rfc_failure_of_a_disturbed_class_gets_a_new_session_and_a_repeat_is_rejected() {
+fn any_rfc_failure_of_a_disturbed_class_gets_a_new_session_and_a_fourth_is_rejected() {
     // The RFC library closes the connection after a runtime failure (code 3) as it does after a
     // lost one (code 1): the retry runs on a new session, the old one is closed.
     for text in [CLASS_MISSING, CLASS_MISSING_KERNEL, CLASS_MISSING_CODE_4] {
@@ -1648,7 +1669,7 @@ fn any_rfc_failure_of_a_disturbed_class_gets_a_new_session_and_a_repeat_is_rejec
         assert!(
             run.notes
                 .iter()
-                .any(|note| note.starts_with("W: runner activate retried once: ")
+                .any(|note| note.starts_with("W: runner activate retry 1 of 3: ")
                     && !note.contains('\n')),
             "{text}: {:?}",
             run.notes
@@ -1657,7 +1678,31 @@ fn any_rfc_failure_of_a_disturbed_class_gets_a_new_session_and_a_repeat_is_rejec
         assert_clean(&sap, &run);
     }
 
-    // Repeated: a rejection after one retry, never a classrun STOP.
+    // Repeated on every retry: a rejection after three retries, never a classrun STOP.
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(false);
+
+    for nth in [1, 2, 3, 4] {
+        fault(&sap, Step::Activate, nth, Fault::Rfc(CLASS_MISSING));
+    }
+
+    let run = rfc_row(&sap, &CancelFlag::new());
+
+    assert!(
+        rejected(&run).starts_with("runner activate failed after 3 retries: protocol error: "),
+        "{:?}",
+        run.end
+    );
+    assert_eq!(run.exit_code(0), 1);
+    assert_eq!(pauses(), 3);
+    assert_eq!(sap.borrow().count(Step::Post), 0);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn an_rfc_session_lost_before_the_second_retry_is_reopened_and_the_retries_go_on() {
+    // Two lost sessions in a row: retry 2 starts on a third session and succeeds there.
     PAUSES.with(|pauses| pauses.set(0));
 
     let sap = new_sap(false);
@@ -1666,15 +1711,28 @@ fn any_rfc_failure_of_a_disturbed_class_gets_a_new_session_and_a_repeat_is_rejec
     fault(&sap, Step::Activate, 2, Fault::Rfc(CLASS_MISSING));
 
     let run = rfc_row(&sap, &CancelFlag::new());
+    let state = sap.borrow();
 
-    assert!(
-        rejected(&run).starts_with("runner activate failed after one retry: protocol error: "),
-        "{:?}",
-        run.end
-    );
-    assert_eq!(run.exit_code(0), 1);
-    assert_eq!(pauses(), 1);
-    assert_eq!(sap.borrow().count(Step::Post), 0);
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(state.on_session(1, Step::Activate), 1);
+    assert_eq!(state.on_session(2, Step::Activate), 1);
+    assert_eq!(state.on_session(3, Step::Activate), 1);
+    assert_eq!(pauses(), 2);
+
+    for retry in [1, 2] {
+        assert_eq!(
+            run.notes
+                .iter()
+                .filter(|note| note.starts_with(&format!("W: runner activate retry {retry} of 3: ")))
+                .count(),
+            1,
+            "retry {retry}: {:?}",
+            run.notes
+        );
+    }
+
+    assert_eq!(state.count(Step::Post), 1);
+    drop(state);
     assert_clean(&sap, &run);
 }
 
@@ -1713,7 +1771,7 @@ fn a_new_session_that_cannot_be_opened_keeps_the_sap_reason_and_cleans_up_on_ano
     let text = rejected(&run);
 
     assert!(
-        text.starts_with("runner activate failed after one retry: protocol error: ")
+        text.starts_with("runner activate failed at retry 1 of 3: protocol error: ")
             && text.contains("does not exist (RFC code 3); a new session could not be opened: ")
             && text.contains("no route"),
         "{text}"
@@ -1795,7 +1853,7 @@ fn a_class_that_does_not_exist_in_an_http_reply_is_retried() {
     assert!(
         run.notes
             .iter()
-            .any(|note| note.starts_with("W: runner activate retried once: ")
+            .any(|note| note.starts_with("W: runner activate retry 1 of 3: ")
                 && note.contains("does not exist")),
         "{:?}",
         run.notes
@@ -1803,7 +1861,7 @@ fn a_class_that_does_not_exist_in_an_http_reply_is_retried() {
     assert_clean(&sap, &run);
 
     // A foreign class that does not exist at activation is the standard activation work area
-    // of a parallel session: retried once with one `W:` line and ends active.
+    // of a parallel session: one retry with one `W:` line and ends active.
     let sap = new_sap(true);
 
     fault(
@@ -1823,7 +1881,7 @@ fn a_class_that_does_not_exist_in_an_http_reply_is_retried() {
     assert_eq!(
         run.notes
             .iter()
-            .filter(|note| note.starts_with("W: runner activate retried once: "))
+            .filter(|note| note.starts_with("W: runner activate retry 1 of 3: "))
             .count(),
         1,
         "{:?}",
@@ -1833,38 +1891,32 @@ fn a_class_that_does_not_exist_in_an_http_reply_is_retried() {
 }
 
 #[test]
-fn a_foreign_class_that_does_not_exist_twice_at_activation_is_rejected_after_one_retry() {
+fn a_foreign_class_that_does_not_exist_four_times_at_activation_is_rejected_after_three_retries() {
     PAUSES.with(|pauses| pauses.set(0));
 
     let sap = new_sap(true);
 
-    fault(
-        &sap,
-        Step::Activate,
-        1,
-        Fault::Status(
-            500,
-            "<exc:exception xmlns:exc=\"x\"><message>Class ZOTHER does not exist</message></exc:exception>",
-        ),
-    );
-    fault(
-        &sap,
-        Step::Activate,
-        2,
-        Fault::Status(
-            500,
-            "<exc:exception xmlns:exc=\"x\"><message>Class ZOTHER does not exist</message></exc:exception>",
-        ),
-    );
+    for nth in [1, 2, 3, 4] {
+        fault(
+            &sap,
+            Step::Activate,
+            nth,
+            Fault::Status(
+                500,
+                "<exc:exception xmlns:exc=\"x\"><message>Class ZOTHER does not exist</message></exc:exception>",
+            ),
+        );
+    }
 
     let run = http_row(&sap, &CancelFlag::new());
 
     assert!(
-        rejected(&run).starts_with("runner activate failed after one retry: "),
+        rejected(&run).starts_with("runner activate failed after 3 retries: "),
         "{:?}",
         run.end
     );
-    assert_eq!(sap.borrow().count(Step::Activate), 2);
+    assert_eq!(sap.borrow().count(Step::Activate), 4);
+    assert_eq!(pauses(), 3);
     assert_clean(&sap, &run);
 }
 
@@ -1886,7 +1938,7 @@ fn a_foreign_class_missing_in_an_rfc_activation_failure_is_retried_on_a_new_sess
     assert_eq!(
         run.notes
             .iter()
-            .filter(|note| note.starts_with("W: runner activate retried once: "))
+            .filter(|note| note.starts_with("W: runner activate retry 1 of 3: "))
             .count(),
         1,
         "{:?}",
@@ -1946,7 +1998,7 @@ fn an_own_method_that_is_not_declared_in_an_activation_message_is_retried_on_the
     assert_eq!(
         run.notes
             .iter()
-            .filter(|note| note.starts_with("W: runner activate retried once"))
+            .filter(|note| note.starts_with("W: runner activate retry 1 of 3"))
             .count(),
         1,
         "{:?}",
@@ -2006,7 +2058,7 @@ fn an_own_class_without_the_classrun_interface_in_an_activation_message_is_retri
     assert_eq!(
         run.notes
             .iter()
-            .filter(|note| note.starts_with("W: runner activate retried once: "))
+            .filter(|note| note.starts_with("W: runner activate retry 1 of 3: "))
             .count(),
         1,
         "{:?}",
@@ -2015,7 +2067,7 @@ fn an_own_class_without_the_classrun_interface_in_an_activation_message_is_retri
     assert!(
         run.notes.iter().any(|note| note
             == &format!(
-                "W: runner activate retried once: E row 209: Class \"{name}\" does not contain an interface \"IF_OO_ADT_CLASSRUN\"."
+                "W: runner activate retry 1 of 3: E row 209: Class \"{name}\" does not contain an interface \"IF_OO_ADT_CLASSRUN\"."
             )),
         "{:?}",
         run.notes
@@ -2052,7 +2104,7 @@ fn an_unquoted_own_class_without_the_classrun_interface_is_retried_on_the_same_s
     assert_eq!(
         run.notes
             .iter()
-            .filter(|note| note.starts_with("W: runner activate retried once: "))
+            .filter(|note| note.starts_with("W: runner activate retry 1 of 3: "))
             .count(),
         1,
         "{:?}",
@@ -2096,12 +2148,12 @@ fn a_foreign_class_without_the_classrun_interface_is_a_template_defect_and_not_r
 }
 
 #[test]
-fn an_own_class_without_the_classrun_interface_twice_is_rejected_after_one_retry() {
+fn an_own_class_without_the_classrun_interface_four_times_is_rejected_after_three_retries() {
     PAUSES.with(|pauses| pauses.set(0));
 
     let sap = new_sap(true);
 
-    for nth in [1, 2, 3] {
+    for nth in [1, 2, 3, 4] {
         fault(
             &sap,
             Step::Activate,
@@ -2113,12 +2165,12 @@ fn an_own_class_without_the_classrun_interface_twice_is_rejected_after_one_retry
     let run = http_row(&sap, &CancelFlag::new());
 
     assert!(
-        rejected(&run).starts_with("runner activate failed after one retry: E row 209: Class "),
+        rejected(&run).starts_with("runner activate failed after 3 retries: E row 209: Class "),
         "{:?}",
         run.end
     );
-    assert_eq!(sap.borrow().count(Step::Activate), 2);
-    assert_eq!(pauses(), 1);
+    assert_eq!(sap.borrow().count(Step::Activate), 4);
+    assert_eq!(pauses(), 3);
     assert_clean(&sap, &run);
 }
 
@@ -2180,7 +2232,7 @@ fn an_own_class_without_the_classrun_interface_in_a_failed_inactive_read_is_retr
     assert_eq!(
         run.notes
             .iter()
-            .filter(|note| note.starts_with("W: runner source check (inactive) retried once: "))
+            .filter(|note| note.starts_with("W: runner source check (inactive) retry 1 of 3: "))
             .count(),
         1,
         "{:?}",
@@ -2305,12 +2357,12 @@ fn an_activation_error_that_names_the_classrun_interface_is_no_missing_classrun(
 
     assert!(
         rejected(&run)
-            .starts_with("runner activate failed after one retry: E row 9: Implementation missing"),
+            .starts_with("runner activate failed after 3 retries: E row 9: Implementation missing"),
         "{:?}",
         run.end
     );
     assert_eq!(run.exit_code(0), 1);
-    assert_eq!(sap.borrow().count(Step::Activate), 2);
+    assert_eq!(sap.borrow().count(Step::Activate), 4);
     assert_clean(&sap, &run);
 
     // Any other error that names the interface: a defect of the template, no retry, no STOP.
@@ -2505,25 +2557,27 @@ fn an_rfc_error_that_is_not_retried_still_marks_the_session_dead_for_the_cleanup
 }
 
 #[test]
-fn a_second_disturbed_rfc_failure_leaves_the_cleanup_to_a_new_session() {
+fn a_disturbed_rfc_failure_on_every_retry_leaves_the_cleanup_to_a_new_session() {
     PAUSES.with(|pauses| pauses.set(0));
 
     let sap = new_sap(false);
 
-    fault(&sap, Step::Activate, 1, Fault::Rfc(CLASS_MISSING));
-    fault(&sap, Step::Activate, 2, Fault::Rfc(CLASS_MISSING));
+    for nth in [1, 2, 3, 4] {
+        fault(&sap, Step::Activate, nth, Fault::Rfc(CLASS_MISSING));
+    }
 
     let run = rfc_row(&sap, &CancelFlag::new());
 
     assert!(
-        rejected(&run).starts_with("runner activate failed after one retry: "),
+        rejected(&run).starts_with("runner activate failed after 3 retries: "),
         "{:?}",
         run.end
     );
-    // Session 2 ran the retry's write only; the cleanup delete is on session 3.
-    assert_no_request_after_rfc_failure(&sap, &run, 2, &[Step::Lock, Step::Unlock]);
-    assert_eq!(sap.borrow().on_session(2, Step::Lock), 1);
-    assert_eq!(sap.borrow().on_session(3, Step::Delete), 1);
+    assert_eq!(pauses(), 3);
+    // Session 4 ran the last retry's write only; the cleanup delete is on session 5.
+    assert_no_request_after_rfc_failure(&sap, &run, 4, &[Step::Lock, Step::Unlock]);
+    assert_eq!(sap.borrow().on_session(4, Step::Lock), 1);
+    assert_eq!(sap.borrow().on_session(5, Step::Delete), 1);
     assert_clean(&sap, &run);
 }
 
@@ -2643,8 +2697,9 @@ fn a_failed_active_source_read_is_not_retried() {
 }
 
 #[test]
-fn the_one_retry_is_shared_by_every_stage() {
-    // An inactive mismatch uses the retry; an Implementation missing after it is rejected.
+fn the_retry_budget_is_shared_by_every_stage() {
+    // An inactive mismatch uses retry 1. The activation then fails on attempts 2 and 3, which use
+    // retries 2 and 3, and once more on attempt 4, where the budget is spent.
     PAUSES.with(|pauses| pauses.set(0));
 
     let sap = new_sap(true);
@@ -2655,22 +2710,25 @@ fn the_one_retry_is_shared_by_every_stage() {
         1,
         Fault::Status(200, "CLASS other DEFINITION."),
     );
-    fault(
-        &sap,
-        Step::Activate,
-        1,
-        Fault::Status(200, MESSAGES_IMPLEMENTATION_MISSING),
-    );
+
+    for nth in [1, 2, 3] {
+        fault(
+            &sap,
+            Step::Activate,
+            nth,
+            Fault::Status(200, MESSAGES_IMPLEMENTATION_MISSING),
+        );
+    }
 
     let run = http_row(&sap, &CancelFlag::new());
 
     assert_eq!(
         rejected(&run),
-        "runner activate failed after one retry: E row 134: Implementation missing for method \"CHECK_BASE\""
+        "runner activate failed after 3 retries: E row 134: Implementation missing for method \"CHECK_BASE\""
     );
-    assert_eq!(pauses(), 1);
-    assert_eq!(sap.borrow().count(Step::Put), 2);
-    assert_eq!(sap.borrow().count(Step::Activate), 1);
+    assert_eq!(pauses(), 3);
+    assert_eq!(sap.borrow().count(Step::Put), 4);
+    assert_eq!(sap.borrow().count(Step::Activate), 3);
     assert_eq!(sap.borrow().count(Step::Post), 0);
     assert_clean(&sap, &run);
 }
@@ -4355,7 +4413,7 @@ fn a_create_retry_leaves_no_activation_retry() {
         "no second activation"
     );
     assert_eq!(count_notes(&run, RETRY_NOTE), 1);
-    assert_eq!(count_notes(&run, "W: runner activate retried once: "), 0);
+    assert_eq!(count_notes(&run, "W: runner activate retry "), 0);
     assert_eq!(pauses(), 1);
     assert_clean(&sap, &run);
 }
