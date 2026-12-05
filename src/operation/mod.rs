@@ -30,6 +30,7 @@ pub mod runner_reconcile;
 pub mod runner_route;
 pub mod runner_scan;
 pub mod runner_template;
+mod runner_trace;
 pub mod runner_tran;
 pub mod search;
 pub mod simulate_ddic;

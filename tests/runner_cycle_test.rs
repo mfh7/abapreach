@@ -12,7 +12,9 @@ use abapreach::operation::runner::{
 use abapreach::operation::runner_template::OutType;
 use abapreach::transport::http::HttpTransport;
 use abapreach::transport::rfc::{FakeRfcApi, RfcTransport};
-use abapreach::transport::{Request, Response, SadtTransport, TransportError, runner_verdict};
+use abapreach::transport::{
+    Request, Response, RunnerArm, SadtTransport, TransportError, runner_verdict,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -4590,4 +4592,364 @@ fn a_proof_session_open_that_cleanup_recovers_from_still_allows_the_create_retry
     assert_eq!(count_notes(&run, NOT_RETRIED_NOTE), 0, "{:?}", run.notes);
     assert_eq!(sap.borrow().count(Step::Create), 2);
     assert_clean(&sap, &run);
+}
+
+const TRACE: &str = "RUNNER_TRACE: ";
+const TRACE_STEP: &str = "RUNNER_TRACE_STEP: ";
+
+/// The extras of a row that asked for the trace (`true`) or against it (`false`).
+fn traced(on: bool) -> CycleExtras {
+    CycleExtras {
+        trace: Some(on),
+        ..extras()
+    }
+}
+
+/// One RFC row with the given extras.
+fn rfc_row_traced(sap: &Shared, extras: &CycleExtras) -> RunnerRun {
+    let mut open = || rfc_session(sap);
+
+    run_cycle_with(
+        &input(BackendKind::RfcSadt, true),
+        &mut open,
+        PostRoute::Cycle,
+        &CancelFlag::new(),
+        extras,
+    )
+}
+
+/// The one summary line of a row.
+fn summary(run: &RunnerRun) -> &str {
+    let lines: Vec<&str> = run
+        .notes
+        .iter()
+        .map(String::as_str)
+        .filter(|note| note.starts_with(TRACE))
+        .collect();
+
+    assert_eq!(lines.len(), 1, "{:?}", run.notes);
+
+    lines[0]
+}
+
+/// The step lines of a row, in the order the runner wrote them.
+fn steps(run: &RunnerRun) -> Vec<&str> {
+    run.notes
+        .iter()
+        .map(String::as_str)
+        .filter(|note| note.starts_with(TRACE_STEP))
+        .collect()
+}
+
+/// The value of one `key=` field of a trace line.
+fn value<'a>(line: &'a str, key: &str) -> &'a str {
+    line.split_whitespace()
+        .find_map(|token| token.strip_prefix(key))
+        .unwrap_or_else(|| panic!("{key} in {line}"))
+}
+
+/// The numeric value of one `key=` field of a trace line.
+fn number(line: &str, key: &str) -> u64 {
+    value(line, key).parse().expect("a number")
+}
+
+/// The one step line of a row whose key starts with `prefix`.
+fn step_line<'a>(run: &'a RunnerRun, prefix: &str) -> &'a str {
+    let lines = steps(run);
+    let found: Vec<&&str> = lines
+        .iter()
+        .filter(|step| step.starts_with(prefix))
+        .collect();
+
+    assert_eq!(found.len(), 1, "{prefix}: {lines:?}");
+
+    found[0]
+}
+
+#[test]
+fn a_traced_rfc_row_counts_every_request_and_session_of_the_fake() {
+    let sap = new_sap(false);
+    let run = rfc_row_traced(&sap, &traced(true));
+    let state = sap.borrow();
+    let name = run.name.clone().expect("a runner name");
+    let line = summary(&run);
+    let lines = steps(&run);
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(number(line, "requests="), state.log.len() as u64);
+    assert_eq!(number(line, "opens="), state.sessions as u64);
+    assert_eq!(number(line, "closes="), state.closes as u64);
+    assert_eq!(
+        (
+            number(line, "opens="),
+            number(line, "closes="),
+            number(line, "failed="),
+            number(line, "non2xx="),
+            number(line, "pauses="),
+        ),
+        (4, 4, 0, 1, 0),
+        "{line}"
+    );
+    assert!(
+        line.contains(" backend=rfc-sadt post=sadt end=posted "),
+        "{line}"
+    );
+
+    // The one 404 of a clean row is the class proof after the delete.
+    let proof = step_line(
+        &run,
+        &format!("{TRACE_STEP}GET /sap/bc/adt/oo/classes/<N> "),
+    );
+
+    assert_eq!(number(proof, "non2xx="), 1, "{proof}");
+    assert_eq!(
+        lines.iter().map(|step| number(step, "count=")).sum::<u64>(),
+        number(line, "requests=")
+    );
+    assert_eq!(
+        lines.iter().map(|step| number(step, "ms=")).sum::<u64>(),
+        number(line, "request_ms=")
+    );
+
+    let classrun = step_line(
+        &run,
+        &format!("{TRACE_STEP}POST /sap/bc/adt/oo/classrun/<N> "),
+    );
+
+    assert_eq!(number(classrun, "count="), 1, "{classrun}");
+    assert!(
+        lines
+            .iter()
+            .all(|step| !step.contains(&name) && !step.contains(&name.to_ascii_lowercase())),
+        "{lines:?}"
+    );
+
+    for note in run
+        .notes
+        .iter()
+        .filter(|note| note.starts_with("RUNNER_TRACE"))
+    {
+        for secret in ["lockHandle", "h+1/=", "h%2B1%2F%3D", "DEFINITION"] {
+            assert!(!note.contains(secret), "{secret} in {note}");
+        }
+    }
+
+    drop(state);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_traced_retry_and_a_rejection_still_print_the_trace() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(true);
+
+    for nth in [1, 2, 3, 4] {
+        fault(
+            &sap,
+            Step::Activate,
+            nth,
+            Fault::Status(200, MESSAGES_IMPLEMENTATION_MISSING),
+        );
+    }
+
+    let run = http_row_with(&sap, &traced(true));
+    let line = summary(&run);
+
+    assert!(matches!(&run.end, RunnerEnd::Rejected(_)), "{:?}", run.end);
+    assert!(line.contains(" end=rejected "), "{line}");
+    assert_eq!(pauses(), 3);
+    assert_eq!(number(line, "pauses="), pauses() as u64);
+
+    let activation = step_line(&run, &format!("{TRACE_STEP}POST /sap/bc/adt/activation "));
+
+    assert_eq!(number(activation, "count="), 4, "{activation}");
+    assert!(
+        steps(&run).iter().all(|step| !step.contains("classrun")),
+        "{:?}",
+        steps(&run)
+    );
+    assert_eq!(number(line, "failed="), 0);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_traced_uncertain_post_is_counted_as_failed_and_not_resent() {
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Post, 1, Fault::Lost);
+
+    let run = rfc_row_traced(&sap, &traced(true));
+    let line = summary(&run);
+
+    assert!(
+        matches!(&run.end, RunnerEnd::PostUncertain(_)),
+        "{:?}",
+        run.end
+    );
+    assert!(line.contains(" end=post-uncertain "), "{line}");
+    assert_eq!(number(line, "failed="), 1, "{line}");
+
+    let classrun = step_line(
+        &run,
+        &format!("{TRACE_STEP}POST /sap/bc/adt/oo/classrun/<N> "),
+    );
+
+    assert_eq!(
+        (number(classrun, "count="), number(classrun, "failed=")),
+        (1, 1),
+        "{classrun}"
+    );
+    assert_eq!(sap.borrow().count(Step::Post), 1, "never resent");
+    assert!(
+        run.notes
+            .iter()
+            .filter(|note| note.starts_with("RUNNER_TRACE"))
+            .all(|note| !note.contains("reply lost")),
+        "{:?}",
+        run.notes
+    );
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn an_untraced_row_adds_no_trace_line() {
+    let untraced_sap = new_sap(false);
+    let untraced = rfc_row_traced(&untraced_sap, &traced(false));
+
+    assert!(
+        untraced
+            .notes
+            .iter()
+            .all(|note| !note.starts_with("RUNNER_TRACE")),
+        "{:?}",
+        untraced.notes
+    );
+
+    let traced_sap = new_sap(false);
+    let traced_run = rfc_row_traced(&traced_sap, &traced(true));
+
+    let log = |sap: &Shared, name: &str| -> Vec<(usize, String)> {
+        let lower = name.to_ascii_lowercase();
+
+        sap.borrow()
+            .log
+            .iter()
+            .map(|(session, line)| (*session, line.replace(name, "<N>").replace(&lower, "<N>")))
+            .collect()
+    };
+
+    assert_eq!(
+        log(&untraced_sap, untraced.name.as_deref().expect("a name")),
+        log(&traced_sap, traced_run.name.as_deref().expect("a name"))
+    );
+}
+
+#[test]
+fn a_traced_post_over_its_own_http_session_is_counted() {
+    let sap = new_sap(true);
+    let http_sap = sap.clone();
+    let extras = traced(true);
+    let mut open = || rfc_session(&sap);
+    let mut open_post = || http_session(&http_sap);
+    let run = run_cycle_with(
+        &input(BackendKind::RfcSadt, true),
+        &mut open,
+        PostRoute::Http(&mut open_post),
+        &CancelFlag::new(),
+        &extras,
+    );
+    let state = sap.borrow();
+    let line = summary(&run);
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+
+    let classrun = step_line(
+        &run,
+        &format!("{TRACE_STEP}POST /sap/bc/adt/oo/classrun/<N> "),
+    );
+
+    assert_eq!(number(classrun, "count="), 1, "{classrun}");
+    // The POST ran in a session of its own, so that open is inside the count.
+    assert_eq!(state.on_session(2, Step::Post), 1);
+    assert!(state.sessions >= 3, "{}", state.sessions);
+    assert_eq!(number(line, "opens="), state.sessions as u64);
+    drop(state);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_traced_create_retry_masks_both_names() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(false);
+
+    fault(&sap, Step::Create, 1, Fault::Rfc(CREATE_EXCEPTION));
+
+    let run = rfc_row_traced(&sap, &traced(true));
+    let state = sap.borrow();
+    let line = summary(&run);
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(state.creates.len(), 2);
+
+    let (first, second) = (state.creates[0].clone(), state.creates[1].clone());
+
+    assert_eq!(value(line, "name="), second.as_str());
+    assert_eq!(run.name.as_deref(), Some(second.as_str()));
+
+    for step in steps(&run) {
+        for name in [&first, &second] {
+            assert!(
+                !step.contains(name.as_str()) && !step.contains(&name.to_ascii_lowercase()),
+                "{step}"
+            );
+        }
+    }
+
+    drop(state);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn a_traced_admission_stop_still_names_the_generated_class() {
+    // The runner refuses a second armed name, so the cycle makes a name, stops before the create
+    // request, and must still report the name it made.
+    let held = RunnerArm::arm("YTEST_ABAPREACH_RUN_HELD01").expect("a free arm");
+    let sap = new_sap(false);
+    let run = rfc_row_traced(&sap, &traced(true));
+    let line = summary(&run);
+
+    assert!(matches!(&run.end, RunnerEnd::Stop(_)), "{:?}", run.end);
+    assert!(line.contains(" end=stop "), "{line}");
+    assert!(value(line, "name=").starts_with(PREFIX), "{line}");
+    assert_eq!(run.name, None, "the run names no class it never created");
+    assert_clean(&sap, &run);
+
+    drop(held);
+}
+
+#[test]
+fn an_interrupted_row_still_prints_the_trace() {
+    let sap = new_sap(true);
+    let cancel = CancelFlag::new();
+
+    cancel.request_shutdown();
+
+    let mut open = || http_session(&sap);
+    let run = run_cycle_with(
+        &input(BackendKind::AdtHttp, true),
+        &mut open,
+        PostRoute::Cycle,
+        &cancel,
+        &traced(true),
+    );
+    let line = summary(&run);
+
+    assert_eq!(run.end, RunnerEnd::Interrupted);
+    assert!(line.contains(" end=interrupted "), "{line}");
+    assert_eq!(number(line, "requests="), 0);
+    assert_eq!(number(line, "opens="), 0);
+    assert_eq!(sap.borrow().sessions, 0);
+    assert!(steps(&run).is_empty(), "{:?}", steps(&run));
 }

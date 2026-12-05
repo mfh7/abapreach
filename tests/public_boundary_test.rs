@@ -242,23 +242,98 @@ fn only_the_transport_the_extension_module_and_the_factories_name_the_function_l
     }
 }
 
+/// The files that may name the table function anywhere: the trait declaration, the RFC transport
+/// that serves it and the `dumps` operation, which builds every call from a query that passed the
+/// deny list.
+const TABLE_FUNCTION_FILES: [&str; 3] = [
+    "src/operation/dumps.rs",
+    "src/transport/mod.rs",
+    "src/transport/rfc.rs",
+];
+
+/// The runner trace wrapper forwards the whole trait, so it names the table function twice: in the
+/// signature of its delegate and in the line that forwards the call.
+const TABLE_FUNCTION_TRACE_FILE: &str = "src/operation/runner_trace.rs";
+
+const TABLE_FUNCTION_TRACE_DELEGATE: [&str; 2] = [
+    "fn read_table_function(&mut self, call: &TableCall) -> Result<TableRows, TransportError> {",
+    "self.inner.read_table_function(call)",
+];
+
+/// Whether the file may name the table function. The fixed files may; the runner trace wrapper may
+/// only in its forwarding delegate and after `#[cfg(test)]`, where its unit tests stub and call the
+/// method without a real transport; every other file may not.
+fn may_name_the_table_function(name: &str, text: &str) -> bool {
+    if TABLE_FUNCTION_FILES.contains(&name) {
+        return true;
+    }
+
+    if name != TABLE_FUNCTION_TRACE_FILE {
+        return false;
+    }
+
+    let mut in_tests = false;
+
+    for line in text.lines() {
+        let line = line.trim();
+
+        if line == "#[cfg(test)]" {
+            in_tests = true;
+        }
+
+        if line.contains("read_table_function")
+            && !in_tests
+            && !TABLE_FUNCTION_TRACE_DELEGATE.contains(&line)
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
 /// The typed `RFC_READ_TABLE` read is a trait method that skips the data preview, so only its
-/// trait declaration, the RFC transport that serves it and the `dumps` operation may name it; the
-/// operation builds every call from a query that passed the deny list.
+/// trait declaration, the RFC transport that serves it and the `dumps` operation may name it; in
+/// the runner trace wrapper only its forwarding delegate and its unit tests may name it, and the
+/// delegate hands the call to the inner transport.
 #[test]
 fn only_the_dumps_operation_and_the_rfc_transport_call_the_table_function() {
-    let allowed = [
-        "src/operation/dumps.rs",
-        "src/transport/rfc.rs",
-        "src/transport/mod.rs",
-    ];
-
     for (name, text) in text_files(&["src"]) {
         if text.contains("read_table_function") {
             assert!(
-                allowed.contains(&name.as_str()),
+                may_name_the_table_function(&name, &text),
                 "{name} names the table function"
             );
         }
     }
+}
+
+/// The per-line rule of the wrapper: a call before `#[cfg(test)]` fails it, the real file passes.
+#[test]
+fn a_runner_trace_call_outside_the_delegate_fails_the_table_function_guard() {
+    let synthetic = concat!(
+        "fn request(&mut self, request: Request) -> Result<Response, TransportError> {\n",
+        "    let rows = transport.read_table_function(&call)?;\n",
+        "}\n",
+        "\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    fn stub() {\n",
+        "        let rows = transport.read_table_function(&call);\n",
+        "    }\n",
+        "}\n",
+    );
+
+    assert!(!may_name_the_table_function(
+        TABLE_FUNCTION_TRACE_FILE,
+        synthetic
+    ));
+
+    let real =
+        fs::read_to_string(root().join(TABLE_FUNCTION_TRACE_FILE)).expect("the wrapper file");
+
+    assert!(may_name_the_table_function(
+        TABLE_FUNCTION_TRACE_FILE,
+        &real
+    ));
 }

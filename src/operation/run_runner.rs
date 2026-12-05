@@ -456,6 +456,7 @@ impl RunnerRunOp<'_> {
             wait_text: Some(RUNNER_WAIT_TEXT),
             snippet: snippet_at,
             pause: None,
+            trace: None,
         };
         let mode = match self.args.kind {
             RunKind::Prog => RunMode::RunProg,
