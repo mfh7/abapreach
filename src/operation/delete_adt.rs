@@ -23,7 +23,8 @@ use crate::operation::deploy::{
 use crate::operation::include::{ProgTarget, ResolveError, locate_properties};
 use crate::operation::read::resolve_group;
 use crate::operation::runner_evidence::{
-    Includes, directory_row, program_source_rows, runner_class_includes,
+    Includes, class_row, directory_row, interface_directory_row, interface_pool_includes,
+    program_source_rows, runner_class_includes,
 };
 use crate::operation::transport_request::check_open_request;
 use crate::transport::{Request, Response, SadtTransport, TransportError};
@@ -44,6 +45,9 @@ const INCLUDES: [(IncludeKind, &str); 4] = [
 const CLASS_INCLUDE_WIDTH: usize = 30;
 /// The include names a remains line names before it says that there are more.
 const INCLUDES_SHOWN: usize = 8;
+
+/// The one reason a metadata read gives when it names no package.
+const NO_PACKAGE: &str = "package is unknown";
 
 /// The first include names of a remains line, `, ...` only when there are more than
 /// [`INCLUDES_SHOWN`].
@@ -464,15 +468,21 @@ impl<'a> AdtDelete<'a> {
         }
     }
 
-    /// The class-pool includes of `name` that `REPOSRC` still holds, as the remains line; `None`
-    /// when it holds none. A preview that reached its row limit without keeping an include proves
-    /// nothing and is an `Err`.
-    fn class_includes_remains(&mut self, name: &str) -> Result<Option<String>, String> {
-        let (count, names) = match runner_class_includes(self.active(), name)? {
+    /// The includes of the pool of `name` that `REPOSRC` still holds, as the remains line; `None`
+    /// when it holds none. `label` names the pool (`class-pool` or `interface-pool`) and `read` is
+    /// its preview. A preview that reached its row limit without keeping an include proves nothing
+    /// and is an `Err`.
+    fn pool_includes_remains(
+        &mut self,
+        name: &str,
+        label: &str,
+        read: fn(&mut dyn SadtTransport, &str) -> Result<Includes, String>,
+    ) -> Result<Option<String>, String> {
+        let (count, names) = match read(self.active(), name)? {
             Includes::Found(names) => (names.len().to_string(), names),
             Includes::Incomplete(names) if names.is_empty() => {
                 return Err(format!(
-                    "REPOSRC reached the row limit {} without a class-pool include of {name}; the \
+                    "REPOSRC reached the row limit {} without a {label} include of {name}; the \
                      includes are unknown",
                     Includes::LIMIT
                 ));
@@ -481,7 +491,7 @@ impl<'a> AdtDelete<'a> {
         };
 
         Ok((!names.is_empty())
-            .then(|| format!("{} class-pool includes ({})", count, include_list(&names))))
+            .then(|| format!("{count} {label} includes ({})", include_list(&names))))
     }
 
     fn resolve_failure(&mut self, error: ResolveError) -> String {
@@ -522,7 +532,7 @@ impl<'a> AdtDelete<'a> {
                 package_of(&String::from_utf8_lossy(&response.body))?
                     .ok_or_else(|| format!("package of function group {group} is unknown"))
             }
-            (None, _) => Err("package is unknown".to_owned()),
+            (None, _) => Err(NO_PACKAGE.to_owned()),
         }
     }
 
@@ -601,11 +611,12 @@ impl<'a> AdtDelete<'a> {
 }
 
 impl DeleteBackend for AdtDelete<'_> {
-    /// What is left of a half-deleted class or program: the reads that the object `GET` can no
-    /// longer answer for. Best effort, one after the other on the session of the batch; nothing is
-    /// written, so a change by another session between them only changes the reported status.
+    /// What is left of a half-deleted class, program or interface: the reads that the object `GET`
+    /// can no longer answer for. Best effort, one after the other on the session of the batch;
+    /// nothing is written, so a change by another session between them only changes the reported
+    /// status.
     fn half_deleted(&mut self, kind: DeleteKind, name: &str) -> Result<Option<String>, String> {
-        if !matches!(kind, DeleteKind::Clas | DeleteKind::Prog) {
+        if !matches!(kind, DeleteKind::Clas | DeleteKind::Prog | DeleteKind::Intf) {
             return Ok(None);
         }
 
@@ -615,6 +626,7 @@ impl DeleteBackend for AdtDelete<'_> {
         let name = name.to_ascii_uppercase();
         let directory = match kind {
             DeleteKind::Clas => directory_row(self.active(), "CLAS", &name)?,
+            DeleteKind::Intf => interface_directory_row(self.active(), &name)?,
             _ => directory_row(self.active(), "PROG", &name)?,
         };
         let mut remains = Vec::new();
@@ -625,7 +637,20 @@ impl DeleteBackend for AdtDelete<'_> {
 
         match kind {
             DeleteKind::Clas => {
-                if let Some(includes) = self.class_includes_remains(&name)? {
+                if let Some(includes) =
+                    self.pool_includes_remains(&name, "class-pool", runner_class_includes)?
+                {
+                    remains.push(includes);
+                }
+            }
+            DeleteKind::Intf => {
+                if class_row(self.active(), &name)? {
+                    remains.push("class definition row (SEOCLASS)".to_owned());
+                }
+
+                if let Some(includes) =
+                    self.pool_includes_remains(&name, "interface-pool", interface_pool_includes)?
+                {
                     remains.push(includes);
                 }
             }
@@ -664,7 +689,23 @@ impl DeleteBackend for AdtDelete<'_> {
 
         let xml = String::from_utf8(response.body)
             .map_err(|error| format!("metadata is not UTF-8: {error}"))?;
-        let package = self.package(kind, group.as_deref(), &xml)?;
+        // A package-less interface can still be half-deleted: its own metadata says nothing about
+        // the package, and without a TADIR row that fact alone does not say whether anything is
+        // left. The caller then takes the missing path and runs its own remains check.
+        let package = match self.package(kind, group.as_deref(), &xml) {
+            Ok(package) => package,
+            Err(reason) if kind == DeleteKind::Intf && reason == NO_PACKAGE => {
+                let directory = interface_directory_row(self.active(), name)
+                    .map_err(|reason| format!("{NO_PACKAGE}; {reason}"))?;
+
+                if !directory {
+                    return Ok(None);
+                }
+
+                return Err(NO_PACKAGE.to_owned());
+            }
+            Err(reason) => return Err(reason),
+        };
         let author = responsible_of(&xml)?.unwrap_or_default();
         let mut sources = Vec::new();
         let mut contents = Vec::new();
