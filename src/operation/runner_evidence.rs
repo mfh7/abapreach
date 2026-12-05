@@ -112,6 +112,13 @@ fn describe(table: Table, error: &ReadTableError) -> String {
     }
 }
 
+/// Whether `row` carries `expected` in the column `column`, ignoring case and blank space. A
+/// column that is missing, blank or different answers `false`.
+fn key_is(row: &Row, column: &str, expected: &str) -> bool {
+    row.get(column)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
+}
+
 /// A preview of the object `expected`: the row it returns must name that object, or the answer is
 /// not trusted.
 fn probe(
@@ -502,6 +509,56 @@ pub fn directory_row(
     }
 }
 
+/// Whether `TADIR` still holds an interface row for `name`, from one preview. Unlike
+/// [`directory_row`], the whole key must match, so a row of another type or PGMID is a read that
+/// cannot tell, never evidence. `Err` is the reason it could not be read, starting with `TADIR`.
+pub fn interface_directory_row(
+    transport: &mut dyn SadtTransport,
+    name: &str,
+) -> Result<bool, String> {
+    let upper = name.to_ascii_uppercase();
+    let name = literal(&upper)?;
+    let condition = format!("PGMID = 'R3TR' AND OBJECT = 'INTF' AND OBJ_NAME = '{name}'");
+
+    match read(
+        transport,
+        Table::Tadir,
+        "PGMID, OBJECT, OBJ_NAME",
+        &condition,
+    ) {
+        Ok(None) => Ok(false),
+        Ok(Some(row))
+            if key_is(&row, "PGMID", "R3TR")
+                && key_is(&row, "OBJECT", "INTF")
+                && key_is(&row, "OBJ_NAME", name) =>
+        {
+            Ok(true)
+        }
+        Ok(Some(_)) => Err("TADIR returned a different object".to_owned()),
+        Err(ReadTableError::Rejected(message) | ReadTableError::Failed { message, .. }) => {
+            Err(format!("TADIR {message}"))
+        }
+    }
+}
+
+/// Whether `SEOCLASS` still holds a row for `name`, from one preview: the class definition row an
+/// interface keeps after its own object is gone. `Err` is the reason it could not be read and
+/// starts with `SEOCLASS`.
+pub fn class_row(transport: &mut dyn SadtTransport, name: &str) -> Result<bool, String> {
+    let upper = name.to_ascii_uppercase();
+    let name = literal(&upper).map_err(|reason| format!("SEOCLASS {reason}"))?;
+
+    probe(
+        transport,
+        Table::Seoclass,
+        "CLSNAME",
+        &format!("CLSNAME = '{name}'"),
+        "CLSNAME",
+        name,
+    )
+    .map(|row| row.is_some())
+}
+
 /// Whether `REPOSRC` still holds a source row of the program `name`, from one preview: the row an
 /// inactive-only program keeps after its `TRDIR` row is gone. `Err` is the reason it could not be
 /// read, starting with `REPOSRC`.
@@ -545,6 +602,15 @@ fn is_include_suffix(rest: &str) -> bool {
     }
 }
 
+/// Whether `rest` is the suffix of an interface-pool include: exactly two characters starting
+/// with `I`, such as `IP` (public section), `IU` (private section) or `IT` (protected section).
+fn is_interface_suffix(rest: &str) -> bool {
+    rest.is_ascii()
+        && rest.len() == 2
+        && rest.starts_with('I')
+        && rest[1..].bytes().all(|byte| byte.is_ascii_uppercase())
+}
+
 /// The class-pool includes of `runner` that `REPOSRC` still holds, from one preview. The table
 /// keeps one row per version, so only distinct names are returned. A name that does not start
 /// with the pool literally is dropped: a preview `LIKE` treats `_` as one arbitrary character, so
@@ -554,8 +620,28 @@ pub fn runner_class_includes(
     transport: &mut dyn SadtTransport,
     runner: &str,
 ) -> Result<Includes, String> {
-    let runner = literal(runner)?;
-    let pool = pool_name(runner);
+    pool_includes(transport, runner, is_include_suffix)
+}
+
+/// The interface-pool includes of `name` that `REPOSRC` still holds, from one preview: the source
+/// rows an interface keeps after its own object is gone. The rest of the read is the one of
+/// [`runner_class_includes`], with the suffix rule of an interface pool.
+pub fn interface_pool_includes(
+    transport: &mut dyn SadtTransport,
+    name: &str,
+) -> Result<Includes, String> {
+    pool_includes(transport, name, is_interface_suffix)
+}
+
+/// The includes of the pool of `name` that `REPOSRC` still holds, keeping only the names whose
+/// rest after the pool `is_suffix` accepts.
+fn pool_includes(
+    transport: &mut dyn SadtTransport,
+    name: &str,
+    is_suffix: fn(&str) -> bool,
+) -> Result<Includes, String> {
+    let name = literal(name)?;
+    let pool = pool_name(name);
     let body = format!("SELECT PROGNAME FROM REPOSRC WHERE PROGNAME LIKE '{pool}%'");
     let data = fetch(transport, Table::Reposrc.name(), &body, INCLUDE_ROWS)
         .map_err(|error| describe(Table::Reposrc, &error))?;
@@ -579,7 +665,7 @@ pub fn runner_class_includes(
             continue;
         };
 
-        if is_include_suffix(rest) {
+        if is_suffix(rest) {
             names.push(name);
         }
     }

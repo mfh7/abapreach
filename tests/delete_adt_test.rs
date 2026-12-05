@@ -2415,3 +2415,263 @@ fn a_class_at_the_include_row_limit_says_or_more() {
 
     assert!(error.contains("the includes are unknown"), "{error}");
 }
+
+const SEOCLASS_ONE: &str = "/sap/bc/adt/datapreview/ddic?rowNumber=1&ddicEntityName=SEOCLASS";
+
+/// The one class definition row of `name`, as a `SEOCLASS` preview answers it.
+fn seoclass_row(name: &str) -> String {
+    common::preview(&[("CLSNAME", &[Some(name)])])
+}
+
+/// The preview bodies of every read of `uri`.
+fn preview_bodies(calls: &Calls, uri: &str) -> Vec<String> {
+    calls
+        .borrow()
+        .iter()
+        .filter(|call| call.uri == uri)
+        .map(|call| String::from_utf8_lossy(&call.body).into_owned())
+        .collect()
+}
+
+#[test]
+fn an_interface_without_package_or_directory_row_is_half_deleted() {
+    let includes = [
+        include_name("ZIF_A", "IP"),
+        include_name("ZIF_A", "IT"),
+        include_name("ZIF_A", "IU"),
+        include_name("ZIF_A", "IP"),
+    ];
+    let main = Fake::default()
+        .get(INTF, 200, &metadata("", "OWNER"))
+        .post(TADIR_ONE, 200, &empty_preview("OBJ_NAME"))
+        .post(TADIR_ONE, 200, &empty_preview("OBJ_NAME"))
+        .post(SEOCLASS_ONE, 200, &seoclass_row("ZIF_A"))
+        .post(REPOSRC_LIMIT, 200, &include_row(&includes));
+    let (result, calls, _) = with_backend(main, vec![], |backend| {
+        assert!(
+            backend
+                .inspect(DeleteKind::Intf, "ZIF_A")
+                .unwrap()
+                .is_none(),
+            "metadata without a package and without a directory row"
+        );
+
+        backend.half_deleted(DeleteKind::Intf, "ZIF_A")
+    });
+    let (ip, it, iu) = (
+        include_name("ZIF_A", "IP"),
+        include_name("ZIF_A", "IT"),
+        include_name("ZIF_A", "IU"),
+    );
+
+    assert_eq!(
+        result,
+        Ok(Some(format!(
+            "class definition row (SEOCLASS) and 3 interface-pool includes ({ip}, {it}, {iu})"
+        )))
+    );
+    assert_eq!(
+        uris(&calls),
+        [
+            format!("GET {INTF}"),
+            format!("POST {TADIR_ONE}"),
+            format!("POST {TADIR_ONE}"),
+            format!("POST {SEOCLASS_ONE}"),
+            format!("POST {REPOSRC_LIMIT}")
+        ]
+    );
+
+    let bodies = preview_bodies(&calls, TADIR_ONE);
+
+    assert_eq!(bodies.len(), 2);
+
+    for body in &bodies {
+        assert!(body.contains("OBJECT = 'INTF'"), "{body}");
+        assert!(body.contains("OBJ_NAME = 'ZIF_A'"), "{body}");
+    }
+}
+
+#[test]
+fn an_interface_without_package_but_with_a_directory_row_stays_rejected() {
+    let main = Fake::default().get(INTF, 200, &metadata("", "OWNER")).post(
+        TADIR_ONE,
+        200,
+        &tadir_row("INTF", "ZIF_A"),
+    );
+    let (result, calls, _) = with_backend(main, vec![], |backend| {
+        backend.inspect(DeleteKind::Intf, "ZIF_A")
+    });
+
+    assert_eq!(result, Err("package is unknown".to_owned()));
+    assert_eq!(
+        uris(&calls),
+        [format!("GET {INTF}"), format!("POST {TADIR_ONE}")]
+    );
+}
+
+#[test]
+fn an_interface_whose_directory_read_fails_stays_rejected_with_the_reason() {
+    let main = Fake::default()
+        .get(INTF, 200, &metadata("", "OWNER"))
+        .post(TADIR_ONE, 500, "<exc/>");
+    let (result, _, _) = with_backend(main, vec![], |backend| {
+        backend.inspect(DeleteKind::Intf, "ZIF_A")
+    });
+    let error = result.expect_err("a read that cannot tell is not a missing object");
+
+    assert!(error.starts_with("package is unknown; TADIR"), "{error}");
+}
+
+#[test]
+fn a_gone_interface_with_remains_is_half_deleted() {
+    let main = Fake::default()
+        .get(INTF, 404, "<exc/>")
+        .post(TADIR_ONE, 200, &tadir_row("INTF", "ZIF_A"))
+        .post(SEOCLASS_ONE, 200, &empty_preview("CLSNAME"))
+        .post(
+            REPOSRC_LIMIT,
+            200,
+            &include_row(&[include_name("ZIF_A", "IU")]),
+        );
+    let (result, _, _) = with_backend(main, vec![], |backend| {
+        assert!(
+            backend
+                .inspect(DeleteKind::Intf, "ZIF_A")
+                .unwrap()
+                .is_none()
+        );
+
+        backend.half_deleted(DeleteKind::Intf, "ZIF_A")
+    });
+
+    assert_eq!(
+        result,
+        Ok(Some(format!(
+            "object directory entry (TADIR) and 1 interface-pool includes ({})",
+            include_name("ZIF_A", "IU")
+        )))
+    );
+}
+
+#[test]
+fn a_gone_interface_with_no_remains_is_not_half_deleted() {
+    let main = Fake::default()
+        .get(INTF, 404, "<exc/>")
+        .post(TADIR_ONE, 200, &empty_preview("OBJ_NAME"))
+        .post(SEOCLASS_ONE, 200, &empty_preview("CLSNAME"))
+        .post(REPOSRC_LIMIT, 200, &empty_preview("PROGNAME"));
+    let (result, _, _) = with_backend(main, vec![], |backend| {
+        assert!(
+            backend
+                .inspect(DeleteKind::Intf, "ZIF_A")
+                .unwrap()
+                .is_none()
+        );
+
+        backend.half_deleted(DeleteKind::Intf, "ZIF_A")
+    });
+
+    assert_eq!(result, Ok(None));
+}
+
+#[test]
+fn interface_pool_includes_keep_only_interface_suffixes() {
+    let kept = include_name("ZIF_A", "IP");
+    let rows = include_row(&[
+        kept.clone(),
+        include_name("ZIF_A", "CP"),
+        include_name("ZIF_A", "IPX"),
+        include_name("ZIF_A", "I1"),
+        "ZOTHER_PROGRAM".to_owned(),
+    ]);
+    let main = Fake::default()
+        .post(TADIR_ONE, 200, &empty_preview("OBJ_NAME"))
+        .post(SEOCLASS_ONE, 200, &seoclass_row("ZIF_A"))
+        .post(REPOSRC_LIMIT, 200, &rows);
+    let (result, _, _) = with_backend(main, vec![], |backend| {
+        backend.half_deleted(DeleteKind::Intf, "ZIF_A")
+    });
+
+    assert_eq!(
+        result,
+        Ok(Some(format!(
+            "class definition row (SEOCLASS) and 1 interface-pool includes ({kept})"
+        )))
+    );
+
+    let other = include_row(&vec!["ZOTHER_PROGRAM".to_owned(); 100]);
+    let main = Fake::default()
+        .post(TADIR_ONE, 200, &empty_preview("OBJ_NAME"))
+        .post(SEOCLASS_ONE, 200, &empty_preview("CLSNAME"))
+        .post(REPOSRC_LIMIT, 200, &other);
+    let (result, _, _) = with_backend(main, vec![], |backend| {
+        backend.half_deleted(DeleteKind::Intf, "ZIF_A")
+    });
+    let error = read_error(result);
+
+    assert!(error.contains("the includes are unknown"), "{error}");
+}
+
+#[test]
+fn an_interface_directory_row_of_another_type_or_pgmid_is_an_error() {
+    let main = Fake::default().get(INTF, 200, &metadata("", "OWNER")).post(
+        TADIR_ONE,
+        200,
+        &tadir_row("CLAS", "ZIF_A"),
+    );
+    let (result, calls, _) = with_backend(main, vec![], |backend| {
+        backend.inspect(DeleteKind::Intf, "ZIF_A")
+    });
+
+    assert_eq!(
+        result,
+        Err("package is unknown; TADIR returned a different object".to_owned())
+    );
+    assert_eq!(
+        uris(&calls),
+        [format!("GET {INTF}"), format!("POST {TADIR_ONE}")]
+    );
+
+    let other_pgmid = common::preview(&[
+        ("PGMID", &[Some("LIMU")]),
+        ("OBJECT", &[Some("INTF")]),
+        ("OBJ_NAME", &[Some("ZIF_A")]),
+    ]);
+    let main = Fake::default()
+        .get(INTF, 404, "<exc/>")
+        .post(TADIR_ONE, 200, &other_pgmid);
+    let (result, _, _) = with_backend(main, vec![], |backend| {
+        assert!(
+            backend
+                .inspect(DeleteKind::Intf, "ZIF_A")
+                .unwrap()
+                .is_none()
+        );
+
+        backend.half_deleted(DeleteKind::Intf, "ZIF_A")
+    });
+    let error = read_error(result);
+
+    assert!(
+        error.contains("TADIR returned a different object"),
+        "{error}"
+    );
+
+    let blank_object = common::preview(&[
+        ("PGMID", &[Some("R3TR")]),
+        ("OBJECT", &[Some("")]),
+        ("OBJ_NAME", &[Some("ZIF_A")]),
+    ]);
+    let main = Fake::default()
+        .get(INTF, 404, "<exc/>")
+        .post(TADIR_ONE, 200, &blank_object);
+    let (result, _, _) = with_backend(main, vec![], |backend| {
+        backend.half_deleted(DeleteKind::Intf, "ZIF_A")
+    });
+    let error = read_error(result);
+
+    assert!(
+        error.contains("TADIR returned a different object"),
+        "{error}"
+    );
+}

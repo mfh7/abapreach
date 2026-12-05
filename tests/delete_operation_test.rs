@@ -1215,6 +1215,7 @@ fn absent_object_at_delete_time_is_not_found_without_a_delete_call() {
 }
 
 const HALF_REMAINS: &str = "object directory entry (TADIR)";
+const HALF_INTERFACE_REMAINS: &str = "class definition row (SEOCLASS)";
 
 #[test]
 fn a_half_deleted_class_is_half_deleted_in_simulate_and_delete() {
@@ -1247,6 +1248,28 @@ fn a_half_deleted_class_is_half_deleted_in_simulate_and_delete() {
     assert_eq!(fake.names_deleted(), ["ZCL_OK"]);
     assert_eq!(status_of(&report, "ZCL_OK"), DeleteStatus::Deleted);
     assert!(report.outcome.stdout.contains("DELETE: HALF_DELETED"));
+    assert_eq!(report.outcome.exit, 1);
+}
+
+#[test]
+fn a_half_deleted_interface_is_half_deleted_in_simulate() {
+    let mut fake = Fake::default()
+        .absent("ZIF_HALF")
+        .half("ZIF_HALF", Ok(Some(HALF_INTERFACE_REMAINS.to_owned())));
+    let report = sim(&mut fake, &["INTF:ZIF_HALF", "CLAS:ZCL_OK"], None);
+
+    assert_eq!(status_of(&report, "ZIF_HALF"), DeleteStatus::HalfDeleted);
+    assert!(report.outcome.stdout.contains(&format!(
+        "ERROR: INTF ZIF_HALF is half-deleted: {HALF_INTERFACE_REMAINS}; ABAPReach cannot remove a \
+         half-deleted object yet; ask your SAP administrator to remove the remains"
+    )));
+    assert_eq!(fake.half_asked, ["ZIF_HALF"]);
+    assert_eq!(status_of(&report, "ZCL_OK"), DeleteStatus::SimulatedOk);
+    assert_eq!(
+        report.plan.as_ref().expect("plan").objects.len(),
+        1,
+        "a half-deleted row is never planned"
+    );
     assert_eq!(report.outcome.exit, 1);
 }
 

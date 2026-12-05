@@ -495,16 +495,16 @@ enum Eval {
     Ready(Ready),
 }
 
-/// A row whose object the backend does not find. A class or a program can be half-deleted: SAP
-/// removed the object but kept its directory row or its source rows, and that is reported instead
-/// of "not found". A read that cannot tell adds a warning and stays `NOT_FOUND`.
+/// A row whose object the backend does not find. A class, a program or an interface can be
+/// half-deleted: SAP removed the object but kept its directory row or its source rows, and that is
+/// reported instead of "not found". A read that cannot tell adds a warning and stays `NOT_FOUND`.
 fn missing(
     backend: &mut dyn DeleteBackend,
     kind: DeleteKind,
     name: &str,
     warnings: &mut Vec<String>,
 ) -> Eval {
-    if !matches!(kind, DeleteKind::Clas | DeleteKind::Prog) {
+    if !matches!(kind, DeleteKind::Clas | DeleteKind::Prog | DeleteKind::Intf) {
         return Eval::NotFound;
     }
 
