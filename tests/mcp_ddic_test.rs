@@ -13,6 +13,7 @@ use abapreach::mcp::{Server, ToolHandler, ToolResult, serve_with, tool_list_for}
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::McpTools;
 use abapreach::operation::deploy::CancelFlag;
+use abapreach::operation::runner_reconcile::Clock;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Factories, RfcLibraryInfo};
 use common::runner_fake::{
@@ -344,6 +345,30 @@ struct Lab {
     secret: Rc<RefCell<Option<String>>>,
     /// A text the live definition of a simulate holds far from the change.
     live: LiveText,
+    /// The reconciliation wait of a delete passes at once instead of sleeping.
+    fast: bool,
+}
+
+/// A clock whose wait only moves its own time.
+#[derive(Default)]
+struct FakeClock {
+    now: Duration,
+}
+
+impl Clock for FakeClock {
+    fn wait(&mut self, duration: Duration, abort: &dyn Fn() -> bool) -> bool {
+        if abort() {
+            return false;
+        }
+
+        self.now += duration;
+
+        true
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.now
+    }
 }
 
 type Evolution = Box<dyn Fn(&Tick) -> World>;
@@ -401,15 +426,21 @@ fn lab(policies: &str, evolution: Evolution) -> Lab {
         },
         secret,
         live,
+        fast: false,
     }
 }
 
 impl Lab {
     fn call(&mut self, session: &mut FakeSession, name: &str, arguments: Value) -> ToolResult {
-        let mut tools = McpTools::new(
+        let tools = McpTools::new(
             ReadTools::new(self.rig.config(), self.rig.env.clone(), &mut self.sessions),
             self.rig.gate.clone(),
         );
+        let mut tools = if self.fast {
+            tools.with_reconcile_clock(|| Box::new(FakeClock::default()))
+        } else {
+            tools
+        };
 
         tools.call_in(name, arguments.as_object().unwrap(), session)
     }
@@ -1084,6 +1115,8 @@ fn a_ddic_delete_is_always_asked_even_under_token() {
     );
 
     assert_ok(&deleted);
+    assert!(deleted.structured.get("runner_leftover").is_none());
+    assert!(deleted.structured.get("runner_leftovers").is_none());
     assert_eq!(session.asked(), 1);
     assert!(session.forms[0].0.message.contains("DELETE (permanent)"));
     assert!(session.forms[0].0.message.contains("DTEL:ZDTEL"));
@@ -1251,6 +1284,12 @@ fn a_class_that_stays_is_named_in_the_data_of_the_call_that_left_it() {
 
     assert!(result.is_error, "{}", result.text);
     assert!(leftover.starts_with(PREFIX), "{}", result.structured);
+    assert_eq!(
+        result.structured["runner_leftovers"],
+        json!([leftover]),
+        "{}",
+        result.structured
+    );
     assert!(
         result
             .text
@@ -1259,6 +1298,68 @@ fn a_class_that_stays_is_named_in_the_data_of_the_call_that_left_it() {
         result.text
     );
     assert!(result.structured.get("plan_token").is_none());
+}
+
+#[test]
+fn a_call_that_leaves_two_classes_names_both_and_keeps_the_first_in_runner_leftover() {
+    // The simulate sees the object. The reply of the delete POST is lost and from then on every
+    // preview fails, so the reconciliation needs its READ run; no delete of a class succeeds, so
+    // the class of the delete run and the class of the READ run both stay.
+    let world: Evolution = Box::new(|tick| {
+        if tick.posts <= 1 {
+            PRESENT
+        } else {
+            World {
+                broken: true,
+                ..World::default()
+            }
+        }
+    });
+    let mut lab = lab(TOKEN, world);
+    let token = token_of(&lab.plain("abap_delete_simulate", delete(&["DTEL:zdtel"])));
+
+    lab.fast = true;
+    lab.sessions.sap.borrow_mut().failing_deletes = 100;
+    lab.sessions
+        .sap
+        .borrow_mut()
+        .post_replies
+        .push_back(PostReply::Lost);
+
+    let result = lab.call(
+        &mut FakeSession::typing("ZDTEL"),
+        "abap_delete",
+        with_token(delete(&["DTEL:zdtel"]), &token),
+    );
+    let notes = result.structured["notes"].as_str().unwrap_or_default();
+    let in_stderr_order: Vec<&str> = notes
+        .lines()
+        .filter_map(|line| line.strip_prefix("RUNNER_LEFTOVER: "))
+        .collect();
+    let stays: Vec<String> = lab.sessions.sap.borrow().classes.keys().cloned().collect();
+
+    assert!(result.is_error, "{}", result.text);
+    assert_eq!(in_stderr_order.len(), 2, "{notes}");
+    assert_eq!(
+        result.structured["runner_leftovers"],
+        json!(in_stderr_order),
+        "{}",
+        result.structured
+    );
+    assert_eq!(
+        result.structured["runner_leftover"],
+        json!(in_stderr_order[0]),
+        "{}",
+        result.structured
+    );
+    assert_ne!(in_stderr_order[0], in_stderr_order[1]);
+    assert!(
+        in_stderr_order
+            .iter()
+            .all(|name| stays.contains(&name.to_string()))
+            && stays.len() == 2,
+        "{in_stderr_order:?} against {stays:?}"
+    );
 }
 
 // ---- the single in-flight slot -----------------------------------------------------------------------------------

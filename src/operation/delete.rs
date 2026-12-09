@@ -1185,8 +1185,8 @@ fn apply_reply(backend: &mut dyn DeleteBackend, batch: &mut Batch, row: &Row, re
 }
 
 /// A method include of a class can remain after SAP answers OK to a delete or a new session finds
-/// the object gone, so the row must not say deleted before the remains are read. The read is
-/// read-only; it is not a second delete.
+/// the object gone, so the row must not say deleted before the remains are read. That check only
+/// reads; it never sends a second delete.
 fn settle_deleted(
     backend: &mut dyn DeleteBackend,
     batch: &mut Batch,
