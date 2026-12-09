@@ -78,6 +78,8 @@ pub struct Sap {
     /// DELETE of a class answers 500 and does nothing, this many times.
     pub failing_deletes: usize,
     pub previews: usize,
+    /// The text of every data preview.
+    pub previewed: Vec<String>,
     /// The previews of the inactive version (`AS4LOCAL = 'N'`) answer HTTP 500.
     pub inactive_fails: bool,
     /// Runs when a classrun POST arrives, before it executes.
@@ -111,6 +113,7 @@ pub fn new_sap(stateful: bool, now: &Rc<Cell<Duration>>, evolution: Evolution) -
         now: now.clone(),
         failing_deletes: 0,
         previews: 0,
+        previewed: Vec::new(),
         inactive_fails: false,
         on_post: None,
         posted: Vec::new(),
@@ -275,6 +278,7 @@ impl Sap {
         use super::preview;
 
         self.previews += 1;
+        self.previewed.push(body.to_owned());
 
         let world = self.world();
         let none: &[Option<&str>] = &[];

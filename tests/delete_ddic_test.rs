@@ -14,7 +14,7 @@ use abapreach::operation::delete::{
 };
 use abapreach::operation::delete_adt::AdtDelete;
 use abapreach::operation::delete_ddic::{DdicDelete, DdicEnv, RunnerBatch, batch_unsent_failure};
-use abapreach::operation::deploy::CancelFlag;
+use abapreach::operation::deploy::{CancelFlag, InterruptAction};
 use abapreach::operation::payload::Kind;
 use abapreach::operation::runner_reconcile::Clock;
 use abapreach::operation::runner_template::{
@@ -23,7 +23,7 @@ use abapreach::operation::runner_template::{
 use abapreach::policy::{Confirmer, Policies};
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use common::runner_fake::{
-    Evolution, Opened, PostReply, Shared, Tick, World, http_session, new_sap, rfc_session,
+    Evolution, Opened, PostReply, Sap, Shared, Tick, World, http_session, new_sap, rfc_session,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -228,6 +228,21 @@ fn batch(
     plan: Option<&Plan>,
     cancel: &CancelFlag,
 ) -> Done {
+    batch_with(rig, backend, texts, tr, simulate, plan, cancel, false)
+}
+
+/// [`batch`] with the class reuse of the CLI, which a multi-row batch turns on.
+#[allow(clippy::too_many_arguments)]
+fn batch_with(
+    rig: &Rig,
+    backend: Backend,
+    texts: &[&str],
+    tr: Option<&str>,
+    simulate: bool,
+    plan: Option<&Plan>,
+    cancel: &CancelFlag,
+    reuse: bool,
+) -> Done {
     let directory = tempfile::tempdir().unwrap();
     let plan_path = directory.path().join("plan.json");
 
@@ -249,17 +264,22 @@ fn batch(
         .with_clock(Box::new(FakeClock {
             now: rig.now.clone(),
         }));
-    let mut outcome = delete::run_until(
-        &mut ddic,
-        &context,
-        &targets(texts),
-        tr,
-        simulate,
-        &plan_path,
-        &mut || cancel.is_set(),
-    );
 
-    ddic.finish(&mut outcome);
+    if reuse {
+        ddic = ddic.with_class_reuse();
+    }
+
+    let rows = targets(texts);
+    let outcome = ddic.guarded(&rows, |ddic| {
+        let mut outcome =
+            delete::run_until(ddic, &context, &rows, tr, simulate, &plan_path, &mut || {
+                cancel.is_set()
+            });
+
+        ddic.finish(&mut outcome);
+
+        outcome
+    });
 
     Done {
         outcome,
@@ -360,6 +380,20 @@ fn clean(rig: &Rig) {
     let sap = rig.sap.borrow();
 
     assert!(sap.classes.is_empty(), "every runner class is removed");
+}
+
+/// Whether nothing but a read followed the last classrun POST: a retired class is left alone.
+fn reads_after_post(sap: &Sap) -> bool {
+    let at = sap
+        .log
+        .iter()
+        .rposition(|(_, line)| line.starts_with("POST /sap/bc/adt/oo/classrun/"));
+    let after = at.map(|at| &sap.log[at + 1..]).unwrap_or_default();
+
+    !after.is_empty()
+        && after.iter().all(|(_, line)| {
+            line.starts_with("GET ") || line.starts_with("POST /sap/bc/adt/datapreview/")
+        })
 }
 
 // --- tests -----------------------------------------------------------------------------------
@@ -2167,5 +2201,326 @@ fn a_mixed_batch_that_deleted_an_adt_row_does_not_fall_back_when_the_runner_star
         let combined = batch_unsent_failure(&ddic, &adt);
 
         assert_eq!(combined.is_some(), !wrote, "ADT wrote: {wrote}");
+    }
+}
+
+/// A batch the CLI runs with the shared class of a multi-row delete.
+fn reused(
+    rig: &Rig,
+    backend: Backend,
+    texts: &[&str],
+    simulate: bool,
+    plan: Option<&Plan>,
+) -> Done {
+    batch_with(
+        rig,
+        backend,
+        texts,
+        None,
+        simulate,
+        plan,
+        &CancelFlag::new(),
+        true,
+    )
+}
+
+/// How often a request line equals `line` exactly.
+fn exact(rig: &Rig, line: &str) -> usize {
+    rig.sap
+        .borrow()
+        .log
+        .iter()
+        .filter(|(_, entry)| entry == line)
+        .count()
+}
+
+#[test]
+fn single_cli_keeps_full_cycle() {
+    for backend in BACKENDS {
+        let plain = rig(constant(present()), vec![PostReply::Output(sim_ok(HASH_A))]);
+        let shared = rig(constant(present()), vec![PostReply::Output(sim_ok(HASH_A))]);
+        let off = batch(
+            &plain,
+            backend,
+            &["DTEL:ZDTEL"],
+            None,
+            true,
+            None,
+            &CancelFlag::new(),
+        );
+        let on = reused(&shared, backend, &["DTEL:ZDTEL"], true, None);
+
+        assert_eq!(on.outcome.exit, 0, "{backend:?} {}", on.outcome.stdout);
+        assert!(
+            on.outcome.stdout.contains("removed after the run"),
+            "{backend:?}"
+        );
+        assert!(
+            !on.outcome.stdout.contains("kept for the batch"),
+            "{backend:?}"
+        );
+        // A one-row batch keeps the cycle of one run: the same requests as without reuse.
+        assert_eq!(
+            shared.sap.borrow().log.len(),
+            plain.sap.borrow().log.len(),
+            "{backend:?}"
+        );
+        assert_eq!(off.outcome.exit, 0, "{backend:?}");
+        clean(&shared);
+    }
+}
+
+#[test]
+fn three_batch_calls_share_one_class() {
+    let texts = ["DTEL:ZA", "DTEL:ZB", "DTEL:ZC"];
+
+    for backend in BACKENDS {
+        let sim = rig(
+            constant(present()),
+            [HASH_A, HASH_B, HASH_C]
+                .map(|hash| PostReply::Output(sim_ok(hash)))
+                .to_vec(),
+        );
+        let simulated = reused(&sim, backend, &texts, true, None);
+        let del = rig(gone_after_post(), vec![PostReply::Output(deleted()); 3]);
+        let removed = reused(&del, backend, &texts, false, Some(&plan_of(&simulated)));
+
+        assert_eq!(
+            simulated.outcome.exit, 0,
+            "{backend:?} {}",
+            simulated.outcome.stdout
+        );
+        assert_eq!(
+            removed.outcome.exit, 0,
+            "{backend:?} {}",
+            removed.outcome.stdout
+        );
+        assert_eq!(removed.outcome.stderr, "", "{backend:?}");
+        assert_eq!(
+            removed
+                .outcome
+                .stdout
+                .matches("kept for the batch, removed at its end")
+                .count(),
+            3,
+            "{backend:?}"
+        );
+
+        // One class serves the whole batch.
+        for rig in [&sim, &del] {
+            assert_eq!(exact(rig, "POST /sap/bc/adt/oo/classes"), 1, "{backend:?}");
+            assert_eq!(rig.sap.borrow().count("DELETE "), 1, "{backend:?}");
+        }
+
+        assert_eq!(
+            sim.sap.borrow().count("PUT ") + del.sap.borrow().count("PUT "),
+            6,
+            "{backend:?}"
+        );
+        assert_eq!(
+            sim.sap.borrow().count("/sap/bc/adt/activation")
+                + del.sap.borrow().count("/sap/bc/adt/activation"),
+            6,
+            "{backend:?}"
+        );
+
+        // Each POST ran its own row: the payload of the class it ran names that row.
+        let pairs: Vec<(String, String)> = [&sim, &del]
+            .into_iter()
+            .flat_map(|rig| {
+                posted(rig)
+                    .iter()
+                    .map(|payload| {
+                        (
+                            value(payload, "MODE").unwrap_or_default().to_owned(),
+                            value(payload, "NAME").unwrap_or_default().to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let expected: Vec<(String, String)> = ["DELETE_SIM", "DELETE"]
+            .into_iter()
+            .flat_map(|mode| ["ZA", "ZB", "ZC"].map(|name| (mode.to_owned(), name.to_owned())))
+            .collect();
+
+        assert_eq!(pairs, expected, "{backend:?}");
+        clean(&sim);
+        clean(&del);
+    }
+}
+
+#[test]
+fn uncertain_replies_retire_the_class_without_mutation() {
+    for reply in [
+        PostReply::Status(504, String::new()),
+        PostReply::Output("not a protocol line".to_owned()),
+    ] {
+        let rig = rig(constant(present()), vec![reply]);
+        let done = reused(&rig, Backend::Http, &["DTEL:ZA", "DTEL:ZB"], true, None);
+
+        let (out, err) = (&done.outcome.stdout, &done.outcome.stderr);
+
+        assert_eq!(done.outcome.exit, 1, "{out}");
+        assert!(
+            err.contains("RUNNER_LEFTOVER") && err.contains("may still be in progress"),
+            "{err}"
+        );
+        assert!(out.contains("SKIPPED DTEL ZB"), "{out}");
+
+        let sap = rig.sap.borrow();
+
+        assert_eq!(sap.posts, 1, "the POST is never resent");
+        assert_eq!(sap.classes.len(), 1, "the class of the uncertain run stays");
+        assert!(reads_after_post(&sap), "only reads follow the POST");
+    }
+}
+
+#[test]
+fn a_real_delete_with_a_504_reconciles_the_row_without_reading_the_class() {
+    let texts = ["DTEL:ZA", "DTEL:ZB"];
+    let plan = plan_of_rows(None, &[("DTEL", "ZA", HASH_A), ("DTEL", "ZB", HASH_B)]);
+    // The run went through and SAP deleted the object; the 504 lost its report.
+    let del = rig(
+        gone_after_post(),
+        vec![PostReply::Status(504, String::new())],
+    );
+    let done = reused(&del, Backend::Http, &texts, false, Some(&plan));
+    let (out, err) = (&done.outcome.stdout, &done.outcome.stderr);
+
+    assert_eq!(done.outcome.exit, 1, "{out} {err}");
+    assert!(out.contains("DELETED (reconciled)"), "{out}");
+    assert!(out.contains("SKIPPED DTEL ZB"), "{out}");
+    assert!(
+        err.contains("RUNNER_LEFTOVER") && err.contains("may still be in progress"),
+        "{err}"
+    );
+
+    let sap = del.sap.borrow();
+
+    assert_eq!(sap.posts, 1, "{out}");
+    assert_eq!(sap.classes.len(), 1, "{err}");
+    assert!(reads_after_post(&sap), "the row is reconciled, {out}");
+
+    // The retired class may still be running: no preview, reconciliation included, names it.
+    let retired = sap.classes.keys().next().expect("the retired class");
+
+    assert!(sap.previewed.iter().all(|body| !body.contains(retired)));
+}
+
+#[test]
+fn an_interrupt_between_two_rows_is_deferred_and_the_class_is_removed() {
+    let texts = ["DTEL:ZA", "DTEL:ZB"];
+
+    for backend in BACKENDS {
+        let sim = rig(
+            constant(present()),
+            [HASH_A, HASH_B]
+                .map(|hash| PostReply::Output(sim_ok(hash)))
+                .to_vec(),
+        );
+        let plan = plan_of(&reused(&sim, backend, &texts, true, None));
+        let cancel = CancelFlag::new();
+        let action = Rc::new(Cell::new(None));
+        // The interrupt arrives while the first row's delete is checked from a new session: its run
+        // is over, the second row has not started, and the batch keeps its class.
+        let world: Evolution = {
+            let (cancel, action) = (cancel.clone(), action.clone());
+
+            Box::new(move |tick: &Tick| {
+                if tick.posts == 0 {
+                    return present();
+                }
+
+                if action.get().is_none() {
+                    action.set(Some(cancel.on_interrupt()));
+                    assert_eq!(cancel.on_interrupt(), InterruptAction::Deferred);
+                }
+
+                World::default()
+            })
+        };
+        let del = rig(world, vec![PostReply::Output(deleted()); 2]);
+        let done = batch_with(
+            &del,
+            backend,
+            &texts,
+            None,
+            false,
+            Some(&plan),
+            &cancel,
+            true,
+        );
+        let (out, err) = (&done.outcome.stdout, &done.outcome.stderr);
+
+        assert_eq!(
+            action.get(),
+            Some(InterruptAction::Deferred),
+            "{backend:?} {out}"
+        );
+        assert_eq!(done.outcome.exit, 130, "{out} {err}");
+        assert!(out.contains("DELETE: DELETED"), "{out}");
+        assert!(out.contains("SKIPPED DTEL ZB"), "{out}");
+        assert!(!err.contains("RUNNER_LEFTOVER"), "{err}");
+        assert_eq!(del.sap.borrow().posts, 1, "the second row never ran");
+        assert_eq!(del.sap.borrow().count("DELETE "), 1, "{out}");
+        clean(&del);
+    }
+}
+
+#[test]
+fn a_failed_close_keeps_every_row_status_and_reports_the_class() {
+    let rig = rig(
+        constant(present()),
+        [HASH_A, HASH_B]
+            .map(|hash| PostReply::Output(sim_ok(hash)))
+            .to_vec(),
+    );
+
+    rig.sap.borrow_mut().failing_deletes = 10;
+
+    let done = reused(&rig, Backend::Http, &["DTEL:ZA", "DTEL:ZB"], true, None);
+    let (out, err) = (&done.outcome.stdout, &done.outcome.stderr);
+
+    assert!(out.contains("SUMMARY: 2 OK, 0 FAILED, 0 SKIPPED"), "{out}");
+    assert_eq!(done.outcome.exit, 1, "{out} {err}");
+    assert!(
+        err.contains("RUNNER_LEFTOVER: YTEST_ABAPREACH_RUN_"),
+        "{err}"
+    );
+    assert_eq!(rig.sap.borrow().classes.len(), 1, "the class stays");
+}
+
+#[test]
+fn a_deferred_interrupt_before_the_first_row_skips_every_row_in_both_loops() {
+    let texts = ["DTEL:ZA", "DTEL:ZB"];
+    let plan = plan_of_rows(None, &[("DTEL", "ZA", HASH_A), ("DTEL", "ZB", HASH_B)]);
+
+    for backend in BACKENDS {
+        for simulate in [true, false] {
+            let rig = rig(constant(present()), Vec::new());
+            let cancel = CancelFlag::new();
+            let _held = cancel.hold_write();
+
+            // The batch holds the same guard, so the interrupt is deferred, not fatal.
+            assert_eq!(cancel.on_interrupt(), InterruptAction::Deferred);
+
+            let done = batch_with(
+                &rig,
+                backend,
+                &texts,
+                None,
+                simulate,
+                Some(&plan),
+                &cancel,
+                true,
+            );
+            let out = &done.outcome.stdout;
+
+            assert_eq!(done.outcome.exit, 130, "{backend:?} {simulate} {out}");
+            assert!(out.contains("SUMMARY: 0 OK, 0 FAILED, 2 SKIPPED"), "{out}");
+            assert_eq!(rig.sap.borrow().posts, 0, "{backend:?} {simulate}");
+            clean(&rig);
+        }
     }
 }

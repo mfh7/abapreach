@@ -14,16 +14,29 @@
 //! definition and the TADIR row gone. A lost reply is settled once, read-only, and never resent.
 //! A leftover runner class, a partial delete, an uncertain status, a signal, or a STOP ends the
 //! batch; the rest is `SKIPPED`.
+//!
+//! A `delete` batch of two or more DDIC or `TRAN` rows keeps one temporary class for all of its
+//! runs: the first creates it, every later one rewrites and activates it under the same name, and
+//! the end of the batch removes it. A run whose classrun may still be going retires the class
+//! instead, and the last row's status does not change when the end of the batch reports a class
+//! that stays: that is the stderr leftover and exit 1.
+//!
+//! While the batch keeps a class, [`DdicDelete::guarded`] holds the write guard of the cancel flag
+//! from the first row to the end of the batch, so a Ctrl-C between two rows is deferred, not
+//! fatal: the batch takes no more rows (the rest is `SKIPPED`) and `finish` removes the class.
 
 use crate::backend::{BackendKind, Failure};
-use crate::cli::DeleteKind;
+use crate::cli::{DeleteKind, DeleteTarget};
 use crate::config::Connection;
 use crate::domain::{Outcome, Status};
 use crate::operation::delete::{DeleteBackend, DeleteReply, ObjectFacts, Reconcile, RowPlan};
 use crate::operation::delete_adt::{AdtDelete, Opener};
 use crate::operation::deploy::CancelFlag;
 use crate::operation::payload::{self, Kind, Mode};
-use crate::operation::runner::{CycleInput, PostRoute, RunnerEnd, RunnerRun, STATELESS, run_cycle};
+use crate::operation::runner::{
+    ClassScope, CycleExtras, CycleInput, PostRoute, RunnerEnd, RunnerRun, STATELESS, ScopeClose,
+    run_cycle, run_cycle_in,
+};
 use crate::operation::runner_evidence::{Expect, Proof, confirm, judge, read_evidence};
 use crate::operation::runner_reconcile::{
     Clock, Intent, ReadRun, Subject, SystemClock, Verdict, reconcile, settle,
@@ -99,6 +112,10 @@ pub struct DdicDelete<'a> {
     unsent: Option<(Failure, String)>,
     /// The runner class of the last run, for the reconciliation.
     runner: Option<String>,
+    /// The CLI turns the shared class of a multi-row batch on; MCP leaves it off.
+    reuse: bool,
+    /// The class this batch keeps, when reuse is on and the batch has two or more runner rows.
+    scope: Option<ClassScope>,
 }
 
 impl<'a> DdicDelete<'a> {
@@ -119,7 +136,45 @@ impl<'a> DdicDelete<'a> {
             started: 0,
             unsent: None,
             runner: None,
+            reuse: false,
+            scope: None,
         }
+    }
+
+    /// Shares one temporary class over the runner rows of this batch. The CLI turns it on; a
+    /// batch with fewer than two runner rows keeps the cycle of a single run.
+    pub fn with_class_reuse(mut self) -> Self {
+        self.reuse = true;
+
+        self
+    }
+
+    /// Whether a batch of rows of these kinds keeps one class: reuse is on and two or more rows
+    /// run in the runner. One shared class pays off only from the second runner row on; a one-row
+    /// batch keeps the full cycle of a single run.
+    fn shares_class(&self, kinds: impl Iterator<Item = DeleteKind>) -> bool {
+        self.reuse
+            && kinds
+                .filter(|kind| matches!(kind, DeleteKind::Runner(_)))
+                .count()
+                >= 2
+    }
+
+    /// Runs the whole batch of `targets`, including its [`finish`](Self::finish), under the
+    /// interrupt guard of a kept class. While the batch keeps a class, a Ctrl-C between two rows
+    /// must not end the process: the interrupt is deferred, the batch takes no more rows, and
+    /// `finish` removes the class before the process ends. The guard is held until `batch` returns.
+    pub fn guarded<R>(
+        &mut self,
+        targets: &[DeleteTarget],
+        batch: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let cancel = self.cancel.clone();
+        let _hold = self
+            .shares_class(targets.iter().map(|target| target.kind))
+            .then(|| cancel.hold_write());
+
+        batch(self)
     }
 
     /// A fixed source of run nonces, for tests.
@@ -163,6 +218,8 @@ impl<'a> DdicDelete<'a> {
     /// Adds the notes, the STOP, and the leftover to the outcome of the batch, and sets the exit
     /// code the runner rules ask for: a signal 130, a leftover class 1, a STOP 2.
     pub fn finish(&mut self, outcome: &mut Outcome) {
+        self.close_scope();
+
         let mut parts: Vec<String> = Vec::new();
 
         if !outcome.stderr.is_empty() {
@@ -187,6 +244,24 @@ impl<'a> DdicDelete<'a> {
             self.stop.is_some(),
         ) {
             outcome.exit = code;
+        }
+    }
+
+    /// Closes the class this batch kept: it is removed and proven gone from fresh sessions. Its
+    /// notes join the batch notes, and a class that stays is the leftover of the batch.
+    fn close_scope(&mut self) {
+        let Some(scope) = self.scope.as_mut() else {
+            return;
+        };
+        // The close never writes a source, so this build is never called.
+        let unused = |_: &str, _: OutType| Ok(String::new());
+        let input = cycle_input(&self.env, "delete", &unused);
+        let ScopeClose { notes, leftover } = scope.close(&input, &mut *self.open, &self.cancel);
+
+        self.notes.extend(notes);
+
+        if leftover.is_some() {
+            self.leftover = leftover;
         }
     }
 
@@ -217,9 +292,22 @@ impl<'a> DdicDelete<'a> {
             Mode::Delete => RunMode::Delete,
             _ => RunMode::DeleteSim,
         };
-        let mut run = cycle(&self.env, &mut *self.open, kind, &lines, &self.cancel)?;
+        let mut run = cycle(
+            &self.env,
+            &mut *self.open,
+            self.scope.as_mut(),
+            kind,
+            &lines,
+            &self.cancel,
+        )?;
 
         settle(&mut run, &nonce, run_mode);
+
+        // An answered POST whose status cannot be believed retires the class of the batch: its
+        // run may still be going, so the close must not delete it.
+        if let Some(scope) = self.scope.as_mut() {
+            scope.retire_if_uncertain(&mut run);
+        }
 
         self.absorb(&run);
 
@@ -296,8 +384,9 @@ impl<'a> DdicDelete<'a> {
         self.notes.extend(evidence.notes.iter().cloned());
 
         // A class that stays is reported as the leftover of the run; it must not turn a delete
-        // that the new session confirms into a partial one.
-        if self.leftover.is_some() {
+        // that the new session confirms into a partial one. A class the batch still keeps is no
+        // leftover at all: the run after this row rewrites it.
+        if self.leftover.is_some() || self.scope.is_some() {
             evidence.runner = Ok(None);
         }
 
@@ -325,7 +414,12 @@ impl DeleteBackend for DdicDelete<'_> {
         let DeleteKind::Runner(kind) = kind else {
             return Reconcile::Failed(format!("{kind} is not a runner type"));
         };
-        let runner = self.runner.clone().unwrap_or_default();
+        // The class belongs to the batch: one it retired may still be going and is reported by
+        // its run, never proven. The read takes a class name, so it takes one no class has.
+        let runner = match self.scope {
+            Some(_) => "_".to_owned(),
+            None => self.runner.clone().unwrap_or_default(),
+        };
         let subject = Subject {
             kind,
             name,
@@ -406,6 +500,10 @@ impl DeleteBackend for DdicDelete<'_> {
             }
         }
 
+        if self.shares_class(rows.iter().map(|(kind, _)| *kind)) {
+            self.scope = Some(ClassScope::default());
+        }
+
         Ok(())
     }
 
@@ -463,7 +561,8 @@ impl DeleteBackend for DdicDelete<'_> {
     }
 
     fn stops_batch(&self) -> bool {
-        self.stopped
+        // A deferred shutdown must stop simulation between rows.
+        self.stopped || (self.scope.is_some() && self.cancel.is_set())
     }
 }
 
@@ -568,10 +667,31 @@ impl DeleteBackend for RunnerBatch<'_> {
     }
 }
 
-/// The class cycle of one run: the template of the type with the payload lines.
+fn cycle_input<'a>(
+    env: &'a DdicEnv,
+    operation: &'a str,
+    build: &'a dyn Fn(&str, OutType) -> Result<String, String>,
+) -> CycleInput<'a> {
+    CycleInput {
+        operation,
+        sid: &env.sid,
+        client: &env.client,
+        conn: &env.conn,
+        prefix: &env.prefix,
+        user: &env.user,
+        language: &env.language,
+        backend: env.backend,
+        rfc_available: env.rfc_available,
+        build,
+    }
+}
+
+/// The class cycle of one run: the template of the type with the payload lines. A scope keeps
+/// the runner class of the batch; `None` is a run of its own.
 fn cycle(
     env: &DdicEnv,
     open: &mut Opener<'_>,
+    scope: Option<&mut ClassScope>,
     kind: Kind,
     payload_lines: &[String],
     cancel: &CancelFlag,
@@ -582,20 +702,19 @@ fn cycle(
         .ok_or_else(|| format!("no runner template for {}", kind.token()))?;
     let build = |class: &str, out: OutType| generate_for(template, class, payload_lines, out);
     let operation = format!("delete {}", kind.token());
-    let input = CycleInput {
-        operation: &operation,
-        sid: &env.sid,
-        client: &env.client,
-        conn: &env.conn,
-        prefix: &env.prefix,
-        user: &env.user,
-        language: &env.language,
-        backend: env.backend,
-        rfc_available: env.rfc_available,
-        build: &build,
-    };
+    let input = cycle_input(env, &operation, &build);
 
-    Ok(run_cycle(&input, open, PostRoute::Cycle, cancel))
+    Ok(match scope {
+        Some(scope) => run_cycle_in(
+            scope,
+            &input,
+            open,
+            PostRoute::Cycle,
+            cancel,
+            &CycleExtras::default(),
+        ),
+        None => run_cycle(&input, open, PostRoute::Cycle, cancel),
+    })
 }
 
 /// The extra `READ` run of a reconciliation, with its own nonce and the flag it is given.
@@ -624,7 +743,7 @@ fn read_once(
         Err(reason) => return failed(reason),
     };
 
-    match cycle(env, open, kind, &lines, fresh) {
+    match cycle(env, open, None, kind, &lines, fresh) {
         Ok(run) => ReadRun::from_run(&run, &parsed),
         Err(reason) => failed(reason),
     }

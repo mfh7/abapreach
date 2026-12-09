@@ -1939,23 +1939,32 @@ fn delete_runner_attempt(
             DdicEnv::of(connection, selection.backend),
             &mut open_runner,
             cancel.clone(),
-        );
-        let mut outcome = {
-            let mut mixed = RunnerBatch::new(&mut adt, &mut runner);
+        )
+        .with_class_reuse();
+        let mut outcome = runner.guarded(targets, |runner| {
+            let mut outcome = {
+                let mut mixed = RunnerBatch::new(&mut adt, runner);
 
-            delete::run_until(
-                &mut mixed,
-                &context,
-                targets,
-                tr,
-                simulate,
-                plan,
-                &mut || cancel.is_set(),
-            )
-        };
+                delete::run_until(
+                    &mut mixed,
+                    &context,
+                    targets,
+                    tr,
+                    simulate,
+                    plan,
+                    &mut || cancel.is_set(),
+                )
+            };
 
-        runner.finish(&mut outcome);
+            runner.finish(&mut outcome);
 
+            outcome
+        });
+
+        // A Ctrl-C after the batch's last check is deferred while the guard is held: still 130.
+        if cancel.is_set() {
+            outcome.exit = 130;
+        }
         (
             outcome,
             batch_unsent_failure(&runner, &adt),

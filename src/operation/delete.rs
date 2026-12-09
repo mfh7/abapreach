@@ -921,6 +921,11 @@ pub fn simulate(
     }
 
     for (index, row) in rows.iter().enumerate() {
+        if backend.stops_batch() {
+            batch.skip_rest(&rows[index..]);
+            break;
+        }
+
         batch.start(row);
 
         let label = if mixed {
@@ -963,11 +968,6 @@ pub fn simulate(
                     result.contents = ready.contents;
                 }
             }
-        }
-
-        if backend.stops_batch() {
-            batch.skip_rest(&rows[index + 1..]);
-            break;
         }
     }
 
