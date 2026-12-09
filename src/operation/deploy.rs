@@ -312,6 +312,11 @@ impl CancelFlag {
             };
         }
 
+        // The cancel flag is set before the guards are read, so a `Deferred` answer is never
+        // preceded by a caller's check that missed it. The shutdown stays with `Deferred`: an
+        // `ExitNow` must not end an MCP loop (it ends on a shutdown) before the handler exits 130.
+        self.set();
+
         if !self.lock_held() && self.write_in_flight.load(Ordering::SeqCst) == 0 {
             return InterruptAction::ExitNow;
         }
