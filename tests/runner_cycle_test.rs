@@ -5222,3 +5222,62 @@ fn a_warm_call_that_never_starts_leaves_the_class_to_close() {
     assert_eq!(sap.borrow().count(Step::Delete), 1);
     assert!(sap.borrow().classes.is_empty());
 }
+
+thread_local! {
+    /// The SAP of the scope that runs on this thread. The announcer must be `Send` and `Sync`, so
+    /// it cannot hold the SAP itself.
+    static WATCHED: RefCell<Option<Shared>> = const { RefCell::new(None) };
+    /// Each line the scope announced, with the number of classes SAP held at that moment.
+    static ANNOUNCED: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn note_announcement(line: &str) {
+    let held = WATCHED.with(|sap| {
+        sap.borrow()
+            .as_ref()
+            .map_or(0, |sap| sap.borrow().classes.len())
+    });
+
+    ANNOUNCED.with(|seen| seen.borrow_mut().push((held, line.to_owned())));
+}
+
+#[test]
+fn a_scope_names_each_class_it_creates_once_and_before_the_create() {
+    let sap = new_sap(true);
+    let cancel = CancelFlag::new();
+    let mut scope = ClassScope::announcing(note_announcement);
+
+    WATCHED.with(|watched| *watched.borrow_mut() = Some(sap.clone()));
+    ANNOUNCED.with(|seen| seen.borrow_mut().clear());
+
+    let first = scoped_row(&mut scope, &sap, &cancel);
+
+    scoped_row(&mut scope, &sap, &cancel);
+    assert!(close_scope(&mut scope, &sap, &cancel).leftover.is_none());
+
+    // The close ended the class, so the next call creates one again and names it again.
+    let again = scoped_row(&mut scope, &sap, &cancel);
+
+    assert!(close_scope(&mut scope, &sap, &cancel).leftover.is_none());
+
+    let lines = ANNOUNCED.with(|seen| seen.borrow().clone());
+    let names = [first.name, again.name].map(|name| name.expect("a runner name"));
+
+    assert_eq!(
+        lines.len(),
+        2,
+        "{lines:?}: one for each class that was created"
+    );
+
+    for ((existing, line), name) in lines.iter().zip(&names) {
+        assert_eq!(*existing, 0, "the class did not exist yet");
+        assert!(line.starts_with("I: ") && line.contains(name), "{line}");
+    }
+}
+
+#[test]
+fn a_class_scope_with_an_announcer_stays_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<ClassScope>();
+}

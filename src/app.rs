@@ -54,7 +54,7 @@ use crate::transport::{Request, Response, SadtTransport, TransportError};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -1881,6 +1881,12 @@ fn delete_attempt(
     .noted(note)
 }
 
+/// A failed write to stderr must not stop a batch that holds a temporary class, so the line is
+/// printed on a best-effort basis, as the lines of the signal handler are.
+fn announce_on_stderr(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// One attempt of a delete batch with DDIC rows: those rows run in their own temporary class, the
 /// other rows over the ADT backend the router picked.
 #[allow(clippy::too_many_arguments)]
@@ -1940,7 +1946,8 @@ fn delete_runner_attempt(
             &mut open_runner,
             cancel.clone(),
         )
-        .with_class_reuse();
+        .with_class_reuse()
+        .with_announce(announce_on_stderr);
         let mut outcome = runner.guarded(targets, |runner| {
             let mut outcome = {
                 let mut mixed = RunnerBatch::new(&mut adt, runner);

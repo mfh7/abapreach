@@ -25,7 +25,7 @@ use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use common::runner_fake::{
     Evolution, Opened, PostReply, Sap, Shared, Tick, World, http_session, new_sap, rfc_session,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -173,6 +173,29 @@ fn rig(world: Evolution, replies: Vec<PostReply>) -> Rig {
     Rig { sap, now }
 }
 
+thread_local! {
+    /// The SAP of the batch that runs on this thread. The announcer must be `Send`, so it cannot
+    /// hold the SAP itself.
+    static WATCHED: RefCell<Option<Shared>> = const { RefCell::new(None) };
+    /// Each line the batch announced, with the number of runner classes SAP held at that moment.
+    static ANNOUNCED: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn record_announcement(line: &str) {
+    let held = WATCHED.with(|sap| {
+        sap.borrow()
+            .as_ref()
+            .map_or(0, |sap| sap.borrow().classes.len())
+    });
+
+    ANNOUNCED.with(|seen| seen.borrow_mut().push((held, line.to_owned())));
+}
+
+/// The lines announced since the last batch started.
+fn announced() -> Vec<(usize, String)> {
+    ANNOUNCED.with(|seen| seen.borrow().clone())
+}
+
 fn opened(backend: Backend, sap: &Shared) -> Opened {
     match backend {
         Backend::Http => http_session(sap),
@@ -259,11 +282,15 @@ fn batch_with(
     };
     let sap = rig.sap.clone();
     let mut open = move || opened(backend, &sap);
+    WATCHED.with(|sap| *sap.borrow_mut() = Some(rig.sap.clone()));
+    ANNOUNCED.with(|seen| seen.borrow_mut().clear());
+
     let mut ddic = DdicDelete::new(env(backend), &mut open, cancel.clone())
         .with_nonce(Box::new(|| NONCE.to_owned()))
         .with_clock(Box::new(FakeClock {
             now: rig.now.clone(),
-        }));
+        }))
+        .with_announce(record_announcement);
 
     if reuse {
         ddic = ddic.with_class_reuse();
@@ -2212,16 +2239,19 @@ fn reused(
     simulate: bool,
     plan: Option<&Plan>,
 ) -> Done {
-    batch_with(
-        rig,
-        backend,
-        texts,
-        None,
-        simulate,
-        plan,
-        &CancelFlag::new(),
-        true,
-    )
+    reused_with(rig, backend, texts, simulate, plan, &CancelFlag::new())
+}
+
+/// [`reused`] with the cancel flag of the caller.
+fn reused_with(
+    rig: &Rig,
+    backend: Backend,
+    texts: &[&str],
+    simulate: bool,
+    plan: Option<&Plan>,
+    cancel: &CancelFlag,
+) -> Done {
+    batch_with(rig, backend, texts, None, simulate, plan, cancel, true)
 }
 
 /// How often a request line equals `line` exactly.
@@ -2441,16 +2471,7 @@ fn an_interrupt_between_two_rows_is_deferred_and_the_class_is_removed() {
             })
         };
         let del = rig(world, vec![PostReply::Output(deleted()); 2]);
-        let done = batch_with(
-            &del,
-            backend,
-            &texts,
-            None,
-            false,
-            Some(&plan),
-            &cancel,
-            true,
-        );
+        let done = reused_with(&del, backend, &texts, false, Some(&plan), &cancel);
         let (out, err) = (&done.outcome.stdout, &done.outcome.stderr);
 
         assert_eq!(
@@ -2505,16 +2526,7 @@ fn a_deferred_interrupt_before_the_first_row_skips_every_row_in_both_loops() {
             // The batch holds the same guard, so the interrupt is deferred, not fatal.
             assert_eq!(cancel.on_interrupt(), InterruptAction::Deferred);
 
-            let done = batch_with(
-                &rig,
-                backend,
-                &texts,
-                None,
-                simulate,
-                Some(&plan),
-                &cancel,
-                true,
-            );
+            let done = reused_with(&rig, backend, &texts, simulate, Some(&plan), &cancel);
             let out = &done.outcome.stdout;
 
             assert_eq!(done.outcome.exit, 130, "{backend:?} {simulate} {out}");
@@ -2523,4 +2535,110 @@ fn a_deferred_interrupt_before_the_first_row_skips_every_row_in_both_loops() {
             clean(&rig);
         }
     }
+}
+
+#[test]
+fn the_shared_class_is_named_before_it_is_created_and_a_single_row_names_none() {
+    for backend in BACKENDS {
+        let many = rig(
+            constant(present()),
+            [HASH_A, HASH_B, HASH_C]
+                .map(|hash| PostReply::Output(sim_ok(hash)))
+                .to_vec(),
+        );
+        let single = rig(constant(present()), vec![PostReply::Output(sim_ok(HASH_A))]);
+
+        reused(
+            &many,
+            backend,
+            &["DTEL:ZA", "DTEL:ZB", "DTEL:ZC"],
+            true,
+            None,
+        );
+
+        let named = announced();
+
+        reused(&single, backend, &["DTEL:ZA"], true, None);
+
+        assert_eq!(named.len(), 1, "{backend:?} {named:?}");
+        assert_eq!(named[0].0, 0, "{backend:?}: no class existed yet");
+        assert!(
+            named[0].1.starts_with("I: ") && named[0].1.contains(PREFIX),
+            "{backend:?} {named:?}"
+        );
+        assert!(announced().is_empty(), "{backend:?}");
+        clean(&many);
+        clean(&single);
+    }
+}
+
+#[test]
+fn a_retired_class_and_the_class_of_a_reconciliation_read_are_both_reported() {
+    let texts = ["DTEL:ZA", "DTEL:ZB"];
+    let plan = plan_of_rows(None, &[("DTEL", "ZA", HASH_A), ("DTEL", "ZB", HASH_B)]);
+    // The 504 loses the report of the first row, and from then on every preview fails, so the
+    // reconciliation needs its READ run, whose class cannot be removed either.
+    let world: Evolution = Box::new(|tick: &Tick| {
+        if tick.posts == 0 {
+            present()
+        } else {
+            World {
+                broken: true,
+                ..World::default()
+            }
+        }
+    });
+    let del = rig(world, vec![PostReply::Status(504, String::new())]);
+
+    del.sap.borrow_mut().failing_deletes = 10;
+
+    let done = reused(&del, Backend::Http, &texts, false, Some(&plan));
+    let err = &done.outcome.stderr;
+    let named = announced();
+    let sap = del.sap.borrow();
+    let names: Vec<&String> = sap.classes.keys().collect();
+
+    assert_eq!(done.outcome.exit, 1, "{err}");
+    assert_eq!(names.len(), 2, "the retired class and the READ class stay");
+    assert_eq!(named.len(), 1, "{named:?}");
+
+    // The class the batch kept is the one that was announced; the other is the READ class.
+    let retired = names
+        .iter()
+        .find(|name| named[0].1.contains(name.as_str()))
+        .expect("the announced class stays");
+    let read = names
+        .iter()
+        .find(|name| name != &retired)
+        .expect("the READ class");
+    let expected = format!(
+        "RUNNER_LEFTOVER: {retired}\n\
+         hint: the classrun of this class may still be in progress; delete the class only after \
+         that run has ended\n\
+         RUNNER_LEFTOVER: {read}\n\
+         abapreach delete --simulate CLAS:{read} --plan <FILE> --conn dev\n\
+         abapreach delete CLAS:{read} --plan <FILE> --conn dev"
+    );
+
+    // Each class has its own block, the retired one first, and the stderr ends with them.
+    assert!(err.ends_with(&expected), "{err}");
+
+    // Nothing is reported earlier or twice: two leftover headers in all, one block for each class.
+    let headers = err
+        .lines()
+        .filter(|line| line.starts_with("RUNNER_LEFTOVER: "))
+        .count();
+
+    assert_eq!(headers, 2, "{err}");
+    assert_eq!(
+        err.matches(&format!("RUNNER_LEFTOVER: {retired}\n"))
+            .count(),
+        1,
+        "{err}"
+    );
+    assert_eq!(
+        err.matches(&format!("RUNNER_LEFTOVER: {read}\n")).count(),
+        1,
+        "{err}"
+    );
 }

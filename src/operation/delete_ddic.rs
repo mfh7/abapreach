@@ -15,11 +15,14 @@
 //! A leftover runner class, a partial delete, an uncertain status, a signal, or a STOP ends the
 //! batch; the rest is `SKIPPED`.
 //!
-//! A `delete` batch of two or more DDIC or `TRAN` rows keeps one temporary class for all of its
-//! runs: the first creates it, every later one rewrites and activates it under the same name, and
-//! the end of the batch removes it. A run whose classrun may still be going retires the class
-//! instead, and the last row's status does not change when the end of the batch reports a class
-//! that stays: that is the stderr leftover and exit 1.
+//! Only the CLI reuses a class: MCP runs every row in a class of its own. A CLI `delete` batch of
+//! two or more DDIC or `TRAN` rows keeps one temporary class for all of its runs: the first
+//! creates it, every later one rewrites and activates it under the same name, and the end of the
+//! batch removes it. The name of the class is printed before the first create, so a run that is
+//! interrupted leaves a name to look for. A run whose classrun may still be going retires the
+//! class instead, and the last row's status does not change when the end of the batch reports a
+//! class that stays: that is the stderr leftover and exit 1. Every class that stays is reported,
+//! the retired class and the class of a reconciliation read alike.
 //!
 //! While the batch keeps a class, [`DdicDelete::guarded`] holds the write guard of the cancel flag
 //! from the first row to the end of the batch, so a Ctrl-C between two rows is deferred, not
@@ -34,8 +37,8 @@ use crate::operation::delete_adt::{AdtDelete, Opener};
 use crate::operation::deploy::CancelFlag;
 use crate::operation::payload::{self, Kind, Mode};
 use crate::operation::runner::{
-    ClassScope, CycleExtras, CycleInput, PostRoute, RunnerEnd, RunnerRun, STATELESS, ScopeClose,
-    run_cycle, run_cycle_in,
+    Announce, ClassScope, CycleExtras, CycleInput, PostRoute, RunnerEnd, RunnerRun, STATELESS,
+    ScopeClose, run_cycle, run_cycle_in,
 };
 use crate::operation::runner_evidence::{Expect, Proof, confirm, judge, read_evidence};
 use crate::operation::runner_reconcile::{
@@ -100,8 +103,9 @@ pub struct DdicDelete<'a> {
     lines: Vec<String>,
     /// `W:` lines for the stderr.
     notes: Vec<String>,
-    /// `RUNNER_LEFTOVER` and the two cleanup commands.
-    leftover: Option<String>,
+    /// `RUNNER_LEFTOVER` and its hint or commands, one text for each class that stays, in the
+    /// order the batch left them.
+    leftover: Vec<String>,
     /// A condition that stops the command (exit 2).
     stop: Option<String>,
     interrupted: bool,
@@ -114,6 +118,8 @@ pub struct DdicDelete<'a> {
     runner: Option<String>,
     /// The CLI turns the shared class of a multi-row batch on; MCP leaves it off.
     reuse: bool,
+    /// Where the name of the shared class is printed; the CLI sets it.
+    announce: Option<Announce>,
     /// The class this batch keeps, when reuse is on and the batch has two or more runner rows.
     scope: Option<ClassScope>,
 }
@@ -129,7 +135,7 @@ impl<'a> DdicDelete<'a> {
             rows: Vec::new(),
             lines: Vec::new(),
             notes: Vec::new(),
-            leftover: None,
+            leftover: Vec::new(),
             stop: None,
             interrupted: false,
             stopped: false,
@@ -137,6 +143,7 @@ impl<'a> DdicDelete<'a> {
             unsent: None,
             runner: None,
             reuse: false,
+            announce: None,
             scope: None,
         }
     }
@@ -175,6 +182,14 @@ impl<'a> DdicDelete<'a> {
             .then(|| cancel.hold_write());
 
         batch(self)
+    }
+
+    /// The name of the shared class must be known before it is created, so the batch gives it to
+    /// `announce` at once; without this the batch announces nothing.
+    pub fn with_announce(mut self, announce: impl FnMut(&str) + Send + Sync + 'static) -> Self {
+        self.announce = Some(Box::new(announce));
+
+        self
     }
 
     /// A fixed source of run nonces, for tests.
@@ -232,15 +247,13 @@ impl<'a> DdicDelete<'a> {
             parts.push(format!("STOP: {stop}"));
         }
 
-        if let Some(leftover) = &self.leftover {
-            parts.push(leftover.clone());
-        }
+        parts.extend(self.leftover.iter().cloned());
 
         outcome.stderr = parts.join("\n");
 
         if let Some(code) = exit_override(
             self.interrupted || self.cancel.is_set(),
-            self.leftover.is_some(),
+            !self.leftover.is_empty(),
             self.stop.is_some(),
         ) {
             outcome.exit = code;
@@ -260,9 +273,7 @@ impl<'a> DdicDelete<'a> {
 
         self.notes.extend(notes);
 
-        if leftover.is_some() {
-            self.leftover = leftover;
-        }
+        self.leftover.extend(leftover);
     }
 
     /// Runs one row: the payload first (nothing is opened when it is refused), then the cycle.
@@ -362,9 +373,7 @@ impl<'a> DdicDelete<'a> {
             self.started += 1;
         }
 
-        if let Some(text) = run.leftover_text() {
-            self.leftover = Some(text);
-        }
+        self.leftover.extend(run.leftover_text());
 
         if run.interrupted {
             self.interrupted = true;
@@ -386,7 +395,7 @@ impl<'a> DdicDelete<'a> {
         // A class that stays is reported as the leftover of the run; it must not turn a delete
         // that the new session confirms into a partial one. A class the batch still keeps is no
         // leftover at all: the run after this row rewrites it.
-        if self.leftover.is_some() || self.scope.is_some() {
+        if !self.leftover.is_empty() || self.scope.is_some() {
             evidence.runner = Ok(None);
         }
 
@@ -464,7 +473,7 @@ impl DeleteBackend for DdicDelete<'_> {
             self.notes.extend(read.notes.iter().cloned());
 
             if let Some(text) = &read.leftover_text {
-                self.leftover = Some(text.clone());
+                self.leftover.push(text.clone());
                 self.stopped = true;
             }
         }
@@ -501,7 +510,10 @@ impl DeleteBackend for DdicDelete<'_> {
         }
 
         if self.shares_class(rows.iter().map(|(kind, _)| *kind)) {
-            self.scope = Some(ClassScope::default());
+            self.scope = Some(match self.announce.take() {
+                Some(announce) => ClassScope::announcing(announce),
+                None => ClassScope::default(),
+            });
         }
 
         Ok(())
