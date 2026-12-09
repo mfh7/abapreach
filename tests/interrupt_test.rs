@@ -81,7 +81,6 @@ fn ctrl_c_exits_at_once_without_a_lock_and_is_deferred_inside_one() {
     let cancel = CancelFlag::new();
 
     assert_eq!(cancel.on_interrupt(), InterruptAction::ExitNow);
-    assert!(!cancel.is_set());
     assert!(!cancel.lock_held());
 
     let scope = cancel.hold_lock();
@@ -94,6 +93,24 @@ fn ctrl_c_exits_at_once_without_a_lock_and_is_deferred_inside_one() {
 
     assert!(!cancel.lock_held());
     assert_eq!(cancel.on_interrupt(), InterruptAction::ExitNow);
+}
+
+#[test]
+fn an_interrupt_sets_the_cancel_flag_and_only_a_deferred_one_the_shutdown() {
+    // The state a caller sees after its guard ends, for each answer: `ExitNow` must leave the
+    // shutdown alone, because the MCP loop ends on a shutdown before the handler exits 130.
+    for (guarded, expected) in [
+        (true, InterruptAction::Deferred),
+        (false, InterruptAction::ExitNow),
+    ] {
+        let cancel = CancelFlag::new();
+        let guard = guarded.then(|| cancel.hold_write());
+
+        assert_eq!(cancel.on_interrupt(), expected);
+        drop(guard);
+        assert!(cancel.is_set(), "{expected:?}");
+        assert_eq!(cancel.is_shutdown(), guarded, "{expected:?}");
+    }
 }
 
 #[test]
