@@ -194,6 +194,17 @@ pub fn preview(columns: &[(&str, &[Option<&str>])]) -> String {
     xml
 }
 
+/// The two data previews that follow the delete of a program, its `TADIR` row and its `REPOSRC`
+/// rows. Both are empty, so nothing remains.
+pub fn no_remains() -> [String; 2] {
+    let none: &[Option<&str>] = &[];
+
+    [
+        preview(&[("OBJ_NAME", none)]),
+        preview(&[("PROGNAME", none)]),
+    ]
+}
+
 /// The replies of the `doctor` runner reads on one session after the discovery: the interface
 /// preview (found), an empty leftover search, the two preflight previews, the type of the classrun
 /// `OUT` parameter, the two orphan previews (no rows), and the system information of the

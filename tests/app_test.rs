@@ -3675,6 +3675,7 @@ fn delete_simulates_then_deletes_on_adt_and_proves_it_from_a_fresh_session() {
 
     replies.push(Ok(Response::text(200, DELETE_LOCK)));
     replies.push(Ok(Response::empty(200)));
+    replies.extend(common::no_remains().map(|body| Ok(Response::text(200, body))));
     fake.adt.push_back(scripted(replies));
 
     let (cell, session) = shared(ScriptedTransport::replies(vec![Ok(Response::text(
@@ -3734,6 +3735,7 @@ fn a_delete_with_a_plan_file_falls_back_to_rfc_when_adt_fails_before_sending() {
 
     replies.push(Ok(Response::text(200, DELETE_LOCK)));
     replies.push(Ok(Response::empty(200)));
+    replies.extend(common::no_remains().map(|body| Ok(Response::text(200, body))));
     fake.adt.push_back(scripted(vec![pre_send()]));
     fake.rfc.push_back(scripted(replies));
     fake.rfc
@@ -3805,6 +3807,7 @@ fn a_delete_plan_runs_on_rfc_when_adt_keeps_no_stateful_session() {
 
     replies.push(Ok(Response::text(200, DELETE_LOCK)));
     replies.push(Ok(Response::empty(200)));
+    replies.extend(common::no_remains().map(|body| Ok(Response::text(200, body))));
     fake.adt.push_back(Ok(Box::new(NoContext {
         inner: ScriptedTransport::replies(delete_facts()),
         answered: false,
@@ -4159,6 +4162,7 @@ fn a_lost_delete_reply_is_reconciled_once_and_the_batch_exits_1() {
     replies.push(Err(TransportError::PostSendUncertain(
         "reply lost".to_owned(),
     )));
+    replies.extend(common::no_remains().map(|body| Ok(Response::text(200, body))));
     fake.adt.push_back(scripted(replies));
     fake.adt
         .push_back(scripted(vec![Ok(Response::text(404, "<exc/>"))]));

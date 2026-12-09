@@ -2323,6 +2323,33 @@ fn a_class_with_neither_row_is_not_half_deleted() {
 }
 
 #[test]
+fn a_directory_row_flagged_deleted_without_source_rows_is_not_half_deleted() {
+    let flagged = |object: &str, name: &str| {
+        common::preview(&[
+            ("PGMID", &[Some("R3TR")]),
+            ("OBJECT", &[Some(object)]),
+            ("OBJ_NAME", &[Some(name)]),
+            ("DELFLAG", &[Some("X")]),
+        ])
+    };
+    let cases = [
+        (DeleteKind::Clas, "CLAS", "ZCL_A", REPOSRC_LIMIT),
+        (DeleteKind::Prog, "PROG", "ZPROG", REPOSRC_ONE),
+        (DeleteKind::Intf, "INTF", "ZIF_A", REPOSRC_LIMIT),
+    ];
+
+    for (kind, object, name, source_uri) in cases {
+        let main = Fake::default()
+            .post(TADIR_ONE, 200, &flagged(object, name))
+            .post(SEOCLASS_ONE, 200, &empty_preview("CLSNAME"))
+            .post(source_uri, 200, &empty_preview("PROGNAME"));
+        let (result, _, _) = with_backend(main, vec![], |backend| backend.half_deleted(kind, name));
+
+        assert_eq!(result, Ok(None), "{object}");
+    }
+}
+
+#[test]
 fn the_directory_read_names_the_object_type() {
     let cases = [
         (DeleteKind::Clas, "CLAS", "ZCL_A", REPOSRC_LIMIT),

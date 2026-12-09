@@ -531,6 +531,19 @@ fn delete_facts() -> Vec<Reply> {
     ]
 }
 
+/// The new session that looks for remains after the delete: its two previews find none, and it
+/// ends with one logoff.
+fn remains_check() -> Opened {
+    let mut replies: Vec<Reply> = common::no_remains()
+        .map(|body| plain(200, &body))
+        .into_iter()
+        .collect();
+
+    replies.push(plain(200, ""));
+
+    http(replies).1
+}
+
 fn delete(directory: &Path, fake: &mut Fake, simulate: bool) -> Exit {
     let plan = directory.join("plan.json");
     let mut args = vec![
@@ -580,6 +593,7 @@ fn a_delete_simulation_and_a_delete_each_end_every_session_with_one_logoff() {
 
     fake.adt.push_back(main);
     fake.adt.push_back(fresh);
+    fake.adt.push_back(remains_check());
 
     let exit = delete(directory.path(), &mut fake, false);
 
@@ -611,6 +625,7 @@ fn the_fresh_session_of_a_delete_logs_off_and_a_failure_there_is_a_w_line() {
 
     fake.adt.push_back(main);
     fake.adt.push_back(fresh);
+    fake.adt.push_back(remains_check());
 
     let exit = delete(directory.path(), &mut fake, false);
 

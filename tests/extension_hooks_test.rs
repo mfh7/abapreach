@@ -1424,6 +1424,7 @@ fn the_command_line_runs_a_mixed_batch_on_both_backends_and_pins_the_delete_to_t
 
     replies.push(Ok(Response::text(200, LOCK)));
     replies.push(Ok(Response::empty(200)));
+    replies.extend(common::no_remains().map(|body| Ok(Response::text(200, body))));
     fake.adt.push_back(scripted(replies));
     fake.adt
         .push_back(scripted(vec![Ok(Response::text(404, "<exc/>"))]));
@@ -1477,6 +1478,7 @@ fn the_simulation_falls_back_to_rfc_sadt_and_the_delete_stays_there() {
 
     replies.push(Ok(Response::text(200, LOCK)));
     replies.push(Ok(Response::empty(200)));
+    replies.extend(common::no_remains().map(|body| Ok(Response::text(200, body))));
     fake.rfc.push_back(scripted(replies));
     fake.rfc
         .push_back(scripted(vec![Ok(Response::text(404, "<exc/>"))]));
