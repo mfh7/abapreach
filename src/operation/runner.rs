@@ -254,11 +254,22 @@ const NO_INCLUDE_READ: &str = "REPOSRC was not read";
 /// must not be deleted yet.
 const RETIRED_HINT: &str = "hint: the classrun of this class may still be in progress; delete the \
                             class only after that run has ended";
-/// The STOP text of a call in a scope whose class was retired.
+/// The run of a retired class may still be going, so a later call must not touch the class; it
+/// ends with this STOP text and sends nothing.
 const RETIRED_STOP: &str =
     "the runner class of this batch is retired: its run may still be in progress";
 /// The most of a SAP message that reaches a diagnostic.
 const MESSAGE_LIMIT: usize = 200;
+
+/// Printed before the create request, so a process that is killed still leaves the user a name to
+/// look for; it promises no cleanup.
+fn announce_line(name: &str) -> String {
+    format!(
+        "I: creating the temporary runner class {name} for this batch; the end of the batch \
+         removes it or names it as left, and a process that is killed can leave it in SAP, where \
+         abapreach doctor may list it"
+    )
+}
 
 /// The transport that carries the classrun POST, as printed on the `RUNNER:` line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -467,8 +478,8 @@ pub fn leftover_lines(name: &str, conn: &str, directory_only: bool) -> String {
     )
 }
 
-/// `RUNNER_LEFTOVER` and the one hint of a retired class: its run may still be in progress, so
-/// the class must be deleted only after that run has ended.
+/// The class may be deleted only after its run has ended, which can be after this command, so
+/// the leftover gives one hint to wait where another class gets the two delete commands.
 fn retired_lines(name: &str) -> String {
     format!("RUNNER_LEFTOVER: {name}\n{RETIRED_HINT}")
 }
@@ -595,9 +606,24 @@ enum Class {
 /// scope belongs to one batch on one thread and never crosses a command. It also belongs to one
 /// SAP connection and client: every call and the close of a scope get the same `CycleInput`
 /// connection. The scope does not check that; the owner keeps the contract.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ClassScope {
     state: ScopeState,
+    /// Prints a line at once, before the create request of a class that this scope will keep.
+    announce: Option<Announce>,
+}
+
+/// A run can end before its outcome is printed, so a line that must reach the user is printed when
+/// it is made and not collected into that outcome.
+pub type Announce = Box<dyn FnMut(&str) + Send + Sync>;
+
+impl std::fmt::Debug for ClassScope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClassScope")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -621,6 +647,15 @@ pub struct ScopeClose {
 }
 
 impl ClassScope {
+    /// The name of the class must reach the user even when the batch never reaches its end, so this
+    /// scope gives it to `announce` before the class is created.
+    pub fn announcing(announce: impl FnMut(&str) + Send + Sync + 'static) -> Self {
+        Self {
+            state: ScopeState::Empty,
+            announce: Some(Box::new(announce)),
+        }
+    }
+
     /// Whether the class of this scope was retired and must not be touched again.
     fn retired(&self) -> bool {
         matches!(self.state, ScopeState::Retired)
@@ -822,7 +857,7 @@ fn cycle_body(
     cancel: &CancelFlag,
     extras: &CycleExtras,
     trace: Option<&TraceLog>,
-    scope: Option<&mut ClassScope>,
+    mut scope: Option<&mut ClassScope>,
 ) -> RunnerRun {
     let post_via = match post {
         PostRoute::Http(_) => PostTransport::Http,
@@ -886,6 +921,12 @@ fn cycle_body(
         Class::Absent
     };
 
+    // Only a call that creates the class announces it; the scope gets its announcer back at the
+    // end of the call.
+    if cycle.name.is_none() {
+        cycle.announce = scope.as_deref_mut().and_then(|scope| scope.announce.take());
+    }
+
     let end = match cycle.steps(post, open) {
         Ok(end) | Err(end) => end,
     };
@@ -937,6 +978,10 @@ fn cycle_body(
     .boxed();
 
     if let Some(scope) = scope {
+        if let Some(announce) = cycle.announce.take() {
+            scope.announce = Some(announce);
+        }
+
         if retired {
             scope.retire();
         } else if retained {
@@ -984,6 +1029,8 @@ struct Cycle<'a> {
     create_retried: bool,
     /// The last error or phrase the cleanup met when it could not prove the class gone.
     proof_error: Option<String>,
+    /// Told the name of each class before its create request; only a scoped cold call has one.
+    announce: Option<Announce>,
 }
 
 /// Why one attempt to write and activate the class ended.
@@ -1013,8 +1060,9 @@ struct Retry {
 }
 
 impl<'a> Cycle<'a> {
-    /// A cycle on an open session, before it knows its class: the cold path of [`run_cycle`], the
-    /// warm path of [`run_cycle_in`] and the cleanup of [`ClassScope::close`] all start here.
+    /// A new cycle claims no class: its name is unset and its class is `Absent` until the caller
+    /// creates or adopts one, so the cleanup of a cycle never touches a class it did not make or
+    /// take over.
     fn new(
         input: &'a CycleInput<'a>,
         cancel: &'a CancelFlag,
@@ -1045,6 +1093,7 @@ impl<'a> Cycle<'a> {
             attempts: 0,
             create_retried: false,
             proof_error: None,
+            announce: None,
         }
     }
 
@@ -1519,6 +1568,11 @@ impl<'a> Cycle<'a> {
         request
             .headers
             .insert("Content-Type".to_owned(), "application/*".to_owned());
+
+        if let Some(announce) = self.announce.as_mut() {
+            announce(&announce_line(name));
+        }
+
         self.class = Class::Maybe;
 
         match self.send(request) {
