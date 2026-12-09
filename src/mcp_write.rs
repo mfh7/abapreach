@@ -36,6 +36,7 @@ use crate::operation::deploy::{
     CancelFlag, Change, DeployInput, DeployProg, DeployScope, DeploySource, NEW_INCLUDE_WARNING,
     known_lock_handles,
 };
+use crate::operation::runner_reconcile::Clock as WaitClock;
 use crate::policy::{Confirmer, McpWrite};
 use crate::transport::rfc::FunctionApi;
 use crate::transport::{SadtTransport, TransportError};
@@ -208,6 +209,9 @@ pub trait WriteGate {
 }
 
 type Clock = Rc<dyn Fn() -> Instant>;
+
+/// Makes the clock of the wait of a delete batch whose result has to be reconciled.
+type WaitClockFactory = Rc<dyn Fn() -> Box<dyn WaitClock>>;
 
 #[derive(Default)]
 struct GateState {
@@ -407,6 +411,8 @@ pub struct McpTools<'a, G> {
     notices: Vec<String>,
     /// The extension whose types the write tools accept; none without a registry.
     registry: Option<&'a Registry>,
+    /// The clock of the reconciliation wait of a delete; none means the wall clock.
+    wait_clock: Option<WaitClockFactory>,
 }
 
 impl<'a, G: WriteGate> McpTools<'a, G> {
@@ -417,7 +423,20 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             limits: Limits::default(),
             notices: Vec::new(),
             registry: None,
+            wait_clock: None,
         }
+    }
+
+    /// A clock for the reconciliation wait of a DDIC or transaction delete, so a test does not
+    /// sleep through it. Without it the wait uses the wall clock.
+    #[must_use]
+    pub fn with_reconcile_clock(
+        mut self,
+        clock: impl Fn() -> Box<dyn WaitClock> + 'static,
+    ) -> Self {
+        self.wait_clock = Some(Rc::new(clock));
+
+        self
     }
 
     /// Adds the types and options of a registered extension to the write tools.
@@ -1079,6 +1098,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             plan: plan.as_ref(),
             deadline: &deadline,
             runner: runner_rows > 0,
+            wait_clock: self.wait_clock.clone(),
             selected: None,
             report: None,
         };
@@ -1221,13 +1241,18 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             .join("\n");
         let failed = exit.code != 0 || leaked;
 
-        // A temporary class that stays is named in the data of the call that left it.
-        if let Some(leftover) = exit
+        // A temporary class that stays is named in the data of the call that left it;
+        // `runner_leftover` stays the first name for the clients that read it.
+        let leftovers: Vec<String> = exit
             .stderr
             .lines()
-            .find_map(|line| line.strip_prefix("RUNNER_LEFTOVER: "))
-        {
-            structured["runner_leftover"] = json!(diagnostic(connection, leftover.trim()));
+            .filter_map(|line| line.strip_prefix("RUNNER_LEFTOVER: "))
+            .map(|name| diagnostic(connection, name.trim()))
+            .collect();
+
+        if let Some(first) = leftovers.first() {
+            structured["runner_leftover"] = json!(first);
+            structured["runner_leftovers"] = json!(leftovers);
         }
 
         structured["status"] = json!(status.map(status_token));
@@ -1386,6 +1411,7 @@ struct DeleteCall<'a> {
     deadline: &'a Deadline,
     /// The batch has a DDIC or transaction row: those rows run in their own temporary class.
     runner: bool,
+    wait_clock: Option<WaitClockFactory>,
     selected: Option<BackendKind>,
     report: Option<DeleteReport>,
 }
@@ -1542,6 +1568,11 @@ impl DeleteCall<'_> {
                 &mut open_runner,
                 cancel.clone(),
             );
+
+            if let Some(make) = &self.wait_clock {
+                runner = runner.with_clock(make());
+            }
+
             let result = {
                 let mut mixed = RunnerBatch::new(&mut adt, &mut runner);
 

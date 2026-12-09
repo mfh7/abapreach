@@ -921,8 +921,9 @@ fn cycle_body(
         Class::Absent
     };
 
-    // Only a call that creates the class announces it; the scope gets its announcer back at the
-    // end of the call.
+    // Only a call that creates the class announces it. The scope keeps the announcer and a cold
+    // call only borrows it, because a later cold call of the same scope (after a failed call or
+    // after close) creates a class too and names it as well.
     if cycle.name.is_none() {
         cycle.announce = scope.as_deref_mut().and_then(|scope| scope.announce.take());
     }
