@@ -1309,6 +1309,123 @@ fn a_missing_function_module_never_asks_for_remains() {
     assert!(fake.half_asked.is_empty());
 }
 
+#[test]
+fn a_delete_answered_ok_that_leaves_remains_is_half_deleted() {
+    let mut fake = Fake::default().half("ZCL_A", Ok(Some(HALF_REMAINS.to_owned())));
+    let report = real_delete(&mut fake, &["CLAS:ZCL_A", "CLAS:ZCL_B"]);
+
+    assert_eq!(
+        fake.names_deleted(),
+        ["ZCL_A", "ZCL_B"],
+        "the batch goes on"
+    );
+    assert_eq!(status_of(&report, "ZCL_A"), DeleteStatus::HalfDeleted);
+    assert_eq!(status_of(&report, "ZCL_B"), DeleteStatus::Deleted);
+    assert!(report.outcome.stdout.contains(&format!(
+        "ERROR: CLAS ZCL_A is half-deleted: {HALF_REMAINS}; ABAPReach cannot remove a \
+         half-deleted object yet; ask your SAP administrator to remove the remains\n\
+         DELETE: HALF_DELETED\n== CLAS ZCL_B ==\n"
+    )));
+    assert!(report.outcome.stdout.contains("DELETE: DELETED\n"));
+    assert!(
+        report
+            .outcome
+            .stdout
+            .contains("SUMMARY: 1 OK, 1 FAILED, 0 SKIPPED")
+    );
+    assert_eq!(report.outcome.exit, 1);
+}
+
+#[test]
+fn a_reconciled_delete_that_leaves_remains_is_half_deleted() {
+    let mut fake = Fake::default()
+        .reply("ZCL_A", DeleteReply::Uncertain("drop".to_owned()))
+        .half("ZCL_A", Ok(Some(HALF_REMAINS.to_owned())));
+
+    fake.reconcile = Some(Reconcile::Gone);
+
+    let report = real_delete(&mut fake, &["CLAS:ZCL_A", "CLAS:ZCL_B"]);
+
+    assert_eq!(status_of(&report, "ZCL_A"), DeleteStatus::HalfDeleted);
+    assert_eq!(status_of(&report, "ZCL_B"), DeleteStatus::Skipped);
+    assert_eq!(fake.half_asked, ["ZCL_A"]);
+    assert!(report.outcome.stdout.contains("check before retrying"));
+    assert!(report.outcome.stdout.contains("DELETE: HALF_DELETED"));
+    assert_eq!(report.outcome.exit, 1);
+}
+
+#[test]
+fn a_delete_answered_ok_with_no_remains_stays_deleted_and_reads_once_per_class_or_program() {
+    let mut fake = Fake::default();
+    let report = real_delete(&mut fake, &["CLAS:ZCL_A", "PROG:ZP", "FUNC:ZFM_A"]);
+
+    assert_eq!(status_of(&report, "ZCL_A"), DeleteStatus::Deleted);
+    assert_eq!(status_of(&report, "ZP"), DeleteStatus::Deleted);
+    assert_eq!(status_of(&report, "ZFM_A"), DeleteStatus::Deleted);
+    assert_eq!(
+        fake.half_asked,
+        ["ZCL_A", "ZP"],
+        "one read each, none for a function module"
+    );
+    assert!(!report.outcome.stdout.contains("W: "));
+    assert_eq!(report.outcome.exit, 0);
+}
+
+#[test]
+fn a_remains_read_that_cannot_tell_after_an_ok_delete_keeps_the_row_deleted_with_a_warning() {
+    let mut fake = Fake::default().half("ZCL_A", Err("TADIR refused".to_owned()));
+    let report = real_delete(&mut fake, &["CLAS:ZCL_A"]);
+
+    assert_eq!(status_of(&report, "ZCL_A"), DeleteStatus::Deleted);
+    assert!(report.outcome.stdout.contains(
+        "W: cannot tell whether CLAS ZCL_A is half-deleted: TADIR refused\nDELETE: DELETED"
+    ));
+    assert_eq!(report.outcome.exit, 0);
+}
+
+#[test]
+fn a_stop_is_asked_before_a_row_and_never_between_its_delete_and_its_remains_read() {
+    let mut fake = Fake::default();
+    let plan = plan_of(&sim(&mut fake, &["CLAS:ZCL_A", "CLAS:ZCL_B"], None));
+    let policies = Policies::default();
+    let mut asked = 0;
+    // A row asks twice: at its start and before its request. The third ask belongs to the second row.
+    let report = execute_until(
+        &mut fake,
+        &context(&policies, &Yes(false)),
+        &targets(&["CLAS:ZCL_A", "CLAS:ZCL_B"]),
+        None,
+        &plan,
+        &mut || {
+            asked += 1;
+
+            asked > 2
+        },
+    )
+    .expect("execute");
+
+    assert_eq!(asked, 3, "no ask between the delete and the remains read");
+    assert_eq!(fake.names_deleted(), ["ZCL_A"]);
+    assert_eq!(fake.half_asked, ["ZCL_A"]);
+    assert_eq!(status_of(&report, "ZCL_A"), DeleteStatus::Deleted);
+    assert_eq!(status_of(&report, "ZCL_B"), DeleteStatus::Skipped);
+    assert!(
+        report
+            .outcome
+            .stdout
+            .contains("W: stopped before CLAS ZCL_B")
+    );
+}
+
+#[test]
+fn a_simulation_reads_no_remains_of_an_object_it_finds() {
+    let mut fake = Fake::default().half("ZCL_A", Ok(Some(HALF_REMAINS.to_owned())));
+    let report = sim(&mut fake, &["CLAS:ZCL_A"], None);
+
+    assert_eq!(status_of(&report, "ZCL_A"), DeleteStatus::SimulatedOk);
+    assert!(fake.half_asked.is_empty());
+}
+
 // ---------- Task 10: safe points and contents ----------
 
 #[test]

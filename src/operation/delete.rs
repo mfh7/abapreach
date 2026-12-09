@@ -504,19 +504,33 @@ fn missing(
     name: &str,
     warnings: &mut Vec<String>,
 ) -> Eval {
+    match remains_of(backend, kind, name, warnings) {
+        Some(remains) => Eval::HalfDeleted(remains),
+        None => Eval::NotFound,
+    }
+}
+
+/// What remains of a class, a program or an interface that SAP no longer finds or just deleted; no
+/// other kind is asked. A read that cannot tell adds a warning and answers nothing, so the caller
+/// keeps the status the row had.
+fn remains_of(
+    backend: &mut dyn DeleteBackend,
+    kind: DeleteKind,
+    name: &str,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
     if !matches!(kind, DeleteKind::Clas | DeleteKind::Prog | DeleteKind::Intf) {
-        return Eval::NotFound;
+        return None;
     }
 
     match backend.half_deleted(kind, name) {
-        Ok(Some(remains)) => Eval::HalfDeleted(remains),
-        Ok(None) => Eval::NotFound,
+        Ok(remains) => remains,
         Err(reason) => {
             warnings.push(format!(
                 "W: cannot tell whether {kind} {name} is half-deleted: {reason}"
             ));
 
-            Eval::NotFound
+            None
         }
     }
 }
@@ -1151,7 +1165,7 @@ fn apply_reply(backend: &mut dyn DeleteBackend, batch: &mut Batch, row: &Row, re
     batch.out.extend(backend.take_lines());
 
     match reply {
-        DeleteReply::Deleted => batch.finish(row, DeleteStatus::Deleted, None, None),
+        DeleteReply::Deleted => settle_deleted(backend, batch, row, DeleteStatus::Deleted, None),
         DeleteReply::NotFound => batch.finish(row, DeleteStatus::NotFound, None, None),
         DeleteReply::Rejected(reason) => batch.fail(row, DeleteStatus::Rejected, reason),
         DeleteReply::Partial(reason) => {
@@ -1167,6 +1181,31 @@ fn apply_reply(backend: &mut dyn DeleteBackend, batch: &mut Batch, row: &Row, re
             settle_uncertain(backend, batch, row, &reason);
             batch.stopped = true;
         }
+    }
+}
+
+/// A method include of a class can remain after SAP answers OK to a delete or a new session finds
+/// the object gone, so the row must not say deleted before the remains are read. The read is
+/// read-only; it is not a second delete.
+fn settle_deleted(
+    backend: &mut dyn DeleteBackend,
+    batch: &mut Batch,
+    row: &Row,
+    status: DeleteStatus,
+    detail: Option<String>,
+) {
+    let mut warnings = Vec::new();
+    let left = remains_of(backend, row.0, &row.1, &mut warnings);
+
+    batch.out.extend(warnings);
+
+    match left {
+        Some(left) => batch.fail(
+            row,
+            DeleteStatus::HalfDeleted,
+            half_deleted_reason(row.0, &row.1, &left),
+        ),
+        None => batch.finish(row, status, None, detail),
     }
 }
 
@@ -1195,7 +1234,12 @@ fn settle_uncertain(backend: &mut dyn DeleteBackend, batch: &mut Batch, row: &Ro
 
     batch.out.push(format!("W: {detail}"));
     batch.out.push(LOCK_MAY_REMAIN.to_owned());
-    batch.finish(row, status, None, Some(detail));
+
+    if status == DeleteStatus::DeletedReconciled {
+        settle_deleted(backend, batch, row, status, Some(detail));
+    } else {
+        batch.finish(row, status, None, Some(detail));
+    }
 }
 
 /// The CLI shape: `--simulate` writes the plan to `plan_path`, a real delete reads it.

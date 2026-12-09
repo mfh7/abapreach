@@ -473,8 +473,8 @@ fn pool_name(runner: &str) -> String {
 
 /// The directory row of `name` under the object type `object` (`CLAS` or `PROG`), from one
 /// preview. [`runner_directory_row`] matches on `OBJ_NAME` alone, so a class and a program of the
-/// same name answer for each other; this read names the type. `Err` is the reason it could not be
-/// read, starting with `TADIR`.
+/// same name answer for each other; this read names the type. A row flagged `DELFLAG = X` counts as
+/// no row. `Err` is the reason it could not be read, starting with `TADIR`.
 pub fn directory_row(
     transport: &mut dyn SadtTransport,
     object: &str,
@@ -491,7 +491,7 @@ pub fn directory_row(
     match read(
         transport,
         Table::Tadir,
-        "PGMID, OBJECT, OBJ_NAME",
+        "PGMID, OBJECT, OBJ_NAME, DELFLAG",
         &condition,
     ) {
         Ok(None) => Ok(false),
@@ -500,7 +500,7 @@ pub fn directory_row(
                 .get("OBJ_NAME")
                 .is_some_and(|got| got.eq_ignore_ascii_case(name)) =>
         {
-            Ok(true)
+            Ok(!key_is(&row, "DELFLAG", "X"))
         }
         Ok(Some(_)) => Err("TADIR returned a different object".to_owned()),
         Err(ReadTableError::Rejected(message) | ReadTableError::Failed { message, .. }) => {
@@ -511,7 +511,8 @@ pub fn directory_row(
 
 /// Whether `TADIR` still holds an interface row for `name`, from one preview. Unlike
 /// [`directory_row`], the whole key must match, so a row of another type or PGMID is a read that
-/// cannot tell, never evidence. `Err` is the reason it could not be read, starting with `TADIR`.
+/// cannot tell, never evidence. A row flagged `DELFLAG = X` counts as no row. `Err` is the reason
+/// it could not be read, starting with `TADIR`.
 pub fn interface_directory_row(
     transport: &mut dyn SadtTransport,
     name: &str,
@@ -523,7 +524,7 @@ pub fn interface_directory_row(
     match read(
         transport,
         Table::Tadir,
-        "PGMID, OBJECT, OBJ_NAME",
+        "PGMID, OBJECT, OBJ_NAME, DELFLAG",
         &condition,
     ) {
         Ok(None) => Ok(false),
@@ -532,7 +533,7 @@ pub fn interface_directory_row(
                 && key_is(&row, "OBJECT", "INTF")
                 && key_is(&row, "OBJ_NAME", name) =>
         {
-            Ok(true)
+            Ok(!key_is(&row, "DELFLAG", "X"))
         }
         Ok(Some(_)) => Err("TADIR returned a different object".to_owned()),
         Err(ReadTableError::Rejected(message) | ReadTableError::Failed { message, .. }) => {

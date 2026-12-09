@@ -1,6 +1,8 @@
 //! M5 Task 14: the MCP bridge for `create PROG` and the `main` argument of an include, against a
 //! fake client and scripted ADT transports. Nothing here touches SAP.
 
+mod common;
+
 use abapreach::config::{Config, ConfigPaths, Connection};
 use abapreach::mcp::{Answer, Form, Session, ToolHandler, ToolResult, tool_list_for};
 use abapreach::mcp_read::ReadTools;
@@ -1099,6 +1101,8 @@ fn an_include_is_read_through_mcp_with_and_without_a_main() {
 
 // ---- delete of an include program ----------------------------------------------------------------------------
 
+const TADIR_ONE: &str = "/sap/bc/adt/datapreview/ddic?rowNumber=1&ddicEntityName=TADIR";
+const REPOSRC_ONE: &str = "/sap/bc/adt/datapreview/ddic?rowNumber=1&ddicEntityName=REPOSRC";
 const ZINC: &str = "/sap/bc/adt/programs/includes/zinc";
 const ZINC_AS_PROG: &str = "/sap/bc/adt/programs/programs/zinc";
 const HANDLE: &str = "a/b+c=";
@@ -1139,6 +1143,7 @@ fn an_include_prog_is_deleted_through_mcp_on_adt_alone() {
             .post(&abapreach::adt::usage_references_uri(ZINC), 200, usage())
     };
     let arguments = json!({"conn": "DEV_100", "objects": ["PROG:ZINC"]});
+    let no_remains = common::no_remains();
 
     rig.adt(reads(&requests));
 
@@ -1152,7 +1157,9 @@ fn an_include_prog_is_deleted_through_mcp_on_adt_alone() {
                 200,
                 &lock_xml(),
             )
-            .delete(&format!("{ZINC}?lockHandle={ENCODED}"), 200),
+            .delete(&format!("{ZINC}?lockHandle={ENCODED}"), 200)
+            .post(TADIR_ONE, 200, &no_remains[0])
+            .post(REPOSRC_ONE, 200, &no_remains[1]),
     );
     rig.adt(Script::new(&requests).get(ZINC, 404, "<exc/>"));
 
