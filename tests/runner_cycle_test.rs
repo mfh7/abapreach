@@ -5027,6 +5027,111 @@ fn warm_activation_failure_never_runs_old_source() {
 }
 
 #[test]
+fn http_timeout_retires_class_without_mutation() {
+    let sap = new_sap(true);
+    let cancel = CancelFlag::new();
+    let mut scope = ClassScope::default();
+
+    let first = scoped_row(&mut scope, &sap, &cancel);
+    let name = first.name.clone().expect("a runner name");
+
+    assert!(first.retained);
+
+    // The second POST runs, then its reply is lost: the run may still be going in SAP.
+    fault(&sap, Step::Post, 2, Fault::Lost);
+
+    let second = scoped_row(&mut scope, &sap, &cancel);
+
+    assert!(
+        matches!(second.end, RunnerEnd::PostUncertain(_)),
+        "{:?}",
+        second.end
+    );
+    assert!(second.uncertain);
+    assert!(!second.retained);
+    assert_eq!(second.leftover.as_deref(), Some(name.as_str()));
+    assert_eq!(
+        second.leftover_text(),
+        Some(format!(
+            "RUNNER_LEFTOVER: {name}\nhint: the classrun of this class may still be in progress; \
+             delete the class only after that run has ended"
+        ))
+    );
+    assert!(
+        sap.borrow().classes.contains_key(&name),
+        "a retired class is never deleted"
+    );
+
+    let third = scoped_row(&mut scope, &sap, &cancel);
+
+    assert!(
+        matches!(&third.end, RunnerEnd::Stop(text) if text
+            == "the runner class of this batch is retired: its run may still be in progress"),
+        "{:?}",
+        third.end
+    );
+
+    let closed = close_scope(&mut scope, &sap, &cancel);
+
+    assert!(closed.leftover.is_none(), "{:?}", closed.leftover);
+    assert!(closed.notes.is_empty(), "{:?}", closed.notes);
+
+    // From the lost POST on, the batch sends nothing but the logoff: no write, no activation, no
+    // run, no delete and no proof.
+    let sap = sap.borrow();
+    let posts: Vec<usize> = sap
+        .log
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, line))| line.starts_with("POST /sap/bc/adt/oo/classrun/"))
+        .map(|(at, _)| at)
+        .collect();
+
+    assert_eq!(posts.len(), 2, "the first POST and the lost one, no more");
+
+    for (_, line) in &sap.log[posts[1] + 1..] {
+        assert!(
+            line.starts_with("GET /sap/public/bc/icf/logoff"),
+            "unexpected request after the lost POST: {line}"
+        );
+    }
+}
+
+#[test]
+fn an_answered_run_marked_uncertain_retires_the_class() {
+    let sap = new_sap(true);
+    let cancel = CancelFlag::new();
+    let mut scope = ClassScope::default();
+    let mut run = scoped_row(&mut scope, &sap, &cancel);
+    let name = run.name.clone().expect("a runner name");
+
+    // A run that is not marked uncertain stays kept.
+    scope.retire_if_uncertain(&mut run);
+
+    assert!(run.retained && run.leftover.is_none());
+
+    // The owner marked the answered POST uncertain, as `settle` does for a 504.
+    run.uncertain = true;
+    scope.retire_if_uncertain(&mut run);
+
+    assert!(!run.retained);
+    assert_eq!(run.leftover.as_deref(), Some(name.as_str()));
+    assert!(
+        run.leftover_text()
+            .unwrap_or_default()
+            .contains("may still be in progress")
+    );
+
+    let requests = sap.borrow().log.len();
+    let next = scoped_row(&mut scope, &sap, &cancel);
+
+    assert!(matches!(&next.end, RunnerEnd::Stop(_)), "{:?}", next.end);
+    assert!(close_scope(&mut scope, &sap, &cancel).leftover.is_none());
+    assert_eq!(sap.borrow().log.len(), requests, "nothing is sent");
+    assert!(sap.borrow().classes.contains_key(&name));
+}
+
+#[test]
 fn half_deleted_session_runner_reports_includes() {
     let sap = new_sap(true);
     let cancel = CancelFlag::new();

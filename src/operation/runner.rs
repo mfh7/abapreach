@@ -250,6 +250,13 @@ const INCLUDE_NAMES_SHOWN: usize = 8;
 /// The reason the unknown leftover text names when `REPOSRC` was never read: no delete command
 /// over a class that may be half-deleted.
 const NO_INCLUDE_READ: &str = "REPOSRC was not read";
+/// Added to the leftover text of a retired class: its run may still go on in SAP, so the class
+/// must not be deleted yet.
+const RETIRED_HINT: &str = "hint: the classrun of this class may still be in progress; delete the \
+                            class only after that run has ended";
+/// The STOP text of a call in a scope whose class was retired.
+const RETIRED_STOP: &str =
+    "the runner class of this batch is retired: its run may still be in progress";
 /// The most of a SAP message that reaches a diagnostic.
 const MESSAGE_LIMIT: usize = 200;
 
@@ -363,6 +370,8 @@ enum Remains {
     HalfDeleted { names: Vec<String>, complete: bool },
     /// The `TADIR` row stays and whether class-pool includes remain could not be read.
     DirectoryUnknownIncludes(String),
+    /// The class is retired: its run may still be in progress, so nothing touches it.
+    Retired,
 }
 
 impl Remains {
@@ -458,6 +467,12 @@ pub fn leftover_lines(name: &str, conn: &str, directory_only: bool) -> String {
     )
 }
 
+/// `RUNNER_LEFTOVER` and the one hint of a retired class: its run may still be in progress, so
+/// the class must be deleted only after that run has ended.
+fn retired_lines(name: &str) -> String {
+    format!("RUNNER_LEFTOVER: {name}\n{RETIRED_HINT}")
+}
+
 /// The `RUNNER_LEFTOVER` text of the class a run or a `close` left behind.
 fn remains_text(name: &str, conn: &str, remains: &Remains) -> String {
     match remains {
@@ -465,6 +480,7 @@ fn remains_text(name: &str, conn: &str, remains: &Remains) -> String {
         Remains::DirectoryOnly => leftover_lines(name, conn, true),
         Remains::HalfDeleted { names, complete } => half_deleted_lines(name, names, *complete),
         Remains::DirectoryUnknownIncludes(reason) => unknown_includes_lines(name, reason),
+        Remains::Retired => retired_lines(name),
     }
 }
 
@@ -574,7 +590,9 @@ enum Class {
 /// scope creates the class, every later call rewrites and activates it under the same name, and
 /// the owner removes it when the batch ends.
 ///
-/// A batch owner must call [`ClassScope::close`] when its last call is done. A scope belongs to one batch on one thread and never crosses a command. It also belongs to one
+/// A batch owner must call [`ClassScope::close`] when its last call is done, and it must call
+/// [`ClassScope::retire_if_uncertain`] on each run between settling the run and reading it. A
+/// scope belongs to one batch on one thread and never crosses a command. It also belongs to one
 /// SAP connection and client: every call and the close of a scope get the same `CycleInput`
 /// connection. The scope does not check that; the owner keeps the contract.
 #[derive(Debug, Default)]
@@ -589,6 +607,8 @@ enum ScopeState {
     Empty,
     /// The class the batch keeps, by name.
     Idle(String),
+    /// The class of a run that may still go on in SAP: nothing touches it again.
+    Retired,
 }
 
 /// What [`ClassScope::close`] left behind: the notes for the stderr and the leftover, if any.
@@ -601,11 +621,16 @@ pub struct ScopeClose {
 }
 
 impl ClassScope {
+    /// Whether the class of this scope was retired and must not be touched again.
+    fn retired(&self) -> bool {
+        matches!(self.state, ScopeState::Retired)
+    }
+
     /// The class this scope keeps, when one is ready for the next call.
     fn class_name(&self) -> Option<&str> {
         match &self.state {
             ScopeState::Idle(name) => Some(name),
-            ScopeState::Empty => None,
+            ScopeState::Empty | ScopeState::Retired => None,
         }
     }
 
@@ -613,12 +638,39 @@ impl ClassScope {
         self.state = name.map_or(ScopeState::Empty, ScopeState::Idle);
     }
 
+    fn retire(&mut self) {
+        self.state = ScopeState::Retired;
+    }
+
     fn clear(&mut self) {
         self.state = ScopeState::Empty;
     }
 
-    /// Removes the class the batch kept and proves from fresh sessions that it is gone. An empty
-    /// scope sends nothing. The owner must call this when its batch ends.
+    /// Turns an answered POST whose status is uncertain into a retired run and retires the
+    /// scope. The run keeps its end, but it is no longer retained: the class stays, the leftover
+    /// names it, and the leftover text says the run may still be in progress.
+    ///
+    /// The owner of a scope must call this after it settled the run and before it reads it, and
+    /// only with the run that the most recent call of this same scope returned: the scope uses its
+    /// current class name and does not check that the run belongs to it.
+    pub fn retire_if_uncertain(&mut self, run: &mut RunnerRun) {
+        if !run.uncertain || !run.retained {
+            return;
+        }
+
+        let Some(name) = self.class_name().map(str::to_owned) else {
+            return;
+        };
+
+        run.retained = false;
+        run.leftover = Some(name);
+        run.remains = Remains::Retired.boxed();
+        self.retire();
+    }
+
+    /// Removes the class the batch kept and proves from fresh sessions that it is gone. A retired
+    /// or empty scope sends nothing, because a retired class is reported by its run. The owner
+    /// must call this when its batch ends.
     pub fn close(
         &mut self,
         input: &CycleInput<'_>,
@@ -790,10 +842,16 @@ fn cycle_body(
         conn: input.conn.to_owned(),
     };
 
-    let warm = scope
-        .as_deref()
-        .and_then(ClassScope::class_name)
-        .map(str::to_owned);
+    // A call in a retired scope does no I/O: no session is opened and nothing is sent.
+    let warm = match scope.as_deref() {
+        Some(scope) if scope.retired() => {
+            run.end = RunnerEnd::Stop(RETIRED_STOP.to_owned());
+
+            return run;
+        }
+        Some(scope) => scope.class_name().map(str::to_owned),
+        None => None,
+    };
 
     // A warm call holds the signal guard before anything else: the class of the batch exists
     // already, so a signal must not end the process before the call or the close removes it.
@@ -844,10 +902,18 @@ fn cycle_body(
         RunnerEnd::Posted(_) | RunnerEnd::Stop(_) | RunnerEnd::Interrupted => {}
     }
 
-    // The class of an answered POST is kept for the next call of the batch; every other end of a
-    // call cleans up as a call outside a scope does.
+    // The class of an answered POST is kept for the next call of the batch; a lost POST of a
+    // scoped class is never cleaned up, because its run may still be going. A call outside a
+    // scope keeps its own lifecycle and removes the class after an uncertain POST as before.
+    let retired = scope.is_some() && matches!(end, RunnerEnd::PostUncertain(_));
     let retained = scope.is_some() && matches!(end, RunnerEnd::Posted(_));
-    let leftover = !retained && cycle.cleanup(open);
+    let leftover = if retired {
+        true
+    } else if retained {
+        false
+    } else {
+        cycle.cleanup(open)
+    };
 
     if let Err(error) = cycle.session.close() {
         cycle
@@ -863,10 +929,17 @@ fn cycle_body(
     run.preflight = cycle.preflight.take();
     run.interrupted = cancel.is_set();
     run.uncertain = matches!(run.end, RunnerEnd::PostUncertain(_));
-    run.remains = cycle.remains().boxed();
+    run.remains = if retired {
+        Remains::Retired
+    } else {
+        cycle.remains()
+    }
+    .boxed();
 
     if let Some(scope) = scope {
-        if retained {
+        if retired {
+            scope.retire();
+        } else if retained {
             scope.keep(run.name.clone());
         } else {
             scope.clear();
