@@ -381,6 +381,8 @@ pub struct RunnerRun {
     pub end: RunnerEnd,
     /// The class that could not be removed or proven gone.
     pub leftover: Option<String>,
+    /// The class is kept for the later calls of a batch and removed when the batch ends.
+    pub retained: bool,
     /// `W:` lines for the stderr, before the verdict.
     pub notes: Vec<String>,
     /// The `RUNNER: preflight` line, when the repository preflight ran.
@@ -397,9 +399,15 @@ pub struct RunnerRun {
 impl RunnerRun {
     /// The `RUNNER:` line of every DDIC and `TRAN` output.
     pub fn runner_line(&self) -> Option<String> {
+        let fate = if self.retained {
+            "kept for the batch, removed at its end"
+        } else {
+            "removed after the run"
+        };
+
         self.name.as_ref().map(|name| {
             format!(
-                "RUNNER: {name} (temporary, $TMP, post via {}, removed after the run)",
+                "RUNNER: {name} (temporary, $TMP, post via {}, {fate})",
                 self.post.token()
             )
         })
@@ -409,14 +417,7 @@ impl RunnerRun {
     pub fn leftover_text(&self) -> Option<String> {
         self.leftover
             .as_ref()
-            .map(|name| match self.remains.as_ref() {
-                Remains::Class => leftover_lines(name, &self.conn, false),
-                Remains::DirectoryOnly => leftover_lines(name, &self.conn, true),
-                Remains::HalfDeleted { names, complete } => {
-                    half_deleted_lines(name, names, *complete)
-                }
-                Remains::DirectoryUnknownIncludes(reason) => unknown_includes_lines(name, reason),
-            })
+            .map(|name| remains_text(name, &self.conn, self.remains.as_ref()))
     }
 
     /// Whether the later rows of a batch are skipped: a class that stays, a signal, or a stop.
@@ -455,6 +456,16 @@ pub fn leftover_lines(name: &str, conn: &str, directory_only: bool) -> String {
          abapreach delete CLAS:{name} --plan <FILE> --conn {conn}{hint}",
         hint = if directory_only { DIRECTORY_HINT } else { "" }
     )
+}
+
+/// The `RUNNER_LEFTOVER` text of the class a run or a `close` left behind.
+fn remains_text(name: &str, conn: &str, remains: &Remains) -> String {
+    match remains {
+        Remains::Class => leftover_lines(name, conn, false),
+        Remains::DirectoryOnly => leftover_lines(name, conn, true),
+        Remains::HalfDeleted { names, complete } => half_deleted_lines(name, names, *complete),
+        Remains::DirectoryUnknownIncludes(reason) => unknown_includes_lines(name, reason),
+    }
 }
 
 /// `RUNNER_LEFTOVER` and what a half-deleted class leaves: no command, because `abapreach delete`
@@ -559,6 +570,98 @@ enum Class {
     Present,
 }
 
+/// The owner of one temporary runner class between the calls of a batch. The first call of a
+/// scope creates the class, every later call rewrites and activates it under the same name, and
+/// the owner removes it when the batch ends.
+///
+/// A batch owner must call [`ClassScope::close`] when its last call is done. A scope belongs to one batch on one thread and never crosses a command. It also belongs to one
+/// SAP connection and client: every call and the close of a scope get the same `CycleInput`
+/// connection. The scope does not check that; the owner keeps the contract.
+#[derive(Debug, Default)]
+pub struct ClassScope {
+    state: ScopeState,
+}
+
+#[derive(Debug, Default)]
+enum ScopeState {
+    /// No class: the next call creates one.
+    #[default]
+    Empty,
+    /// The class the batch keeps, by name.
+    Idle(String),
+}
+
+/// What [`ClassScope::close`] left behind: the notes for the stderr and the leftover, if any.
+#[derive(Debug, Default)]
+pub struct ScopeClose {
+    /// `W:` lines of the cleanup.
+    pub notes: Vec<String>,
+    /// `RUNNER_LEFTOVER` and its hint for a class that stays.
+    pub leftover: Option<String>,
+}
+
+impl ClassScope {
+    /// The class this scope keeps, when one is ready for the next call.
+    fn class_name(&self) -> Option<&str> {
+        match &self.state {
+            ScopeState::Idle(name) => Some(name),
+            ScopeState::Empty => None,
+        }
+    }
+
+    fn keep(&mut self, name: Option<String>) {
+        self.state = name.map_or(ScopeState::Empty, ScopeState::Idle);
+    }
+
+    fn clear(&mut self) {
+        self.state = ScopeState::Empty;
+    }
+
+    /// Removes the class the batch kept and proves from fresh sessions that it is gone. An empty
+    /// scope sends nothing. The owner must call this when its batch ends.
+    pub fn close(
+        &mut self,
+        input: &CycleInput<'_>,
+        open: &mut Opener<'_>,
+        cancel: &CancelFlag,
+    ) -> ScopeClose {
+        // A signal must not end the process before the class is removed: the guard is taken
+        // before the scope leaves its idle state and before a session opens.
+        let _write = cancel.hold_write();
+        let ScopeState::Idle(name) = std::mem::replace(&mut self.state, ScopeState::Empty) else {
+            return ScopeClose::default();
+        };
+        let session = match open() {
+            Ok(session) => session,
+            Err(error) => {
+                return ScopeClose {
+                    notes: vec![format!(
+                        "W: runner cleanup skipped: cannot open a session: {error}"
+                    )],
+                    leftover: Some(leftover_lines(&name, input.conn, false)),
+                };
+            }
+        };
+        // The close never builds a source, so the build the input carries is never called.
+        let mut cycle = Cycle::new(input, cancel, session, &CycleExtras::default(), None);
+
+        cycle.name = Some(name);
+        cycle.class = Class::Present;
+
+        let stays = cycle.cleanup(open);
+        let mut notes = std::mem::take(&mut cycle.notes);
+
+        if let Err(error) = cycle.session.close() {
+            notes.push(format!("W: session close failed: {error}"));
+        }
+
+        ScopeClose {
+            leftover: stays.then(|| cycle.leftover_text()).flatten(),
+            notes,
+        }
+    }
+}
+
 /// Runs the whole cycle for one row: create the class in `$TMP`, write the source, activate,
 /// check the active source, POST classrun, delete the class, and prove from a new session that
 /// it is gone. `open` yields a session of the cycle backend; the cycle opens its own session and
@@ -581,8 +684,33 @@ pub fn run_cycle_with(
     cancel: &CancelFlag,
     extras: &CycleExtras,
 ) -> RunnerRun {
+    cycle_traced(input, open, post, cancel, extras, None)
+}
+
+/// [`run_cycle_with`] inside a batch: a call whose scope keeps a class rewrites and activates
+/// that class instead of creating one, and the class stays until the batch ends. The caller must
+/// call [`ClassScope::close`] when the batch is done.
+pub fn run_cycle_in(
+    scope: &mut ClassScope,
+    input: &CycleInput<'_>,
+    open: &mut Opener<'_>,
+    post: PostRoute<'_>,
+    cancel: &CancelFlag,
+    extras: &CycleExtras,
+) -> RunnerRun {
+    cycle_traced(input, open, post, cancel, extras, Some(scope))
+}
+
+fn cycle_traced(
+    input: &CycleInput<'_>,
+    open: &mut Opener<'_>,
+    post: PostRoute<'_>,
+    cancel: &CancelFlag,
+    extras: &CycleExtras,
+    scope: Option<&mut ClassScope>,
+) -> RunnerRun {
     if !runner_trace::wanted(extras.trace) {
-        return cycle_body(input, open, post, cancel, extras, None);
+        return cycle_body(input, open, post, cancel, extras, None, scope);
     }
 
     let trace = TraceLog::new();
@@ -599,7 +727,15 @@ pub fn run_cycle_with(
         }
         PostRoute::Cycle => PostRoute::Cycle,
     };
-    let mut run = cycle_body(input, &mut traced_open, post, cancel, extras, Some(&trace));
+    let mut run = cycle_body(
+        input,
+        &mut traced_open,
+        post,
+        cancel,
+        extras,
+        Some(&trace),
+        scope,
+    );
     // After cleanup, so every count of the summary is final.
     let summary = trace.summary(input.backend, run.post, &run.end, cycle.elapsed());
 
@@ -634,6 +770,7 @@ fn cycle_body(
     cancel: &CancelFlag,
     extras: &CycleExtras,
     trace: Option<&TraceLog>,
+    scope: Option<&mut ClassScope>,
 ) -> RunnerRun {
     let post_via = match post {
         PostRoute::Http(_) => PostTransport::Http,
@@ -644,6 +781,7 @@ fn cycle_body(
         post: post_via,
         end: RunnerEnd::Interrupted,
         leftover: None,
+        retained: false,
         notes: Vec::new(),
         preflight: None,
         interrupted: false,
@@ -652,6 +790,17 @@ fn cycle_body(
         conn: input.conn.to_owned(),
     };
 
+    let warm = scope
+        .as_deref()
+        .and_then(ClassScope::class_name)
+        .map(str::to_owned);
+
+    // A warm call holds the signal guard before anything else: the class of the batch exists
+    // already, so a signal must not end the process before the call or the close removes it.
+    let warm_guard = warm.as_ref().map(|_| cancel.hold_write());
+
+    // A call that never starts, cold or warm, does no cleanup of its own: a warm call leaves the
+    // class in its scope, and the close of the batch removes it.
     if cancel.is_set() {
         run.interrupted = true;
 
@@ -667,31 +816,18 @@ fn cycle_body(
         }
     };
     // From here a signal must not end the process: the class has to be removed first.
-    let _write = cancel.hold_write();
-    let mut cycle = Cycle {
-        input,
-        cancel,
-        session,
-        name: None,
-        class: Class::Absent,
-        held: None,
-        arm: None,
-        notes: Vec::new(),
-        preflight: None,
-        fatal: None,
-        source: None,
-        expected: None,
-        out: OutType::default(),
-        directory_left: false,
-        class_includes: None,
-        extras: *extras,
-        trace: trace.cloned(),
-        discovery: None,
-        session_dead: false,
-        attempts: 0,
-        create_retried: false,
-        proof_error: None,
+    let _write = warm_guard.unwrap_or_else(|| cancel.hold_write());
+    let mut cycle = Cycle::new(input, cancel, session, extras, trace);
+
+    // The name of a warm call is the class the batch keeps; the cold path generates its own.
+    // That class exists before this call, so any failure from here cleans it up.
+    cycle.name = warm;
+    cycle.class = if cycle.name.is_some() {
+        Class::Present
+    } else {
+        Class::Absent
     };
+
     let end = match cycle.steps(post, open) {
         Ok(end) | Err(end) => end,
     };
@@ -708,7 +844,10 @@ fn cycle_body(
         RunnerEnd::Posted(_) | RunnerEnd::Stop(_) | RunnerEnd::Interrupted => {}
     }
 
-    let leftover = cycle.cleanup(open);
+    // The class of an answered POST is kept for the next call of the batch; every other end of a
+    // call cleans up as a call outside a scope does.
+    let retained = scope.is_some() && matches!(end, RunnerEnd::Posted(_));
+    let leftover = !retained && cycle.cleanup(open);
 
     if let Err(error) = cycle.session.close() {
         cycle
@@ -719,11 +858,20 @@ fn cycle_body(
     run.name = cycle.name.take();
     run.end = end;
     run.leftover = leftover.then(|| run.name.clone()).flatten();
+    run.retained = retained;
     run.notes = std::mem::take(&mut cycle.notes);
     run.preflight = cycle.preflight.take();
     run.interrupted = cancel.is_set();
     run.uncertain = matches!(run.end, RunnerEnd::PostUncertain(_));
     run.remains = cycle.remains().boxed();
+
+    if let Some(scope) = scope {
+        if retained {
+            scope.keep(run.name.clone());
+        } else {
+            scope.clear();
+        }
+    }
 
     run
 }
@@ -791,7 +939,42 @@ struct Retry {
     reason: String,
 }
 
-impl Cycle<'_> {
+impl<'a> Cycle<'a> {
+    /// A cycle on an open session, before it knows its class: the cold path of [`run_cycle`], the
+    /// warm path of [`run_cycle_in`] and the cleanup of [`ClassScope::close`] all start here.
+    fn new(
+        input: &'a CycleInput<'a>,
+        cancel: &'a CancelFlag,
+        session: Box<dyn SadtTransport>,
+        extras: &CycleExtras,
+        trace: Option<&TraceLog>,
+    ) -> Self {
+        Self {
+            input,
+            cancel,
+            session,
+            name: None,
+            class: Class::Absent,
+            held: None,
+            arm: None,
+            notes: Vec::new(),
+            preflight: None,
+            fatal: None,
+            source: None,
+            expected: None,
+            out: OutType::default(),
+            directory_left: false,
+            class_includes: None,
+            extras: *extras,
+            trace: trace.cloned(),
+            discovery: None,
+            session_dead: false,
+            attempts: 0,
+            create_retried: false,
+            proof_error: None,
+        }
+    }
+
     fn steps(
         &mut self,
         post: PostRoute<'_>,
@@ -799,7 +982,13 @@ impl Cycle<'_> {
     ) -> Result<RunnerEnd, RunnerEnd> {
         self.preflight()?;
         self.checkpoint()?;
-        self.create(open)?;
+
+        match self.name.clone() {
+            // The warm call: the class of the batch already exists, so no create and no delete.
+            Some(name) => self.adopt(name)?,
+            None => self.create(open)?,
+        }
+
         self.checkpoint()?;
 
         self.settle(open)?;
@@ -808,6 +997,25 @@ impl Cycle<'_> {
         self.checkpoint()?;
 
         Ok(self.post(post, open))
+    }
+
+    /// Takes over the class of the batch: a fresh arm for its name, and the source built for it
+    /// with the payload of this call.
+    fn adopt(&mut self, name: String) -> Result<(), RunnerEnd> {
+        self.name = Some(name.clone());
+        self.class = Class::Present;
+
+        // A traced warm call records the class it rewrites, as a cold call records the one it made.
+        if let Some(trace) = self.trace.as_ref() {
+            trace.name(&name);
+        }
+
+        self.arm = Some(
+            RunnerArm::arm(&name)
+                .map_err(|message| RunnerEnd::Stop(format!("runner admission: {message}")))?,
+        );
+
+        self.build_source().map_err(RunnerEnd::Stop)
     }
 
     /// Writes the source and activates the class. A write or activation that a parallel session
@@ -1188,21 +1396,27 @@ impl Cycle<'_> {
         }
     }
 
+    /// The source of this call's payload for `name`, and the hash the active source must have.
+    /// A build error is the STOP text of the run, as the create has always reported it.
+    fn build_source(&mut self) -> Result<(), String> {
+        let name = self.name.clone().unwrap_or_default();
+        let source = (self.input.build)(&name, self.out)?;
+
+        self.expected = Some(source_hash(&local_source_lines(&source)));
+        self.source = Some(source);
+
+        Ok(())
+    }
+
     /// One create POST. A 409 leaves nothing; a 4xx leaves nothing; a 5xx or a lost reply may.
     fn send_create(&mut self, name: &str) -> Result<(), TransportError> {
         self.name = Some(name.to_owned());
 
-        let source = match (self.input.build)(name, self.out) {
-            Ok(source) => source,
-            Err(message) => {
-                self.fatal = Some(RunnerEnd::Stop(message.clone()));
+        if let Err(message) = self.build_source() {
+            self.fatal = Some(RunnerEnd::Stop(message.clone()));
 
-                return Err(TransportError::Protocol(message));
-            }
-        };
-
-        self.expected = Some(source_hash(&local_source_lines(&source)));
-        self.source = Some(source);
+            return Err(TransportError::Protocol(message));
+        }
 
         let create = CreateInput {
             kind: CreateKind::Clas,
@@ -1887,6 +2101,13 @@ impl Cycle<'_> {
         }
     }
 
+    /// The `RUNNER_LEFTOVER` text of the class this cycle could not remove.
+    fn leftover_text(&self) -> Option<String> {
+        self.name
+            .as_ref()
+            .map(|name| remains_text(name, self.input.conn, &self.remains()))
+    }
+
     /// Sends the DELETE under a lock. A failure only goes to the notes: the proof judges.
     fn delete_class(&mut self) {
         let lock = match self.held.take() {
@@ -2155,6 +2376,7 @@ mod run_mapping_tests {
             post: PostTransport::Http,
             end,
             leftover: None,
+            retained: false,
             notes: Vec::new(),
             preflight: None,
             interrupted: false,

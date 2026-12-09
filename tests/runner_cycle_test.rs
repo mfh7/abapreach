@@ -6,8 +6,8 @@
 use abapreach::backend::BackendKind;
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::runner::{
-    CycleExtras, CycleInput, PostRoute, PostTransport, Row, RunnerEnd, RunnerRun, leftover_lines,
-    post_transport, run_cycle, run_cycle_with, run_rows,
+    ClassScope, CycleExtras, CycleInput, PostRoute, PostTransport, Row, RunnerEnd, RunnerRun,
+    ScopeClose, leftover_lines, post_transport, run_cycle, run_cycle_in, run_cycle_with, run_rows,
 };
 use abapreach::operation::runner_template::OutType;
 use abapreach::transport::http::HttpTransport;
@@ -647,6 +647,27 @@ fn rfc_row(sap: &Shared, cancel: &CancelFlag) -> RunnerRun {
 
 fn fault(sap: &Shared, step: Step, nth: usize, fault: Fault) {
     sap.borrow_mut().faults.push((step, nth, fault));
+}
+
+/// One row of a batch that keeps its runner class over ADT HTTP.
+fn scoped_row(scope: &mut ClassScope, sap: &Shared, cancel: &CancelFlag) -> RunnerRun {
+    let mut open = || http_session(sap);
+
+    run_cycle_in(
+        scope,
+        &input(BackendKind::AdtHttp, true),
+        &mut open,
+        PostRoute::Cycle,
+        cancel,
+        &extras(),
+    )
+}
+
+/// The end of a batch scope over ADT HTTP: the class it kept is removed here.
+fn close_scope(scope: &mut ClassScope, sap: &Shared, cancel: &CancelFlag) -> ScopeClose {
+    let mut open = || http_session(sap);
+
+    scope.close(&input(BackendKind::AdtHttp, true), &mut open, cancel)
 }
 
 fn signal(sap: &Shared, step: Step, signal: Signal, cancel: &CancelFlag) {
@@ -4952,4 +4973,147 @@ fn an_interrupted_row_still_prints_the_trace() {
     assert_eq!(number(line, "opens="), 0);
     assert_eq!(sap.borrow().sessions, 0);
     assert!(steps(&run).is_empty(), "{:?}", steps(&run));
+}
+
+#[test]
+fn warm_activation_failure_never_runs_old_source() {
+    let sap = new_sap(true);
+    let cancel = CancelFlag::new();
+    let mut scope = ClassScope::default();
+
+    let first = scoped_row(&mut scope, &sap, &cancel);
+
+    assert!(matches!(first.end, RunnerEnd::Posted(_)), "{:?}", first.end);
+    assert!(first.retained);
+    assert_eq!(
+        first.runner_line(),
+        Some(format!(
+            "RUNNER: {} (temporary, $TMP, post via http, kept for the batch, removed at its end)",
+            first.name.as_deref().unwrap_or_default()
+        ))
+    );
+    assert_eq!(
+        sap.borrow().classes.len(),
+        1,
+        "the class is kept for the batch"
+    );
+
+    // The second activation of the batch fails with a reply that is not a disturbance.
+    fault(&sap, Step::Activate, 2, Fault::Status(500, "broken"));
+
+    let second = scoped_row(&mut scope, &sap, &cancel);
+
+    assert!(
+        rejected(&second).starts_with("runner activate failed"),
+        "{}",
+        rejected(&second)
+    );
+    assert_eq!(
+        sap.borrow().count(Step::Post),
+        1,
+        "the old source never ran again"
+    );
+    assert!(!second.retained);
+    assert!(second.leftover.is_none(), "{:?}", second.leftover);
+    assert!(
+        sap.borrow().classes.is_empty(),
+        "a failed warm call cleans up"
+    );
+
+    let closed = close_scope(&mut scope, &sap, &cancel);
+
+    assert!(closed.leftover.is_none(), "{:?}", closed.leftover);
+    assert!(closed.notes.is_empty(), "{:?}", closed.notes);
+}
+
+#[test]
+fn half_deleted_session_runner_reports_includes() {
+    let sap = new_sap(true);
+    let cancel = CancelFlag::new();
+    let mut scope = ClassScope::default();
+
+    let first = scoped_row(&mut scope, &sap, &cancel);
+    let name = first.name.clone().expect("a runner name");
+
+    assert!(first.retained);
+
+    {
+        let mut state = sap.borrow_mut();
+
+        state.tadir_row = true;
+        state.reposrc_rows = ["<POOL>CP", "<POOL>CU"].map(str::to_owned).to_vec();
+    }
+
+    let closed = close_scope(&mut scope, &sap, &cancel);
+    let leftover = closed.leftover.expect("a leftover");
+    let pool = format!("{name:=<30}");
+
+    assert!(
+        leftover.starts_with(&format!("RUNNER_LEFTOVER: {name}\n")),
+        "{leftover}"
+    );
+    assert!(
+        leftover.contains("hint: the class is half-deleted"),
+        "{leftover}"
+    );
+    assert!(
+        leftover.contains(&format!("({pool}CP, {pool}CU)")),
+        "{leftover}"
+    );
+}
+
+#[test]
+fn a_warm_call_that_never_starts_leaves_the_class_to_close() {
+    let sap = new_sap(true);
+    let cancel = CancelFlag::new();
+    let mut scope = ClassScope::default();
+
+    assert!(scoped_row(&mut scope, &sap, &cancel).retained);
+
+    // The session of the second call cannot be opened: nothing is sent, the class stays.
+    let requests = sap.borrow().log.len();
+    let mut refuse =
+        || -> Opened { Err(TransportError::PreSendConnectivity("no route".to_owned())) };
+    let second = run_cycle_in(
+        &mut scope,
+        &input(BackendKind::AdtHttp, true),
+        &mut refuse,
+        PostRoute::Cycle,
+        &cancel,
+        &extras(),
+    );
+
+    assert!(
+        matches!(&second.end, RunnerEnd::NotStarted(_)),
+        "{:?}",
+        second.end
+    );
+    assert!(!second.retained && second.leftover.is_none());
+    assert_eq!(sap.borrow().log.len(), requests);
+    assert_eq!(sap.borrow().classes.len(), 1);
+
+    let closed = close_scope(&mut scope, &sap, &cancel);
+
+    assert!(closed.leftover.is_none(), "{:?}", closed.leftover);
+    assert_eq!(sap.borrow().count(Step::Delete), 1);
+    assert!(sap.borrow().classes.is_empty());
+
+    // A signal before the second call ends it at once; the close still removes the class.
+    let sap = new_sap(true);
+    let mut scope = ClassScope::default();
+
+    assert!(scoped_row(&mut scope, &sap, &cancel).retained);
+
+    cancel.set();
+
+    let second = scoped_row(&mut scope, &sap, &cancel);
+
+    assert!(second.interrupted && !second.retained);
+    assert_eq!(sap.borrow().classes.len(), 1);
+
+    let closed = close_scope(&mut scope, &sap, &cancel);
+
+    assert!(closed.leftover.is_none(), "{:?}", closed.leftover);
+    assert_eq!(sap.borrow().count(Step::Delete), 1);
+    assert!(sap.borrow().classes.is_empty());
 }
