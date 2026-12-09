@@ -15,7 +15,9 @@ use abapreach::mcp_write::McpTools;
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Factories, RfcLibraryInfo};
-use common::runner_fake::{Opened, Shared, Tick, World, http_session, new_sap, rfc_session};
+use common::runner_fake::{
+    Opened, PostReply, Shared, Tick, World, http_session, new_sap, rfc_session,
+};
 use mcprig::{FakeSession, HOST, PASSWORD, Rig, rig, token_of};
 use serde_json::{Map, Value, json};
 use std::cell::{Cell, RefCell};
@@ -1093,6 +1095,33 @@ fn a_ddic_delete_is_always_asked_even_under_token() {
     );
     assert!(deleted.text.contains("DELETED"), "{}", deleted.text);
     assert_eq!(lab.classes(), 0);
+}
+
+#[test]
+fn a_mixed_delete_whose_runner_row_ran_is_never_replayed_over_rfc() {
+    let mut lab = lab(TOKEN, present());
+
+    // The ADT reads of the two PROG rows find the route down, which leaves an unsent candidate;
+    // the TRAN row then runs and its classrun POST times out.
+    lab.sessions.sap.borrow_mut().programs_unreachable = true;
+    lab.sessions
+        .sap
+        .borrow_mut()
+        .post_replies
+        .push_back(PostReply::Status(504, String::new()));
+
+    let result = lab.plain(
+        "abap_delete_simulate",
+        delete(&["TRAN:ZTRAN", "PROG:ZA", "PROG:ZB"]),
+    );
+
+    assert_eq!(lab.opened().1, 0, "no RFC session");
+    assert_eq!(lab.posts(), 1, "one classrun POST");
+    assert!(
+        result.text.contains("FAILED TRAN ZTRAN"),
+        "the batch keeps its own report: {}",
+        result.text
+    );
 }
 
 // ---- the secret guard of a DDIC deploy -------------------------------------------------------------

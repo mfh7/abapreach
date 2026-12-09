@@ -7,7 +7,7 @@ use abapreach::config::Connection;
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::transport::TransportError;
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
-use common::runner_fake::{Opened, Shared, World, http_session, new_sap, rfc_session};
+use common::runner_fake::{Opened, PostReply, Shared, World, http_session, new_sap, rfc_session};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -589,4 +589,51 @@ fn a_stateless_adt_session_without_rfc_keeps_the_stop() {
     assert_eq!(exit.code, 2, "{} {}", exit.stdout, exit.stderr);
     assert_eq!(sessions.rfc_calls, 0);
     assert_eq!(sap.borrow().posts, 0);
+}
+
+#[test]
+fn a_mixed_batch_whose_runner_row_ran_is_never_replayed_over_rfc() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let sap = sap_with(true);
+
+    answering_tran(&sap);
+    // The ADT reads of the two PROG rows find the route down, which leaves an unsent candidate;
+    // the TRAN row then runs and its classrun POST times out.
+    sap.borrow_mut().programs_unreachable = true;
+    sap.borrow_mut()
+        .post_replies
+        .push_back(PostReply::Status(504, String::new()));
+
+    let mut sessions = Sessions {
+        sap: sap.clone(),
+        adt_ok: usize::MAX,
+        adt_calls: 0,
+        rfc_calls: 0,
+        cancel: CancelFlag::new(),
+        adt_error: None,
+    };
+    let exit = run_delete(
+        &mut sessions,
+        directory.path(),
+        true,
+        &[
+            "--simulate",
+            "TRAN:ZTRAN",
+            "PROG:ZA",
+            "PROG:ZB",
+            "DTEL:ZD",
+            "--plan",
+            &plan.display().to_string(),
+        ],
+    );
+
+    assert_eq!(exit.code, 1, "{} {}", exit.stdout, exit.stderr);
+    assert_eq!(sessions.rfc_calls, 0, "no RFC session");
+    assert_eq!(sap.borrow().posts, 1, "one classrun POST");
+    assert!(
+        exit.stdout.contains("FAILED TRAN ZTRAN"),
+        "the batch keeps its own report: {}",
+        exit.stdout
+    );
 }

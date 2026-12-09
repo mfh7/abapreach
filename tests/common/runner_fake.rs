@@ -89,6 +89,8 @@ pub struct Sap {
     /// A TADIR row carries `DELFLAG = X` (a deletion recorded in a transport request); when
     /// unset the flag is blank.
     pub directory_flagged: bool,
+    /// Every read of an ADT program fails before it is sent, as when the route is down.
+    pub programs_unreachable: bool,
 }
 
 /// Builds the output of a classrun POST from the class source it ran.
@@ -114,6 +116,7 @@ pub fn new_sap(stateful: bool, now: &Rc<Cell<Duration>>, evolution: Evolution) -
         posted: Vec::new(),
         reply_with: None,
         directory_flagged: false,
+        programs_unreachable: false,
     }))
 }
 
@@ -141,6 +144,12 @@ impl Sap {
     ) -> Result<Response, TransportError> {
         self.log
             .push((session, format!("{} {}", request.method, request.uri)));
+
+        if self.programs_unreachable && request.uri.starts_with("/sap/bc/adt/programs/") {
+            return Err(TransportError::PreSendConnectivity(
+                "unreachable".to_owned(),
+            ));
+        }
 
         if admit && runner_verdict(&request) == Some(false) {
             return Err(TransportError::RequestNotAllowed(request.uri));

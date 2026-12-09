@@ -136,6 +136,12 @@ impl<'a> DdicDelete<'a> {
         self
     }
 
+    /// A second backend would repeat a row whose run may still be going and lose the report of
+    /// this batch, so the fallback is off once a run of this batch started.
+    fn blocks_fallback(&self) -> bool {
+        self.started > 0
+    }
+
     /// The failure of a batch whose first run never left the process: the router may run the
     /// whole batch on the other backend, because nothing was changed.
     pub fn unsent_failure(&self) -> Option<(Failure, String)> {
@@ -461,14 +467,14 @@ impl DeleteBackend for DdicDelete<'_> {
     }
 }
 
-/// The failure of a mixed batch that never wrote anything, for the router's fallback. Once an ADT
-/// row has been deleted the batch cannot run again on another backend, whatever the runner side
-/// says.
+/// The failure of a mixed batch that sent nothing, for the router's fallback. Another backend would
+/// repeat what this one already did and would drop the report of the batch, so a batch that deleted
+/// an ADT row or ran a runner row has none, whatever the other side says.
 pub fn batch_unsent_failure(
     runner: &DdicDelete<'_>,
     adt: &AdtDelete<'_>,
 ) -> Option<(Failure, String)> {
-    if adt.wrote() {
+    if adt.wrote() || runner.blocks_fallback() {
         return None;
     }
 
