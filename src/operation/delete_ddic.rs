@@ -27,6 +27,8 @@
 //! While the batch keeps a class, [`DdicDelete::guarded`] holds the write guard of the cancel flag
 //! from the first row to the end of the batch, so a Ctrl-C between two rows is deferred, not
 //! fatal: the batch takes no more rows (the rest is `SKIPPED`) and `finish` removes the class.
+//! `finish` also prints every `RUNNER_LEFTOVER` report through the announcer while that guard is
+//! held, because a Ctrl-C after the guard ends leaves the process before the outcome is printed.
 
 use crate::backend::{BackendKind, Failure};
 use crate::cli::{DeleteKind, DeleteTarget};
@@ -104,7 +106,8 @@ pub struct DdicDelete<'a> {
     /// `W:` lines for the stderr.
     notes: Vec<String>,
     /// `RUNNER_LEFTOVER` and its hint or commands, one text for each class that stays, in the
-    /// order the batch left them.
+    /// order the batch left them. A batch that keeps a class prints them in `finish`, so the
+    /// outcome carries none.
     leftover: Vec<String>,
     /// A condition that stops the command (exit 2).
     stop: Option<String>,
@@ -231,9 +234,18 @@ impl<'a> DdicDelete<'a> {
     }
 
     /// Adds the notes, the STOP, and the leftover to the outcome of the batch, and sets the exit
-    /// code the runner rules ask for: a signal 130, a leftover class 1, a STOP 2.
+    /// code the runner rules ask for: a signal 130, a leftover class 1, a STOP 2. A batch that
+    /// keeps a class prints its leftover reports itself and leaves them out of the outcome.
     pub fn finish(&mut self, outcome: &mut Outcome) {
         self.close_scope();
+
+        let left = !self.leftover.is_empty();
+
+        // The guard of `guarded` is still held here. A batch without a shared class has no guard
+        // and no announcer, and keeps its reports for the outcome.
+        if let Some(scope) = self.scope.as_mut() {
+            scope.publish(&mut self.leftover);
+        }
 
         let mut parts: Vec<String> = Vec::new();
 
@@ -253,7 +265,7 @@ impl<'a> DdicDelete<'a> {
 
         if let Some(code) = exit_override(
             self.interrupted || self.cancel.is_set(),
-            !self.leftover.is_empty(),
+            left,
             self.stop.is_some(),
         ) {
             outcome.exit = code;

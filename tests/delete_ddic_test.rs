@@ -179,6 +179,10 @@ thread_local! {
     static WATCHED: RefCell<Option<Shared>> = const { RefCell::new(None) };
     /// Each line the batch announced, with the number of runner classes SAP held at that moment.
     static ANNOUNCED: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
+    /// The flag that gets a Ctrl-C at the moment a `RUNNER_LEFTOVER` report is printed.
+    static INTERRUPT_AT_REPORT: RefCell<Option<CancelFlag>> = const { RefCell::new(None) };
+    /// What each of those Ctrl-C found.
+    static INTERRUPTED_AT_REPORT: RefCell<Vec<InterruptAction>> = const { RefCell::new(Vec::new()) };
 }
 
 fn record_announcement(line: &str) {
@@ -189,11 +193,37 @@ fn record_announcement(line: &str) {
     });
 
     ANNOUNCED.with(|seen| seen.borrow_mut().push((held, line.to_owned())));
+
+    if line.starts_with("RUNNER_LEFTOVER") {
+        let flag = INTERRUPT_AT_REPORT.with(|flag| flag.borrow().clone());
+
+        if let Some(flag) = flag {
+            INTERRUPTED_AT_REPORT.with(|seen| seen.borrow_mut().push(flag.on_interrupt()));
+        }
+    }
 }
 
 /// The lines announced since the last batch started.
 fn announced() -> Vec<(usize, String)> {
     ANNOUNCED.with(|seen| seen.borrow().clone())
+}
+
+/// The `RUNNER_LEFTOVER` reports the batch printed itself, in order.
+fn published() -> Vec<String> {
+    announced()
+        .into_iter()
+        .map(|(_, line)| line)
+        .filter(|line| line.starts_with("RUNNER_LEFTOVER"))
+        .collect()
+}
+
+/// The stderr of a batch that keeps a class: what it printed itself, then its outcome.
+fn reported(done: &Done) -> String {
+    let mut parts = published();
+
+    parts.push(done.outcome.stderr.clone());
+
+    parts.join("\n")
 }
 
 fn opened(backend: Backend, sap: &Shared) -> Opened {
@@ -2389,7 +2419,7 @@ fn uncertain_replies_retire_the_class_without_mutation() {
         let rig = rig(constant(present()), vec![reply]);
         let done = reused(&rig, Backend::Http, &["DTEL:ZA", "DTEL:ZB"], true, None);
 
-        let (out, err) = (&done.outcome.stdout, &done.outcome.stderr);
+        let (out, err) = (&done.outcome.stdout, &reported(&done));
 
         assert_eq!(done.outcome.exit, 1, "{out}");
         assert!(
@@ -2416,7 +2446,7 @@ fn a_real_delete_with_a_504_reconciles_the_row_without_reading_the_class() {
         vec![PostReply::Status(504, String::new())],
     );
     let done = reused(&del, Backend::Http, &texts, false, Some(&plan));
-    let (out, err) = (&done.outcome.stdout, &done.outcome.stderr);
+    let (out, err) = (&done.outcome.stdout, &reported(&done));
 
     assert_eq!(done.outcome.exit, 1, "{out} {err}");
     assert!(out.contains("DELETED (reconciled)"), "{out}");
@@ -2501,7 +2531,7 @@ fn a_failed_close_keeps_every_row_status_and_reports_the_class() {
     rig.sap.borrow_mut().failing_deletes = 10;
 
     let done = reused(&rig, Backend::Http, &["DTEL:ZA", "DTEL:ZB"], true, None);
-    let (out, err) = (&done.outcome.stdout, &done.outcome.stderr);
+    let (out, err) = (&done.outcome.stdout, &reported(&done));
 
     assert!(out.contains("SUMMARY: 2 OK, 0 FAILED, 0 SKIPPED"), "{out}");
     assert_eq!(done.outcome.exit, 1, "{out} {err}");
@@ -2509,6 +2539,9 @@ fn a_failed_close_keeps_every_row_status_and_reports_the_class() {
         err.contains("RUNNER_LEFTOVER: YTEST_ABAPREACH_RUN_"),
         "{err}"
     );
+    // The close is part of the batch, so its report is printed by the batch as well.
+    assert_eq!(published().len(), 1, "{err}");
+    assert!(!done.outcome.stderr.contains("RUNNER_LEFTOVER"), "{err}");
     assert_eq!(rig.sap.borrow().classes.len(), 1, "the class stays");
 }
 
@@ -2593,8 +2626,11 @@ fn a_retired_class_and_the_class_of_a_reconciliation_read_are_both_reported() {
     del.sap.borrow_mut().failing_deletes = 10;
 
     let done = reused(&del, Backend::Http, &texts, false, Some(&plan));
-    let err = &done.outcome.stderr;
-    let named = announced();
+    let err = &reported(&done);
+    let named: Vec<_> = announced()
+        .into_iter()
+        .filter(|(_, line)| line.starts_with("I: "))
+        .collect();
     let sap = del.sap.borrow();
     let names: Vec<&String> = sap.classes.keys().collect();
 
@@ -2620,8 +2656,10 @@ fn a_retired_class_and_the_class_of_a_reconciliation_read_are_both_reported() {
          abapreach delete CLAS:{read} --plan <FILE> --conn dev"
     );
 
-    // Each class has its own block, the retired one first, and the stderr ends with them.
-    assert!(err.ends_with(&expected), "{err}");
+    // Each class has its own block, the retired one first. The batch printed them itself, so the
+    // outcome carries none.
+    assert_eq!(published().join("\n"), expected);
+    assert!(!done.outcome.stderr.contains("RUNNER_LEFTOVER"));
 
     // Nothing is reported earlier or twice: two leftover headers in all, one block for each class.
     let headers = err
@@ -2641,4 +2679,53 @@ fn a_retired_class_and_the_class_of_a_reconciliation_read_are_both_reported() {
         1,
         "{err}"
     );
+}
+
+#[test]
+fn a_class_a_cycle_could_not_remove_is_printed_under_the_guard_and_only_once() {
+    let rig = rig(
+        constant(present()),
+        [HASH_A, HASH_B]
+            .map(|hash| PostReply::Output(sim_ok(hash)))
+            .to_vec(),
+    );
+    let cancel = CancelFlag::new();
+
+    // The second row rewrites the class of the first: SAP refuses its activation, and the DELETE
+    // of the cleanup fails, so the cycle ends with a class that stays and clears the scope.
+    rig.sap.borrow_mut().refused_activations_from = Some(2);
+    rig.sap.borrow_mut().failing_deletes = 10;
+    INTERRUPT_AT_REPORT.with(|flag| *flag.borrow_mut() = Some(cancel.clone()));
+    INTERRUPTED_AT_REPORT.with(|seen| seen.borrow_mut().clear());
+
+    let done = reused_with(
+        &rig,
+        Backend::Http,
+        &["DTEL:ZA", "DTEL:ZB"],
+        true,
+        None,
+        &cancel,
+    );
+    let reports = published();
+
+    // The Ctrl-C of the moment of printing was deferred: the guard was held.
+    assert_eq!(
+        INTERRUPTED_AT_REPORT.with(|seen| seen.borrow().clone()),
+        [InterruptAction::Deferred]
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(
+        reports[0].starts_with("RUNNER_LEFTOVER: YTEST_ABAPREACH_RUN_"),
+        "{reports:?}"
+    );
+    assert!(
+        !done.outcome.stderr.contains("RUNNER_LEFTOVER"),
+        "{}",
+        done.outcome.stderr
+    );
+    assert_eq!(done.outcome.exit, 130, "{}", done.outcome.stdout);
+    assert_eq!(rig.sap.borrow().classes.len(), 1, "the class stays");
+
+    // A Ctrl-C after the guard ended leaves the process at once, and the report is out already.
+    assert_eq!(cancel.on_interrupt(), InterruptAction::ExitNow);
 }

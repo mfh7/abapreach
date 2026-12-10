@@ -602,15 +602,22 @@ enum Class {
 /// the owner removes it when the batch ends.
 ///
 /// A batch owner must call [`ClassScope::close`] when its last call is done, and it must call
-/// [`ClassScope::retire_if_uncertain`] on each run between settling the run and reading it. A
-/// scope belongs to one batch on one thread and never crosses a command. It also belongs to one
-/// SAP connection and client: every call and the close of a scope get the same `CycleInput`
-/// connection. The scope does not check that; the owner keeps the contract.
+/// [`ClassScope::retire_if_uncertain`] on each run between settling the run and reading it. An
+/// owner whose command can end before its outcome is printed gives the reports of the classes that
+/// stay to [`ClassScope::publish`] while its write guard is still held. A scope belongs to one
+/// batch on one thread and never crosses a command. It also belongs to one SAP connection and
+/// client: every call and the close of a scope get the same `CycleInput` connection. The scope
+/// does not check that; the owner keeps the contract.
 #[derive(Default)]
 pub struct ClassScope {
     state: ScopeState,
-    /// Prints a line at once, before the create request of a class that this scope will keep.
+    /// Prints a line at once, so that it reaches the user even when the process ends before the
+    /// outcome that would have carried it is printed.
     announce: Option<Announce>,
+    /// A class of this scope stayed: one of a run that may still go on, one a cycle could not
+    /// remove, or one the close could not remove. It is never cleared, because a call that clears
+    /// the state of the scope does not take the report with it.
+    left: bool,
 }
 
 /// A run can end before its outcome is printed, so a line that must reach the user is printed when
@@ -653,6 +660,7 @@ impl ClassScope {
         Self {
             state: ScopeState::Empty,
             announce: Some(Box::new(announce)),
+            left: false,
         }
     }
 
@@ -675,9 +683,13 @@ impl ClassScope {
 
     fn retire(&mut self) {
         self.state = ScopeState::Retired;
+        self.left = true;
     }
 
-    fn clear(&mut self) {
+    /// Forgets the class after a call that removed it or could not. `left` is the result of that
+    /// call, not a reading of the scope, and it is recorded before the state is emptied.
+    fn clear(&mut self, left: bool) {
+        self.left |= left;
         self.state = ScopeState::Empty;
     }
 
@@ -707,6 +719,20 @@ impl ClassScope {
     /// or empty scope sends nothing, because a retired class is reported by its run. The owner
     /// must call this when its batch ends.
     pub fn close(
+        &mut self,
+        input: &CycleInput<'_>,
+        open: &mut Opener<'_>,
+        cancel: &CancelFlag,
+    ) -> ScopeClose {
+        let closed = self.remove_class(input, open, cancel);
+
+        self.left |= closed.leftover.is_some();
+
+        closed
+    }
+
+    /// The removal of [`close`](Self::close), under the write guard; `close` records the result.
+    fn remove_class(
         &mut self,
         input: &CycleInput<'_>,
         open: &mut Opener<'_>,
@@ -746,6 +772,30 @@ impl ClassScope {
             leftover: stays.then(|| cycle.leftover_text()).flatten(),
             notes,
         }
+    }
+
+    /// Whether a class of this scope stays in SAP: the class of a retired run, one a call could not
+    /// remove, or one the close could not remove. The report of it must reach the user before a
+    /// signal may end the process.
+    pub fn left_a_class(&self) -> bool {
+        self.left
+    }
+
+    /// Prints each of `reports` at once through the announcer and empties them, so that the outcome
+    /// does not print them a second time. The owner calls this while its write guard defers a
+    /// signal: a signal that comes after the guard ends leaves the process at once, before an
+    /// outcome is printed. A scope without an announcer prints nothing and keeps the reports for
+    /// the outcome; the `false` says so.
+    pub fn publish(&mut self, reports: &mut Vec<String>) -> bool {
+        let Some(announce) = self.announce.as_mut() else {
+            return false;
+        };
+
+        for report in reports.drain(..) {
+            announce(&report);
+        }
+
+        true
     }
 }
 
@@ -988,7 +1038,7 @@ fn cycle_body(
         } else if retained {
             scope.keep(run.name.clone());
         } else {
-            scope.clear();
+            scope.clear(leftover);
         }
     }
 
