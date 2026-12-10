@@ -781,11 +781,10 @@ impl ClassScope {
         self.left
     }
 
-    /// Prints each of `reports` at once through the announcer and empties them, so that the outcome
-    /// does not print them a second time. The owner calls this while its write guard defers a
-    /// signal: a signal that comes after the guard ends leaves the process at once, before an
-    /// outcome is printed. A scope without an announcer prints nothing and keeps the reports for
-    /// the outcome; the `false` says so.
+    /// A signal after the owner's write guard ends the process before the outcome is printed, so
+    /// the owner calls this while the guard still defers it. Prints each of `reports` through the
+    /// announcer and empties them. Without an announcer it prints nothing, keeps the reports for
+    /// the outcome and answers `false`.
     pub fn publish(&mut self, reports: &mut Vec<String>) -> bool {
         let Some(announce) = self.announce.as_mut() else {
             return false;

@@ -283,10 +283,11 @@ their transport request and where-used references; no object is changed.
   - `PARTIAL`: the status is unknown. The object still exists, or the check failed. The message
     names a possible remaining lock. Read the object before any retry.
   The objects after the uncertain one are `SKIPPED`; the batch stops.
-- **Half-deleted objects (0.18.3).** If ADT does not find a class (`CLAS`) or program (`PROG`),
-  `delete --simulate` and `delete` check for its object directory entry in `TADIR` and source
-  remnants in `REPOSRC`. If the checks find either, the row reports `HALF_DELETED`, counts as
-  `FAILED`, and makes the command exit with code 1. MCP reports the same status in `objects[].status`.
+- **Half-deleted objects (0.18.3; interface 0.18.4).** If ADT does not find a class (`CLAS`),
+  program (`PROG`) or interface (`INTF`), `delete --simulate` and `delete` check for its object
+  directory entry in `TADIR` and source remnants in `REPOSRC` (for an interface also its `SEOCLASS`
+  row). If the checks find either, the row reports `HALF_DELETED`, counts as `FAILED`, and makes
+  the command exit with code 1. MCP reports the same status in `objects[].status`.
   The checks are read-only: ABAPReach sends no delete request and writes nothing to SAP for that
   row. It continues with the rest of the batch. ABAPReach cannot remove the remains yet. The error is:
 
@@ -294,9 +295,19 @@ their transport request and where-used references; no object is changed.
 
   If a check fails, the row reports `NOT_FOUND` with the warning
   `W: cannot tell whether <KIND> <NAME> is half-deleted: <reason>`.
+- **Remains after an OK (0.18.4).** After a delete that SAP answers OK and whose object a new
+  session no longer finds, or that a new session settles as gone after a lost reply
+  (`DELETED (reconciled)`), `delete` runs the same checks for a class, program or interface. (An
+  object that a new session still finds after an OK is `PARTIAL`, as before.) If they find remains, the row reports `HALF_DELETED` instead of `DELETED`, with the same error,
+  counts as `FAILED` and makes the command exit with code 1. The checks only read; the delete is
+  never sent again. If a check fails, the row keeps its status and gets the same `W:` warning. A
+  `TADIR` row flagged `DELFLAG = X` (the deletion is not yet imported) is not a remain.
 - **Backend.** ADT HTTP runs first. When ADT fails before anything is sent (connect, DNS, TLS),
   the batch runs again on RFC SADT with the usual note. After the first LOCK or DELETE is sent,
-  there is no fallback. An MCP `plan_token` pins its backend and never falls back.
+  there is no fallback. An MCP `plan_token` pins its backend and never falls back. A batch that
+  mixes ADT rows with DDIC or `TRAN` rows is never replayed on the other backend once an ADT row
+  started its LOCK (even if nothing was deleted) or a DDIC or `TRAN` run started, on the CLI and on
+  MCP: a second run would repeat what the first one did and would drop the report of the batch.
 - **Sessions (ADT HTTP, 0.15.0).** A batch logs off the stateful session after each row it deleted
   and runs the next row in a new session (`W: session close failed: <reason>` if a logoff fails). A
   row that deletes nothing keeps its session. Within a batch, programs come before their includes.
@@ -319,8 +330,9 @@ and 7.40 systems through a temporary class (classrun). Nothing is installed on t
 
 **Footprint.** Every operation on these types, `read` and every simulate included, creates one
 temporary class in `$TMP`, runs it and deletes it. The `TADIR` entry of that class is created and
-removed; no transport request entry is written for it. A deploy does it twice: run 1 shows the diff
-and the live hash, run 2 writes. Each result prints a `RUNNER:` line with the class name and the
+removed; no transport request entry is written for it. A deploy makes two runs: run 1 shows the
+diff and the live hash, run 2 writes. The CLI runs both in one class (see below); MCP creates and
+deletes a class for each run. Each result prints a `RUNNER:` line with the class name and the
 transport. If cleanup cannot confirm that the class and its directory entry are gone, the result
 carries `RUNNER_LEFTOVER` with the class name and exits 1. If cleanup finds the class gone but its
 `TADIR` entry still present, ABAPReach checks `REPOSRC` for the class-pool includes (the class's
@@ -340,6 +352,36 @@ source programs). The output depends on what the checks find:
   command. The warning `W: runner cleanup proof failed: <reason>` gives the `REPOSRC` error.
   The hint says:
   `hint: the object directory entry (TADIR) remains and whether class-pool includes remain is unknown (<reason>); remove the entry in SE03 (Change Object Directory Entries) or SE80, or ask your SAP administrator`
+
+**One class for a command (0.18.4).** The CLI shares one temporary class where one command makes
+several runs: a `deploy` uses one class for both runs, and a `delete` or `delete --simulate` batch
+with two or more DDIC or `TRAN` rows uses one class for all of its runs. The first run creates the
+class, each later run rewrites and activates it under the same name, and the end of the command
+removes it and proves it gone. The exception is a retired class (see "Uncertain run"), which the
+command never removes. `read`, `create`, `simulate`, a delete of one DDIC or `TRAN` row and
+every MCP call keep a class for each run. What a shared class prints:
+
+- **Name before create.** The command prints this line on stderr before the create request, so a
+  process that is killed still leaves a name to look for:
+  `I: creating the temporary runner class <NAME> for this command; the end of the command removes it or names it as left, and a process that is killed can leave it in SAP, where abapreach doctor may list it`
+- **`RUNNER:` tail.** The line reads `RUNNER: <NAME> (temporary, $TMP, post via <http|sadt>, <tail>)`.
+  A run in a shared class ends with `kept for the command, removed at its end`, also the last run:
+  the class is removed at the end of the command, not on that line. A class that a run removes
+  itself ends with `removed after the run`.
+- **Uncertain run.** If the status of a run is unknown (a lost classrun reply, or a reply that
+  cannot be believed, such as an HTTP 5xx), that run may still be going. ABAPReach sends nothing
+  more to the class, never removes it, and reports it as `RUNNER_LEFTOVER` with the hint
+  `hint: the classrun of this class may still be in progress; delete the class only after that run has ended`
+  and no delete command. The `RUNNER:` line of that run ends with `removed after the run` although
+  the class stays: trust the `RUNNER_LEFTOVER` line over the `RUNNER:` tail.
+- **Leftover reports.** A class that stays is `RUNNER_LEFTOVER`, as above, and the command exits 1,
+  also when the write succeeded; a signal still gives 130, and the printed status does not
+  change. The command prints every report on stderr as soon as it closes the class, in the order
+  the classes were left, before the other lines of the buffered stderr (the `W:` notes of the
+  runner and the `STOP:` line; the `W:` lines of a delete row are on stdout). A signal that arrives after
+  the command ends its write guard ends the process before the outcome is printed, so a report
+  that waited for the outcome could be lost. A class from the `READ` run of a reconciliation is
+  reported after the class of the run before it.
 
 If a run dumps on the server, the short dump stays in transaction `ST22`. The result reports the
 failure. Read the dump in `ST22` before any retry. The rc.6 access path comparison counted no new dump on
