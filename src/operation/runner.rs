@@ -417,9 +417,14 @@ pub struct RunnerRun {
 }
 
 impl RunnerRun {
-    /// The `RUNNER:` line of every DDIC and `TRAN` output.
+    /// The `RUNNER:` line of every DDIC and `TRAN` output. The tail says what became of the class:
+    /// a retired run and a run whose cleanup failed leave it in SAP, so neither says `removed`.
     pub fn runner_line(&self) -> Option<String> {
-        let fate = if self.retained {
+        let fate = if matches!(*self.remains, Remains::Retired) {
+            "retired, left in SAP"
+        } else if self.leftover.is_some() {
+            "left in SAP"
+        } else if self.retained {
             "kept for the command, removed at its end"
         } else {
             "removed after the run"

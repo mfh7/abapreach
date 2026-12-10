@@ -969,6 +969,19 @@ fn a_class_that_is_gone_but_still_has_a_directory_row_is_a_leftover() {
             run.notes
         );
         assert_eq!(run.exit_code(0), 1);
+        // The cleanup did not remove the class, so the line must not say `removed after the run`.
+        let post = match backend {
+            BackendKind::AdtHttp => "http",
+            BackendKind::RfcSadt => "sadt",
+        };
+
+        assert_eq!(
+            run.runner_line(),
+            Some(format!(
+                "RUNNER: {name} (temporary, $TMP, post via {post}, left in SAP)"
+            )),
+            "{backend:?}"
+        );
         // Only the directory row is left: the delete commands cannot remove it, so the text says
         // where to. No `REPOSRC` row answers, so no class-pool include is left.
         assert_eq!(
