@@ -804,9 +804,9 @@ fn runner_lines(stdout: &str) -> Vec<(String, String)> {
             let post = tail
                 .strip_prefix(" (temporary, $TMP, post via ")
                 .and_then(|tail| {
-                    tail.strip_suffix(", removed after the run)").or_else(|| {
-                        tail.strip_suffix(", kept for the command, removed at its end)")
-                    })
+                    [REMOVED, KEPT, RETIRED, LEFT_IN_SAP]
+                        .iter()
+                        .find_map(|fate| tail.strip_suffix(&format!(", {fate})")))
                 })
                 .unwrap_or_else(|| panic!("a RUNNER line with a strange tail: {rest}"));
 
@@ -1857,9 +1857,13 @@ fn published(done: &Done) -> Vec<String> {
     })
 }
 
-/// The tail of a `RUNNER:` line of a class that the command keeps, and of one that is not kept.
+/// The tail of a `RUNNER:` line of a class that the command keeps, of one that a run removes itself,
+/// of a retired class, and of one that the cleanup of its run could not remove: the last two stay
+/// in SAP.
 const KEPT: &str = "kept for the command, removed at its end";
 const REMOVED: &str = "removed after the run";
+const RETIRED: &str = "retired, left in SAP";
+const LEFT_IN_SAP: &str = "left in SAP";
 
 /// The complete `RUNNER:` line of `class` over ADT HTTP with `tail`, as the product prints it.
 fn line_of(class: &str, tail: &str) -> String {
@@ -1956,10 +1960,10 @@ fn a_lost_or_failed_reply_of_run_2_retires_the_shared_class_and_names_it() {
             [format!("RUNNER_LEFTOVER: {retired}\n{RETIRED_HINT}")]
         );
         assert!(done.exit.stdout.contains("\nPARTIAL: outcome unknown"));
-        // Run 1 kept the class; run 2 retired it, so only run 2 says `removed after the run`.
+        // Run 1 kept the class; run 2 retired it, so only run 2 says `retired, left in SAP`.
         assert_eq!(
             class_lines(&done, &retired),
-            [line_of(&retired, KEPT), line_of(&retired, REMOVED)],
+            [line_of(&retired, KEPT), line_of(&retired, RETIRED)],
             "{}",
             done.exit.stdout
         );
@@ -1990,11 +1994,11 @@ fn a_lost_or_failed_reply_of_run_1_retires_the_shared_class_and_ends_before_any_
             [format!("RUNNER_LEFTOVER: {retired}\n{RETIRED_HINT}")]
         );
         assert!(done.exit.stderr.contains("nothing was written"));
-        // A retired run is not kept any more, so its line says `removed after the run` although the
-        // class stays: the class is named in the report.
+        // A retired run is not kept any more, and the command never removes its class: the line
+        // says `retired, left in SAP`, and the class is named in the report.
         assert_eq!(
             class_lines(&done, &retired),
-            [line_of(&retired, REMOVED)],
+            [line_of(&retired, RETIRED)],
             "{}",
             done.exit.stdout
         );
@@ -2027,6 +2031,13 @@ fn the_retired_class_is_printed_before_the_read_class_that_stays() {
     assert!(
         reports[1].starts_with(&format!("RUNNER_LEFTOVER: {}\n", runners[2].0)),
         "{reports:?}"
+    );
+    // The `READ` run is unscoped and could not remove its class, so its line says `left in SAP`.
+    assert_eq!(
+        class_lines(&done, &runners[2].0),
+        [line_of(&runners[2].0, LEFT_IN_SAP)],
+        "{}",
+        done.exit.stdout
     );
 }
 
@@ -2078,8 +2089,16 @@ fn a_class_a_run_could_not_remove_is_printed_under_the_guard_and_only_once() {
     case.sap.borrow_mut().failing_deletes = 100;
 
     let done = with_ctrl_c_at_the_report(case);
+    let left = the_class_that_stays(&done);
 
     assert_eq!(done.modes(), ["SIMULATE"]);
+    // Run 1 kept the class; run 2 ended in a cleanup that failed, so only run 2 says `left in SAP`.
+    assert_eq!(
+        class_lines(&done, &left),
+        [line_of(&left, KEPT), line_of(&left, LEFT_IN_SAP)],
+        "{}",
+        done.exit.stdout
+    );
 }
 
 #[test]

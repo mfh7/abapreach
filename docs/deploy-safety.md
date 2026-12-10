@@ -365,15 +365,21 @@ every MCP call keep a class for each run. What a shared class prints:
   process that is killed still leaves a name to look for:
   `I: creating the temporary runner class <NAME> for this command; the end of the command removes it or names it as left, and a process that is killed can leave it in SAP, where abapreach doctor may list it`
 - **`RUNNER:` tail.** The line reads `RUNNER: <NAME> (temporary, $TMP, post via <http|sadt>, <tail>)`.
-  A run in a shared class ends with `kept for the command, removed at its end`, also the last run:
-  the class is removed at the end of the command, not on that line. A class that a run removes
-  itself ends with `removed after the run`.
+  The tail says what that run did with the class. It does not say how the command ends:
+  - `kept for the command, removed at its end`: a run in a shared class, also the last run. The
+    command removes the class when it ends, and that removal can fail. The kept lines already
+    printed stay as they are, and the leftover report (see "Leftover reports") names the class.
+  - `removed after the run`: the run removed the class itself.
+  - `left in SAP`: the run could not remove the class or prove it gone. The class, only its
+    directory (`TADIR`) entry, or a cleanup that could not be checked can remain. The
+    `RUNNER_LEFTOVER` report names the class and says which.
+  - `retired, left in SAP`: the run is retired (see "Uncertain run"), so the command does not
+    touch the class.
 - **Uncertain run.** If the status of a run is unknown (a lost classrun reply, or a reply that
   cannot be believed, such as an HTTP 5xx), that run may still be going. ABAPReach sends nothing
   more to the class, never removes it, and reports it as `RUNNER_LEFTOVER` with the hint
   `hint: the classrun of this class may still be in progress; delete the class only after that run has ended`
-  and no delete command. The `RUNNER:` line of that run ends with `removed after the run` although
-  the class stays: trust the `RUNNER_LEFTOVER` line over the `RUNNER:` tail.
+  and no delete command. The `RUNNER:` line of that run ends with `retired, left in SAP`.
 - **Leftover reports.** A class that stays is `RUNNER_LEFTOVER`, as above, and the command exits 1,
   also when the write succeeded; a signal still gives 130, and the printed status does not
   change. The command prints every report on stderr as soon as it closes the class, in the order
