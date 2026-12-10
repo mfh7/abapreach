@@ -1682,6 +1682,7 @@ fn execute(
                             backend.map(backend_kind),
                             &request,
                             factories,
+                            announce_on_stderr,
                         );
                     }
 

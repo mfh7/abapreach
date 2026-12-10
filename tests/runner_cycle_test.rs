@@ -4988,14 +4988,14 @@ fn warm_activation_failure_never_runs_old_source() {
     assert_eq!(
         first.runner_line(),
         Some(format!(
-            "RUNNER: {} (temporary, $TMP, post via http, kept for the batch, removed at its end)",
+            "RUNNER: {} (temporary, $TMP, post via http, kept for the command, removed at its end)",
             first.name.as_deref().unwrap_or_default()
         ))
     );
     assert_eq!(
         sap.borrow().classes.len(),
         1,
-        "the class is kept for the batch"
+        "the class is kept for the command"
     );
 
     // The second activation of the batch fails with a reply that is not a disturbance.
