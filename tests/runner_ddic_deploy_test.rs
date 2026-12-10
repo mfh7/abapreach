@@ -1565,8 +1565,7 @@ fn a_class_that_stays_after_run_2_is_exit_1_although_the_write_succeeded() {
     case.fail_deletes_at_post = Some(2);
 
     let done = case.go_shared(&mut |_| Ok(()));
-
-    the_class_that_stays(&done);
+    let left = the_class_that_stays(&done);
 
     assert_eq!(done.exit.code, 1);
     assert_eq!(done.modes(), ["SIMULATE", "DEPLOY"]);
@@ -1575,6 +1574,36 @@ fn a_class_that_stays_after_run_2_is_exit_1_although_the_write_succeeded() {
         "{}",
         done.exit.stdout
     );
+    // The class was not retired: both runs keep their tail, and the leftover carries the commands
+    // that remove the class, not the hint of a retired one.
+    assert_eq!(
+        class_lines(&done, &left),
+        [line_of(&left, KEPT), line_of(&left, KEPT)],
+        "{}",
+        done.exit.stdout
+    );
+    assert_eq!(published(&done), [removal_commands(&left)]);
+}
+
+#[test]
+fn a_class_that_cannot_be_removed_after_a_refused_gate_is_named_with_exit_1() {
+    let case = passing_case(0);
+
+    case.sap.borrow_mut().failing_deletes = 100;
+
+    let done = case.go_shared(&mut |_| Err("declined at the gate".to_owned()));
+    let left = the_class_that_stays(&done);
+
+    assert_eq!(done.exit.code, 1, "{}", done.exit.stderr);
+    assert_eq!(done.modes(), ["SIMULATE"]);
+    assert_eq!(
+        class_lines(&done, &left),
+        [line_of(&left, KEPT)],
+        "{}",
+        done.exit.stdout
+    );
+    assert!(done.exit.stderr.starts_with("declined at the gate"));
+    assert_eq!(published(&done), [removal_commands(&left)]);
 }
 
 #[test]
@@ -1828,6 +1857,36 @@ fn published(done: &Done) -> Vec<String> {
     })
 }
 
+/// The tail of a `RUNNER:` line of a class that the command keeps, and of one that is not kept.
+const KEPT: &str = "kept for the command, removed at its end";
+const REMOVED: &str = "removed after the run";
+
+/// The complete `RUNNER:` line of `class` over ADT HTTP with `tail`, as the product prints it.
+fn line_of(class: &str, tail: &str) -> String {
+    format!("RUNNER: {class} (temporary, $TMP, post via http, {tail})")
+}
+
+/// Every `RUNNER:` line of `class` on the stdout, in order: run 1 first, then run 2.
+fn class_lines(done: &Done, class: &str) -> Vec<String> {
+    let prefix = format!("RUNNER: {class} ");
+
+    done.exit
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with(&prefix))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The report text for the fixture connection `DEV_100` over ADT HTTP: the class, then the two
+/// commands that simulate and run its delete.
+fn removal_commands(class: &str) -> String {
+    format!(
+        "RUNNER_LEFTOVER: {class}\nabapreach delete --simulate CLAS:{class} --plan <FILE> --conn \
+         DEV_100\nabapreach delete CLAS:{class} --plan <FILE> --conn DEV_100"
+    )
+}
+
 const RETIRED_HINT: &str = "hint: the classrun of this class may still be in progress; delete the \
                             class only after that run has ended";
 
@@ -1897,6 +1956,13 @@ fn a_lost_or_failed_reply_of_run_2_retires_the_shared_class_and_names_it() {
             [format!("RUNNER_LEFTOVER: {retired}\n{RETIRED_HINT}")]
         );
         assert!(done.exit.stdout.contains("\nPARTIAL: outcome unknown"));
+        // Run 1 kept the class; run 2 retired it, so only run 2 says `removed after the run`.
+        assert_eq!(
+            class_lines(&done, &retired),
+            [line_of(&retired, KEPT), line_of(&retired, REMOVED)],
+            "{}",
+            done.exit.stdout
+        );
     }
 }
 
@@ -1924,6 +1990,14 @@ fn a_lost_or_failed_reply_of_run_1_retires_the_shared_class_and_ends_before_any_
             [format!("RUNNER_LEFTOVER: {retired}\n{RETIRED_HINT}")]
         );
         assert!(done.exit.stderr.contains("nothing was written"));
+        // A retired run is not kept any more, so its line says `removed after the run` although the
+        // class stays: the class is named in the report.
+        assert_eq!(
+            class_lines(&done, &retired),
+            [line_of(&retired, REMOVED)],
+            "{}",
+            done.exit.stdout
+        );
     }
 }
 
