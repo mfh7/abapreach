@@ -8,9 +8,12 @@
 //! run 1, without a second run; without `--base` the live hash becomes the base; a file equal to
 //! the live definition is `no changes` after run 1.
 //!
-//! Run 2 is mode `DEPLOY` with a new class and a new nonce. It carries the base, takes the DDIC
+//! Run 2 is mode `DEPLOY` with a new nonce. It carries the base, takes the DDIC
 //! lock, reads the live hash again under it, runs the conversion verdict once more, and only then
 //! writes. A base that moved between the runs is a STOP with exit 2 and nothing is written.
+//!
+//! The CLI gives both runs one temporary class: run 1 creates it, run 2 rewrites it, and the end
+//! removes it; a class that stays is printed as `RUNNER_LEFTOVER`. MCP keeps one for each run.
 //!
 //! The status is decided here, not by the class. `ACTIVE` needs the run to say so (with the hash
 //! of the written definition) AND a NEW session to find the definition active, in the package the
@@ -19,9 +22,9 @@
 //! whose reply is lost, cut, or broken is settled read-only from a new session
 //! (`runner_reconcile.rs`) and is never resent.
 //!
-//! Differences from the Python tool, on purpose: the deploy creates and deletes two temporary
-//! classes in `$TMP`, one per run, and prints a `RUNNER:` line for each; the status is the bare
-//! token of the M1 deploy (`ACTIVE`), not `DEPLOY: ACTIVE hash <h>`; and the warning that the
+//! Differences from the Python tool, on purpose: the deploy creates and deletes a temporary class
+//! in `$TMP` (MCP one for each run) and prints a `RUNNER:` line for each run; the status is the
+//! bare token of the M1 deploy (`ACTIVE`), not `DEPLOY: ACTIVE hash <h>`; and the warning that the
 //! active definition differs from the file goes to the stderr.
 
 use crate::app::{Exit, Factories, stop};
@@ -29,10 +32,10 @@ use crate::backend::BackendKind;
 use crate::config::Connection;
 use crate::domain::Origin;
 use crate::hash::{local_source_lines, normalize, source_hash};
-use crate::operation::deploy::CancelFlag;
+use crate::operation::deploy::{CancelFlag, INTERRUPT_EXIT_CODE};
 use crate::operation::payload::{Kind, Mode, Request, encode};
 use crate::operation::read_ddic::template_of;
-use crate::operation::runner::RunnerRun;
+use crate::operation::runner::{ClassScope, RunnerRun};
 use crate::operation::runner_evidence::{Expect, Proof, judge, read_evidence, read_inactive};
 use crate::operation::runner_reconcile::{
     Clock, Intent, ReadRun, Subject, SystemClock, reconcile, settle,
@@ -40,7 +43,8 @@ use crate::operation::runner_reconcile::{
 use crate::operation::runner_route::{random_nonce, route};
 use crate::operation::simulate_ddic::{
     Attempt, CHECK_NONCE, DdicSimulate, Done, Print, Simulation, Stage, Step, Verified, check,
-    first_run, reason, refusal, run_lines, stage, texts, warnings,
+    close_scope, first_run, guard_ended, reason, refusal, run_lines, run_lines_in, stage, texts,
+    warnings,
 };
 use crate::runner_protocol::{Level, Nonce, Report, RunMode, RunStatus};
 
@@ -63,13 +67,23 @@ pub struct DdicDeploy<'a> {
     pub origin: Origin,
 }
 
+/// The CLI deploy: both runs share one temporary class, which `announce` names before it exists.
 pub fn deploy(
     connection: &Connection,
     explicit: Option<BackendKind>,
     request: &DdicDeploy<'_>,
     factories: &mut dyn Factories,
+    announce: fn(&str),
 ) -> Exit {
-    deploy_gated(connection, explicit, request, factories, &mut |_| Ok(()))
+    deploy_gated_with(
+        connection,
+        explicit,
+        request,
+        factories,
+        (&mut random_nonce, &mut SystemClock::new()),
+        Some(announce),
+        &mut |_| Ok(()),
+    )
 }
 
 /// What run 1 of a deploy found, handed to the gate before run 2 starts.
@@ -98,6 +112,7 @@ pub fn deploy_gated(
         request,
         factories,
         (&mut random_nonce, &mut SystemClock::new()),
+        None,
         gate,
     )
 }
@@ -117,16 +132,20 @@ pub fn deploy_with(
         request,
         factories,
         (nonce, clock),
+        None,
         &mut |_| Ok(()),
     )
 }
 
-fn deploy_gated_with(
+/// Every deploy entry ends here. `Some(announce)` makes the two runs share one class that is named
+/// through `announce` before it is created; `None` gives each run a class of its own.
+pub fn deploy_gated_with(
     connection: &Connection,
     explicit: Option<BackendKind>,
     request: &DdicDeploy<'_>,
     factories: &mut dyn Factories,
     (nonce, clock): (&mut dyn FnMut() -> String, &mut dyn Clock),
+    announce: Option<fn(&str)>,
     gate: Gate<'_>,
 ) -> Exit {
     let name = request.name.to_ascii_uppercase();
@@ -172,7 +191,14 @@ fn deploy_gated_with(
                 template,
             };
 
-            attempt_deploy(&attempt, request, (&mut *nonce, &mut *clock), &mut *gate).routed()
+            attempt_deploy(
+                &attempt,
+                request,
+                (&mut *nonce, &mut *clock),
+                announce,
+                &mut *gate,
+            )
+            .routed()
         },
     )
 }
@@ -200,15 +226,42 @@ fn read_payload(request: &DdicDeploy<'_>, name: &str, nonce: &str) -> Result<Vec
 
 // --- one attempt -------------------------------------------------------------------------------
 
+/// A signal between the close of the class and the printing of its report would lose the report,
+/// so with `announce` the write guard spans the runs, the close and the reports: a signal that
+/// arrives then is deferred and ends the command after them.
 fn attempt_deploy(
     attempt: &Attempt<'_>,
     deploy: &DdicDeploy<'_>,
     (nonce, clock): (&mut dyn FnMut() -> String, &mut dyn Clock),
+    announce: Option<fn(&str)>,
     gate: Gate<'_>,
 ) -> Done {
-    match first_run(attempt, &mut *nonce) {
+    let Some(announce) = announce else {
+        return runs(attempt, deploy, (nonce, clock), gate, None);
+    };
+    let write = attempt.cancel.hold_write();
+    let mut scope = ClassScope::announcing(announce);
+    let mut done = runs(attempt, deploy, (nonce, clock), gate, Some(&mut scope));
+
+    close_scope(attempt, &mut scope, &mut done);
+
+    if guard_ended(attempt.cancel, write) {
+        done.code = INTERRUPT_EXIT_CODE;
+    }
+
+    done
+}
+
+fn runs(
+    attempt: &Attempt<'_>,
+    deploy: &DdicDeploy<'_>,
+    (nonce, clock): (&mut dyn FnMut() -> String, &mut dyn Clock),
+    gate: Gate<'_>,
+    mut scope: Option<&mut ClassScope>,
+) -> Done {
+    match first_run(attempt, &mut *nonce, scope.as_deref_mut()) {
         Step::Done(done) => done,
-        Step::Verified(verified) => write(attempt, deploy, verified, (nonce, clock), gate),
+        Step::Verified(verified) => write(attempt, deploy, verified, (nonce, clock), gate, scope),
     }
 }
 
@@ -219,6 +272,7 @@ fn write(
     verified: Verified,
     (nonce, clock): (&mut dyn FnMut() -> String, &mut dyn Clock),
     gate: Gate<'_>,
+    mut scope: Option<&mut ClassScope>,
 ) -> Done {
     let Verified {
         run: first,
@@ -271,9 +325,22 @@ fn write(
         Ok(lines) => lines,
         Err(message) => return refusal(&message),
     };
-    let mut second = run_lines(attempt, attempt.operation, &lines, attempt.cancel);
+    let mut second = run_lines_in(
+        attempt,
+        attempt.operation,
+        &lines,
+        attempt.cancel,
+        scope.as_deref_mut(),
+    );
 
     settle(&mut second, &second_nonce, RunMode::Deploy);
+
+    // Run 2 retires its class the same way as run 1 (see `first_run`).
+    let shared = scope.is_some();
+
+    if let Some(scope) = scope {
+        scope.retire_if_uncertain(&mut second);
+    }
 
     // The lines of run 1 stay in front of everything run 2 adds, on both streams.
     let mut notes = first.notes.clone();
@@ -297,6 +364,7 @@ fn write(
             },
             (nonce, clock),
             print,
+            shared,
         ),
         other => {
             let mut done = print.ended(
@@ -429,7 +497,7 @@ pub(crate) fn disagreement(
         run.name.as_deref().unwrap_or_default(),
     );
 
-    if run.leftover.is_some() {
+    if run.leftover.is_some() || run.retained {
         evidence.runner = Ok(None);
     }
 
@@ -475,6 +543,7 @@ fn reconcile_deploy(
     hashes: Hashes<'_>,
     (nonce, clock): (&mut dyn FnMut() -> String, &mut dyn Clock),
     mut print: Print,
+    shared: bool,
 ) -> Done {
     let kind = attempt.request.kind;
     let runner = run.name.clone().unwrap_or_default();
@@ -524,7 +593,9 @@ fn reconcile_deploy(
     if let Some(extra) = &settled.read_run {
         print.stdout.extend(extra.runner_line.clone());
         print.stderr.extend(extra.notes.clone());
-        print.stderr.extend(extra.leftover_text.clone());
+        let report = extra.leftover_text.clone().filter(|_| !shared);
+
+        print.stderr.extend(report);
     }
 
     print.stderr.extend(settled.notes.clone());
@@ -532,5 +603,14 @@ fn reconcile_deploy(
     // A Ctrl-C during the reconciliation sets the flag after `run.interrupted` was taken.
     let exit = settled.exit_code(run.interrupted || attempt.cancel.is_set());
 
-    print.finish(run, exit)
+    let mut done = print.finish(run, exit);
+
+    // A shared class stays from run 2, before the `READ` class, and `finish` adds its report last:
+    // the `READ` report follows it, in the order the classes were left.
+    if shared {
+        done.stderr
+            .extend(settled.read_run.and_then(|extra| extra.leftover_text));
+    }
+
+    done
 }

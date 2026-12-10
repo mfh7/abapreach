@@ -265,7 +265,7 @@ const MESSAGE_LIMIT: usize = 200;
 /// look for; it promises no cleanup.
 fn announce_line(name: &str) -> String {
     format!(
-        "I: creating the temporary runner class {name} for this batch; the end of the batch \
+        "I: creating the temporary runner class {name} for this command; the end of the command \
          removes it or names it as left, and a process that is killed can leave it in SAP, where \
          abapreach doctor may list it"
     )
@@ -420,7 +420,7 @@ impl RunnerRun {
     /// The `RUNNER:` line of every DDIC and `TRAN` output.
     pub fn runner_line(&self) -> Option<String> {
         let fate = if self.retained {
-            "kept for the batch, removed at its end"
+            "kept for the command, removed at its end"
         } else {
             "removed after the run"
         };

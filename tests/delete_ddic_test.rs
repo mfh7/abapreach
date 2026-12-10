@@ -2316,7 +2316,7 @@ fn single_cli_keeps_full_cycle() {
             "{backend:?}"
         );
         assert!(
-            !on.outcome.stdout.contains("kept for the batch"),
+            !on.outcome.stdout.contains("kept for the command"),
             "{backend:?}"
         );
         // A one-row batch keeps the cycle of one run: the same requests as without reuse.
@@ -2360,7 +2360,7 @@ fn three_batch_calls_share_one_class() {
             removed
                 .outcome
                 .stdout
-                .matches("kept for the batch, removed at its end")
+                .matches("kept for the command, removed at its end")
                 .count(),
             3,
             "{backend:?}"

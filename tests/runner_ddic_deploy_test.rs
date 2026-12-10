@@ -13,8 +13,8 @@
 //!   `an_active_definition_equal_to_the_file_has_no_warning`). The warning is a `W:` line on the
 //!   stderr; Python prints it on the stdout.
 //! - Python prints `DEPLOY: ACTIVE hash <h>`; here the status is the bare token of the M1 deploy
-//!   (`ACTIVE`), and each of the two runs prints its own `RUNNER:` line because each creates and
-//!   deletes a temporary class in `$TMP` (two runs mean two classes; intentional difference).
+//!   (`ACTIVE`), and each of the two runs prints its own `RUNNER:` line; the CLI runs both in one
+//!   temporary class in `$TMP`, MCP in one class for each run (intentional difference).
 //! - A `--base` that differs from the live hash is a STOP with exit 2 after the first run, as in
 //!   M1 (Python: `Stop`).
 
@@ -25,7 +25,9 @@ use abapreach::config::Connection;
 use abapreach::domain::Origin;
 use abapreach::hash::{normalize, source_hash};
 use abapreach::operation::deploy::{CancelFlag, InterruptAction};
-use abapreach::operation::deploy_ddic::{DdicDeploy, deploy_with};
+use abapreach::operation::deploy_ddic::{
+    DdicDeploy, Gate, deploy_gated, deploy_gated_with, deploy_with,
+};
 use abapreach::operation::payload::Kind;
 use abapreach::operation::runner_reconcile::Clock;
 use abapreach::operation::runner_route::random_nonce;
@@ -465,6 +467,31 @@ impl Clock for FakeClock {
     }
 }
 
+thread_local! {
+    /// The SAP of the running deploy: the announcer is a plain function and cannot hold it.
+    static WATCHED: RefCell<Option<Shared>> = const { RefCell::new(None) };
+    /// Each announced line, with the number of runner classes SAP held then.
+    static ANNOUNCED: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
+    /// The flag that gets a Ctrl-C when a `RUNNER_LEFTOVER` report is printed.
+    static AT_REPORT: RefCell<Option<CancelFlag>> = const { RefCell::new(None) };
+}
+
+fn note_announcement(line: &str) {
+    let held = WATCHED.with(|sap| {
+        sap.borrow()
+            .as_ref()
+            .map_or(0, |sap| sap.borrow().classes.len())
+    });
+
+    ANNOUNCED.with(|seen| seen.borrow_mut().push((held, line.to_owned())));
+
+    if line.starts_with("RUNNER_LEFTOVER")
+        && let Some(flag) = AT_REPORT.with(|flag| flag.borrow().clone())
+    {
+        assert_eq!(flag.on_interrupt(), InterruptAction::Deferred);
+    }
+}
+
 fn env_in(directory: &Path) -> BTreeMap<String, String> {
     let config = concat!(
         r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"#,
@@ -623,6 +650,51 @@ impl Case {
 
     /// The same run for the given origin: an MCP call words its stops without flags and hashes.
     fn go_as(self, base: Option<&str>, tr: Option<&str>, origin: Origin) -> Done {
+        self.go_via(base, tr, origin, |request, fake, clock| {
+            deploy_with(
+                &Connection::test_insecure(),
+                Some(BackendKind::AdtHttp),
+                request,
+                fake,
+                &mut random_nonce,
+                clock,
+            )
+        })
+    }
+
+    /// The CLI run: both runs share one class, `note_announcement` names it, `gate` sits between.
+    /// ADT is pinned, as a CLI run with `--backend` would.
+    fn go_shared(self, gate: Gate<'_>) -> Done {
+        self.go_shared_on(Some(BackendKind::AdtHttp), gate)
+    }
+
+    /// [`go_shared`] with the backend choice of the CLI. `None` leaves both backends configured
+    /// and unpinned, so the router may fall back to RFC.
+    fn go_shared_on(self, backend: Option<BackendKind>, gate: Gate<'_>) -> Done {
+        WATCHED.with(|sap| *sap.borrow_mut() = Some(self.sap.clone()));
+        ANNOUNCED.with(|seen| seen.borrow_mut().clear());
+
+        self.go_via(None, None, Origin::Cli, |request, fake, clock| {
+            deploy_gated_with(
+                &Connection::test_insecure(),
+                backend,
+                request,
+                fake,
+                (&mut random_nonce, clock),
+                Some(note_announcement),
+                gate,
+            )
+        })
+    }
+
+    /// Runs the deploy through the library entry `enter`, with a virtual clock.
+    fn go_via(
+        self,
+        base: Option<&str>,
+        tr: Option<&str>,
+        origin: Origin,
+        enter: impl FnOnce(&DdicDeploy<'_>, &mut Fake, &mut FakeClock) -> Exit,
+    ) -> Done {
         let seen: Seen = Rc::default();
         let mut fake = self.fake(&seen);
         let request = DdicDeploy {
@@ -641,14 +713,7 @@ impl Case {
         let mut clock = FakeClock {
             now: Rc::new(Cell::new(Duration::ZERO)),
         };
-        let exit = deploy_with(
-            &Connection::test_insecure(),
-            Some(BackendKind::AdtHttp),
-            &request,
-            &mut fake,
-            &mut random_nonce,
-            &mut clock,
-        );
+        let exit = enter(&request, &mut fake, &mut clock);
 
         Done {
             exit,
@@ -738,7 +803,11 @@ fn runner_lines(stdout: &str) -> Vec<(String, String)> {
             let (suffix, tail) = rest.split_at(8);
             let post = tail
                 .strip_prefix(" (temporary, $TMP, post via ")
-                .and_then(|tail| tail.strip_suffix(", removed after the run)"))
+                .and_then(|tail| {
+                    tail.strip_suffix(", removed after the run)").or_else(|| {
+                        tail.strip_suffix(", kept for the command, removed at its end)")
+                    })
+                })
                 .unwrap_or_else(|| panic!("a RUNNER line with a strange tail: {rest}"));
 
             (format!("YCL_ABAPREACH_RUN_{suffix}"), post.to_owned())
@@ -772,7 +841,8 @@ fn a_deploy_prints_the_diff_and_the_live_hash_then_writes_in_a_second_run() {
             "backend: adt".to_owned(),
             "reason: default ADT".to_owned(),
             format!(
-                "RUNNER: {} (temporary, $TMP, post via http, removed after the run)",
+                "RUNNER: {} (temporary, $TMP, post via http, kept for the command, removed at its \
+                 end)",
                 runners[0].0
             ),
             PREFLIGHT.to_owned(),
@@ -791,17 +861,18 @@ fn a_deploy_prints_the_diff_and_the_live_hash_then_writes_in_a_second_run() {
             "GUARD Inactive version of anyone, and the base hash".to_owned(),
             "GUARD Conversion verdict of DD_DECIDE, also for dependent tables".to_owned(),
             format!(
-                "RUNNER: {} (temporary, $TMP, post via http, removed after the run)",
+                "RUNNER: {} (temporary, $TMP, post via http, kept for the command, removed at its \
+                 end)",
                 runners[1].0
             ),
             "ACTIVE".to_owned(),
         ]
     );
-    // Two runs mean two temporary classes with two names, both removed.
+    // Two runs share one temporary class: one create, one name, removed when the command ends.
     assert_eq!(runners.len(), 2);
-    assert_ne!(runners[0].0, runners[1].0);
+    assert_eq!(runners[0].0, runners[1].0);
     assert_eq!(done.modes(), ["SIMULATE", "DEPLOY"]);
-    assert_eq!(done.creates(), 2);
+    assert_eq!(done.creates(), 1);
     assert_clean(&done);
 }
 
@@ -864,7 +935,7 @@ fn the_four_types_deploy_on_adt_http_and_on_rfc_sadt() {
                     .all(|(_, via)| via == post),
                 "{kind}"
             );
-            assert_eq!(done.creates(), 2, "{kind}");
+            assert_eq!(done.creates(), 1, "{kind}");
             assert_eq!(done.sap.borrow().posts, 2, "{kind}");
             assert_clean(&done);
             assert_eq!(
@@ -1461,7 +1532,9 @@ fn a_class_that_stays_after_run_1_ends_the_command_before_any_write() {
 
     case.sap.borrow_mut().failing_deletes = 100;
 
-    let done = case.go();
+    // A shared class is kept for the close, so only a run with a class of its own cleans up, and
+    // fails to, inside run 1.
+    let done = case.go_virtual(None, None);
     let left: Vec<String> = done.sap.borrow().classes.keys().cloned().collect();
 
     assert_eq!(left.len(), 1);
@@ -1491,23 +1564,16 @@ fn a_class_that_stays_after_run_2_is_exit_1_although_the_write_succeeded() {
 
     case.fail_deletes_at_post = Some(2);
 
-    let done = case.go();
-    let left: Vec<String> = done.sap.borrow().classes.keys().cloned().collect();
+    let done = case.go_shared(&mut |_| Ok(()));
 
-    assert_eq!(left.len(), 1);
+    the_class_that_stays(&done);
+
     assert_eq!(done.exit.code, 1);
     assert_eq!(done.modes(), ["SIMULATE", "DEPLOY"]);
     assert!(
         done.exit.stdout.ends_with("\nACTIVE"),
         "{}",
         done.exit.stdout
-    );
-    assert!(
-        done.exit
-            .stderr
-            .contains(&format!("RUNNER_LEFTOVER: {}", left[0])),
-        "{}",
-        done.exit.stderr
     );
 }
 
@@ -1566,10 +1632,11 @@ fn a_connection_that_cannot_be_opened_falls_back_to_rfc_before_anything_is_writt
 fn a_run_2_that_cannot_be_opened_reports_the_failure_and_never_reruns_run_1_on_rfc() {
     let mut case = passing_case(0);
 
-    // Open 1 is run 1, open 2 its cleanup proof, open 3 run 2.
+    // Opens 1 and 2 are the session and the POST of run 1, which keeps the class; open 3 is run 2.
     case.adt_down_from = Some(3);
 
-    let done = case.go();
+    // Unpinned: a fallback left by run 2 would take the command to RFC and repeat run 1.
+    let done = case.go_shared_on(None, &mut |_| Ok(()));
 
     assert_eq!(done.exit.code, 1, "{}", done.exit.stderr);
     assert_eq!(done.modes(), ["SIMULATE"]);
@@ -1581,7 +1648,9 @@ fn a_run_2_that_cannot_be_opened_reports_the_failure_and_never_reruns_run_1_on_r
         done.exit.stderr
     );
     assert!(done.exit.stderr.contains("ERROR:"), "{}", done.exit.stderr);
-    assert_clean(&done);
+
+    // The connection stays down, so the close cannot remove the class: it is named instead.
+    the_class_that_stays(&done);
 }
 
 // ---- an uncertain status after run 2 (Task 16) ----------------------------------------------------------
@@ -1724,4 +1793,229 @@ fn a_virtual_deploy_carries_the_given_base_and_request() {
     assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
     assert_eq!(value(&done.payload(1), "BASE"), Some(hash));
     assert_eq!(value(&done.payload(1), "TR").as_deref(), Some("HD1K917754"));
+}
+
+/// The one class that SAP still holds, named by the first report the deploy printed.
+#[track_caller]
+fn the_class_that_stays(done: &Done) -> String {
+    let left: Vec<String> = done.sap.borrow().classes.keys().cloned().collect();
+
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(
+        published(done)[0].starts_with(&format!("RUNNER_LEFTOVER: {}", left[0])),
+        "{:?}",
+        published(done)
+    );
+
+    left[0].clone()
+}
+
+/// The `RUNNER_LEFTOVER` reports a CLI deploy printed itself, in order; the outcome has none.
+#[track_caller]
+fn published(done: &Done) -> Vec<String> {
+    assert!(
+        !done.exit.stderr.contains("RUNNER_LEFTOVER"),
+        "{}",
+        done.exit.stderr
+    );
+
+    ANNOUNCED.with(|seen| {
+        seen.borrow()
+            .iter()
+            .map(|(_, line)| line.clone())
+            .filter(|line| line.starts_with("RUNNER_LEFTOVER"))
+            .collect()
+    })
+}
+
+const RETIRED_HINT: &str = "hint: the classrun of this class may still be in progress; delete the \
+                            class only after that run has ended";
+
+#[test]
+fn the_cli_deploy_names_its_one_class_before_it_creates_it() {
+    let done = passing_case(0).go_shared(&mut |_| Ok(()));
+    let runners = runner_lines(&done.exit.stdout);
+    let named = ANNOUNCED.with(|seen| seen.borrow().clone());
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert_eq!(done.creates(), 1);
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(named[0].0, 0, "no class existed yet");
+    assert!(
+        named[0].1.starts_with("I: ") && named[0].1.contains(&runners[0].0),
+        "{named:?}"
+    );
+    assert_clean(&done);
+}
+
+#[test]
+fn a_gate_that_refuses_removes_the_class_and_writes_nothing() {
+    let done = passing_case(0).go_shared(&mut |_| Err("declined at the gate".to_owned()));
+
+    assert_eq!(done.exit.code, 1, "{}", done.exit.stderr);
+    assert!(done.exit.stderr.contains("declined at the gate"));
+    assert_eq!(done.modes(), ["SIMULATE"]);
+    assert_eq!(done.creates(), 1);
+    assert_clean(&done);
+}
+
+#[test]
+fn a_signal_at_the_gate_is_deferred_and_the_class_is_removed_before_the_exit() {
+    let case = passing_case(0);
+    let signal = case.cancel.clone();
+    let done = case.go_shared(&mut |_| {
+        assert_eq!(signal.on_interrupt(), InterruptAction::Deferred);
+
+        Ok(())
+    });
+
+    assert_eq!(done.exit.code, 130, "{}", done.exit.stderr);
+    assert_eq!(done.modes(), ["SIMULATE"]);
+    assert_clean(&done);
+}
+
+#[test]
+fn a_lost_or_failed_reply_of_run_2_retires_the_shared_class_and_names_it() {
+    let (_, xml, ..) = FIXTURES[0];
+
+    for lose in [
+        lost(),
+        Rc::new(|_: &str| PostReply::Status(500, "boom".to_owned())),
+    ] {
+        let done = uncertain(PRESENT, Some(live_hash(xml)), lose).go_shared(&mut |_| Ok(()));
+        let retired = the_class_that_stays(&done);
+
+        assert_eq!(done.exit.code, 1, "{}", done.exit.stderr);
+        assert_eq!(done.modes(), ["SIMULATE", "DEPLOY", "READ"]);
+        assert_eq!(
+            done.creates(),
+            2,
+            "the shared class and the class of the READ run"
+        );
+        assert_eq!(
+            published(&done),
+            [format!("RUNNER_LEFTOVER: {retired}\n{RETIRED_HINT}")]
+        );
+        assert!(done.exit.stdout.contains("\nPARTIAL: outcome unknown"));
+    }
+}
+
+#[test]
+fn a_lost_or_failed_reply_of_run_1_retires_the_shared_class_and_ends_before_any_write() {
+    for lose in [
+        Rc::new(|_: &str| PostReply::Lost) as Rc<dyn Fn(&str) -> PostReply>,
+        Rc::new(|_: &str| PostReply::Status(500, "boom".to_owned())),
+    ] {
+        let case = Case::deploy(
+            0,
+            Replies {
+                simulate: lose,
+                deploy: reply(|_| panic!("an uncertain run 1 needs no second run")),
+                read: read_reply(None),
+            },
+        );
+        let done = case.go_shared(&mut |_| Ok(()));
+        let retired = the_class_that_stays(&done);
+
+        assert_eq!(done.exit.code, 1, "{}", done.exit.stderr);
+        assert_eq!(done.modes(), ["SIMULATE"]);
+        assert_eq!(
+            published(&done),
+            [format!("RUNNER_LEFTOVER: {retired}\n{RETIRED_HINT}")]
+        );
+        assert!(done.exit.stderr.contains("nothing was written"));
+    }
+}
+
+#[test]
+fn the_retired_class_is_printed_before_the_read_class_that_stays() {
+    let (_, xml, ..) = FIXTURES[0];
+    let mut case = uncertain(PRESENT, Some(live_hash(xml)), lost());
+    let cancel = case.cancel.clone();
+
+    // The POST of the `READ` run is the third: its class cannot be removed.
+    case.fail_deletes_at_post = Some(3);
+    AT_REPORT.with(|flag| *flag.borrow_mut() = Some(cancel));
+
+    let done = case.go_shared(&mut |_| Ok(()));
+    let runners = runner_lines(&done.exit.stdout);
+
+    assert_eq!(done.modes(), ["SIMULATE", "DEPLOY", "READ"]);
+    assert_eq!(done.exit.code, 130, "{}", done.exit.stderr);
+
+    let reports = published(&done);
+
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    assert_eq!(
+        reports[0],
+        format!("RUNNER_LEFTOVER: {}\n{RETIRED_HINT}", runners[1].0)
+    );
+    assert!(
+        reports[1].starts_with(&format!("RUNNER_LEFTOVER: {}\n", runners[2].0)),
+        "{reports:?}"
+    );
+}
+
+#[test]
+fn an_mcp_deploy_keeps_one_class_for_each_run() {
+    let done = passing_case(0).go_via(None, None, Origin::Mcp, |request, fake, _| {
+        deploy_gated(
+            &Connection::test_insecure(),
+            Some(BackendKind::AdtHttp),
+            request,
+            fake,
+            &mut |_| Ok(()),
+        )
+    });
+    let runners = runner_lines(&done.exit.stdout);
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert_eq!(done.creates(), 2);
+    assert_ne!(runners[0].0, runners[1].0);
+    assert!(!done.exit.stdout.contains("kept for"));
+    assert_clean(&done);
+}
+
+/// Runs the CLI deploy of `case` with a Ctrl-C at the moment its `RUNNER_LEFTOVER` report is
+/// printed (the announcer checks that the write guard defers it), and checks that the one report
+/// is out and not in the outcome, the exit is 130, and a Ctrl-C after the deploy leaves at once.
+fn with_ctrl_c_at_the_report(case: Case) -> Done {
+    let cancel = case.cancel.clone();
+
+    AT_REPORT.with(|flag| *flag.borrow_mut() = Some(cancel.clone()));
+
+    let done = case.go_shared(&mut |_| Ok(()));
+    the_class_that_stays(&done);
+
+    assert_eq!(published(&done).len(), 1);
+    assert_eq!(done.exit.code, 130, "{}", done.exit.stderr);
+    assert_eq!(cancel.on_interrupt(), InterruptAction::ExitNow);
+
+    done
+}
+
+#[test]
+fn a_class_a_run_could_not_remove_is_printed_under_the_guard_and_only_once() {
+    let case = passing_case(0);
+
+    // Run 2 rewrites the class of run 1. SAP refuses its activation and the DELETE of the cleanup
+    // fails, so the cycle ends with a class that stays and an empty scope for the close.
+    case.sap.borrow_mut().refused_activations_from = Some(2);
+    case.sap.borrow_mut().failing_deletes = 100;
+
+    let done = with_ctrl_c_at_the_report(case);
+
+    assert_eq!(done.modes(), ["SIMULATE"]);
+}
+
+#[test]
+fn a_class_the_close_could_not_remove_is_printed_under_the_guard_and_only_once() {
+    let case = passing_case(0);
+
+    case.sap.borrow_mut().failing_deletes = 100;
+
+    let done = with_ctrl_c_at_the_report(case);
+
+    assert_eq!(done.modes(), ["SIMULATE", "DEPLOY"]);
+    assert!(done.exit.stdout.ends_with("\nACTIVE"));
 }

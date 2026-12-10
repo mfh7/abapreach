@@ -27,10 +27,13 @@ use crate::config::Connection;
 use crate::domain::Origin;
 use crate::hash::{local_source_lines, normalize, source_hash};
 use crate::object::DEFAULT_PACKAGE;
-use crate::operation::deploy::CancelFlag;
+use crate::operation::deploy::{CancelFlag, INTERRUPT_EXIT_CODE, WriteScope};
 use crate::operation::payload::{Kind, Mode, Request, encode};
 use crate::operation::read_ddic::template_of;
-use crate::operation::runner::{CycleInput, PostRoute, RunnerEnd, RunnerRun, run_cycle};
+use crate::operation::runner::{
+    ClassScope, CycleExtras, CycleInput, PostRoute, RunnerEnd, RunnerRun, ScopeClose, run_cycle,
+    run_cycle_in,
+};
 use crate::operation::runner_evidence::{Expect, Proof, judge, read_evidence};
 use crate::operation::runner_reconcile::{Cause, uncertainty};
 use crate::operation::runner_route::{Routed, random_nonce, route};
@@ -204,23 +207,94 @@ impl Done {
 }
 
 fn run_attempt(attempt: &Attempt<'_>, nonce: &mut dyn FnMut() -> String) -> Done {
-    match first_run(attempt, nonce) {
+    match first_run(attempt, nonce, None) {
         Step::Done(done) => done,
         Step::Verified(verified) => simulated(attempt, verified),
     }
 }
 
 /// One run of the class cycle with the payload `lines`: a new class, the POST, the cleanup. The
-/// two runs of a deploy and the read run of a reconciliation share it.
+/// read run of a reconciliation and the create share it.
 pub(crate) fn run_lines(
     attempt: &Attempt<'_>,
     operation: &str,
     lines: &[String],
     cancel: &CancelFlag,
 ) -> RunnerRun {
+    run_lines_in(attempt, operation, lines, cancel, None)
+}
+
+/// [`run_lines`] inside the class scope of a deploy: the first run of the scope creates the class
+/// and a later run rewrites it, and [`close_scope`] removes it.
+pub(crate) fn run_lines_in(
+    attempt: &Attempt<'_>,
+    operation: &str,
+    lines: &[String],
+    cancel: &CancelFlag,
+    scope: Option<&mut ClassScope>,
+) -> RunnerRun {
     let build = |runner: &str, out: OutType| generate_for(attempt.template, runner, lines, out);
+    let input = cycle_input(attempt, operation, &build);
+    let open = attempt.open;
+    let mut opener = || open();
+
+    match scope {
+        Some(scope) => run_cycle_in(
+            scope,
+            &input,
+            &mut opener,
+            PostRoute::Cycle,
+            cancel,
+            &CycleExtras::default(),
+        ),
+        None => run_cycle(&input, &mut opener, PostRoute::Cycle, cancel),
+    }
+}
+
+/// Removes the class of the scope, then prints every `RUNNER_LEFTOVER` report through the announcer
+/// in the order the classes were left, while the caller's write guard defers a signal. The notes
+/// follow in the outcome; a class that stays makes the exit 1 unless a signal made it 130.
+pub(crate) fn close_scope(attempt: &Attempt<'_>, scope: &mut ClassScope, done: &mut Done) {
+    // The close never builds a source, so this build is never called.
+    let unused = |_: &str, _: OutType| Ok(String::new());
+    let input = cycle_input(attempt, attempt.operation, &unused);
+    let open = attempt.open;
+    let mut opener = || open();
+    let ScopeClose { notes, leftover } = scope.close(&input, &mut opener, attempt.cancel);
+
+    let (mut reports, others): (Vec<String>, Vec<String>) = std::mem::take(&mut done.stderr)
+        .into_iter()
+        .chain(notes)
+        .chain(leftover)
+        .partition(|line| line.starts_with("RUNNER_LEFTOVER: "));
+
+    scope.publish(&mut reports);
+
+    // A scope without an announcer prints nothing and leaves the reports for the outcome.
+    done.stderr = others;
+    done.stderr.extend(reports);
+
+    if scope.left_a_class() && done.code != INTERRUPT_EXIT_CODE {
+        done.code = 1;
+    }
+}
+
+/// Ends the write guard of an attempt, then tells whether a signal arrived: one that came while the
+/// guard was held is deferred and has set the flag; one that comes after leaves the process at once.
+pub(crate) fn guard_ended(cancel: &CancelFlag, write: WriteScope<'_>) -> bool {
+    drop(write);
+
+    cancel.is_set()
+}
+
+fn cycle_input<'a>(
+    attempt: &'a Attempt<'_>,
+    operation: &'a str,
+    build: &'a dyn Fn(&str, OutType) -> Result<String, String>,
+) -> CycleInput<'a> {
     let connection = attempt.connection;
-    let input = CycleInput {
+
+    CycleInput {
         operation,
         sid: &connection.system_id,
         client: &connection.client,
@@ -230,12 +304,8 @@ pub(crate) fn run_lines(
         language: &connection.lang,
         backend: attempt.selection.backend,
         rfc_available: connection.rfc.is_some(),
-        build: &build,
-    };
-    let open = attempt.open;
-    let mut opener = || open();
-
-    run_cycle(&input, &mut opener, PostRoute::Cycle, cancel)
+        build,
+    }
 }
 
 /// How the first run ended for a caller that goes on with a write.
@@ -259,7 +329,11 @@ pub(crate) struct Verified {
 /// The first run of a simulate or a deploy: the class cycle in mode `SIMULATE` or `CREATE_SIM`,
 /// then the report, the `--base` comparison, and the diff. A deploy that returns `Verified` has
 /// shown the diff and the live hash and has written nothing.
-pub(crate) fn first_run(attempt: &Attempt<'_>, nonce: &mut dyn FnMut() -> String) -> Step {
+pub(crate) fn first_run(
+    attempt: &Attempt<'_>,
+    nonce: &mut dyn FnMut() -> String,
+    mut scope: Option<&mut ClassScope>,
+) -> Step {
     let text = nonce();
     let nonce = match Nonce::parse(&text) {
         Ok(nonce) => nonce,
@@ -269,10 +343,24 @@ pub(crate) fn first_run(attempt: &Attempt<'_>, nonce: &mut dyn FnMut() -> String
         Ok(lines) => lines,
         Err(message) => return Step::Done(refusal(&message)),
     };
-    let run = run_lines(attempt, attempt.operation, &lines, attempt.cancel);
+    let mode = attempt.request.simulation.run_mode();
+    let mut run = run_lines_in(
+        attempt,
+        attempt.operation,
+        &lines,
+        attempt.cancel,
+        scope.as_deref_mut(),
+    );
+
+    // A reply that cannot be believed may come from a run that is still going: its class is kept.
+    if let Some(scope) = scope {
+        run.uncertain = uncertainty(&run.end, &nonce, mode).is_some();
+        scope.retire_if_uncertain(&mut run);
+    }
+
     let mut print = Print::start(attempt.selection, &run);
 
-    match stage(&run, &nonce, attempt.request.simulation.run_mode()) {
+    match stage(&run, &nonce, mode) {
         Stage::Report(report) => match report_done(attempt, &run, &report, print) {
             Flow::Done(done) => Step::Done(done),
             Flow::Verified { print, base } => Step::Verified(Verified { run, print, base }),
@@ -525,7 +613,12 @@ fn confirm(
         return None;
     };
     let open = attempt.open;
-    let evidence = read_evidence(&mut || open(), attempt.request.kind, attempt.name, runner);
+    let mut evidence = read_evidence(&mut || open(), attempt.request.kind, attempt.name, runner);
+
+    // A class that its scope keeps is removed when the command ends, so it is no evidence.
+    if run.retained {
+        evidence.runner = Ok(None);
+    }
 
     print.stderr.extend(evidence.notes.clone());
 
