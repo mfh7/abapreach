@@ -14,6 +14,79 @@ internal repository where that implementation was developed. See the
 
 ## [Unreleased]
 
+## [0.18.4] - 2026-12-10
+
+### Added
+- `abapreach versions <KIND> <NAME> --conn <ID>` lists the version history of a `PROG`, `FUNC`,
+  `CLAS` or `INTF`, in the order SAP returns it (newest first on every release probed). Each entry
+  is one `VERSION <id> <updated> <author> <request>` line, with the request text added when SAP
+  gives one. A field that SAP leaves out prints as `-`. An entry with a blank or missing id is
+  skipped and counted in one `W:` line. The last line is `VERSIONS: <n>`. `--include` picks a
+  class include. `--fugr` names the function group of a `FUNC`, and ABAPReach checks it against
+  the group that the SAP search returns (#30).
+- `abapreach read TEXT <NAME> <OUT> --conn <ID>` reads the active text pool of a program, class or
+  function group in the logon language through the temporary runner class. It writes the pool to
+  `<OUT>` as XML rows and prints their hash. If more than one object has the name,
+  `--owner PROG|CLAS|FUGR` picks one. A `TEXT` deploy, create or delete is refused (#27).
+- The CLI prints `I: creating the temporary runner class <NAME> for this command; ...` on stderr
+  before it sends the create request of a class that several runs share, so a process that is
+  killed still leaves a name to look for. See
+  [one class for a command](docs/deploy-safety.md#ddic-and-tran).
+- When an MCP call leaves temporary runner classes in SAP, the data of the call lists their names
+  in `runner_leftovers`, in the order the classes were left. One call can leave two classes.
+  `runner_leftover` keeps the first name. Without a class that stays, neither field is present.
+  See [DDIC and `TRAN` types](docs/mcp.md#ddic-and-tran-types).
+
+### Changed
+- A CLI `deploy` of a DDIC object uses one temporary runner class for both runner runs. Run 1
+  creates it, run 2 rewrites and activates it under the same name, and the end of the command
+  removes it. The `RUNNER:` line of a run in the shared class ends with
+  `kept for the command, removed at its end`, unless the class stays in SAP (see Fixed). `read`,
+  `create`, `simulate` and every MCP call keep a class for each run. See
+  [one class for a command](docs/deploy-safety.md#ddic-and-tran).
+- A CLI `delete` or `delete --simulate` batch with two or more DDIC or `TRAN` rows runs all of
+  them in one temporary runner class and removes it when the batch ends, except a retired class
+  (next entry). A delete of one DDIC or `TRAN` row and every MCP row keep a class for each run.
+  See
+  [one class for a command](docs/deploy-safety.md#ddic-and-tran).
+- If the status of a run in a shared class is unknown (a lost classrun reply, or a reply that
+  cannot be believed, such as an HTTP 5xx), ABAPReach retires the class. It sends nothing more to
+  the class, never removes it, and reports it as `RUNNER_LEFTOVER` with a hint that the classrun
+  may still be in progress. See [uncertain run](docs/deploy-safety.md#ddic-and-tran).
+- The CLI prints every `RUNNER_LEFTOVER` report of a shared class on stderr as soon as it closes
+  the class, in the order the classes were left and before the other buffered stderr lines. The
+  command exits 1, or 130 after a signal. See
+  [leftover reports](docs/deploy-safety.md#ddic-and-tran).
+- A runner write or activation that a parallel session of the same user disturbed is retried up to
+  three times, not once, under the same class name. The pause before a retry grows: 1 to 3, 2 to
+  4 and 3 to 5 seconds. Each retry prints `W: runner <stage> retry <n> of 3: <reason>`, and a
+  third failed retry ends the row with `runner <stage> failed after 3 retries: <reason>`. The one
+  retry of runner creation is unchanged (#33).
+
+### Fixed
+- The `RUNNER:` line of a run whose class stays in SAP no longer ends with `removed after the
+  run`. A retired run ends with `retired, left in SAP`, and a run whose cleanup could not remove
+  the class or prove it gone ends with `left in SAP`. See
+  [`RUNNER:` tail](docs/deploy-safety.md#ddic-and-tran).
+- `delete --simulate` and `delete` report `HALF_DELETED` for an interface (`INTF`) that ADT does
+  not find (HTTP 404) when its `TADIR` entry, its `SEOCLASS` row or its source rows remain, instead
+  of `NOT_FOUND` (#33). The same check runs when ADT returns metadata without a package and no
+  `TADIR` entry exists, instead of `REJECTED`. An interface whose metadata names no package but
+  whose `TADIR` entry remains is still `REJECTED`. See [Delete](docs/deploy-safety.md#delete).
+- After a delete that SAP answers OK, or that a new session settles as gone after a lost reply
+  (`DELETED (reconciled)`), `delete` reads once more for the remains of a class, program or
+  interface. A row that still has a directory entry or source rows reports `HALF_DELETED` instead
+  of `DELETED`, counts as `FAILED` and makes the command exit 1. The delete is never sent again.
+  A `TADIR` row flagged `DELFLAG = X` is not a remain (#33). See
+  [Delete](docs/deploy-safety.md#delete).
+- A `delete` batch that mixes ADT rows with DDIC or `TRAN` rows is no longer run again on the
+  other backend once an ADT row started its `LOCK` or a DDIC or `TRAN` run started, on the CLI and
+  on MCP. A second run would repeat what the first one did and drop the report of the batch. See
+  [Delete](docs/deploy-safety.md#delete).
+- A `systemId` in `connections.json` that is not upper case now stops the load and names the file
+  and the entry, for example `<file>: systemId dev in servers[1] must be upper case`, instead of
+  `unknown system DEV` at the first use of the connection (#31).
+
 ## [0.18.3] - 2026-12-05
 
 ### Fixed
