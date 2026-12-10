@@ -216,7 +216,9 @@ the 0.16.0 contract settled. Operations and their footprint are in
 [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran).
 
 - **a. Temporary class.** Read, simulate, deploy, create and delete each create, run and delete a
-  temporary class in `$TMP`. Every such result carries a `RUNNER:` line. The reference reads through one
+  temporary class in `$TMP`. Every such result carries a `RUNNER:` line. The CLI runs both runs of a
+  deploy, and the rows of a delete batch with two or more such rows, in one class (see
+  [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran)). The reference reads through one
   function module and touches no repository object.
 - **b. Two runs for deploy.** Run 1 prints the diff and the live hash before any write; run 2 writes
   with `--base`. The reference makes one function-module call.
@@ -231,7 +233,8 @@ the 0.16.0 contract settled. Operations and their footprint are in
   token `RUNNER_LEFTOVER` and exits 1. The text prints both delete commands if the class still
   exists, if cleanup could not check the class or its directory entry, or if only the directory
   entry remains. A half-deleted class or a class whose includes could not be checked gets a hint
-  without a command; see [runner cleanup in Deploy safety](deploy-safety.md#ddic-and-tran).
+  without a command; see [runner cleanup in Deploy safety](deploy-safety.md#ddic-and-tran). A class
+  shared by one CLI command prints its report before the other lines of the buffered stderr.
 - **g. Access paths.** ADT HTTP is `UNSUPPORTED` on the 7.40 system for these types: the temporary class
   needs a stateful session, and that system keeps none (`ADT HTTP session is stateless on this release;
   the temporary runner class needs a stateful session (use the RFC path)`). The RFC backend posts the

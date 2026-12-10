@@ -1,8 +1,8 @@
 //! The MCP tools for `DTEL`, `DOMA`, `TABL`, `TTYP`, and `TRAN` (M6 Task 26): schema, rejected
 //! arguments, the plan token bindings, `mcp_write` (`off`, `confirm`, `token`) for writes and for
 //! reads, the confirmation from run 1 of a deploy, the always-asked delete, the single in-flight
-//! slot, the scrub, and the leftover class in the data of the call. A fake client and the fake SAP
-//! of the runner tests answer; no SAP.
+//! slot, the scrub, and the leftover classes in the data of the call. A fake client and the fake
+//! SAP of the runner tests answer; no SAP.
 
 mod common;
 mod mcprig;

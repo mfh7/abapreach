@@ -1579,7 +1579,7 @@ impl DeleteCall<'_> {
                 self.run(&mut mixed, cancel)
                     .map_err(|message| mixed.begin_failure(&message))
             };
-            // The notes, the STOP, and the leftover class belong to the outcome of the batch.
+            // The notes, the STOP, and every leftover class belong to the outcome of the batch.
             let result = result.map(|mut done| {
                 runner.finish(&mut done.outcome);
 
