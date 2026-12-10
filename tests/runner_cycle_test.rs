@@ -5276,6 +5276,80 @@ fn a_scope_names_each_class_it_creates_once_and_before_the_create() {
 }
 
 #[test]
+fn a_scope_records_each_way_a_class_stays() {
+    let cancel = CancelFlag::new();
+
+    // A call that cannot remove the class clears the scope, which still records the class.
+    let sap = new_sap(true);
+    let mut scope = ClassScope::default();
+
+    assert!(scoped_row(&mut scope, &sap, &cancel).retained);
+    assert!(
+        !scope.left_a_class(),
+        "a class the batch keeps is no leftover"
+    );
+    fault(&sap, Step::Activate, 2, Fault::Status(403, "forbidden"));
+    sap.borrow_mut().delete_is_ignored = true;
+
+    assert!(scoped_row(&mut scope, &sap, &cancel).leftover.is_some());
+    assert!(scope.left_a_class(), "the call cleared the scope");
+
+    // A retired class.
+    let sap = new_sap(true);
+    let mut scope = ClassScope::default();
+
+    assert!(scoped_row(&mut scope, &sap, &cancel).retained);
+    fault(&sap, Step::Post, 2, Fault::Lost);
+    scoped_row(&mut scope, &sap, &cancel);
+
+    assert!(scope.left_a_class());
+
+    // A class the close cannot remove.
+    let sap = new_sap(true);
+    let mut scope = ClassScope::default();
+
+    assert!(scoped_row(&mut scope, &sap, &cancel).retained);
+    sap.borrow_mut().delete_is_ignored = true;
+
+    assert!(close_scope(&mut scope, &sap, &cancel).leftover.is_some());
+    assert!(scope.left_a_class());
+}
+
+#[test]
+fn publish_prints_each_report_once_and_keeps_them_for_a_scope_without_an_announcer() {
+    let sap = new_sap(true);
+    let cancel = CancelFlag::new();
+    let mut scope = ClassScope::announcing(note_announcement);
+
+    ANNOUNCED.with(|seen| seen.borrow_mut().clear());
+
+    // The row took the announcer for its create and gave it back.
+    scoped_row(&mut scope, &sap, &cancel);
+
+    let mut reports = vec![
+        "RUNNER_LEFTOVER: A".to_owned(),
+        "RUNNER_LEFTOVER: B".to_owned(),
+    ];
+
+    assert!(scope.publish(&mut reports));
+    assert!(reports.is_empty());
+
+    let lines = ANNOUNCED.with(|seen| seen.borrow().clone());
+    let printed: Vec<&str> = lines
+        .iter()
+        .skip(1)
+        .map(|(_, line)| line.as_str())
+        .collect();
+
+    assert_eq!(printed, ["RUNNER_LEFTOVER: A", "RUNNER_LEFTOVER: B"]);
+
+    let mut kept = vec!["RUNNER_LEFTOVER: A".to_owned()];
+
+    assert!(!ClassScope::default().publish(&mut kept));
+    assert_eq!(kept.len(), 1);
+}
+
+#[test]
 fn a_class_scope_with_an_announcer_stays_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
 

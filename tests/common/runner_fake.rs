@@ -77,6 +77,9 @@ pub struct Sap {
     pub now: Rc<Cell<Duration>>,
     /// DELETE of a class answers 500 and does nothing, this many times.
     pub failing_deletes: usize,
+    /// From this activation on (counted from 1) an activation answers HTTP 403 and does nothing.
+    pub refused_activations_from: Option<usize>,
+    pub activations: usize,
     pub previews: usize,
     /// The text of every data preview.
     pub previewed: Vec<String>,
@@ -112,6 +115,8 @@ pub fn new_sap(stateful: bool, now: &Rc<Cell<Duration>>, evolution: Evolution) -
         evolution,
         now: now.clone(),
         failing_deletes: 0,
+        refused_activations_from: None,
+        activations: 0,
         previews: 0,
         previewed: Vec::new(),
         inactive_fails: false,
@@ -196,7 +201,18 @@ impl Sap {
                     }
                 }
             }
-            ("POST", "/sap/bc/adt/activation") => self.reply(Response::text(200, MESSAGES_OK)),
+            ("POST", "/sap/bc/adt/activation") => {
+                self.activations += 1;
+
+                if self
+                    .refused_activations_from
+                    .is_some_and(|from| self.activations >= from)
+                {
+                    return Ok(self.reply(Response::text(403, "forbidden")));
+                }
+
+                self.reply(Response::text(200, MESSAGES_OK))
+            }
             ("POST", path) if path.starts_with("/sap/bc/adt/oo/classrun/") => {
                 self.posts += 1;
                 self.posted
