@@ -297,11 +297,13 @@ their transport request and where-used references; no object is changed.
   `W: cannot tell whether <KIND> <NAME> is half-deleted: <reason>`.
 - **Remains after an OK (0.18.4).** After a delete that SAP answers OK and whose object a new
   session no longer finds, or that a new session settles as gone after a lost reply
-  (`DELETED (reconciled)`), `delete` runs the same checks for a class, program or interface. (An
-  object that a new session still finds after an OK is `PARTIAL`, as before.) If they find remains, the row reports `HALF_DELETED` instead of `DELETED`, with the same error,
-  counts as `FAILED` and makes the command exit with code 1. The checks only read; the delete is
-  never sent again. If a check fails, the row keeps its status and gets the same `W:` warning. A
-  `TADIR` row flagged `DELFLAG = X` (the deletion is not yet imported) is not a remain.
+  (`DELETED (reconciled)`), `delete` runs the same checks for a class, program or interface. An
+  object that a new session still finds after an OK is `PARTIAL`, as before. If the checks find
+  remains, the row reports `HALF_DELETED` instead of `DELETED`, with the same error, counts as
+  `FAILED` and makes the command exit with code 1. The checks only read; the delete is never sent
+  again. If a check fails, the row keeps its status and gets the same `W:` warning. A `TADIR` row
+  flagged `DELFLAG = X` is not a remain. A delete of a transportable object leaves that row while
+  its transport request is not released.
 - **Backend.** ADT HTTP runs first. When ADT fails before anything is sent (connect, DNS, TLS),
   the batch runs again on RFC SADT with the usual note. After the first LOCK or DELETE is sent,
   there is no fallback. An MCP `plan_token` pins its backend and never falls back. A batch that
@@ -366,8 +368,8 @@ every MCP call keep a class for each run. What a shared class prints:
   `I: creating the temporary runner class <NAME> for this command; the end of the command removes it or names it as left, and a process that is killed can leave it in SAP, where abapreach doctor may list it`
 - **`RUNNER:` tail.** The line reads `RUNNER: <NAME> (temporary, $TMP, post via <http|sadt>, <tail>)`.
   The tail says what that run did with the class. It does not say how the command ends:
-  - `kept for the command, removed at its end`: a run in a shared class, also the last run. The
-    command removes the class when it ends, and that removal can fail. The kept lines already
+  - `kept for the command, removed at its end`: a run in a shared class, including the last run.
+    The command removes the class when it ends, and that removal can fail. The kept lines already
     printed stay as they are, and the leftover report (see "Leftover reports") names the class.
   - `removed after the run`: the run removed the class itself.
   - `left in SAP`: the run could not remove the class or prove it gone. The class, only its
@@ -380,13 +382,15 @@ every MCP call keep a class for each run. What a shared class prints:
   more to the class, never removes it, and reports it as `RUNNER_LEFTOVER` with the hint
   `hint: the classrun of this class may still be in progress; delete the class only after that run has ended`
   and no delete command. The `RUNNER:` line of that run ends with `retired, left in SAP`.
-- **Leftover reports.** A class that stays is `RUNNER_LEFTOVER`, as above, and the command exits 1,
-  also when the write succeeded; a signal still gives 130, and the printed status does not
-  change. The command prints every report on stderr as soon as it closes the class, in the order
-  the classes were left, before the other lines of the buffered stderr (the `W:` notes of the
-  runner and the `STOP:` line; the `W:` lines of a delete row are on stdout). A signal that arrives after
-  the command ends its write guard ends the process before the outcome is printed, so a report
-  that waited for the outcome could be lost. A class from the `READ` run of a reconciliation is
+- **Leftover reports.** A class that stays is `RUNNER_LEFTOVER`, as above. The command exits 1,
+  also when the write succeeded. A signal still gives 130. The printed status does not change.
+- **When the reports print.** The command prints every report on stderr as soon as it closes the
+  class, in the order the classes were left. The `I:` line that named the class was printed
+  before the create request, so it comes first. The other stderr lines of the command are held
+  until the result is printed: the `W:` notes of the runner and the `STOP:` line (the `W:` lines
+  of a delete row are on stdout). The reports are not held, because a signal that arrives after
+  the command ends its write guard ends the process before the result is printed, so a report that
+  waited for the result could be lost. A class from the `READ` run of a reconciliation is
   reported after the class of the run before it.
 
 If a run dumps on the server, the short dump stays in transaction `ST22`. The result reports the

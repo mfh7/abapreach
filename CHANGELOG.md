@@ -23,11 +23,13 @@ internal repository where that implementation was developed. See the
   gives one. A field that SAP leaves out prints as `-`. An entry with a blank or missing id is
   skipped and counted in one `W:` line. The last line is `VERSIONS: <n>`. `--include` picks a
   class include. `--fugr` names the function group of a `FUNC`, and ABAPReach checks it against
-  the group that the SAP search returns (#30).
+  the group that the SAP search returns (#30). See
+  [List the versions of an object](docs/getting-started.md#list-the-versions-of-an-object).
 - `abapreach read TEXT <NAME> <OUT> --conn <ID>` reads the active text pool of a program, class or
   function group in the logon language through the temporary runner class. It writes the pool to
   `<OUT>` as XML rows and prints their hash. If more than one object has the name,
-  `--owner PROG|CLAS|FUGR` picks one. A `TEXT` deploy, create or delete is refused (#27).
+  `--owner PROG|CLAS|FUGR` picks one. A `TEXT` deploy, create or delete is refused (#27). See
+  [DDIC objects and transaction codes](docs/getting-started.md#ddic-objects-and-transaction-codes).
 - The CLI prints `I: creating the temporary runner class <NAME> for this command; ...` on stderr
   before it sends the create request of a class that several runs share, so a process that is
   killed still leaves a name to look for. See
@@ -54,14 +56,18 @@ internal repository where that implementation was developed. See the
   the class, never removes it, and reports it as `RUNNER_LEFTOVER` with a hint that the classrun
   may still be in progress. See [uncertain run](docs/deploy-safety.md#ddic-and-tran).
 - The CLI prints every `RUNNER_LEFTOVER` report of a shared class on stderr as soon as it closes
-  the class, in the order the classes were left and before the other buffered stderr lines. The
-  command exits 1, or 130 after a signal. See
+  the class, in the order the classes were left. They come after the `I:` line that named the
+  class and before the `W:` notes and the `STOP:` line of the command. The command exits 1, or 130
+  after a signal. See
   [leftover reports](docs/deploy-safety.md#ddic-and-tran).
 - A runner write or activation that a parallel session of the same user disturbed is retried up to
   three times, not once, under the same class name. The pause before a retry grows: 1 to 3, 2 to
   4 and 3 to 5 seconds. Each retry prints `W: runner <stage> retry <n> of 3: <reason>`, and a
   third failed retry ends the row with `runner <stage> failed after 3 retries: <reason>`. The one
-  retry of runner creation is unchanged (#33).
+  retry of runner creation is unchanged. A run whose creation used that retry has no retry left for
+  a write or activation failure: its row ends at once with
+  `runner <stage> failed after one retry: <reason>` (#33). See
+  [runner retries](docs/behavior-differences.md#sap-740-runner-creation).
 
 ### Fixed
 - The `RUNNER:` line of a run whose class stays in SAP no longer ends with `removed after the
@@ -85,7 +91,8 @@ internal repository where that implementation was developed. See the
   [Delete](docs/deploy-safety.md#delete).
 - A `systemId` in `connections.json` that is not upper case now stops the load and names the file
   and the entry, for example `<file>: systemId dev in servers[1] must be upper case`, instead of
-  `unknown system DEV` at the first use of the connection (#31).
+  `unknown system DEV` at the first use of the connection (#31). See
+  [Configure a connection](docs/getting-started.md#configure-a-connection).
 
 ## [0.18.3] - 2026-12-05
 

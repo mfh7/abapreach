@@ -25,6 +25,7 @@ release (0.12.0, 0.13.0, ...); 1.0.0 follows when every feature below is release
 | 0.18.1 | Inactive source check and one retry for certain write or activation failures of the temporary SAP helper class (runner); see the [7.40 limitation](behavior-differences.md#sap-740-runner-creation) (released) |
 | 0.18.2 | [Retry runner creation](behavior-differences.md#sap-740-runner-creation) once with a fresh class name after confirming the first class is gone, for the matching RFC code 3 exception on any SAP release (released) |
 | 0.18.3 | Duplicate `systemId` entries stop configuration loading; `search` fills in missing packages for supported types; `sql` wraps long statements; the runner retries another activation error; `delete` reports half-deleted classes and programs as `HALF_DELETED`; a data preview reply cut short inside an XML element returns an error (released) |
+| 0.18.4 | `versions` lists the version history of a `PROG`, `FUNC`, `CLAS` or `INTF`; `read TEXT` reads a text pool; a CLI `deploy` or `delete` batch of DDIC objects uses one temporary runner class; `delete` reports `HALF_DELETED` after an OK delete and for an interface; the runner retries a disturbed write or activation up to three times, except after a retried runner creation; a `systemId` that is not upper case stops configuration loading |
 | later | The remaining features below, one milestone at a time |
 
 Platforms come before new features, so every feature after 0.12.0 is built and tested on
@@ -139,7 +140,7 @@ earlier tooling are in [Getting started](getting-started.md), [MCP server](mcp.m
 
 | Feature | Reference command | Path |
 | :--- | :--- | :--- |
-| Message classes, text pools | `MSAG` `TEXT` | ADT? |
+| Message classes, text pool deploy (the read shipped in 0.18.4) | `MSAG` `TEXT` | ADT? |
 | CDS views | `DDLS` | ADT? |
 | Enhancement implementations | `ENHO` | ADT? |
 
@@ -147,7 +148,7 @@ earlier tooling are in [Getting started](getting-started.md), [MCP server](mcp.m
 
 | Feature | Reference command | Path |
 | :--- | :--- | :--- |
-| Version list and diff | `rfc-read versions` | ADT? |
+| Read and diff one old version (the list shipped in 0.18.4 as `versions`) | `rfc-read version` | ADT? |
 | Restore an old version | `rfc-deploy restore` | standard? |
 | Transport gate | `rfc-gate` | standard? |
 | Package export and drift | `export`, `drift` | standard? |
@@ -183,7 +184,7 @@ decided later.
 | :--- | :--- |
 | ABAP debugger (breakpoints, stepping, variables) | ADT debugger API |
 | Transport view (browse, compare, release requests) | release stays a user action today |
-| Blame (who changed each line, when, under which request) | needs version history (`versions`, planned for 1.0.0) |
+| Blame (who changed each line, when, under which request) | needs the source of old versions (`versions` lists them since 0.18.4; reading one is planned for 1.0.0) |
 | Compare one object between two systems | needs two connections in one command |
 
 ### Setup
