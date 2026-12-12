@@ -195,6 +195,38 @@ and SIGHUP (for example a dropped SSH session) take the same path. On
 Windows, CTRL_BREAK does too, but for CTRL_CLOSE, CTRL_LOGOFF and CTRL_SHUTDOWN the OS ends
 the process as soon as the handler returns, so a lock may stay held in SAP.
 
+### Runner trace
+
+To see where the time of a runner cycle goes, set `ABAPREACH_RUNNER_TRACE=1` (since 0.18.4). A CLI
+command that creates a temporary runner class (DDIC and `TRAN` objects, `read TEXT`, `run PROG`,
+`run SNIPPET`) then prints, on stderr, one summary line and one step line for each distinct request
+of every runner cycle:
+
+```text
+RUNNER_TRACE: name=<class> backend=<adt-http|rfc-sadt> post=<sadt|http> end=<end> cycle_ms=<n> opens=<n> open_ms=<n> closes=<n> close_ms=<n> requests=<n> failed=<n> non2xx=<n> request_ms=<n> pauses=<n> pause_ms=<n>
+RUNNER_TRACE_STEP: <METHOD> <path>[?_action=<action>&version=<version>] count=<n> failed=<n> non2xx=<n> ms=<n>
+```
+
+- `name` is the last runner class name of the cycle, or `-` when none was generated. In a step line
+  every runner class name is written as `<N>`.
+- `end` is `posted`, `post-uncertain`, `rejected`, `stop`, `interrupted` or `not-started`.
+- `cycle_ms` is the time of the whole cycle. `opens`, `closes` and `pauses` count the session
+  opens, session closes and retry pauses, each with its total time in milliseconds. A session that
+  fails to open counts as an open.
+- `requests` and `request_ms` count the requests that the runner sends through its session, and
+  add up their times. A CSRF token fetch and a logoff that the HTTP transport runs inside a request
+  are not counted, and neither are the table reads and system information calls that go through
+  the session.
+- `failed` counts requests that met a transport error. `non2xx` counts replies with a status
+  outside 200 to 299; such a reply is often the expected answer, for example HTTP 404 for a class
+  that is gone, so the trace does not call it a failure.
+- A step line stands for all requests with the same method, path and kept query parameters. It
+  keeps only the `_action` and `version` query parameters, so a lock and an unlock stay apart.
+- The lines hold the class name, the tokens above, the method and path of each request, and times
+  and counts. They carry no payload, header, user, lock handle or class source.
+
+Only the value `1` turns the trace on. Unset, empty or any other value leaves it off.
+
 ## Configure a connection
 
 By default, ABAPReach reads `~/.config/abap-rfc/connections.json`. Set
@@ -1423,6 +1455,13 @@ not counted.
   That tool calls a deploy function module that belongs to the test tooling, not to ABAPReach, and
   the module is not installed on those two systems. This is a limit of the test setup, not of the
   product.
+
+The 0.18.4 release binaries are the `v0.18.4-rc.2` binaries (commit `b5b6110`), not the rc.1
+binaries of this matrix. Apart from documents, rc.2 differs from rc.1 only in the release-check
+script, one comment of the release workflow and one test file, and it has no change in `src`,
+`Cargo.toml` or `Cargo.lock`. The GitHub CI of rc.2 passed on macOS arm64, Linux x64, Linux arm64
+and Windows x64 (the [release run](https://github.com/mfh7/abapreach/actions/runs/48955099651)). The
+live SAP matrix ran on rc.1 and was not rerun on rc.2.
 
 See [Behavior differences: 0.18.4 release checks](behavior-differences.md#0184-release-checks-rc1).
 

@@ -4,9 +4,11 @@ All notable changes to ABAPReach are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-**Current Rust CLI:** version `0.15.0` supports `PROG`, `FUNC`, `CLAS` (including local
-includes) and `INTF` objects, and program includes, and adds `read-table`, `delete` and the MCP
-server. Earlier versions supported `PROG` only.
+**Current Rust CLI:** version `0.18.4` supports `PROG`, `FUNC`, `CLAS` (including local
+includes) and `INTF` objects, program includes, the DDIC types `DTEL`, `DOMA`, `TABL` and `TTYP`,
+and `TRAN`. It adds `read-table`, `sql`, `search`, `where-used`, `dumps`, `dump`, `ping`,
+`versions`, `delete`, `inactive`, `activate`, `aunit`, `run`, `read TEXT` and the MCP server.
+Earlier versions supported `PROG` only.
 Versions `0.1.0` to `0.10.0` below describe the earlier Python implementation,
 not features available in the current Rust CLI. Their tags live in the
 internal repository where that implementation was developed. See the
@@ -23,12 +25,14 @@ internal repository where that implementation was developed. See the
   gives one. A field that SAP leaves out prints as `-`. An entry with a blank or missing id is
   skipped and counted in one `W:` line. The last line is `VERSIONS: <n>`. `--include` picks a
   class include. `--fugr` names the function group of a `FUNC`, and ABAPReach checks it against
-  the group that the SAP search returns (#30). See
+  the group that the SAP search returns (#30). `--backend adt|rfc` pins one backend. See
   [List the versions of an object](docs/getting-started.md#list-the-versions-of-an-object).
 - `abapreach read TEXT <NAME> <OUT> --conn <ID>` reads the active text pool of a program, class or
   function group in the logon language through the temporary runner class. It writes the pool to
   `<OUT>` as XML rows and prints their hash. If more than one object has the name,
-  `--owner PROG|CLAS|FUGR` picks one. A `TEXT` deploy, create or delete is refused (#27). See
+  `--owner PROG|CLAS|FUGR` picks one. A `TEXT` deploy, create or delete is refused (#27). The MCP
+  server has neither command: `versions` has no tool, and `abap_read_source` takes no `TEXT` type
+  and no `owner`. See
   [DDIC objects and transaction codes](docs/getting-started.md#ddic-objects-and-transaction-codes).
 - The CLI prints `I: creating the temporary runner class <NAME> for this command; ...` on stderr
   before it sends the create request of a class that several runs share, so a process that is
@@ -38,6 +42,17 @@ internal repository where that implementation was developed. See the
   in `runner_leftovers`, in the order the classes were left. One call can leave two classes.
   `runner_leftover` keeps the first name. Without a class that stays, neither field is present.
   See [DDIC and `TRAN` types](docs/mcp.md#ddic-and-tran-types).
+- `ABAPREACH_RUNNER_TRACE=1` makes the CLI print, on stderr, one `RUNNER_TRACE:` summary line for
+  every runner cycle and one `RUNNER_TRACE_STEP:` line for each distinct request key of the cycle.
+  The summary holds the last runner class name, the backend, the POST transport, how the cycle
+  ended, and the number and total time of session opens, session closes, requests and retry pauses,
+  with the number of requests that met a transport error and of replies outside 200 to 299. A step
+  line holds the method and path of a request (the class name written as `<N>`, only the `_action`
+  and `version` query parameters kept) and the count, failures, replies outside 200 to 299 and time
+  of the requests with that key. The trace counts the requests that the runner sends through its
+  session; a CSRF token fetch and a logoff that the HTTP transport runs inside a request are not
+  counted. The lines carry no payload, header, user, lock handle or class source. Only the value `1`
+  turns the trace on. See [Runner trace](docs/getting-started.md#runner-trace).
 
 ### Changed
 - A CLI `deploy` of a DDIC object uses one temporary runner class for both runner runs. Run 1
@@ -63,9 +78,11 @@ internal repository where that implementation was developed. See the
 - A runner write or activation that a parallel session of the same user disturbed is retried up to
   three times, not once, under the same class name. The pause before a retry grows: 1 to 3, 2 to
   4 and 3 to 5 seconds. Each retry prints `W: runner <stage> retry <n> of 3: <reason>`, and a
-  third failed retry ends the row with `runner <stage> failed after 3 retries: <reason>`. The one
-  retry of runner creation is unchanged. A run whose creation used that retry has no retry left for
-  a write or activation failure: its row ends at once with
+  third failed retry ends the row with `runner <stage> failed after 3 retries: <reason>`. If a
+  retry needs a new session and none can be opened, the row ends with
+  `runner <stage> failed at retry <n> of 3: <reason>; a new session could not be opened: <error>`.
+  The one retry of runner creation is unchanged. A run whose creation used that retry has no
+  retry left for a write or activation failure: its row ends at once with
   `runner <stage> failed after one retry: <reason>` (#33). See
   [runner retries](docs/behavior-differences.md#sap-740-runner-creation).
 
@@ -93,6 +110,9 @@ internal repository where that implementation was developed. See the
   and the entry, for example `<file>: systemId dev in servers[1] must be upper case`, instead of
   `unknown system DEV` at the first use of the connection (#31). See
   [Configure a connection](docs/getting-started.md#configure-a-connection).
+- An interrupt that arrives just as a write guard ends is no longer missed. The interrupt handler
+  now sets the cancel flag before it reads the guards, so the check that follows the guard sees the
+  interrupt. See [Trace files and interrupts](docs/getting-started.md#trace-files-and-interrupts).
 
 ## [0.18.3] - 2026-12-05
 
@@ -187,7 +207,7 @@ ABAPReach runs its usual runner cleanup. Run DDIC, `TRAN`, `run PROG` and `run S
 for one SAP user one at a time on 7.40, or rerun the rejected command. A retry is planned for 0.18.2.
 See the [0.18.1 release checks](docs/behavior-differences.md#0181-release-checks-rc1-to-rc3).
 
-## [0.18.0] - 2026-11-25
+## [0.18.0] - 2026-11-27
 
 ### Added
 - MCP deploy by edits: `abap_simulate` and `abap_deploy` take `edits` (an array of `{old, new}`, each
@@ -307,7 +327,7 @@ See the [0.18.1 release checks](docs/behavior-differences.md#0181-release-checks
   failure.
 - Docs: the doc comment of `is_runtime_error_body` names the 758 ADT page and its fixture.
 
-## [0.17.0] - 2026-11-22
+## [0.17.0] - 2026-11-23
 
 ### Added
 - `inactive [--all]` lists the inactive objects of the logon user (`<ADT type> <name> <user>`, an
@@ -546,7 +566,7 @@ See the [0.18.1 release checks](docs/behavior-differences.md#0181-release-checks
 
 ### Known limitations
 - TRAN is not supported in 0.15.0; it is planned for 0.16.0 over the ADT classrun path. See
-  [TRAN is not supported](docs/behavior-differences.md#tran-is-not-supported).
+  [TRAN is not supported](docs/behavior-differences.md#tran-0160).
 - A new include's first deploy prints `W: no syntax check before the first activation of a new
   include (main <PROG>)`. The live matrix did not produce this state: activating a parent program
   that holds `INCLUDE <name>.` always fills the include's main program index. The warning path is
@@ -557,7 +577,7 @@ See the [0.18.1 release checks](docs/behavior-differences.md#0181-release-checks
   gate and was not re-verified in this release.
 - A SIGKILL during a write can still leave an ADT lock on the object. Check SM12 before a retry.
 
-## [0.14.0] - 2026-11-04
+## [0.14.0] - 2026-11-06
 
 ### Added
 - `read-table` command: reads an SAP table through the ADT data preview, with view resolution and
@@ -588,7 +608,7 @@ See the [0.18.1 release checks](docs/behavior-differences.md#0181-release-checks
   RFC SADT.
 - `read-table` MCP output is cut at 1 MiB and rows are capped at 1000 per call.
 
-## [0.13.0] - 2026-11-03
+## [0.13.0] - 2026-11-04
 
 ### Added
 - Source objects beyond `PROG`: `FUNC`, `CLAS` (main source and local includes) and `INTF` can be

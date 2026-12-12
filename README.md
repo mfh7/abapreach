@@ -41,9 +41,14 @@ ACTIVE
 ABAPReach reads and deploys existing programs (`PROG`), function modules (`FUNC`), classes with
 their local includes (`CLAS`) and interfaces (`INTF`), and creates function groups, function
 modules, classes and interfaces. Since 0.16.0 it also reads, simulates, deploys, creates and deletes
-data elements (`DTEL`), domains (`DOMA`), tables (`TABL`), table types (`TTYP`) and transaction codes
-(`TRAN`). Every other feature of the earlier internal tool is scheduled for 1.0.0; see the
-[roadmap](#roadmap).
+data elements (`DTEL`), domains (`DOMA`), tables (`TABL`) and table types (`TTYP`), and reads,
+creates and deletes transaction codes (`TRAN`; a transaction code has no deploy). Since 0.17.0 it
+lists inactive objects, activates your own inactive objects, runs ABAP Unit and runs a class, a
+report or a code snippet (`inactive`, `activate`, `aunit`, `run`). Since 0.18.0 it also runs
+read-only SQL with joins, searches objects, lists where an object is used, shows short dumps and
+pings the system (`sql`, `search`, `where-used`, `dumps`, `dump`, `ping`). Since 0.18.4 it lists the
+version history of an object (`versions`) and reads text pools (`read TEXT`). Every other feature of
+the earlier internal tool is scheduled for 1.0.0; see the [roadmap](#roadmap).
 
 ## Quick start
 
@@ -398,6 +403,10 @@ live test.
     <td align="left"><b>0.16.1</b> <code>--tr</code> adds an object that no open request holds; the classrun runner works on newer releases (the <code>OUT</code> type comes from <code>SEOSUBCODF</code>, with <code>IF_OO_ADT_CLASSRUN_OUT</code>) and the classrun POST starts from a new session; the runner cleanup proof checks <code>TADIR</code> and <code>doctor</code> lists orphans; <code>read</code> creates the output parent directory; the MCP server re-reads connections on every call (policies stay frozen); RFC SADT requests get a default <code>Accept</code> (<code>*/*</code>) and source PUTs send <code>Accept: text/plain</code></td>
   </tr>
   <tr>
+    <td align="left">Inactive objects, activation, ABAP Unit, run</td>
+    <td align="left"><b>0.17.0</b> <code>inactive</code>, <code>activate</code>, <code>aunit</code>, <code>run CLAS</code>, <code>run PROG</code> and <code>run SNIPPET</code>, and MCP tools for each</td>
+  </tr>
+  <tr>
     <td align="left">Read-only SQL with joins, object search, where-used, short dumps (ST22), ping and the application server instance</td>
     <td align="left"><b>0.18.0</b> <code>sql</code>, <code>search</code>, <code>where-used</code>, <code>dumps</code>, <code>dump</code>, <code>ping</code>, the <code>instance</code> line of <code>doctor</code>, and MCP read tools for each</td>
   </tr>
@@ -414,7 +423,7 @@ live test.
     <td align="left">planned</td>
   </tr>
   <tr>
-    <td align="left">ATC, ABAP Unit, transport gate</td>
+    <td align="left">ATC, transport gate</td>
     <td align="left">planned</td>
   </tr>
   <tr>
@@ -423,7 +432,7 @@ live test.
   </tr>
   <tr>
     <td align="left">MCP server</td>
-    <td align="left"><b>0.14.0</b> (stdio; read tools, token and confirm write policies); <b>0.15.0</b> <code>subc</code> and <code>main</code> arguments; <b>0.16.0</b> DDIC and transaction code types; <b>0.18.0</b> deploy by <code>edits</code> and <code>base</code>, the whole-source hash of a partial read; see <a href="docs/mcp.md">MCP server</a></td>
+    <td align="left"><b>0.14.0</b> (stdio; read tools, token and confirm write policies); <b>0.15.0</b> <code>subc</code> and <code>main</code> arguments; <b>0.16.0</b> DDIC and transaction code types; <b>0.17.0</b> <code>abap_inactive</code>, <code>abap_activate_simulate</code> and <code>abap_activate</code>, and <code>abap_run</code> and <code>abap_aunit</code> behind <code>mcp_run</code>; <b>0.18.0</b> read tools <code>abap_sql</code>, <code>abap_search</code>, <code>abap_where_used</code>, <code>abap_dumps</code>, <code>abap_dump</code> and <code>abap_ping</code>, deploy by <code>edits</code> and <code>base</code>, the whole-source hash of a partial read; <b>0.18.4</b> <code>runner_leftovers</code> in the data of a call that leaves temporary runner classes; see <a href="docs/mcp.md">MCP server</a></td>
   </tr>
   <tr>
     <td align="left">Windows x64, Linux x64 and arm64 binaries</td>
@@ -459,9 +468,10 @@ abapreach where-used PROG|FUNC|FUGR|CLAS|INTF|DTEL|DOMA|TABL|TTYP <NAME> [--max 
 abapreach dumps [--date <YYYYMMDD>] [--user <USER> | --all] [--rows 1-1000] [--backend adt|rfc] --conn <SID>_<client>
 abapreach dump <DATUM/UZEIT/AHOST/UNAME/MODNO> [--all] [--backend adt|rfc] --conn <SID>_<client>
 abapreach ping [--backend adt|rfc] --conn <SID>_<client>
-abapreach inactive [--all] --conn <SID>_<client>
-abapreach activate TYPE/SUBTYPE:NAME... [--simulate] --conn <SID>_<client>
-abapreach aunit PROG|CLAS|FUGR <NAME> | --package <PACKAGE> | --tr <request> --conn <SID>_<client>
+abapreach inactive [--all] [--backend adt|rfc] --conn <SID>_<client>
+abapreach activate TYPE/SUBTYPE:NAME... [--simulate] [--backend adt|rfc] --conn <SID>_<client>
+abapreach aunit PROG|CLAS|FUGR <NAME> | --package <PACKAGE> | --tr <request> [--backend adt|rfc]
+    --conn <SID>_<client>
 abapreach doctor --conn <SID>_<client>
 abapreach mcp
 ```
