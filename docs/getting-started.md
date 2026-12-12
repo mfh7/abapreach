@@ -204,7 +204,7 @@ of every runner cycle:
 
 ```text
 RUNNER_TRACE: name=<class> backend=<adt-http|rfc-sadt> post=<sadt|http> end=<end> cycle_ms=<n> opens=<n> open_ms=<n> closes=<n> close_ms=<n> requests=<n> failed=<n> non2xx=<n> request_ms=<n> pauses=<n> pause_ms=<n>
-RUNNER_TRACE_STEP: <METHOD> <path>[?_action=<action>&version=<version>] count=<n> failed=<n> non2xx=<n> ms=<n>
+RUNNER_TRACE_STEP: <METHOD> <path>[?<kept parameters>] count=<n> failed=<n> non2xx=<n> ms=<n>
 ```
 
 - `name` is the last runner class name of the cycle, or `-` when none was generated. In a step line
@@ -221,11 +221,19 @@ RUNNER_TRACE_STEP: <METHOD> <path>[?_action=<action>&version=<version>] count=<n
   outside 200 to 299; such a reply is often the expected answer, for example HTTP 404 for a class
   that is gone, so the trace does not call it a failure.
 - A step line stands for all requests with the same method, path and kept query parameters. It
-  keeps only the `_action` and `version` query parameters, so a lock and an unlock stay apart.
+  keeps only the `_action` and `version` query parameters, as `_action=<action>` and
+  `version=<version>`, in the order of the request. Either one may be missing, and a request
+  without both has no `?`. A lock and an unlock stay apart through `_action`.
 - The lines hold the class name, the tokens above, the method and path of each request, and times
   and counts. They carry no payload, header, user, lock handle or class source.
 
 Only the value `1` turns the trace on. Unset, empty or any other value leaves it off.
+
+An MCP server traces too when it is started with the variable set, for example in the `env` of the
+server in the client configuration (see [MCP server: Client setup](mcp.md#client-setup)). The lines
+are then part of the notes of the result of each tool call that runs a runner cycle. The notes follow
+the output in the text of the result, and they are also the `notes` field of its structured data. A
+`plan_token` or the warnings of an earlier call can follow the notes in the text.
 
 ## Configure a connection
 

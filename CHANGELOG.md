@@ -6,9 +6,9 @@ All notable changes to ABAPReach are recorded here. The format follows
 
 **Current Rust CLI:** version `0.18.4` supports `PROG`, `FUNC`, `CLAS` (including local
 includes) and `INTF` objects, program includes, the DDIC types `DTEL`, `DOMA`, `TABL` and `TTYP`,
-and `TRAN`. It adds `read-table`, `sql`, `search`, `where-used`, `dumps`, `dump`, `ping`,
-`versions`, `delete`, `inactive`, `activate`, `aunit`, `run`, `read TEXT` and the MCP server.
-Earlier versions supported `PROG` only.
+and `TRAN`, and reads text pools (`TEXT`). Its commands are `read`, `deploy`, `create`, `delete`,
+`read-table`, `sql`, `search`, `where-used`, `dumps`, `dump`, `ping`, `versions`, `inactive`,
+`activate`, `aunit`, `run`, `doctor` and the MCP server. Earlier versions supported `PROG` only.
 Versions `0.1.0` to `0.10.0` below describe the earlier Python implementation,
 not features available in the current Rust CLI. Their tags live in the
 internal repository where that implementation was developed. See the
@@ -50,9 +50,11 @@ internal repository where that implementation was developed. See the
   line holds the method and path of a request (the class name written as `<N>`, only the `_action`
   and `version` query parameters kept) and the count, failures, replies outside 200 to 299 and time
   of the requests with that key. The trace counts the requests that the runner sends through its
-  session; a CSRF token fetch and a logoff that the HTTP transport runs inside a request are not
-  counted. The lines carry no payload, header, user, lock handle or class source. Only the value `1`
-  turns the trace on. See [Runner trace](docs/getting-started.md#runner-trace).
+  session; a CSRF token fetch, a logoff that the HTTP transport runs inside a request, a table read
+  and a system information call are not counted. The lines carry no payload, header, user, lock
+  handle or class source. Only the value `1` turns the trace on. An MCP server that is started
+  with the variable set also adds the lines, in the `notes` of the result of a tool call that runs a
+  runner cycle. See [Runner trace](docs/getting-started.md#runner-trace).
 
 ### Changed
 - A CLI `deploy` of a DDIC object uses one temporary runner class for both runner runs. Run 1
