@@ -191,6 +191,33 @@ the 7.40 system only (14 PASS: five hosts, three paths, with the view `SBC_CLIEN
 base table is known there. The other UNSUPPORTED cells (8) are RFC through the SAP GUI library on Linux
 arm64.
 
+### 16. `versions` lists the ADT version feed (0.18.4)
+
+`versions` reads the ADT version feed of the object (`GET <source>/versions`) and prints one
+`VERSION <id> <updated> <author> <request>` line for each entry that has an id, in the order SAP
+returns them, then `VERSIONS: <n>` with the number of lines printed. It does not sort or number the
+entries. An entry without an id is skipped, and one `W:` line counts the skipped entries. Every
+field is printed as one line of text: control characters and invisible format characters are
+removed, and each run of whitespace becomes one space, so the `<id>` is the text of the `id`
+element after that cleanup. A field that SAP leaves out prints as `-`, and the title of the
+transport request, when SAP gives one, follows the `<request>`. It only lists: reading the source of
+an old version, and its diff, are planned for 0.19.0, and `versions` has no MCP tool. The roadmap
+names `rfc-read versions` as the reference command, and `rfc-read version` for reading one version.
+This repository does not describe the output of those commands, so this entry states what
+ABAPReach prints and makes no field-by-field comparison.
+
+### 17. `read TEXT` goes through a temporary class (0.18.4)
+
+`read TEXT <NAME> <OUT>` reads the active text pool of a program, a class or a function group in the
+logon language through a temporary runner class in `$TMP`, so it needs developer authorization
+for that class and follows the runner rules of the DDIC types. It writes the rows as XML to the
+output file and prints their hash. If more than one object has the name, `--owner PROG|CLAS|FUGR`
+picks one. `TEXT` is read only: `deploy`, `create` and `delete` refuse it (#27), and the MCP tool
+`abap_read_source` takes no `TEXT`. The roadmap names `rfc-deploy read TEXT` as the reference
+command, and lists the text pool deploy as planned for 0.19.0. This repository does not describe
+the output of the reference command, so this entry states what ABAPReach does and makes no
+field-by-field comparison.
+
 ## `create PROG` grammar (0.15.0)
 
 The 0.15.0 grammar covers the create and delete cases of the reference test suite

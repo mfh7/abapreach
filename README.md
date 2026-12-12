@@ -39,16 +39,22 @@ ACTIVE
   when nothing has been sent yet, and never after an authorization error.
 
 ABAPReach reads and deploys existing programs (`PROG`), function modules (`FUNC`), classes with
-their local includes (`CLAS`) and interfaces (`INTF`), and creates function groups, function
-modules, classes and interfaces. Since 0.16.0 it also reads, simulates, deploys, creates and deletes
-data elements (`DTEL`), domains (`DOMA`), tables (`TABL`) and table types (`TTYP`), and reads,
-creates and deletes transaction codes (`TRAN`; a transaction code has no deploy). Since 0.17.0 it
-lists inactive objects, activates your own inactive objects, runs ABAP Unit and runs a class, a
-report or a code snippet (`inactive`, `activate`, `aunit`, `run`). Since 0.18.0 it also runs
-read-only SQL with joins, searches objects, lists where an object is used, shows short dumps and
-pings the system (`sql`, `search`, `where-used`, `dumps`, `dump`, `ping`). Since 0.18.4 it lists the
-version history of an object (`versions`) and reads text pools (`read TEXT`). Every other feature of
-the earlier internal tool is scheduled for 1.0.0; see the [roadmap](#roadmap).
+their local includes (`CLAS`) and interfaces (`INTF`). It creates function groups, function
+modules, classes, interfaces, programs and program includes, and it deletes programs, function
+groups, function modules, classes and interfaces. Later releases added:
+
+- 0.16.0: data elements (`DTEL`), domains (`DOMA`), tables (`TABL`) and table types (`TTYP`), which
+  it reads, simulates, deploys, creates and deletes, and transaction codes (`TRAN`), which it
+  reads, creates and deletes (a transaction code has no deploy).
+- 0.17.0: it lists inactive objects, activates your own inactive `Z` and `Y` objects, runs ABAP
+  Unit, and runs a class, a report or a code snippet (`inactive`, `activate`, `aunit`, `run`).
+- 0.18.0: it runs read-only SQL with joins, searches objects, lists where an object is used, shows
+  short dumps and pings the system (`sql`, `search`, `where-used`, `dumps`, `dump`, `ping`).
+- 0.18.4: it lists the version history of a program, function module, class or interface
+  (`versions`) and reads text pools (`read TEXT`).
+
+Every other feature of the earlier internal tool is scheduled for 1.0.0. Message classes, the text
+pool deploy and the read of an old version come first, in 0.19.0; see the [roadmap](#roadmap).
 
 ## Quick start
 
@@ -186,10 +192,13 @@ A connection without `host` and `port` runs on RFC only. `FUNC`, `CLAS` and `INT
 use the same two paths; the result of each path is in
 [Getting started: Tested environment](docs/getting-started.md#tested-environment).
 The DDIC types and `TRAN` use a runner, a temporary helper class ABAPReach creates in SAP in `$TMP`
-to run one step, then removes. They work over ADT HTTP on the 7.50 system and over RFC on both systems;
-the 7.40 system keeps no stateful ADT HTTP session. Nothing is installed on the SAP system, but the
-user needs developer authorization for that class. See
-[Deploy safety: DDIC and TRAN](docs/deploy-safety.md#ddic-and-tran).
+to run one step, then removes. They work over ADT HTTP on the 7.50 system and on the S/4HANA system
+with SAP_BASIS 758, and over RFC on all three systems; the 7.40 system keeps no stateful ADT HTTP
+session. On the 758 system the `v0.18.4-rc.1` matrix has 219 `PASS` test cells over ADT HTTP and 235
+over each RFC path, with 0 `FAIL` (see
+[Getting started: Results of the 0.18.4 release checks](docs/getting-started.md#results-of-the-0184-release-checks)).
+Nothing is installed on the SAP system, but the user needs developer authorization for that class.
+See [Deploy safety: DDIC and TRAN](docs/deploy-safety.md#ddic-and-tran).
 
 ## Platforms
 
@@ -415,11 +424,19 @@ live test.
     <td align="left"><b>0.18.4</b> <code>versions</code> lists the version history of a program, function module, class or interface; <code>read TEXT</code> reads the text pool of a program, class or function group</td>
   </tr>
   <tr>
-    <td align="left">Messages, text pool deploy, CDS, enhancements</td>
+    <td align="left">Messages, text pool deploy</td>
+    <td align="left">planned for 0.19.0</td>
+  </tr>
+  <tr>
+    <td align="left">CDS, enhancements</td>
     <td align="left">planned</td>
   </tr>
   <tr>
-    <td align="left">Reading and comparing an old version, restore</td>
+    <td align="left">Reading and comparing an old version</td>
+    <td align="left">planned for 0.19.0</td>
+  </tr>
+  <tr>
+    <td align="left">Restore</td>
     <td align="left">planned</td>
   </tr>
   <tr>
@@ -440,7 +457,7 @@ live test.
   </tr>
 </table>
 
-Every planned row is part of 1.0.0. The full list, with the path each feature uses, is in
+Every planned row is part of 1.0.0; the rows marked 0.19.0 come first. The full list, with the path each feature uses, is in
 [docs/roadmap.md](docs/roadmap.md).
 
 ## Command reference

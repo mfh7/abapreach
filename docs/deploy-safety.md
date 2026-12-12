@@ -321,8 +321,8 @@ their transport request and where-used references; no object is changed.
 - **Where-used of a program (0.15.0).** The simulate of a `PROG` lists the programs that include it,
   then the transactions that start it as `WHERE-USED TRAN <tcode>` (over ADT HTTP and over RFC SADT).
 - **Rollback.** There is no automatic rollback and no restore step in this release. A deleted
-  object is not restored by ABAPReach; restore is in the [roadmap](roadmap.md) (`Versions, restore,
-  activation`).
+  object is not restored by ABAPReach; restore is in the [roadmap](roadmap.md#lifecycle-and-quality)
+  (`Restore an old version`).
 
 ## DDIC and TRAN
 
@@ -524,7 +524,7 @@ reads with the authorizations of the logon user.
 | `DELETED (reconciled)`, `PARTIAL` (delete) | 1 | inspect the SAP state; read before retrying |
 | `ACTIVE (reconciled)` | 1 | file is active; verify with `read` |
 | `STOP: ...` | 2 | input, configuration, or guard |
-| interrupt (Ctrl-C or a signal) | 130 | a deploy that holds the lock releases it first; see [Cancellation and SIGKILL](#cancellation-and-sigkill) |
+| interrupt (Ctrl-C, or SIGTERM or SIGHUP on Unix) | 130 | a deploy that holds the lock releases it first, and exits 1 if the release fails; an interrupt after the activation started reports the real result; SIGKILL is not caught; see [Cancellation and SIGKILL](#cancellation-and-sigkill) and [Trace files and interrupts](getting-started.md#trace-files-and-interrupts) |
 | reply of `run CLAS`, `RAN` of `run PROG` and `run SNIPPET` | 0 | the code ran and answered |
 | `RUN_FAILED`, `RUN_UNKNOWN` | 1 | the code ended in a runtime error or an exception, or the reply was lost; see [Run](#run) |
 | `SNIPPET_ERROR: line <n>: ...` | 2 | the snippet does not compile; nothing ran |
