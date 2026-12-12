@@ -14,7 +14,7 @@ internal repository where that implementation was developed. See the
 
 ## [Unreleased]
 
-## [0.18.4] - 2026-12-10
+## [0.18.4] - 2026-12-12
 
 ### Added
 - `abapreach versions <KIND> <NAME> --conn <ID>` lists the version history of a `PROG`, `FUNC`,
