@@ -430,6 +430,9 @@ The command descriptions are in [Getting started](getting-started.md#run-sql-wit
 The examples use generic paths: `/path/to/abapreach` for the binary and `/path/to/connections.json`
 for the connection file. Write each config with `policies.mcp_write` set to the mode you test.
 
+To trace the runner cycles of an MCP server, add `ABAPREACH_RUNNER_TRACE` with the value `1` to the
+`env` of the server; see [Runner trace](getting-started.md#runner-trace).
+
 ### Claude Code
 
 MCP config file (`mcp.json`), used with `--strict-mcp-config` so no other servers load:

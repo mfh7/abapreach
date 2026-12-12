@@ -457,8 +457,8 @@ live test.
   </tr>
 </table>
 
-Every planned row is part of 1.0.0; the rows marked 0.19.0 come first. The full list, with the path each feature uses, is in
-[docs/roadmap.md](docs/roadmap.md).
+Every planned row is part of 1.0.0; the rows marked 0.19.0 come first. The full list, with the path
+each feature uses, is in [docs/roadmap.md](docs/roadmap.md).
 
 ## Command reference
 
