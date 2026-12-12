@@ -591,6 +591,15 @@ paths: ADT HTTP (`adt`), RFC through the SAP GUI library (`rfc-gui`), and RFC th
 SDK (`rfc-sdk`). A cell is one test scenario on one access path. Each entry of the table is
 `PASS` / `FAIL` / `UNSUPPORTED`.
 
+The 0.18.4 release binaries are the `v0.18.4-rc.2` binaries (commit `b5b6110`). Apart from
+documents, rc.2 differs from rc.1 only in the release-check script
+(`.github/scripts/check-doc-only.sh`), one comment of the release workflow
+(`.github/workflows/release.yml`) and one test file (`tests/release_workflow_test.rs`).
+rc.2 has no change in `src`, `Cargo.toml` or `Cargo.lock`. The GitHub CI of rc.2 passed on macOS
+arm64, Linux x64, Linux arm64 and Windows x64
+([release run 48955099651](https://github.com/mfh7/abapreach/actions/runs/48955099651)). The live SAP
+matrix ran on rc.1 and was not rerun on rc.2.
+
 | System | Hosts | `adt` | `rfc-gui` | `rfc-sdk` |
 | :--- | :--- | ---: | ---: | ---: |
 | 7.40 | Linux arm64: `adt`, `rfc-sdk`; macOS arm64: `rfc-gui` | 71 / 0 / 217 | 241 / 0 / 44 | 242 / 0 / 43 |
@@ -613,7 +622,8 @@ are not counted.
   Such a row stays while its transport request is not released, and the test request is never
   released.
 
-GitHub has the [release page of rc.1](https://github.com/mfh7/abapreach/releases/tag/v0.18.4-rc.1).
+GitHub has the [release page of rc.1](https://github.com/mfh7/abapreach/releases/tag/v0.18.4-rc.1)
+and the [release page of rc.2](https://github.com/mfh7/abapreach/releases/tag/v0.18.4-rc.2).
 The live test logs are private.
 
 ### 0.18.3 release checks (rc.2 and rc.3)

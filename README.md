@@ -265,7 +265,13 @@ paths: 1989 `PASS`, 0 `FAIL` and 527 `UNSUPPORTED` in 2516 cells. Every `FAIL` o
 from the setup of a test host or from one Windows Update restart, and each passed on rerun or
 became `UNSUPPORTED`. The `UNSUPPORTED` parity cells on the 7.40 and 758 systems need a deploy
 function module of the test tooling that is not installed there; that is a limit of the test
-setup, not of the product. The table of results is in
+setup, not of the product. The release binaries are the `v0.18.4-rc.2` binaries (commit `b5b6110`).
+Apart from documents, rc.2 differs from rc.1 only in the release-check script
+(`.github/scripts/check-doc-only.sh`), one comment of the release workflow and one test file
+(`tests/release_workflow_test.rs`). rc.2 has no change in `src`, `Cargo.toml` or `Cargo.lock`. The
+GitHub CI of rc.2 passed on macOS arm64, Linux x64, Linux arm64 and Windows x64 (the
+[release run](https://github.com/mfh7/abapreach/actions/runs/48955099651)). The live SAP matrix ran
+on rc.1 and was not rerun on rc.2. The table of results is in
 [Behavior differences: 0.18.4 release checks](docs/behavior-differences.md#0184-release-checks-rc1).
 
 An explicit `ABAPREACH_RFC_LIBRARY` that cannot be loaded stops the command with an
