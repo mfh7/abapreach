@@ -523,8 +523,9 @@ The first command is optional. It writes nothing, prints `CREATE_SIM: SIMULATED_
 check the file. The second creates the skeleton and checks the file. The last two remove the
 skeleton again.
 
-The second command prints the `backend:` and `reason:` lines, then `CREATE: ACTIVE`. The output of
-the check follows, without its own `backend:`, `reason:`, `guards:` and `not applied` lines (see
+The second command prints the `backend:` and `reason:` lines, then `CREATE: ACTIVE` and the line
+`PROG <NAME> created (empty skeleton; deploy supplies the source)`. The output of the check
+follows, without its own `backend:`, `reason:`, `guards:` and `not applied` lines (see
 [Read the result](#read-the-result)). The exit is 0. If your file is the same as the skeleton,
 `no changes` follows instead and no check runs.
 
