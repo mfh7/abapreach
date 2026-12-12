@@ -229,6 +229,13 @@ The limit under parallel load on the 7.40 system is in the [changelog](../CHANGE
 | One temporary runner class for a CLI `deploy` of a DDIC object and for a CLI `delete` batch of two or more DDIC or `TRAN` rows | new | classrun |
 | `runner_leftovers` in the data of an MCP call that leaves temporary runner classes | MCP server (0.14.0) | stdio |
 | `ABAPREACH_RUNNER_TRACE=1` prints, for each runner cycle, a summary of the times and counts of requests, session opens, session closes and retry pauses, and one line per distinct request (method and path); an MCP server started with the variable adds the lines to the notes of a tool result | new | classrun (temporary runner class) |
+| ABAPReach stops loading `connections.json` and names the file and the entry when a `systemId` is not upper case | none | none (configuration) |
+| `delete` reports `HALF_DELETED`, not `NOT_FOUND`, for an interface that ADT does not find but whose `TADIR` entry, `SEOCLASS` row or source rows remain | none | ADT, RFC SADT |
+| After a delete that SAP answers OK, `delete` reads once more and reports `HALF_DELETED` for a class, program or interface that keeps a directory entry or source rows | none | ADT, RFC SADT |
+| ABAPReach retries a runner write or activation that a parallel session of the same user disturbed up to three times, not once | none | classrun |
+| The `RUNNER:` line of a run whose class stays in SAP no longer ends with `removed after the run`; a retired run ends with `retired, left in SAP`, and a run whose cleanup could not remove the class or prove it gone ends with `left in SAP` | none | classrun |
+| A `delete` batch that mixes ADT rows with DDIC or `TRAN` rows no longer runs again on the other backend once an ADT row started its `LOCK` or a DDIC or `TRAN` run started | none | ADT, classrun |
+| The interrupt handler sets the cancel flag before it reads the write guards, so the CLI sees an interrupt that arrives just as a write guard ends | none | none (CLI) |
 
 `versions` and `read TEXT` are CLI commands; the MCP server has no tool for either. Not in 0.18.4:
 reading an old version, and deploy, create or delete of `TEXT`. The behavior and the limits are in
