@@ -5,11 +5,14 @@ Each tool maps to one CLI operation with the same guards. Stdout carries protoco
 only. The server accepts MCP protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26` and
 `2024-11-05`.
 
-Status in 0.16.0: the client gate ran with Claude Code on the 0.16.0-rc.6 binary. It covered the
-DDIC and `TRAN` tools in `off`, `token` and `confirm` modes on macOS, and in `token` mode on native
-Windows x64 (see [Support by client](#support-by-client)).
+Client gate status: a client gate is a compatibility test of the tools with a real AI client. The
+last client gate recorded here ran in 0.16.0, with Claude Code on the 0.16.0-rc.6 binary. It covered
+the DDIC and `TRAN` tools in `off`, `token` and `confirm` modes on macOS, and in `token` mode on
+native Windows x64 (see [Support by client](#support-by-client)). This page records no client gate
+for 0.16.1 to 0.18.4, so it claims no client result for the tools added since (`abap_inactive`,
+`abap_activate`, `abap_run`, `abap_aunit` and the 0.18.0 read tools).
 OpenCode, pi and Codex were not rerun for 0.16.0. Their behaviour is unchanged from the 0.14.0 gate
-and was not re-verified in this release.
+and was not re-verified since.
 
 ## Configuration
 
@@ -136,7 +139,8 @@ trust on `mcp_run_allow`, and use a logon user whose authorizations match what t
 
 Read tools (always listed):
 
-- `abap_read_source`: reads the active source of one object, same as `read`. For `DTEL`, `DOMA`, `TABL`,
+- `abap_read_source`: reads the active source of one object, same as `read`, except that `type` has
+  no `TEXT` and there is no `owner` argument (`read TEXT` is CLI only). For `DTEL`, `DOMA`, `TABL`,
   `TTYP` and `TRAN` it returns the XML (`TRAN`: six lines) and creates a temporary class, so it is not
   read-only for those types: see [DDIC and `TRAN`](#ddic-and-tran-types). With `lines` it returns an
   excerpt and, since 0.18.0, the `hash` of the whole source: see
@@ -149,6 +153,8 @@ Read tools (always listed):
   and `count`.
 - `abap_sql`, `abap_search`, `abap_where_used`, `abap_dumps`, `abap_dump`, `abap_ping`: the read tools of
   0.18.0, same as `sql`, `search`, `where-used`, `dumps`, `dump` and `ping`: see [New read tools (0.18.0)](#new-read-tools-0180).
+
+`versions` (0.18.4) has no MCP tool; use the CLI command.
 
 Write tools (listed only when `mcp_write` is `token` or `confirm`):
 
@@ -173,7 +179,7 @@ Write tools (listed only when `mcp_write` is `token` or `confirm`):
 Run tools (listed only when a connection has `mcp_run: confirm` and `run` is not `off`; see
 [`mcp_run`](#mcp_run)):
 
-- `abap_run`: runs a class, as `run CLAS`.
+- `abap_run`: runs a class, a report or a code snippet, as `run CLAS`, `run PROG` and `run SNIPPET`.
 - `abap_aunit`: runs ABAP Unit, as `aunit`. It runs test code, so every object must be on
   `mcp_run_allow`.
 
@@ -181,8 +187,13 @@ Input schemas are listed by the client through `tools/list`.
 
 ### DDIC and `TRAN` types
 
-All seven tools that take a `type` accept `DTEL`, `DOMA`, `TABL`, `TTYP` and `TRAN`, with the rules of
-the CLI (`abap_deploy` and `abap_simulate` refuse `TRAN`: `TRAN has no deploy; use create or delete`).
+Seven tools list `DTEL`, `DOMA`, `TABL`, `TTYP` and `TRAN`, with the rules of the CLI:
+`abap_read_source`, `abap_simulate`, `abap_deploy`, `abap_create_simulate` and `abap_create` in
+`type`, and `abap_delete_simulate` and `abap_delete` in `objects` (as `TYPE:NAME`). Two of them,
+`abap_simulate` and `abap_deploy`, list `TRAN` in the `type` schema but refuse it:
+`TRAN has no deploy; use create or delete`. The other five accept all five types. Two read tools take a
+`type` with a different set: `abap_search` accepts all five as its filter, and `abap_where_used`
+accepts the four DDIC types and stops on `TRAN`. `abap_run` and `abap_aunit` take none of the five.
 `source` carries the XML of a DDIC object, for `abap_simulate`, `abap_deploy` and
 `abap_create*`. `abap_create*` takes `prog` (required for `TRAN`, refused for every other type: `prog only applies to TRAN`) and `text` (optional for a DDIC type,
 whose XML carries the description; required for `TRAN`). `lines`, `include`, `fugr`, `subc`, `main` and
@@ -194,9 +205,9 @@ whose XML carries the description; required for `TRAN`). `lines`, `include`, `fu
   delete batch, has its own. Each result carries a `RUNNER:` line with the class name and the post
   transport. If a class cannot be removed, the call ends with an error, and the data of that call
   carries `runner_leftovers`, the list of the class names that stay in the order they were left,
-  and `runner_leftover`, the first of them. One call can leave two classes, for example a delete
-  whose lost reply needs a `READ` run of a reconciliation and neither class can be removed. Without
-  a class that stays, neither field is present. The text includes no delete command for a
+  and `runner_leftover`, the first of them. One call can leave two classes. For example, a delete
+  loses its reply, the reconciliation runs a `READ` in a second class, and neither class can be
+  removed. Without a class that stays, neither field is present. The text includes no delete command for a
   half-deleted class or one whose includes could not be checked. See
   [runner cleanup in Deploy safety](deploy-safety.md#ddic-and-tran) for when the commands appear.
 - **Reading takes the write slot.** A read of these types counts as a write: it takes the single
@@ -419,6 +430,9 @@ The command descriptions are in [Getting started](getting-started.md#run-sql-wit
 The examples use generic paths: `/path/to/abapreach` for the binary and `/path/to/connections.json`
 for the connection file. Write each config with `policies.mcp_write` set to the mode you test.
 
+To trace the runner cycles of an MCP server, add `ABAPREACH_RUNNER_TRACE` with the value `1` to the
+`env` of the server; see [Runner trace](getting-started.md#runner-trace).
+
 ### Claude Code
 
 MCP config file (`mcp.json`), used with `--strict-mcp-config` so no other servers load:
@@ -490,8 +504,8 @@ pi -p --approve
 ### Codex
 
 The config shape used in the spike is `mcp_servers.<name>.command`, `.args` and `.env`, given with `-c`.
-This was not run against ABAPReach: Codex was blocked by quota during the 0.14.0 gate, so no Codex
-result is claimed for this release.
+This was not run against ABAPReach: Codex was blocked by quota during the 0.14.0 gate, and no later
+gate recorded here ran it, so no Codex result is claimed.
 
 ## Support by client
 
@@ -503,7 +517,7 @@ for Claude Code. The 0.15.0 and 0.16.0 gates are in the notes below.
 | Claude Code | PASS | PASS: create, simulate, deploy, read back, including `DTEL` and `TRAN` (macOS; native Windows x64 smoke) | PASS: accept and decline; delete decline keeps the object, accept deletes; batch delete asks for `DELETE 2` | Supported |
 | OpenCode | PASS | Not observed | PASS on a 7.40 system: Esc cancels (`cancelled`), Submit with the typed name deletes | Supported for confirm delete. No Decline button: Esc is cancel. |
 | pi | PASS | Not observed | Refused. Exact text: `STOP: abap_delete always needs a human confirmation and this client cannot answer a confirmation (it did not advertise elicitation, or its protocol is older than 2025-06-18)`. For other writes under `confirm`: `STOP: mcp_write is confirm for <connection> and this client cannot answer a confirmation (...)` with the same reason. | UNSUPPORTED for writes under `confirm` |
-| Codex | Not verified | Not verified | Not verified | Not verified in this release |
+| Codex | Not verified | Not verified | Not verified | Not verified in any gate recorded here |
 
 Notes:
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Fail unless every file that differs between two commits is README.md or under docs/.
+# Fail unless every file that differs between two commits is README.md, CHANGELOG.md or under
+# docs/.
 # Usage: check-doc-only.sh <base-commit> <head-commit>
 set -euo pipefail
 base="${1:?usage: check-doc-only.sh <base-commit> <head-commit>}"
@@ -15,9 +16,9 @@ rejected=0
 while IFS= read -r -d '' path; do
   changed=$((changed + 1))
   case "$path" in
-    README.md | docs/*) echo "documentation: $path" ;;
+    README.md | CHANGELOG.md | docs/*) echo "documentation: $path" ;;
     *)
-      echo "::error::$path is not README.md or under docs/; a final tag may only add documentation to the tested rc" >&2
+      echo "::error::$path is not README.md, CHANGELOG.md or under docs/; a final tag may only add documentation to the tested rc" >&2
       rejected=$((rejected + 1))
       ;;
   esac

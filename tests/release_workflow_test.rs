@@ -887,6 +887,7 @@ mod repository {
 fn doc_only_check_accepts_readme_and_docs_changes_including_a_deletion() {
     let (dir, base) = repository::base();
     repository::write(dir.path(), "README.md", "two\n");
+    repository::write(dir.path(), "CHANGELOG.md", "two\n");
     repository::write(dir.path(), "docs/new/deep/page.md", "new\n");
     std::fs::remove_file(dir.path().join("docs/guide.md")).unwrap();
     let head = repository::commit(dir.path(), "docs");
@@ -894,7 +895,7 @@ fn doc_only_check_accepts_readme_and_docs_changes_including_a_deletion() {
     let outcome = scripts::run("check-doc-only.sh", &[&base, &head], "", Some(dir.path()));
     assert!(outcome.success, "{}", outcome.text);
     assert!(
-        outcome.text.contains("3 changed files, all documentation"),
+        outcome.text.contains("4 changed files, all documentation"),
         "{}",
         outcome.text
     );
@@ -922,6 +923,8 @@ fn doc_only_check_rejects_a_source_workflow_or_look_alike_path_and_names_it() {
         "Cargo.toml",
         "docs.md",
         "README.md.bak",
+        "CHANGELOG.md.bak",
+        "sub/CHANGELOG.md",
         "tests/docs/page.md",
         "docsx/page.md",
     ] {
@@ -1435,7 +1438,7 @@ fn the_changelog_keeps_the_unreleased_section_above_the_released_0_17_1_section(
 fn the_changelog_keeps_the_released_0_14_0_section_above_its_entries() {
     let text = std::fs::read_to_string(root().join("CHANGELOG.md")).unwrap();
     let heading = text
-        .find("## [0.14.0] - 2026-11-04")
+        .find("## [0.14.0] - 2026-11-06")
         .expect("the 0.14.0 heading");
     let entry = text.find("- `read-table` command").expect("a 0.14.0 entry");
     let current = text.find("## [0.15.0]").expect("the 0.15.0 heading");
