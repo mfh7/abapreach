@@ -490,8 +490,8 @@ permissions of its own.
 
 ## Syntax check
 
-`deploy --simulate` is the syntax check of ABAPReach. It sends your source to the SAP syntax
-check, saves nothing and then releases the lock. ABAPReach has no separate check command.
+`deploy --simulate` is the ABAPReach syntax check. It sends your source to the SAP syntax check,
+saves nothing and then tries to release the lock. ABAPReach has no separate check command.
 
 ```sh
 ./target/release/abapreach deploy PROG ZDEMO ./ZDEMO.abap --simulate --conn A4H_001
@@ -507,7 +507,7 @@ the run prints `no changes`, exits 0 and does not run the check.
 
 Create an empty object (a skeleton) in `$TMP`, check your source on it, then delete the skeleton.
 Give the skeleton a name that nobody else uses. The examples use `DEV01` for your user name.
-`create` refuses a name that exists, and the delete must never remove an object of someone else.
+`create` refuses a name that exists, and the delete must never remove someone else's object.
 
 For a `PROG`, `create` takes your source as its FILE. Right after `CREATE: ACTIVE` it runs a
 simulate deploy of that file and never writes the source, so the create and the check are one call:
@@ -523,12 +523,16 @@ The first command is optional. It writes nothing, prints `CREATE_SIM: SIMULATED_
 check the file. The second creates the skeleton and checks the file. The last two remove the
 skeleton again.
 
-The output of the second command starts with `CREATE: ACTIVE`, and the output of the check follows
-(see [Read the result](#read-the-result)), with exit 0. If your file is the same as the skeleton,
-`no changes` follows instead and no check runs. If the check rejects the file or cannot run, the
-output starts with `CREATE: PARTIAL` and the line `PROG <NAME> was created; the simulate deploy of
-the file ended with exit <n>, so the source is not deployed`. The output of the check follows, and
-the exit is 1. The skeleton stays in `$TMP`, so delete it.
+The second command prints the `backend:` and `reason:` lines, then `CREATE: ACTIVE`. The output of
+the check follows, without its own `backend:`, `reason:`, `guards:` and `not applied` lines (see
+[Read the result](#read-the-result)). The exit is 0. If your file is the same as the skeleton,
+`no changes` follows instead and no check runs.
+
+If the simulate deploy ends with an exit other than 0, `CREATE: PARTIAL` comes after the `reason:`
+line instead. This happens when the check rejects the file, when the check cannot run, and when the
+lock is not released. The next line is `PROG <NAME> was created; the simulate deploy of the file
+ended with exit <n>, so the source is not deployed`. The output of the check follows, and the exit
+is 1. The skeleton stays in `$TMP`, so delete it.
 
 A `CLAS` or `INTF` takes no FILE (and neither does a `PROG` include, `--subc I`). Create the
 skeleton, run `deploy --simulate` on it, then delete it. In your file, give the class the name of
@@ -557,10 +561,11 @@ confirmation (see [MCP server: `mcp_write`](mcp.md#mcp_write)).
 
 ### Read the result
 
-On stdout, the check prints the diff of your file against the live source and the line
-`live hash <hash>`. Then it prints one line for each SAP message, in the order SAP gives them. The
-last line is the status. Notes of ABAPReach, which start with `W:`, and the `ERROR:` and `STOP:`
-lines go to stderr.
+On stdout, the check first prints the `backend:`, `reason:` and `guards:` lines and a line that
+starts with `not applied (FM guards):`. The diff of your file against the live source and the line
+`live hash <hash>` follow. Then it prints one line for each SAP message, in the order SAP gives
+them. The last line is the status. ABAPReach notes go to stderr: the lines that start with `W:`, the
+`UNLOCK FAILED` note, and the `ERROR:` and `STOP:` lines.
 
 | Line | Meaning |
 | :--- | :--- |
@@ -585,7 +590,7 @@ When the check does not run to the end, stdout has no status line:
 
 - `STOP: the check without save is unavailable: HTTP <code>` (SAP answered the check with another
   HTTP status) or `STOP: cannot read the check result: <reason>` on stderr, and exit 2.
-- When the reply of the check is lost, for example after a timeout, stderr has `ERROR: <reason>`
+- When the check reply is lost, for example after a timeout, stderr has `ERROR: <reason>`
   and the exit is 1. ABAPReach then tries to release the lock, as above.
 
 ADT HTTP and RFC run the same check and print the same lines. A deploy without `--simulate` prints
