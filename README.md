@@ -267,7 +267,8 @@ became `UNSUPPORTED`. The `UNSUPPORTED` parity cells on the 7.40 and 758 systems
 function module of the test tooling that is not installed there; that is a limit of the test
 setup, not of the product. The release binaries are the `v0.18.4-rc.2` binaries (commit `b5b6110`).
 Apart from documents, rc.2 differs from rc.1 only in the release-check script
-(`.github/scripts/check-doc-only.sh`), one comment of the release workflow and one test file
+(`.github/scripts/check-doc-only.sh`), one comment of the release workflow
+(`.github/workflows/release.yml`) and one test file
 (`tests/release_workflow_test.rs`). rc.2 has no change in `src`, `Cargo.toml` or `Cargo.lock`. The
 GitHub CI of rc.2 passed on macOS arm64, Linux x64, Linux arm64 and Windows x64 (the
 [release run](https://github.com/mfh7/abapreach/actions/runs/48955099651)). The live SAP matrix ran
