@@ -1438,7 +1438,7 @@ fn the_changelog_keeps_the_unreleased_section_above_the_released_0_17_1_section(
 fn the_changelog_keeps_the_released_0_14_0_section_above_its_entries() {
     let text = std::fs::read_to_string(root().join("CHANGELOG.md")).unwrap();
     let heading = text
-        .find("## [0.14.0] - 2026-11-04")
+        .find("## [0.14.0] - 2026-11-06")
         .expect("the 0.14.0 heading");
     let entry = text.find("- `read-table` command").expect("a 0.14.0 entry");
     let current = text.find("## [0.15.0]").expect("the 0.15.0 heading");

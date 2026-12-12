@@ -524,6 +524,7 @@ reads with the authorizations of the logon user.
 | `DELETED (reconciled)`, `PARTIAL` (delete) | 1 | inspect the SAP state; read before retrying |
 | `ACTIVE (reconciled)` | 1 | file is active; verify with `read` |
 | `STOP: ...` | 2 | input, configuration, or guard |
+| interrupt (Ctrl-C or a signal) | 130 | a deploy that holds the lock releases it first; see [Cancellation and SIGKILL](#cancellation-and-sigkill) |
 | reply of `run CLAS`, `RAN` of `run PROG` and `run SNIPPET` | 0 | the code ran and answered |
 | `RUN_FAILED`, `RUN_UNKNOWN` | 1 | the code ended in a runtime error or an exception, or the reply was lost; see [Run](#run) |
 | `SNIPPET_ERROR: line <n>: ...` | 2 | the snippet does not compile; nothing ran |

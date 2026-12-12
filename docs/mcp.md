@@ -136,7 +136,8 @@ trust on `mcp_run_allow`, and use a logon user whose authorizations match what t
 
 Read tools (always listed):
 
-- `abap_read_source`: reads the active source of one object, same as `read`. For `DTEL`, `DOMA`, `TABL`,
+- `abap_read_source`: reads the active source of one object, same as `read`, except that `type` has
+  no `TEXT` and there is no `owner` argument (`read TEXT` is CLI only). For `DTEL`, `DOMA`, `TABL`,
   `TTYP` and `TRAN` it returns the XML (`TRAN`: six lines) and creates a temporary class, so it is not
   read-only for those types: see [DDIC and `TRAN`](#ddic-and-tran-types). With `lines` it returns an
   excerpt and, since 0.18.0, the `hash` of the whole source: see
@@ -149,6 +150,8 @@ Read tools (always listed):
   and `count`.
 - `abap_sql`, `abap_search`, `abap_where_used`, `abap_dumps`, `abap_dump`, `abap_ping`: the read tools of
   0.18.0, same as `sql`, `search`, `where-used`, `dumps`, `dump` and `ping`: see [New read tools (0.18.0)](#new-read-tools-0180).
+
+`versions` (0.18.4) has no MCP tool; use the CLI command.
 
 Write tools (listed only when `mcp_write` is `token` or `confirm`):
 
@@ -181,8 +184,13 @@ Input schemas are listed by the client through `tools/list`.
 
 ### DDIC and `TRAN` types
 
-All seven tools that take a `type` accept `DTEL`, `DOMA`, `TABL`, `TTYP` and `TRAN`, with the rules of
-the CLI (`abap_deploy` and `abap_simulate` refuse `TRAN`: `TRAN has no deploy; use create or delete`).
+Seven tools list `DTEL`, `DOMA`, `TABL`, `TTYP` and `TRAN`, with the rules of the CLI:
+`abap_read_source`, `abap_simulate`, `abap_deploy`, `abap_create_simulate` and `abap_create` in
+`type`, and `abap_delete_simulate` and `abap_delete` in `objects` (as `TYPE:NAME`). Five of them
+accept all five types. `abap_simulate` and `abap_deploy` list `TRAN` in the `type` schema but refuse
+it: `TRAN has no deploy; use create or delete`. Two read tools take a
+`type` with a different set: `abap_search` accepts all five as its filter, and `abap_where_used`
+accepts the four DDIC types and stops on `TRAN`. `abap_run` and `abap_aunit` take none of the five.
 `source` carries the XML of a DDIC object, for `abap_simulate`, `abap_deploy` and
 `abap_create*`. `abap_create*` takes `prog` (required for `TRAN`, refused for every other type: `prog only applies to TRAN`) and `text` (optional for a DDIC type,
 whose XML carries the description; required for `TRAN`). `lines`, `include`, `fugr`, `subc`, `main` and
