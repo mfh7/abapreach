@@ -306,7 +306,7 @@ Every write goes through the same guards, on both backends.
     <td align="left">overwriting a source changed since you read it</td>
   </tr>
   <tr>
-    <td align="left">Syntax check without save</td>
+    <td align="left"><a href="docs/getting-started.md#syntax-check">Syntax check without save</a></td>
     <td align="left">saving a source that does not compile</td>
   </tr>
   <tr>
