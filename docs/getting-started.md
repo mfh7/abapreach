@@ -24,6 +24,9 @@ The binary is `target/release/abapreach`. No SAP library is linked or bundled at
 build time. The RFC backend needs a compatible SAP NetWeaver RFC library at run
 time; ADT HTTP does not.
 
+To replace an installed binary on macOS with a new build, see the update note under
+[Release files](#release-files).
+
 ## Platforms and release binaries
 
 The release targets and the paths each one offers. Test status for each cell is in
@@ -73,6 +76,24 @@ certutil -hashfile abapreach-<version>-<target>.zip SHA256
   ```sh
   xattr -d com.apple.quarantine /path/to/abapreach
   ```
+
+- **macOS, update:** replace the binary; do not overwrite it in place. Writing new bytes
+  into the existing file, for example with `cp` onto the old path or with a download
+  written over it, can make macOS kill the binary at every start. `abapreach --version`
+  then exits with code 137, the crash report says `SIGKILL (Code Signature Invalid)`, and
+  an MCP client fails to connect to the server. Copy the new file to a fresh temporary
+  file in the same directory as the old one, then rename it over the old one:
+
+  ```sh
+  tmp=$(mktemp /path/to/abapreach.XXXXXX) &&
+    cp /path/to/new/abapreach "$tmp" && chmod 755 "$tmp" &&
+    mv -f "$tmp" /path/to/abapreach
+  ```
+
+  Each step runs only when the one before it worked, so a failed copy leaves the installed
+  binary as it was. If a step fails, remove the leftover temporary file (`rm -f "$tmp"`).
+  In [issue #36](https://github.com/mfh7/abapreach/issues/36), a binary that macOS killed this way
+  started again after this replacement.
 
 - **Linux:** the release binary needs glibc 2.28 or newer. It is built against glibc
   2.28. musl-based systems are not supported, because the SAP libraries need glibc.
@@ -195,6 +216,46 @@ and SIGHUP (for example a dropped SSH session) take the same path. On
 Windows, CTRL_BREAK does too, but for CTRL_CLOSE, CTRL_LOGOFF and CTRL_SHUTDOWN the OS ends
 the process as soon as the handler returns, so a lock may stay held in SAP.
 
+### Runner trace
+
+To see where the time of a runner cycle goes, set `ABAPREACH_RUNNER_TRACE=1` (since 0.18.4). A CLI
+command that creates a temporary runner class (DDIC and `TRAN` objects, `read TEXT`, `run PROG`,
+`run SNIPPET`) then prints, on stderr, one summary line and one step line for each distinct request
+of every runner cycle:
+
+```text
+RUNNER_TRACE: name=<class> backend=<adt-http|rfc-sadt> post=<sadt|http> end=<end> cycle_ms=<n> opens=<n> open_ms=<n> closes=<n> close_ms=<n> requests=<n> failed=<n> non2xx=<n> request_ms=<n> pauses=<n> pause_ms=<n>
+RUNNER_TRACE_STEP: <METHOD> <path>[?<kept parameters>] count=<n> failed=<n> non2xx=<n> ms=<n>
+```
+
+- `name` is the last runner class name of the cycle, or `-` when none was generated. In a step line
+  every runner class name is written as `<N>`.
+- `end` is `posted`, `post-uncertain`, `rejected`, `stop`, `interrupted` or `not-started`.
+- `cycle_ms` is the time of the whole cycle. `opens`, `closes` and `pauses` count the session
+  opens, session closes and retry pauses, each with its total time in milliseconds. A session that
+  fails to open counts as an open.
+- `requests` and `request_ms` count the requests that the runner sends through its session, and
+  add up their times. A CSRF token fetch and a logoff that the HTTP transport runs inside a request
+  are not counted, and neither are the table reads and system information calls that go through
+  the session.
+- `failed` counts requests that met a transport error. `non2xx` counts replies with a status
+  outside 200 to 299; such a reply is often the expected answer, for example HTTP 404 for a class
+  that is gone, so the trace does not call it a failure.
+- A step line stands for all requests with the same method, path and kept query parameters. It
+  keeps only the `_action` and `version` query parameters, as `_action=<action>` and
+  `version=<version>`, in the order of the request. Either one may be missing, and a request
+  without both has no `?`. A lock and an unlock stay apart through `_action`.
+- The lines hold the class name, the tokens above, the method and path of each request, and times
+  and counts. They carry no payload, header, user, lock handle or class source.
+
+Only the value `1` turns the trace on. Unset, empty or any other value leaves it off.
+
+An MCP server traces too when it is started with the variable set, for example in the `env` of the
+server in the client configuration (see [MCP server: Client setup](mcp.md#client-setup)). The lines
+are then part of the notes of the result of each tool call that runs a runner cycle. The notes follow
+the output in the text of the result, and they are also the `notes` field of its structured data. A
+`plan_token` or the warnings of an earlier call can follow the notes in the text.
+
 ## Configure a connection
 
 By default, ABAPReach reads `~/.config/abap-rfc/connections.json`. Set
@@ -211,10 +272,16 @@ A4H_001
  +------ SID: servers[].systemId, in upper case
 ```
 
-`--conn` accepts the SID in either case; `systemId` in the file must be upper case.
-Each `systemId` must also be unique. Entries such as `dev` and `DEV` count as the same
-system, so ABAPReach stops loading the file at the second entry. For example, the CLI
-exits with code 2 and prints:
+`--conn` accepts the SID in either case; `systemId` in the file must be upper case. An entry
+that is not upper case, such as `dev` or `Dev`, stops the load at that entry. For example, the
+CLI exits with code 2 and prints:
+
+```text
+STOP: /example/connections.json: systemId dev in servers[1] must be upper case
+```
+
+Each `systemId` must also be unique, so ABAPReach stops loading the file at the second entry
+with the same `systemId`. For example:
 
 ```text
 STOP: /example/connections.json: duplicate systemId DEV in servers[0] and servers[1]
@@ -421,6 +488,117 @@ ABAPReach also runs as an MCP server; see [MCP server](mcp.md). An AI tool may i
 as part of a user-controlled workflow, but the CLI does not grant the AI any SAP
 permissions of its own.
 
+## Syntax check
+
+`deploy --simulate` is the ABAPReach syntax check. It sends your source to the SAP syntax check,
+saves nothing and then tries to release the lock. ABAPReach has no separate check command.
+
+```sh
+./target/release/abapreach deploy PROG ZDEMO ./ZDEMO.abap --simulate --conn A4H_001
+```
+
+The object must exist in SAP, because the check runs on that object with your file as the source.
+A `PROG` that does not exist prints `NOT_FOUND: PROG <NAME> (no program or include of that name)`
+and exits 1. A `CLAS` or `INTF` that does not exist stops with
+`STOP: cannot read live source: HTTP 404` and exits 2. If your file is the same as the live source,
+the run prints `no changes`, exits 0 and does not run the check.
+
+### Check a source for an object that does not exist yet
+
+Create an empty object (a skeleton) in `$TMP`, check your source on it, then delete the skeleton.
+Give the skeleton a name that nobody else uses. The examples use `DEV01` for your user name.
+`create` refuses a name that exists, and the delete must never remove someone else's object.
+
+For a `PROG`, `create` takes your source as its FILE. Right after `CREATE: ACTIVE` it runs a
+simulate deploy of that file and never writes the source, so the create and the check are one call:
+
+```sh
+./target/release/abapreach create PROG ZSYNTAX_DEV01 --text 'Syntax check' --package '$TMP' --simulate --conn A4H_001
+./target/release/abapreach create PROG ZSYNTAX_DEV01 ./ZDEMO.abap --text 'Syntax check' --package '$TMP' --conn A4H_001
+./target/release/abapreach delete --simulate PROG:ZSYNTAX_DEV01 --plan delete.plan --conn A4H_001
+./target/release/abapreach delete PROG:ZSYNTAX_DEV01 --plan delete.plan --conn A4H_001
+```
+
+The first command is optional. It writes nothing, prints `CREATE_SIM: SIMULATED_OK` and does not
+check the file. The second creates the skeleton and checks the file. The last two remove the
+skeleton again.
+
+The second command prints the `backend:` and `reason:` lines, then `CREATE: ACTIVE` and the line
+`PROG <NAME> created (empty skeleton; deploy supplies the source)`. The output of the check
+follows, without its own `backend:`, `reason:`, `guards:` and `not applied` lines (see
+[Read the result](#read-the-result)). The exit is 0. If your file is the same as the skeleton,
+`no changes` follows instead and no check runs.
+
+If the simulate deploy ends with an exit other than 0, `CREATE: PARTIAL` comes after the `reason:`
+line instead. This happens when the check rejects the file, when the check cannot run, and when the
+lock is not released. The next line is `PROG <NAME> was created; the simulate deploy of the file
+ended with exit <n>, so the source is not deployed`. The output of the check follows, and the exit
+is 1. The skeleton stays in `$TMP`, so delete it.
+
+A `CLAS` or `INTF` takes no FILE (and neither does a `PROG` include, `--subc I`). Create the
+skeleton, run `deploy --simulate` on it, then delete it. In your file, give the class the name of
+the skeleton:
+
+```sh
+./target/release/abapreach create CLAS ZCL_SYNTAX_DEV01 --text 'Syntax check' --package '$TMP' --conn A4H_001
+./target/release/abapreach deploy CLAS ZCL_SYNTAX_DEV01 ./zcl_syntax_dev01.clas.abap --simulate --conn A4H_001
+./target/release/abapreach delete --simulate CLAS:ZCL_SYNTAX_DEV01 --plan delete.plan --conn A4H_001
+./target/release/abapreach delete CLAS:ZCL_SYNTAX_DEV01 --plan delete.plan --conn A4H_001
+```
+
+For an interface, write `INTF` in place of `CLAS` and use an interface name such as
+`ZIF_SYNTAX_DEV01`.
+
+The create and the delete are writes to SAP. Delete a skeleton only when your own create made it:
+after `CREATE: ACTIVE`, or after a `CREATE: PARTIAL` that says the object was created or exists.
+After `CREATE: REJECTED`, do not delete: the object was there before, or the create did not happen.
+Before the delete, read the line `DELETE <TYPE> <NAME> package <package> author <user> TR <request>`
+that `delete --simulate` prints: the package must be `$TMP` and the author must be you.
+
+A `delete` runs only from a plan that its own `--simulate` wrote (see
+[Deploy safety: Delete](deploy-safety.md#delete)). Through MCP, `abap_create` and `abap_delete` are
+listed only when `mcp_write` is `token` or `confirm`, and `abap_delete` always needs a human
+confirmation (see [MCP server: `mcp_write`](mcp.md#mcp_write)).
+
+### Read the result
+
+On stdout, the check first prints the `backend:`, `reason:` and `guards:` lines and a line that
+starts with `not applied (FM guards):`. The diff of your file against the live source and the line
+`live hash <hash>` follow. Then it prints one line for each SAP message, in the order SAP gives
+them. The last line is the status. ABAPReach notes go to stderr: the lines that start with `W:`, the
+`UNLOCK FAILED` note, and the `ERROR:` and `STOP:` lines.
+
+| Line | Meaning |
+| :--- | :--- |
+| `E row N: <text>` | An error that the SAP syntax check found. |
+| `W row N: <text>` | A warning that the SAP syntax check found. |
+| `<letter> row N: <text>` | Any other SAP message type, printed with its own letter, for example `I`. |
+
+`N` is the line of your file that SAP names, counted from 1. When SAP gives no line, `N` is `0`.
+Only the type `E` rejects the source. A warning or another type does not change the status.
+
+| Last line | Exit | Meaning |
+| :--- | :---: | :--- |
+| `SIMULATED_OK` | 0 | The check found no `E` message and the lock was released. Warnings can be above it. |
+| `REJECTED: the check found errors` | 1 | At least one `E` message. Nothing is saved. |
+| `REJECTED: the check was not processed: <text>` | 1 | SAP did not run the check of a program include. See [Program includes](#program-includes). |
+| `PARTIAL: the check passed but the lock was not released` | 1 | The check found no `E` message, but the unlock failed. |
+
+After a `REJECTED` line, ABAPReach still releases the lock. When an unlock fails, stderr has the
+note `UNLOCK FAILED (<reason>); the lock on <NAME> may remain` and the exit is 1.
+
+When the check does not run to the end, stdout has no status line:
+
+- `STOP: the check without save is unavailable: HTTP <code>` (SAP answered the check with another
+  HTTP status) or `STOP: cannot read the check result: <reason>` on stderr, and exit 2.
+- When the check reply is lost, for example after a timeout, stderr has `ERROR: <reason>`
+  and the exit is 1. ABAPReach then tries to release the lock, as above.
+
+ADT HTTP and RFC run the same check and print the same lines. A deploy without `--simulate` prints
+the messages of the activation in the same form (`E row N: <text>`). For the DDIC types and `TRAN`,
+`--simulate` works another way: it creates and deletes a temporary class in `$TMP`; see
+[DDIC objects and transaction codes](#ddic-objects-and-transaction-codes).
+
 ## Other source objects
 
 Besides programs, ABAPReach reads and deploys function modules (`FUNC`), classes with their
@@ -517,6 +695,53 @@ include's main program list names:
 `CREATE: ACTIVE` and writes no source; the source is deployed afterwards with `deploy`. `create PROG
 --subc I` takes no FILE: deploy the include source after the `INCLUDE` statement exists in the parent
 program.
+
+## List the versions of an object
+
+`versions` (0.18.4) lists the version history of a program (`PROG`), function module (`FUNC`),
+class (`CLAS`) or interface (`INTF`). It only reads: it takes no lock and writes nothing.
+
+```sh
+./target/release/abapreach versions PROG ZEXAMPLE --conn A4H_001
+./target/release/abapreach versions FUNC ZDEMO_FM --fugr ZDEMO_FG --conn A4H_001
+./target/release/abapreach versions CLAS ZCL_DEMO --include CCIMP --conn A4H_001
+```
+
+Each version is one line, in the order SAP returns them. SAP returned the newest version first on
+every release that was probed:
+
+```text
+VERSION <id> <updated> <author> <request> [<request text>]
+VERSIONS: <n>
+```
+
+A field that SAP leaves out prints as `-`; the request text is added only when SAP gives one. An
+entry with a blank or missing id is skipped and counted in one stderr line, for example
+`W: 1 version entries without an id skipped`. The last line, `VERSIONS: <n>`, is the number of
+`VERSION` lines printed.
+
+- `--include CCIMP|CCDEF|CCMAC|CCAU` picks a local include of a `CLAS`; without it, `versions`
+  lists the main source. For any other type `--include` stops with exit 2.
+- `--fugr` names the function group of a `FUNC`. ABAPReach finds the group through the ADT object
+  search and stops with exit 2 if `--fugr` names a different one:
+  `--fugr <GROUP> does not match function group <GROUP> of the function module`. A function module
+  in a namespaced function group is refused with exit 1.
+- If the version feed of the object answers HTTP 404, the result is
+  `ERROR: <TYPE> <NAME> not found`, exit 1. Any other status gives
+  `ERROR: the version list answered HTTP <status>`, and a reply that is not a version feed gives
+  `ERROR: cannot read the version list: <reason>`, both with exit 1. A `FUNC` is looked up first
+  in the ADT object search, which gives its function group. If that search answers an HTTP status
+  other than 200 or 401, the result is `ERROR: cannot resolve the function group of <NAME>: HTTP <status>`.
+  If it finds no function module of that name, the result is
+  `ERROR: cannot resolve the function group of <NAME>: the search returned no reference`. Both
+  end with exit 1 before any feed is requested.
+- ADT HTTP runs first. If it cannot connect or gets no reply, and the connection has an `rfc`
+  block, the command runs again over RFC SADT with the usual `NOTE:` line. A connection without an
+  `rfc` block has no fallback: the command ends with the ADT `ERROR:` line,
+  `NOTE: RFC SADT is not available for versions` and exit 1. `--backend adt` or `--backend rfc`
+  pins one backend, and a pinned backend never falls back.
+- `versions` is a CLI command; the MCP server has no tool for it. It lists versions but does not
+  read the source of an old one; that is on the [roadmap](roadmap.md).
 
 ## Read a table and delete objects
 
@@ -928,6 +1153,22 @@ authorizations are in [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-t
 type takes on the 7.50 and 7.40 systems is in
 [Behavior differences: Access path comparison](behavior-differences.md#access-path-comparison-0160-rc6).
 
+Since 0.18.4, `read` also takes `TEXT`, the active text pool of a program, a class or a function
+group (text symbols, selection texts and list headings). It reads in the logon language and
+writes the pool as XML rows to the output file, then prints their hash, as for a DDIC object:
+
+```sh
+abapreach read TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --conn A4H_001
+abapreach read TEXT ZCL_DEMO ./ZCL_DEMO_TEXT.xml --owner CLAS --conn A4H_001
+```
+
+ABAPReach looks for a program, a class and a function group of that name. If more than one exists,
+`read` stops with `TEXT <NAME> names more than one owner: <list>; give --owner`. `--owner PROG`,
+`CLAS` or `FUGR` picks one; it applies to a `TEXT` read only (`STOP: --owner applies only to TEXT`).
+If no object of that name exists, the result is `NOT_FOUND`. An existing object whose text pool is
+empty is not an error. `TEXT` is read only: `deploy`, `create` and `delete` refuse it, and the MCP
+server does not take it. The runner rules above apply to this read.
+
 Starting with ABAPReach 0.18.2, if runner creation over RFC fails with
 `protocol error: RfcInvoke: An exception has occurred that was not caught. (RFC code 3)`,
 ABAPReach retries once under a fresh class name after confirming that the first class is gone.
@@ -1331,6 +1572,39 @@ These counts are from the parallel matrix run on `v0.18.3-rc.2`.
 
 See [Behavior differences: 0.18.3 release checks](behavior-differences.md#0183-release-checks-rc2-and-rc3) for results by access path and the serial reruns.
 
+### Results of the 0.18.4 release checks
+
+These counts are from the full matrix run on `v0.18.4-rc.1`. Each entry is
+`PASS` / `FAIL` / `UNSUPPORTED`, counted per cell (one test scenario on one access path).
+
+| System | Hosts | `adt` | `rfc-gui` | `rfc-sdk` |
+| :--- | :--- | ---: | ---: | ---: |
+| SAP 7.40 system | Linux arm64: `adt`, `rfc-sdk`; macOS arm64: `rfc-gui` | 71 / 0 / 217 | 241 / 0 / 44 | 242 / 0 / 43 |
+| SAP 758 system | Linux x64 | 219 / 0 / 61 | 235 / 0 / 40 | 235 / 0 / 40 |
+| SAP 7.50 system | Windows x64 native | 240 / 0 / 38 | 253 / 0 / 22 | 253 / 0 / 22 |
+
+The total is 1989 `PASS`, 0 `FAIL` and 527 `UNSUPPORTED` in 2516 cells. Setup and sweep cells are
+not counted.
+
+- Every `FAIL` of a first run came from the setup of a test host (the wrapper scripts of the test
+  harness) or from one Windows Update restart of the Windows host; each passed on rerun or became
+  `UNSUPPORTED`. The table shows the merged result, in which a rerun replaces the first run of its
+  cell.
+- The `UNSUPPORTED` cells `parity-delete`, `parity-delete-intf`, `m5-parity-create-incl` and
+  `m5-parity-create-prog` on the 7.40 and 758 systems compare ABAPReach with the reference tool.
+  That tool calls a deploy function module that belongs to the test tooling, not to ABAPReach, and
+  the module is not installed on those two systems. This is a limit of the test setup, not of the
+  product.
+
+The 0.18.4 release binaries are the `v0.18.4-rc.2` binaries (commit `b5b6110`), not the rc.1
+binaries of this matrix. Apart from documents, rc.2 differs from rc.1 only in the release-check
+script, one comment of the release workflow and one test file, and it has no change in `src`,
+`Cargo.toml` or `Cargo.lock`. The GitHub CI of rc.2 passed on macOS arm64, Linux x64, Linux arm64
+and Windows x64 (the [release run](https://github.com/mfh7/abapreach/actions/runs/48955099651)). The
+live SAP matrix ran on rc.1 and was not rerun on rc.2.
+
+See [Behavior differences: 0.18.4 release checks](behavior-differences.md#0184-release-checks-rc1).
+
 ### Unsupported cells
 
 An UNSUPPORTED cell has one of these reasons:
@@ -1358,8 +1632,9 @@ An UNSUPPORTED cell has one of these reasons:
   native Windows host ran it over a pseudo-terminal as well.
 - **Fault injection.** Fault injection drops RFC replies only. ADT HTTP has no fault cell.
 - **Reference comparison.** The comparison cells run the same operation through the reference tool. Its
-  deploy function module is not installed on the 7.40 system, so the comparison runs on the 7.50 system
-  only, except `read-table`, which passes on both systems.
+  deploy function module belongs to the test tooling, not to ABAPReach, and it is not installed on the
+  7.40 and 758 systems, so the comparison runs on the 7.50 system only, except `read-table`, which
+  passes on the 7.50 and 7.40 systems.
 - **Testability.** A condition that a live run cannot produce is covered only by an offline fake.
   Those cells carry no live evidence (see [Fixture-only cases](#fixture-only-cases)).
 

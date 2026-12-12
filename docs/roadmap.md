@@ -21,10 +21,12 @@ release (0.12.0, 0.13.0, ...); 1.0.0 follows when every feature below is release
 | 0.16.1 | `--tr` for objects no open request holds; classrun on newer releases (tested on a S/4HANA 758 system); classrun POST from a new session; runner cleanup proof against `TADIR`; MCP re-reads connections per call (released) |
 | 0.17.0 | `inactive`, `activate`, `aunit` (ABAP Unit) and `run` (class, report with ALV capture, code snippet), with MCP tools; defaults: `run: plan`, `mcp_run: off`, `mcp_run_snippet: off`; tested on the 7.50, 7.40 and S/4HANA 758 systems (released) |
 | 0.17.1 | Test and fault-build follow-ups of 0.17.0: a live cell for Ctrl-C twice during `run`, and a `FAULT: classrun POST sending` marker in the fault-injection build; the ordinary build is unchanged (released) |
-| 0.18.0 | MCP deploy by `edits` and `base`, with the whole-source hash on a partial read; `sql` (read-only SELECT with joins), `search`, `where-used`, `dumps` and `dump`, `ping` and the instance line in `doctor`; `read-table` checks views and refuses with exit 2 |
+| 0.18.0 | MCP deploy by `edits` and `base`, with the whole-source hash on a partial read; `sql` (read-only SELECT with joins), `search`, `where-used`, `dumps` and `dump`, `ping` and the instance line in `doctor`; `read-table` checks views and refuses with exit 2 (released) |
 | 0.18.1 | Inactive source check and one retry for certain write or activation failures of the temporary SAP helper class (runner); see the [7.40 limitation](behavior-differences.md#sap-740-runner-creation) (released) |
 | 0.18.2 | [Retry runner creation](behavior-differences.md#sap-740-runner-creation) once with a fresh class name after confirming the first class is gone, for the matching RFC code 3 exception on any SAP release (released) |
 | 0.18.3 | Duplicate `systemId` entries stop configuration loading; `search` fills in missing packages for supported types; `sql` wraps long statements; the runner retries another activation error; `delete` reports half-deleted classes and programs as `HALF_DELETED`; a data preview reply cut short inside an XML element returns an error (released) |
+| 0.18.4 | `versions` lists the version history of a `PROG`, `FUNC`, `CLAS` or `INTF`; `read TEXT` reads a text pool; a CLI `deploy` of a DDIC object and a CLI `delete` batch of two or more DDIC or `TRAN` rows use one temporary runner class; `delete` reports `HALF_DELETED` after an OK delete and for an interface; the runner retries a disturbed write or activation up to three times, except after a retried runner creation; a `systemId` that is not upper case stops configuration loading (released) |
+| 0.19.0 | Message classes (`MSAG`): read, deploy and where-used; `TEXT` deploy; reading an old version and its diff (`versions` part 2) (planned) |
 | later | The remaining features below, one milestone at a time |
 
 Platforms come before new features, so every feature after 0.12.0 is built and tested on
@@ -48,13 +50,29 @@ needs anything installed in SAP.
 The access paths were compared for the DDIC types on the 7.50 and 7.40 systems; the results are in
 [Behavior differences: Access path comparison](behavior-differences.md#access-path-comparison-0160-rc6).
 
-## Released in 0.11.0
+## Shipped in 0.11.0
 
 | Feature | Reference command | Path |
 | :--- | :--- | :--- |
 | Read and deploy `PROG` | `rfc-deploy PROG` | ADT |
 | `doctor` | new | ADT, RFC |
 | `foreign_inactive` guard | function module verdict | ADT |
+
+## Shipped in 0.11.1
+
+| Feature | Reference command | Path |
+| :--- | :--- | :--- |
+| `<SID>_SAPROUTER`: the SAProuter route of a system outside the shared config file | none | RFC |
+| A read-only request that was sent and never answered falls back to RFC when no backend is pinned; HTTP 401 ends with `ERROR: authorization failed: HTTP 401` and no fallback | none | ADT, RFC |
+
+## Shipped in 0.12.0
+
+| Feature | Reference command | Path |
+| :--- | :--- | :--- |
+| Release binaries for Windows x64, Linux x64, Linux arm64 and macOS arm64 | none | none (distribution) |
+| RFC library lookup per OS (the SAP GUI library first, then the NW RFC SDK), and `ABAPREACH_RFC_LIBRARY` | none | RFC |
+| TLS with the operating system trust store, and `ca_file` for more certificates | none | ADT |
+| `doctor` reports the loaded RFC library, the outcome of `RfcSetTraceDir` and the permission of the local credentials file | none | ADT, RFC |
 
 ## Shipped in 0.13.0
 
@@ -69,6 +87,31 @@ The access paths were compared for the DDIC types on the 7.50 and 7.40 systems; 
 The status of each path is in [Getting started: Tested environment](getting-started.md#tested-environment),
 and the intentional differences from the reference behavior are in
 [Behavior differences](behavior-differences.md).
+
+## Shipped in 0.14.0
+
+| Feature | Reference command | Path |
+| :--- | :--- | :--- |
+| Read a table through the data preview (`read-table`) | `rfc-read table` | ADT, RFC SADT for the admitted shape |
+| Delete with a reviewed plan (`delete`) | `rfc-deploy delete` | ADT, RFC SADT fallback before the first LOCK |
+| MCP server (`abapreach mcp`): read tools, write tools behind `mcp_write` | MCP server (earlier tooling) | stdio |
+
+Setup and limits: [MCP server](mcp.md) and [Deploy safety: Delete](deploy-safety.md#delete).
+
+## Shipped in 0.15.0
+
+| Feature | Reference command | Path |
+| :--- | :--- | :--- |
+| Create a program (`create PROG --subc 1`), with an optional FILE that runs a simulate deploy | `rfc-deploy create PROG` | ADT, RFC SADT |
+| Create an include (`create PROG --subc I`); read, deploy (`--main`) and delete of program includes | `rfc-deploy create PROG` (include create parity only; the other include operations are not in the parity matrix) | ADT, RFC SADT |
+| MCP: `subc` and `main` arguments; plan tokens bound to their arguments and backend | MCP server (0.14.0) | stdio |
+
+Setup and limits: [Getting started: Program includes](getting-started.md#program-includes),
+[Deploy safety](deploy-safety.md), and [MCP server](mcp.md).
+
+Not in 0.15.0: DDIC (`DTEL`, `DOMA`, `TABL`, `TTYP`), messages (`MSAG`), text pools (`TEXT`), CDS
+(`DDLS`), enhancements (`ENHO`), restore of an old version (`rfc-deploy restore`), and the
+lifecycle (inactive, activate, ATC, ABAP Unit). DDIC and `TRAN` shipped in 0.16.0.
 
 ## Shipped in 0.16.0
 
@@ -89,6 +132,15 @@ Not in 0.16.0: messages (`MSAG`), text pools (`TEXT`), CDS (`DDLS`), enhancement
 of an old version (`rfc-deploy restore`), and the lifecycle (inactive, activate, ATC, ABAP Unit).
 Deploy of `TRAN` does not exist: a transaction code is created and deleted, not changed.
 Inactive objects, activation and ABAP Unit shipped in 0.17.0; ATC is still planned.
+
+## Shipped in 0.16.1
+
+| Feature | Reference command | Path |
+| :--- | :--- | :--- |
+| `--tr` adds a transportable object that no open request holds (`deploy`, `deploy --simulate`, `delete`) | none | ADT |
+| The classrun runner on newer releases: the `OUT` type comes from `SEOSUBCODF`, and the POST starts from a new session | none | classrun |
+| Runner cleanup proof against `TADIR`, and `doctor` lists runner orphans and the `OUT` type | none | classrun |
+| MCP: `connections.json` is re-read on every call (policies stay as the server started with them) | MCP server (0.14.0) | stdio |
 
 ## Shipped in 0.17.0
 
@@ -113,6 +165,14 @@ The behavior, outcomes and limits of each command are in the [changelog](../CHAN
 
 Not in 0.17.0: ATC (`atc`).
 
+## Shipped in 0.17.1
+
+| Feature | Reference command | Path |
+| :--- | :--- | :--- |
+| Fault-injection builds print `FAULT: classrun POST sending`, so a live test can press Ctrl-C while the classrun POST is in flight | none | classrun |
+
+The ordinary build is unchanged; the other changes of 0.17.1 are in tests and comments.
+
 ## Shipped in 0.18.0
 
 | Feature | Reference command | Path |
@@ -133,13 +193,62 @@ In MCP, every deploy is refused when the live source holds a configured secret. 
 earlier tooling are in [Getting started](getting-started.md), [MCP server](mcp.md),
 [Behavior differences](behavior-differences.md) and the [changelog](../CHANGELOG.md).
 
+## Shipped in 0.18.1
+
+| Feature | Reference command | Path |
+| :--- | :--- | :--- |
+| Inactive source check of the temporary runner class before its activation | none | classrun |
+| One retry of a runner write or activation that a parallel session of the same user disturbed | none | classrun |
+| The `STOP` of a failed runner names its stage, `(activate)` or `(POST 404)` | none | classrun |
+
+The limit under parallel load on the 7.40 system is in the [changelog](../CHANGELOG.md) and in
+[Behavior differences](behavior-differences.md#sap-740-runner-creation).
+
+## Shipped in 0.18.2
+
+| Feature | Reference command | Path |
+| :--- | :--- | :--- |
+| One retry of runner creation with a fresh class name, after the first class is confirmed gone, for the RFC code 3 exception on any SAP release | none | classrun |
+
+## Shipped in 0.18.3
+
+| Feature | Reference command | Path |
+| :--- | :--- | :--- |
+| Duplicate `systemId` entries stop the loading of `connections.json`, also when their case differs | none | none (configuration) |
+| `search` fills in a missing package for the supported types | none | ADT |
+| `sql` wraps a long statement to 255 UTF-16 code units per line | none | ADT freestyle data preview |
+| `delete` reports a half-deleted class or program as `HALF_DELETED` | none | ADT, RFC SADT |
+| A data preview reply cut short inside an XML element returns an error | none | ADT |
+
+## Shipped in 0.18.4
+
+| Feature | Reference command | Path |
+| :--- | :--- | :--- |
+| Version history of a `PROG`, `FUNC`, `CLAS` or `INTF` (`versions`) | `rfc-read versions` | ADT |
+| Text pool read of a program, class or function group (`read TEXT`) | `rfc-deploy read TEXT` | classrun (temporary runner class) |
+| One temporary runner class for a CLI `deploy` of a DDIC object and for a CLI `delete` batch of two or more DDIC or `TRAN` rows | new | classrun |
+| `runner_leftovers` in the data of an MCP call that leaves temporary runner classes | MCP server (0.14.0) | stdio |
+| `ABAPREACH_RUNNER_TRACE=1` prints, for each runner cycle, a summary of the times and counts of requests, session opens, session closes and retry pauses, and one line per distinct request (method and path); an MCP server started with the variable adds the lines to the notes of a tool result | new | classrun (temporary runner class) |
+| ABAPReach stops loading `connections.json` and names the file and the entry when a `systemId` is not upper case | none | none (configuration) |
+| `delete` reports `HALF_DELETED`, not `NOT_FOUND`, for an interface that ADT does not find but whose `TADIR` entry, `SEOCLASS` row or source rows remain | none | ADT, RFC SADT |
+| After a delete that SAP answers OK, `delete` reads once more and reports `HALF_DELETED` for a class, program or interface that keeps a directory entry or source rows | none | ADT, RFC SADT |
+| ABAPReach retries a runner write or activation that a parallel session of the same user disturbed up to three times, not once | none | classrun |
+| The `RUNNER:` line of a run whose class stays in SAP no longer ends with `removed after the run`; a retired run ends with `retired, left in SAP`, and a run whose cleanup could not remove the class or prove it gone ends with `left in SAP` | none | classrun |
+| A `delete` batch that mixes ADT rows with DDIC or `TRAN` rows no longer runs again on the other backend once an ADT row started its `LOCK` or a DDIC or `TRAN` run started | none | ADT, classrun |
+| The interrupt handler sets the cancel flag before it reads the write guards, so the CLI sees an interrupt that arrives just as a write guard ends | none | none (CLI) |
+
+`versions` and `read TEXT` are CLI commands; the MCP server has no tool for either. Not in 0.18.4:
+reading an old version, and deploy, create or delete of `TEXT`. The behavior and the limits are in
+[Getting started](getting-started.md), [Deploy safety](deploy-safety.md) and the
+[changelog](../CHANGELOG.md).
+
 ## Planned for 1.0.0
 
 ### Other object types
 
 | Feature | Reference command | Path |
 | :--- | :--- | :--- |
-| Message classes, text pools | `MSAG` `TEXT` | ADT? |
+| Message classes, text pool deploy (planned for 0.19.0; the read of a text pool shipped in 0.18.4) | `MSAG` `TEXT` | ADT? |
 | CDS views | `DDLS` | ADT? |
 | Enhancement implementations | `ENHO` | ADT? |
 
@@ -147,7 +256,7 @@ earlier tooling are in [Getting started](getting-started.md), [MCP server](mcp.m
 
 | Feature | Reference command | Path |
 | :--- | :--- | :--- |
-| Version list and diff | `rfc-read versions` | ADT? |
+| Read and diff one old version (planned for 0.19.0; the list shipped in 0.18.4 as `versions`) | `rfc-read version` | ADT? |
 | Restore an old version | `rfc-deploy restore` | standard? |
 | Transport gate | `rfc-gate` | standard? |
 | Package export and drift | `export`, `drift` | standard? |
@@ -183,7 +292,7 @@ decided later.
 | :--- | :--- |
 | ABAP debugger (breakpoints, stepping, variables) | ADT debugger API |
 | Transport view (browse, compare, release requests) | release stays a user action today |
-| Blame (who changed each line, when, under which request) | needs version history (`versions`, planned for 1.0.0) |
+| Blame (who changed each line, when, under which request) | needs the source of old versions (`versions` lists them since 0.18.4; reading one is planned for 0.19.0) |
 | Compare one object between two systems | needs two connections in one command |
 
 ### Setup
@@ -192,31 +301,6 @@ decided later.
 | :--- | :--- | :--- |
 | `doctor`: installed objects, capabilities | new | ADT, RFC |
 | Connection ID prefix per server so systems with the same SID can share one configuration file (#29) | new | none (configuration) |
-
-## Shipped in 0.14.0
-
-| Feature | Reference command | Path |
-| :--- | :--- | :--- |
-| Read a table through the data preview (`read-table`) | `rfc-read table` | ADT, RFC SADT for the admitted shape |
-| Delete with a reviewed plan (`delete`) | `rfc-deploy delete` | ADT, RFC SADT fallback before the first LOCK |
-| MCP server (`abapreach mcp`): read tools, write tools behind `mcp_write` | MCP server (earlier tooling) | stdio |
-
-Setup and limits: [MCP server](mcp.md) and [Deploy safety: Delete](deploy-safety.md#delete).
-
-## Shipped in 0.15.0
-
-| Feature | Reference command | Path |
-| :--- | :--- | :--- |
-| Create a program (`create PROG --subc 1`), with an optional FILE that runs a simulate deploy | `rfc-deploy create PROG` | ADT, RFC SADT |
-| Create an include (`create PROG --subc I`); read, deploy (`--main`) and delete of program includes | `rfc-deploy create PROG` (include create parity only; the other include operations are not in the parity matrix) | ADT, RFC SADT |
-| MCP: `subc` and `main` arguments; plan tokens bound to their arguments and backend | MCP server (0.14.0) | stdio |
-
-Setup and limits: [Getting started: Program includes](getting-started.md#program-includes),
-[Deploy safety](deploy-safety.md), and [MCP server](mcp.md).
-
-Not in 0.15.0: DDIC (`DTEL`, `DOMA`, `TABL`, `TTYP`), messages (`MSAG`), text pools (`TEXT`), CDS
-(`DDLS`), enhancements (`ENHO`), restore of an old version (`rfc-deploy restore`), and the
-lifecycle (inactive, activate, ATC, ABAP Unit). DDIC and `TRAN` shipped in 0.16.0.
 
 ## MCP server (0.14.0)
 
