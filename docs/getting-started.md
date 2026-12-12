@@ -92,7 +92,8 @@ certutil -hashfile abapreach-<version>-<target>.zip SHA256
 
   Each step runs only when the one before it worked, so a failed copy leaves the installed
   binary as it was. If a step fails, remove the leftover temporary file (`rm -f "$tmp"`).
-  In issue #36, a binary that macOS killed this way started again after this replace.
+  In [issue #36](https://github.com/mfh7/abapreach/issues/36), a binary that macOS killed this way
+  started again after this replacement.
 
 - **Linux:** the release binary needs glibc 2.28 or newer. It is built against glibc
   2.28. musl-based systems are not supported, because the SAP libraries need glibc.
@@ -486,6 +487,111 @@ before the first write.
 ABAPReach also runs as an MCP server; see [MCP server](mcp.md). An AI tool may invoke the CLI
 as part of a user-controlled workflow, but the CLI does not grant the AI any SAP
 permissions of its own.
+
+## Syntax check
+
+`deploy --simulate` is the syntax check of ABAPReach. It sends your source to the SAP syntax
+check, saves nothing and then releases the lock. ABAPReach has no separate check command.
+
+```sh
+./target/release/abapreach deploy PROG ZDEMO ./ZDEMO.abap --simulate --conn A4H_001
+```
+
+The object must exist in SAP, because the check runs on that object with your file as the source.
+A `PROG` that does not exist prints `NOT_FOUND: PROG <NAME> (no program or include of that name)`
+and exits 1. A `CLAS` or `INTF` that does not exist stops with
+`STOP: cannot read live source: HTTP 404` and exits 2. If your file is the same as the live source,
+the run prints `no changes`, exits 0 and does not run the check.
+
+### Check a source for an object that does not exist yet
+
+Create an empty object (a skeleton) in `$TMP`, check your source on it, then delete the skeleton.
+Give the skeleton a name that nobody else uses. The examples use `DEV01` for your user name.
+`create` refuses a name that exists, and the delete must never remove an object of someone else.
+
+For a `PROG`, `create` takes your source as its FILE. Right after `CREATE: ACTIVE` it runs a
+simulate deploy of that file and never writes the source, so the create and the check are one call:
+
+```sh
+./target/release/abapreach create PROG ZSYNTAX_DEV01 --text 'Syntax check' --package '$TMP' --simulate --conn A4H_001
+./target/release/abapreach create PROG ZSYNTAX_DEV01 ./ZDEMO.abap --text 'Syntax check' --package '$TMP' --conn A4H_001
+./target/release/abapreach delete --simulate PROG:ZSYNTAX_DEV01 --plan delete.plan --conn A4H_001
+./target/release/abapreach delete PROG:ZSYNTAX_DEV01 --plan delete.plan --conn A4H_001
+```
+
+The first command is optional. It writes nothing, prints `CREATE_SIM: SIMULATED_OK` and does not
+check the file. The second creates the skeleton and checks the file. The last two remove the
+skeleton again.
+
+The output of the second command starts with `CREATE: ACTIVE`, and the output of the check follows
+(see [Read the result](#read-the-result)), with exit 0. If your file is the same as the skeleton,
+`no changes` follows instead and no check runs. If the check rejects the file or cannot run, the
+output starts with `CREATE: PARTIAL` and the line `PROG <NAME> was created; the simulate deploy of
+the file ended with exit <n>, so the source is not deployed`. The output of the check follows, and
+the exit is 1. The skeleton stays in `$TMP`, so delete it.
+
+A `CLAS` or `INTF` takes no FILE (and neither does a `PROG` include, `--subc I`). Create the
+skeleton, run `deploy --simulate` on it, then delete it. In your file, give the class the name of
+the skeleton:
+
+```sh
+./target/release/abapreach create CLAS ZCL_SYNTAX_DEV01 --text 'Syntax check' --package '$TMP' --conn A4H_001
+./target/release/abapreach deploy CLAS ZCL_SYNTAX_DEV01 ./zcl_syntax_dev01.clas.abap --simulate --conn A4H_001
+./target/release/abapreach delete --simulate CLAS:ZCL_SYNTAX_DEV01 --plan delete.plan --conn A4H_001
+./target/release/abapreach delete CLAS:ZCL_SYNTAX_DEV01 --plan delete.plan --conn A4H_001
+```
+
+For an interface, write `INTF` in place of `CLAS` and use an interface name such as
+`ZIF_SYNTAX_DEV01`.
+
+The create and the delete are writes to SAP. Delete a skeleton only when your own create made it:
+after `CREATE: ACTIVE`, or after a `CREATE: PARTIAL` that says the object was created or exists.
+After `CREATE: REJECTED`, do not delete: the object was there before, or the create did not happen.
+Before the delete, read the line `DELETE <TYPE> <NAME> package <package> author <user> TR <request>`
+that `delete --simulate` prints: the package must be `$TMP` and the author must be you.
+
+A `delete` runs only from a plan that its own `--simulate` wrote (see
+[Deploy safety: Delete](deploy-safety.md#delete)). Through MCP, `abap_create` and `abap_delete` are
+listed only when `mcp_write` is `token` or `confirm`, and `abap_delete` always needs a human
+confirmation (see [MCP server: `mcp_write`](mcp.md#mcp_write)).
+
+### Read the result
+
+On stdout, the check prints the diff of your file against the live source and the line
+`live hash <hash>`. Then it prints one line for each SAP message, in the order SAP gives them. The
+last line is the status. Notes of ABAPReach, which start with `W:`, and the `ERROR:` and `STOP:`
+lines go to stderr.
+
+| Line | Meaning |
+| :--- | :--- |
+| `E row N: <text>` | An error that the SAP syntax check found. |
+| `W row N: <text>` | A warning that the SAP syntax check found. |
+| `<letter> row N: <text>` | Any other SAP message type, printed with its own letter, for example `I`. |
+
+`N` is the line of your file that SAP names, counted from 1. When SAP gives no line, `N` is `0`.
+Only the type `E` rejects the source. A warning or another type does not change the status.
+
+| Last line | Exit | Meaning |
+| :--- | :---: | :--- |
+| `SIMULATED_OK` | 0 | The check found no `E` message and the lock was released. Warnings can be above it. |
+| `REJECTED: the check found errors` | 1 | At least one `E` message. Nothing is saved. |
+| `REJECTED: the check was not processed: <text>` | 1 | SAP did not run the check of a program include. See [Program includes](#program-includes). |
+| `PARTIAL: the check passed but the lock was not released` | 1 | The check found no `E` message, but the unlock failed. |
+
+After a `REJECTED` line, ABAPReach still releases the lock. When an unlock fails, stderr has the
+note `UNLOCK FAILED (<reason>); the lock on <NAME> may remain` and the exit is 1.
+
+When the check does not run to the end, stdout has no status line:
+
+- `STOP: the check without save is unavailable: HTTP <code>` (SAP answered the check with another
+  HTTP status) or `STOP: cannot read the check result: <reason>` on stderr, and exit 2.
+- When the reply of the check is lost, for example after a timeout, stderr has `ERROR: <reason>`
+  and the exit is 1. ABAPReach then tries to release the lock, as above.
+
+ADT HTTP and RFC run the same check and print the same lines. A deploy without `--simulate` prints
+the messages of the activation in the same form (`E row N: <text>`). For the DDIC types and `TRAN`,
+`--simulate` works another way: it creates and deletes a temporary class in `$TMP`; see
+[DDIC objects and transaction codes](#ddic-objects-and-transaction-codes).
 
 ## Other source objects
 
