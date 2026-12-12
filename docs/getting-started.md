@@ -24,6 +24,9 @@ The binary is `target/release/abapreach`. No SAP library is linked or bundled at
 build time. The RFC backend needs a compatible SAP NetWeaver RFC library at run
 time; ADT HTTP does not.
 
+To replace an installed binary on macOS with a new build, see the update note under
+[Release files](#release-files).
+
 ## Platforms and release binaries
 
 The release targets and the paths each one offers. Test status for each cell is in
@@ -73,6 +76,23 @@ certutil -hashfile abapreach-<version>-<target>.zip SHA256
   ```sh
   xattr -d com.apple.quarantine /path/to/abapreach
   ```
+
+- **macOS, update:** replace the binary; do not overwrite it in place. Writing new bytes
+  into the existing file, for example with `cp` onto the old path or with a download
+  written over it, can make macOS kill the binary at every start. `abapreach --version`
+  then exits with code 137, the crash report says `SIGKILL (Code Signature Invalid)`, and
+  an MCP client fails to connect to the server. Copy the new file to a fresh temporary
+  file in the same directory as the old one, then rename it over the old one:
+
+  ```sh
+  tmp=$(mktemp /path/to/abapreach.XXXXXX) &&
+    cp /path/to/new/abapreach "$tmp" && chmod 755 "$tmp" &&
+    mv -f "$tmp" /path/to/abapreach
+  ```
+
+  Each step runs only when the one before it worked, so a failed copy leaves the installed
+  binary as it was. If a step fails, remove the leftover temporary file (`rm -f "$tmp"`).
+  In issue #36, a binary that macOS killed this way started again after this replace.
 
 - **Linux:** the release binary needs glibc 2.28 or newer. It is built against glibc
   2.28. musl-based systems are not supported, because the SAP libraries need glibc.
