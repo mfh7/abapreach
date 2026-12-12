@@ -211,10 +211,16 @@ A4H_001
  +------ SID: servers[].systemId, in upper case
 ```
 
-`--conn` accepts the SID in either case; `systemId` in the file must be upper case.
-Each `systemId` must also be unique. Entries such as `dev` and `DEV` count as the same
-system, so ABAPReach stops loading the file at the second entry. For example, the CLI
-exits with code 2 and prints:
+`--conn` accepts the SID in either case; `systemId` in the file must be upper case. An entry
+that is not upper case, such as `dev` or `Dev`, stops the load at that entry. For example, the
+CLI exits with code 2 and prints:
+
+```text
+STOP: /example/connections.json: systemId dev in servers[1] must be upper case
+```
+
+Each `systemId` must also be unique, so ABAPReach stops loading the file at the second entry
+with the same `systemId`. For example:
 
 ```text
 STOP: /example/connections.json: duplicate systemId DEV in servers[0] and servers[1]
@@ -517,6 +523,53 @@ include's main program list names:
 `CREATE: ACTIVE` and writes no source; the source is deployed afterwards with `deploy`. `create PROG
 --subc I` takes no FILE: deploy the include source after the `INCLUDE` statement exists in the parent
 program.
+
+## List the versions of an object
+
+`versions` (0.18.4) lists the version history of a program (`PROG`), function module (`FUNC`),
+class (`CLAS`) or interface (`INTF`). It only reads: it takes no lock and writes nothing.
+
+```sh
+./target/release/abapreach versions PROG ZEXAMPLE --conn A4H_001
+./target/release/abapreach versions FUNC ZDEMO_FM --fugr ZDEMO_FG --conn A4H_001
+./target/release/abapreach versions CLAS ZCL_DEMO --include CCIMP --conn A4H_001
+```
+
+Each version is one line, in the order SAP returns them. SAP returned the newest version first on
+every release that was probed:
+
+```text
+VERSION <id> <updated> <author> <request> [<request text>]
+VERSIONS: <n>
+```
+
+A field that SAP leaves out prints as `-`; the request text is added only when SAP gives one. An
+entry with a blank or missing id is skipped and counted in one stderr line, for example
+`W: 1 version entries without an id skipped`. The last line, `VERSIONS: <n>`, is the number of
+`VERSION` lines printed.
+
+- `--include CCIMP|CCDEF|CCMAC|CCAU` picks a local include of a `CLAS`; without it, `versions`
+  lists the main source. For any other type `--include` stops with exit 2.
+- `--fugr` names the function group of a `FUNC`. ABAPReach finds the group through the ADT object
+  search and stops with exit 2 if `--fugr` names a different one:
+  `--fugr <GROUP> does not match function group <GROUP> of the function module`. A function module
+  in a namespaced function group is refused with exit 1.
+- If the version feed of the object answers HTTP 404, the result is
+  `ERROR: <TYPE> <NAME> not found`, exit 1. Any other status gives
+  `ERROR: the version list answered HTTP <status>`, and a reply that is not a version feed gives
+  `ERROR: cannot read the version list: <reason>`, both with exit 1. A `FUNC` is looked up first
+  in the ADT object search, which gives its function group. If that search answers an HTTP status
+  other than 200 or 401, the result is `ERROR: cannot resolve the function group of <NAME>: HTTP <status>`.
+  If it finds no function module of that name, the result is
+  `ERROR: cannot resolve the function group of <NAME>: the search returned no reference`. Both
+  end with exit 1 before any feed is requested.
+- ADT HTTP runs first. If it cannot connect or gets no reply, and the connection has an `rfc`
+  block, the command runs again over RFC SADT with the usual `NOTE:` line. A connection without an
+  `rfc` block has no fallback: the command ends with the ADT `ERROR:` line,
+  `NOTE: RFC SADT is not available for versions` and exit 1. `--backend adt` or `--backend rfc`
+  pins one backend, and a pinned backend never falls back.
+- `versions` is a CLI command; the MCP server has no tool for it. It lists versions but does not
+  read the source of an old one; that is on the [roadmap](roadmap.md).
 
 ## Read a table and delete objects
 
@@ -928,6 +981,22 @@ authorizations are in [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-t
 type takes on the 7.50 and 7.40 systems is in
 [Behavior differences: Access path comparison](behavior-differences.md#access-path-comparison-0160-rc6).
 
+Since 0.18.4, `read` also takes `TEXT`, the active text pool of a program, a class or a function
+group (text symbols, selection texts and list headings). It reads in the logon language and
+writes the pool as XML rows to the output file, then prints their hash, as for a DDIC object:
+
+```sh
+abapreach read TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --conn A4H_001
+abapreach read TEXT ZCL_DEMO ./ZCL_DEMO_TEXT.xml --owner CLAS --conn A4H_001
+```
+
+ABAPReach looks for a program, a class and a function group of that name. If more than one exists,
+`read` stops with `TEXT <NAME> names more than one owner: <list>; give --owner`. `--owner PROG`,
+`CLAS` or `FUGR` picks one; it applies to a `TEXT` read only (`STOP: --owner applies only to TEXT`).
+If no object of that name exists, the result is `NOT_FOUND`. An existing object whose text pool is
+empty is not an error. `TEXT` is read only: `deploy`, `create` and `delete` refuse it, and the MCP
+server does not take it. The runner rules above apply to this read.
+
 Starting with ABAPReach 0.18.2, if runner creation over RFC fails with
 `protocol error: RfcInvoke: An exception has occurred that was not caught. (RFC code 3)`,
 ABAPReach retries once under a fresh class name after confirming that the first class is gone.
@@ -1331,6 +1400,32 @@ These counts are from the parallel matrix run on `v0.18.3-rc.2`.
 
 See [Behavior differences: 0.18.3 release checks](behavior-differences.md#0183-release-checks-rc2-and-rc3) for results by access path and the serial reruns.
 
+### Results of the 0.18.4 release checks
+
+These counts are from the full matrix run on `v0.18.4-rc.1`. Each entry is
+`PASS` / `FAIL` / `UNSUPPORTED`, counted per cell (one test scenario on one access path).
+
+| System | Hosts | `adt` | `rfc-gui` | `rfc-sdk` |
+| :--- | :--- | ---: | ---: | ---: |
+| SAP 7.40 system | Linux arm64: `adt`, `rfc-sdk`; macOS arm64: `rfc-gui` | 71 / 0 / 217 | 241 / 0 / 44 | 242 / 0 / 43 |
+| SAP 758 system | Linux x64 | 219 / 0 / 61 | 235 / 0 / 40 | 235 / 0 / 40 |
+| SAP 7.50 system | Windows x64 native | 240 / 0 / 38 | 253 / 0 / 22 | 253 / 0 / 22 |
+
+The total is 1989 `PASS`, 0 `FAIL` and 527 `UNSUPPORTED` in 2516 cells. Setup and sweep cells are
+not counted.
+
+- Every `FAIL` of a first run came from the setup of a test host (the wrapper scripts of the test
+  harness) or from one Windows Update restart of the Windows host; each passed on rerun or became
+  `UNSUPPORTED`. The table shows the merged result, in which a rerun replaces the first run of its
+  cell.
+- The `UNSUPPORTED` cells `parity-delete`, `parity-delete-intf`, `m5-parity-create-incl` and
+  `m5-parity-create-prog` on the 7.40 and 758 systems compare ABAPReach with the reference tool.
+  That tool calls a deploy function module that belongs to the test tooling, not to ABAPReach, and
+  the module is not installed on those two systems. This is a limit of the test setup, not of the
+  product.
+
+See [Behavior differences: 0.18.4 release checks](behavior-differences.md#0184-release-checks-rc1).
+
 ### Unsupported cells
 
 An UNSUPPORTED cell has one of these reasons:
@@ -1358,8 +1453,9 @@ An UNSUPPORTED cell has one of these reasons:
   native Windows host ran it over a pseudo-terminal as well.
 - **Fault injection.** Fault injection drops RFC replies only. ADT HTTP has no fault cell.
 - **Reference comparison.** The comparison cells run the same operation through the reference tool. Its
-  deploy function module is not installed on the 7.40 system, so the comparison runs on the 7.50 system
-  only, except `read-table`, which passes on both systems.
+  deploy function module belongs to the test tooling, not to ABAPReach, and it is not installed on the
+  7.40 and 758 systems, so the comparison runs on the 7.50 system only, except `read-table`, which
+  passes on the 7.50 and 7.40 systems.
 - **Testability.** A condition that a live run cannot produce is covered only by an offline fake.
   Those cells carry no live evidence (see [Fixture-only cases](#fixture-only-cases)).
 

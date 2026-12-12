@@ -234,7 +234,9 @@ the 0.16.0 contract settled. Operations and their footprint are in
   exists, if cleanup could not check the class or its directory entry, or if only the directory
   entry remains. A half-deleted class or a class whose includes could not be checked gets a hint
   without a command; see [runner cleanup in Deploy safety](deploy-safety.md#ddic-and-tran). A class
-  shared by one CLI command prints its report before the other lines of the buffered stderr.
+  shared by one CLI command prints its report as soon as the command closes the class. The `I:`
+  line that named the class was printed before the create request. The `W:` notes and the `STOP:`
+  line of the command are held until the result is printed, so the report comes before them.
 - **g. Access paths.** ADT HTTP is `UNSUPPORTED` on the 7.40 system for these types: the temporary class
   needs a stateful session, and that system keeps none (`ADT HTTP session is stateless on this release;
   the temporary runner class needs a stateful session (use the RFC path)`). The RFC backend posts the
@@ -358,7 +360,9 @@ systems are the 7.50 system, the 7.40 system and the 758 system (S/4HANA).
   find.
 - The 758 system was covered by the smoke set and group m7 only. The full matrix on it is planned after
   this release.
-- No test object was left on any system after any run.
+- No live test object was left on any system after any run. A delete of a transportable object
+  leaves a `TADIR` row flagged `DELFLAG = X` while its transport request is not released, and the
+  test request is never released.
 - Known gaps. `--tr` adding an object that is not yet recorded has no live test: no `YTEST` object can reach
   that state without releasing a test request. The 7.40 system has no stateful ADT HTTP session, so classrun
   there runs over RFC only (unchanged). Issue #13 (a data preview with a single-value `=` condition reported
@@ -580,6 +584,48 @@ and 14 UNSUPPORTED. All of them ran on rc.3. The per-difference results are unde
   library loader (7).
 - The 758 system ran on macOS arm64 and Linux x64 only; Linux arm64 and Windows x64 had no run on it.
 
+### 0.18.4 release checks (rc.1)
+
+The full matrix ran on `v0.18.4-rc.1` (commit `8c5aa92`), on three systems and all three access
+paths: ADT HTTP (`adt`), RFC through the SAP GUI library (`rfc-gui`), and RFC through the NW RFC
+SDK (`rfc-sdk`). A cell is one test scenario on one access path. Each entry of the table is
+`PASS` / `FAIL` / `UNSUPPORTED`.
+
+The 0.18.4 release binaries are the `v0.18.4-rc.2` binaries (commit `b5b6110`). Apart from
+documents, rc.2 differs from rc.1 only in the release-check script
+(`.github/scripts/check-doc-only.sh`), one comment of the release workflow
+(`.github/workflows/release.yml`) and one test file (`tests/release_workflow_test.rs`).
+rc.2 has no change in `src`, `Cargo.toml` or `Cargo.lock`. The GitHub CI of rc.2 passed on macOS
+arm64, Linux x64, Linux arm64 and Windows x64
+([release run 48955099651](https://github.com/mfh7/abapreach/actions/runs/48955099651)). The live SAP
+matrix ran on rc.1 and was not rerun on rc.2.
+
+| System | Hosts | `adt` | `rfc-gui` | `rfc-sdk` |
+| :--- | :--- | ---: | ---: | ---: |
+| 7.40 | Linux arm64: `adt`, `rfc-sdk`; macOS arm64: `rfc-gui` | 71 / 0 / 217 | 241 / 0 / 44 | 242 / 0 / 43 |
+| 758 | Linux x64 | 219 / 0 / 61 | 235 / 0 / 40 | 235 / 0 / 40 |
+| 7.50 | Windows x64 native | 240 / 0 / 38 | 253 / 0 / 22 | 253 / 0 / 22 |
+
+The total is 1989 `PASS`, 0 `FAIL` and 527 `UNSUPPORTED` in 2516 cells. Setup and sweep cells
+are not counted.
+
+- Every `FAIL` of a first run came from the setup of a test host (the wrapper scripts of the test
+  harness) or from one Windows Update restart of the Windows host; each passed on rerun or became
+  `UNSUPPORTED`. The table shows the merged result, in which a rerun replaces the first run of its
+  cell.
+- On the 7.40 and 758 systems, the cells `parity-delete`, `parity-delete-intf`,
+  `m5-parity-create-incl` and `m5-parity-create-prog` are `UNSUPPORTED`. They compare ABAPReach
+  with the reference tool, and that tool calls a deploy function module that belongs to the test
+  tooling, not to ABAPReach. The module is not installed on those two systems and the call fails
+  with `FU_NOT_FOUND`. This is a limit of the test setup, not a result about ABAPReach.
+- On the 758 system, the cell `m7-tr-transportable` left 33 `TADIR` rows flagged `DELFLAG = X`.
+  Such a row stays while its transport request is not released, and the test request is never
+  released.
+
+GitHub has the [release page of rc.1](https://github.com/mfh7/abapreach/releases/tag/v0.18.4-rc.1)
+and the [release page of rc.2](https://github.com/mfh7/abapreach/releases/tag/v0.18.4-rc.2).
+The live test logs are private.
+
 ### 0.18.3 release checks (rc.2 and rc.3)
 
 All lanes of the full matrix ran in parallel on `v0.18.3-rc.2` (commit `a68acb7`);
@@ -710,6 +756,18 @@ operation with `runner <stage> failed after one retry: <reason>`, where `<stage>
 
 From 0.18.3, that same retry also covers an activation message that says the runner's own class
 does not contain `IF_OO_ADT_CLASSRUN`. One retry may not be enough under heavy parallel load.
+
+From 0.18.4, a run whose creation needed no retry retries such a write or activation failure up to
+three times, under the same class name. The three retries are one budget for the source check
+(`source check (inactive)`) and the activation (`activate`) together. The pause before a retry
+grows: 1 to 3 seconds, then 2 to 4, then 3 to 5. Each retry prints
+`W: runner <stage> retry <n> of 3: <reason>`. If the third retry fails too, the operation is
+rejected with `runner <stage> failed after 3 retries: <reason>`. If a retry needs a new session and
+none can be opened, the reason is
+`runner <stage> failed at retry <n> of 3: <reason>; a new session could not be opened: <error>`.
+The one retry of runner creation is unchanged. A run whose creation used that retry has no retry
+left for a write or activation failure: the operation is rejected at once with
+`runner <stage> failed after one retry: <reason>`, as described above.
 
 ##### What happened in 0.18.1
 

@@ -8,8 +8,8 @@
 #                        artifacts: only the publish job exists with write access, and it
 #                        downloads the `release-*` artifacts only.
 # final tag `v0.12.0`    Builds nothing. Finds the rc prerelease whose commit is the tag commit or
-#                        its ancestor, requires every changed file in between to be README.md or
-#                        under docs/, requires that the release run of the rc tag concluded
+#                        its ancestor, requires every changed file in between to be README.md,
+#                        CHANGELOG.md or under docs/, requires that the release run of the rc tag concluded
 #                        success (that run contains the CI of the rc commit), copies the tested rc archives to the final names, proves the
 #                        executables are byte-identical, and publishes them as the Release.
 # manual dispatch        Runs the same promotion checks against `rc_tag` and the dispatched commit
