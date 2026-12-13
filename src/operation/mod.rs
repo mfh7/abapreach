@@ -1,5 +1,6 @@
 pub mod activate;
 pub mod aunit;
+pub mod check;
 pub mod create;
 pub mod create_ddic;
 pub mod delete;
