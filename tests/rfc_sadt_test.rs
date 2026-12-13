@@ -190,6 +190,39 @@ fn allow_list_accepts_only_the_m1_program_requests() {
     assert_eq!(transport.api().counts(), (1, 0, allowed.len()));
 }
 
+/// `read --version` over RFC SADT: the source URI of a version entry has one shape below a feed
+/// the commands read, and nothing else under `/versions/` is admitted.
+#[test]
+fn the_source_of_a_version_is_admitted_only_in_its_feed_shape() {
+    let program = "/sap/bc/adt/programs/programs/z/source/main/versions";
+    let module = "/sap/bc/adt/functions/groups/zfg/fmodules/zfm/source/main/versions";
+    let class = "/sap/bc/adt/oo/classes/zcl_a/includes";
+    let allowed = [
+        format!("{program}/20240506070809/00000/content"),
+        format!("{module}/19700101031123/99999/content"),
+        format!("{class}/main/versions/20261030090000/00070/content"),
+        format!("{class}/implementations/versions/20261030090000/00070/content"),
+    ];
+    let denied = [
+        format!("{program}/2024050607080/00000/content"),
+        format!("{program}/20240506070809/0000/content"),
+        format!("{program}/20240506070809/00000/content?version=active"),
+        format!("{program}/20240506070809/00000/content/x"),
+        format!("{class}/other/versions/20261030090000/00070/content"),
+    ];
+    let mut transport = RfcTransport::new(FakeRfcApi::ok());
+
+    for uri in &allowed {
+        assert!(admits(&mut transport, &Request::get(uri.as_str())), "{uri}");
+    }
+    for uri in &denied {
+        assert!(
+            !admits(&mut transport, &Request::get(uri.as_str())),
+            "{uri}"
+        );
+    }
+}
+
 // ---- M3 admissibility boundary -------------------------------------------------------------
 
 const ACTIVATE_FIRST: &str = "/sap/bc/adt/activation?method=activate&preauditRequested=true";

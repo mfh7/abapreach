@@ -1,5 +1,6 @@
 //! `versions`: the lines it prints for a function module, a class and its include, a program and
-//! feeds with missing, empty or messy entries, and each refusal and error with its exit code.
+//! feeds with missing, empty or messy entries, and each refusal and error with its exit code; and
+//! `read --version`: the source of one entry, the inactive marker, its errors and refusals.
 
 mod common;
 
@@ -70,6 +71,11 @@ struct Run {
 
 /// Runs `abapreach versions <rest> --conn dev_100` against the scripted ADT and RFC replies.
 fn versions(rest: &[&str], adt: Replies, rfc: Replies) -> Run {
+    command("versions", rest, adt, rfc)
+}
+
+/// Runs `abapreach <subcommand> <rest> --conn dev_100` against the scripted replies.
+fn command(subcommand: &str, rest: &[&str], adt: Replies, rfc: Replies) -> Run {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("connections.json");
     let config = concat!(
@@ -90,7 +96,8 @@ fn versions(rest: &[&str], adt: Replies, rfc: Replies) -> Run {
         rfc: script(rfc),
         opened: (0, 0),
     };
-    let args = ["abapreach", "versions"]
+    let head = ["abapreach", subcommand];
+    let args = head
         .iter()
         .chain(rest)
         .chain(&["--conn", "dev_100"])
@@ -325,5 +332,179 @@ fn a_refused_command_opens_no_connection() {
         assert_eq!(run.exit.code, 2);
         assert!(run.exit.stderr.contains(stderr), "{}", run.exit.stderr);
         assert_eq!(run.opened, (0, 0));
+    }
+}
+
+const INACTIVE_FEED: &str = "<atom:feed xmlns:atom=\"http://www.w3.org/2005/Atom\"><atom:entry>\
+    <atom:content type=\"text/plain\" src=\"/sap/bc/adt/programs/programs/rsparam/source/main/\
+    versions/19700101031123/99999/content\"/><atom:id>99999</atom:id></atom:entry></atom:feed>";
+
+#[test]
+fn read_version_writes_the_source_of_that_version_from_its_feed_entry() {
+    let cases = [
+        (
+            vec!["PROG", "RSPARAM"],
+            "00000",
+            feed("prog-standard.xml"),
+            "/sap/bc/adt/programs/programs/rsparam/source/main/versions/20240506070809/00000/content",
+        ),
+        (
+            vec!["CLAS", "YCL_UTILS_SOURCE_DEPLOY"],
+            "00070",
+            feed("clas-hd1.xml"),
+            "/sap/bc/adt/oo/classes/ycl_utils_source_deploy/includes/main/versions/20261030090000/\
+             00070/content",
+        ),
+    ];
+
+    for (object, version, feed, content) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let out = directory.path().join("old.abap");
+        let out_arg = out.display().to_string();
+        let mut rest = object.clone();
+
+        rest.extend([out_arg.as_str(), "--version", version]);
+
+        let source = Response::text(200, "REPORT rsparam.\r\nWRITE 'v0'.  \r\n");
+        let run = command("read", &rest, vec![Ok(feed), Ok(source)], vec![]);
+
+        assert_eq!(run.exit.code, 0, "{}", run.exit.stderr);
+        assert_eq!(run.exit.stderr, "");
+        assert!(
+            run.exit
+                .stdout
+                .starts_with(&format!("2 lines -> {}\nhash ", out.display())),
+            "{}",
+            run.exit.stdout
+        );
+        assert_eq!(
+            fs::read_to_string(&out).unwrap(),
+            "REPORT rsparam.\nWRITE 'v0'.\n"
+        );
+        assert_eq!(
+            run.calls.len(),
+            2,
+            "the feed, then the content of {version}"
+        );
+        assert_eq!(run.calls[1].method, "GET");
+        assert_eq!(run.calls[1].uri, content);
+        assert_eq!(
+            run.calls[1].headers.get("Accept").map(String::as_str),
+            Some("text/plain")
+        );
+    }
+}
+
+#[test]
+fn the_inactive_version_is_marked_in_the_list_and_on_stderr_never_in_the_file() {
+    let listed = versions(
+        &["PROG", "RSPARAM"],
+        vec![Ok(Response::text(200, INACTIVE_FEED))],
+        vec![],
+    );
+
+    assert_eq!(listed.exit.code, 0, "{}", listed.exit.stderr);
+    assert_eq!(
+        listed.exit.stdout,
+        "VERSION 99999 - - - inactive\nVERSIONS: 1\n"
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("inactive.abap");
+    let out_arg = out.display().to_string();
+    let replies = vec![
+        Ok(Response::text(200, INACTIVE_FEED)),
+        Ok(Response::text(200, "REPORT rsparam.\n")),
+    ];
+    let run = command(
+        "read",
+        &["PROG", "RSPARAM", &out_arg, "--version", "99999"],
+        replies,
+        vec![],
+    );
+
+    assert_eq!(run.exit.code, 0, "{}", run.exit.stderr);
+    assert_eq!(
+        run.exit.stderr,
+        "W: version 99999 is the inactive version (not activated yet)"
+    );
+    assert_eq!(fs::read_to_string(&out).unwrap(), "REPORT rsparam.\n");
+}
+
+#[test]
+fn a_version_that_cannot_be_read_is_an_error_with_exit_1() {
+    let cases = [
+        (
+            vec!["PROG", "RSPARAM"],
+            "00013",
+            vec![Ok(feed("prog-standard.xml"))],
+            "ERROR: version 00013 is not in the version list of PROG RSPARAM",
+        ),
+        (
+            vec!["CLAS", "YCL_UTILS_SOURCE_DEPLOY", "--include", "CCIMP"],
+            "00071",
+            vec![Ok(feed("clas-hd1.xml"))],
+            "ERROR: the version list gives no readable source for version 00071 of CLAS \
+             YCL_UTILS_SOURCE_DEPLOY CCIMP",
+        ),
+        (
+            vec!["PROG", "RSPARAM"],
+            "00000",
+            vec![Ok(feed("prog-standard.xml")), Ok(Response::text(404, ""))],
+            "ERROR: read PROG RSPARAM version 00000: HTTP 404",
+        ),
+    ];
+
+    for (object, version, replies, stderr) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let out = directory.path().join("old.abap");
+        let out_arg = out.display().to_string();
+        let sent = replies.len();
+        let mut rest = object.clone();
+
+        rest.extend([out_arg.as_str(), "--version", version, "--backend", "adt"]);
+
+        let run = command("read", &rest, replies, vec![]);
+
+        assert_eq!(run.exit.code, 1, "{stderr}");
+        assert_eq!(run.exit.stderr, stderr);
+        assert_eq!(run.calls.len(), sent, "{stderr}");
+        assert!(!out.exists(), "{stderr}");
+    }
+}
+
+#[test]
+fn a_refused_read_version_opens_no_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let existing = directory.path().join("existing.abap");
+
+    fs::write(&existing, "keep\n").unwrap();
+
+    let existing = existing.display().to_string();
+    let cases = [
+        (
+            vec!["PROG", "Z", "o.abap", "--version", "13"],
+            "a version is five digits",
+        ),
+        (
+            vec!["PROG", "Z", "-", "--version", "00001", "--lines", "1-2"],
+            "STOP: --version reads the whole source; it takes no --lines or --main",
+        ),
+        (
+            vec!["DTEL", "ZDTEL", "o.xml", "--version", "00001"],
+            "STOP: --version applies only to PROG, FUNC, CLAS and INTF",
+        ),
+        (
+            vec!["PROG", "Z", existing.as_str(), "--version", "00001"],
+            "already exists; use --force to overwrite",
+        ),
+    ];
+
+    for (rest, stderr) in cases {
+        let run = command("read", &rest, vec![], vec![]);
+
+        assert_eq!(run.exit.code, 2, "{stderr}");
+        assert!(run.exit.stderr.contains(stderr), "{}", run.exit.stderr);
+        assert_eq!(run.opened, (0, 0), "{stderr}");
     }
 }
