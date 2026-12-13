@@ -3,7 +3,7 @@ use crate::backend::BackendKind;
 use crate::config::{Connection, LocalCredentialsPermission, tls_warning};
 use crate::extension::{Registry, doctor_line};
 use crate::operation::doctor_runner::RunnerFacts;
-use crate::operation::ping;
+use crate::operation::ping::{self, SidCheck};
 use crate::transport::Request;
 use crate::transport::SadtTransport;
 use crate::transport::rfc::identity_report;
@@ -119,7 +119,7 @@ impl Doctor {
         let mut rfc_passed = false;
         let mut stateful = None;
         let mut runner = None;
-        let mut instance = None;
+        let mut instance: Option<(Vec<String>, bool)> = None;
 
         match connection.adt {
             Some(_) => {
@@ -242,8 +242,12 @@ impl Doctor {
             format!("capability doctor: {capabilities}"),
         ]);
 
-        // The instance of the one session that answered: ADT when it did, else the SADT session.
-        lines.extend(instance);
+        // The instance of the one session that answered: ADT when it did, else the SADT session;
+        // a SID that differs from the configured `systemId` fails the doctor.
+        if let Some((instance_lines, same_sid)) = instance {
+            lines.extend(instance_lines);
+            passed &= same_sid;
+        }
 
         if let Some(warning) = tls_warning(connection) {
             lines.push(warning);
@@ -282,7 +286,7 @@ fn adt_probe(
     connection: &Connection,
     factories: &mut dyn Factories,
     runner: &mut Option<RunnerFacts>,
-    instance: &mut Option<String>,
+    instance: &mut Option<(Vec<String>, bool)>,
 ) -> (Result<AdtProbe, String>, Option<String>) {
     let mut transport = match factories.adt(connection) {
         Ok(transport) => transport,
@@ -294,7 +298,7 @@ fn adt_probe(
     // The same logon serves the runner reads, so the discovery stays the one ADT logon.
     if response.as_ref().is_ok_and(|reply| reply.status == 200) {
         *runner = Some(RunnerFacts::read(transport.as_mut(), connection));
-        *instance = Some(instance_line(
+        *instance = Some(instance_lines(
             transport.as_mut(),
             BackendKind::AdtHttp,
             connection,
@@ -318,16 +322,32 @@ fn adt_probe(
     (probe, note)
 }
 
-/// The instance line of `ping` with the host masked, read on the session of `backend`. A reading that fails leaves the
-/// instance unknown with a fixed reason, never the error text; it never changes the verdict of the doctor.
-fn instance_line(
+/// The masked instance line and the SID line read on the session of `backend`; the bool is false
+/// only when the SID differs from the configured `systemId`, the one case that fails the doctor.
+fn instance_lines(
     transport: &mut dyn SadtTransport,
     backend: BackendKind,
     connection: &Connection,
-) -> String {
-    match ping::read(transport, backend, &connection.secrets()) {
-        Ok(reading) => reading.facts.masked_instance_line(),
-        Err(failure) => format!("instance unknown ({})", failure.reason),
+) -> (Vec<String>, bool) {
+    let secrets = connection.secrets();
+
+    match ping::read(transport, backend, &secrets) {
+        Ok(reading) => {
+            let instance = reading.facts.masked_instance_line();
+
+            match reading.facts.check_sid(&connection.system_id, &secrets) {
+                SidCheck::Same => (vec![instance], true),
+                SidCheck::Mismatch(line) => (vec![instance, line], false),
+                SidCheck::Unchecked(line) => (vec![instance, line], true),
+            }
+        }
+        Err(failure) => (
+            vec![
+                format!("instance unknown ({})", failure.reason),
+                format!("W: SID not checked: {}", failure.reason),
+            ],
+            true,
+        ),
     }
 }
 
@@ -337,7 +357,7 @@ fn runner_over_sadt(
     connection: &Connection,
     factories: &mut dyn Factories,
     notes: &mut Vec<String>,
-    instance: &mut Option<String>,
+    instance: &mut Option<(Vec<String>, bool)>,
 ) -> RunnerFacts {
     let mut transport = match factories.rfc(connection) {
         Ok(transport) => transport,
@@ -345,7 +365,7 @@ fn runner_over_sadt(
     };
     let facts = RunnerFacts::read(transport.as_mut(), connection);
 
-    *instance = Some(instance_line(
+    *instance = Some(instance_lines(
         transport.as_mut(),
         BackendKind::RfcSadt,
         connection,

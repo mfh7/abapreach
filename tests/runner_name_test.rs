@@ -18,7 +18,7 @@ const SUFFIX_ALPHABET: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 fn config_text(prefix_member: &str) -> String {
     format!(
         concat!(
-            r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"#,
+            r#"{{"servers":[{{"systemId":"HD1","id":"DEV","host":"example.com","port":443,"clients":["100"],"#,
             r#""adt":{{"insecure":true}}{}}}]}}"#
         ),
         prefix_member

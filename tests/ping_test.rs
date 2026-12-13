@@ -76,11 +76,11 @@ impl Factories for Fake {
 
 fn env(directory: &Path) -> BTreeMap<String, String> {
     let config = concat!(
-        r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"#,
+        r#"{"servers":[{"systemId":"HD1","id":"DEV","host":"example.com","port":443,"clients":["100"],"#,
         r#""rfc":{"ashost":"example.com","sysnr":"00"}},"#,
-        r#"{"systemId":"QAS","clients":["100"],"#,
+        r#"{"systemId":"HD1","id":"QAS","clients":["100"],"#,
         r#""rfc":{"ashost":"example.com","sysnr":"02"}},"#,
-        r#"{"systemId":"WEB","host":"example.com","port":443,"clients":["100"]}]}"#,
+        r#"{"systemId":"HD1","id":"WEB","host":"example.com","port":443,"clients":["100"]}]}"#,
     );
 
     fs::write(directory.join("connections.json"), config).unwrap();
@@ -109,6 +109,21 @@ fn ping(args: &[&str], fake: &mut Fake) -> Exit {
         env(directory.path()),
         fake,
     )
+}
+
+/// The ERROR line of a SID that differs from the configured one.
+fn error(configured: &str, real: &str) -> String {
+    format!("ERROR: systemId {configured} but the system answers {real}")
+}
+
+/// The exit code and the stderr of `exit`.
+fn expect(exit: &Exit, code: i32, stderr: &str) {
+    assert_eq!(
+        (exit.code, exit.stderr.as_str()),
+        (code, stderr),
+        "{}",
+        exit.stdout
+    );
 }
 
 fn pre_send() -> Result<Response, TransportError> {
@@ -192,7 +207,7 @@ fn the_758_feed_adds_entries_that_are_ignored_and_no_address_or_server_is_printe
     let (mut fake, _) = adt_fake(sysinfo_reply("sysinfo-758.xml"));
     let exit = ping(&["--conn", "dev_100"], &mut fake);
 
-    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    expect(&exit, 1, &error("HD1", "S4D"));
     assert_eq!(
         lines(&exit),
         [
@@ -224,7 +239,10 @@ fn a_release_without_the_feed_is_instance_unknown_and_still_exit_zero() {
     let exit = ping(&["--conn", "dev_100"], &mut fake);
 
     assert_eq!(exit.code, 0, "{}", exit.stderr);
-    assert_eq!(exit.stderr, "");
+    assert_eq!(
+        exit.stderr,
+        "W: SID not checked: no /system/information on this release"
+    );
     assert_eq!(
         lines(&exit),
         [
@@ -242,7 +260,7 @@ fn a_406_is_instance_unknown_and_still_exit_zero() {
     let exit = ping(&["--conn", "dev_100"], &mut fake);
 
     assert_eq!(exit.code, 0, "{}", exit.stderr);
-    assert_eq!(exit.stderr, "");
+    assert_eq!(exit.stderr, "W: SID not checked: HTTP 406");
     assert_eq!(
         lines(&exit),
         [
@@ -271,6 +289,7 @@ fn a_feed_without_the_application_server_is_instance_unknown() {
             "round trip <n> ms (includes logon)",
         ]
     );
+    assert_eq!(exit.stderr, "W: SID not checked: unreadable reply");
 }
 
 #[test]
@@ -295,6 +314,10 @@ fn an_instance_name_without_the_host_sid_number_shape_has_no_system_id_line() {
             exit.stdout
         );
         assert!(exit.stdout.contains(&format!("instance {name}")), "{name}");
+        assert_eq!(
+            exit.stderr, "W: SID not checked: no system id in the reply",
+            "{name}"
+        );
     }
 }
 
@@ -327,6 +350,7 @@ fn another_status_and_a_refused_logon_are_failures() {
 
         assert_ne!(exit.code, 0, "{status}");
         assert!(exit.stderr.contains(text), "{}", exit.stderr);
+        assert!(!exit.stderr.contains("SID not checked"), "{}", exit.stderr);
         assert_eq!(exit.stdout, "");
     }
 
@@ -335,6 +359,7 @@ fn another_status_and_a_refused_logon_are_failures() {
 
     assert_ne!(exit.code, 0);
     assert!(exit.stderr.contains("authorization"), "{}", exit.stderr);
+    assert!(!exit.stderr.contains("SID not checked"), "{}", exit.stderr);
 }
 
 #[test]
@@ -399,6 +424,231 @@ fn ping_over_rfc_calls_the_typed_function_once_and_prints_the_same_fields() {
     // One typed call on one session, no SADT request, and the session is ended.
     assert_eq!(transport.api().system_info_calls(), 1);
     assert_eq!(transport.api().counts(), (1, 1, 0));
+}
+
+#[test]
+fn a_different_sid_over_rfc_is_an_error_line_and_exit_one() {
+    let (mut fake, _) = rfc_fake(Ok(answer("apphost_S4D_00", "S4D")));
+    let exit = ping(&["--conn", "dev_100", "--backend", "rfc"], &mut fake);
+
+    expect(&exit, 1, &error("HD1", "S4D"));
+    assert!(exit.stdout.contains("system id S4D\n"), "{}", exit.stdout);
+}
+
+/// `ping --backend <backend>` on `one_100`, configured with `system_id` (JSON text), `password`
+/// and, when given, the SAProuter `route` (a second secret).
+fn ping_configured(
+    backend: &str,
+    system_id: &str,
+    password: &str,
+    route: Option<&str>,
+    mut fake: Fake,
+) -> Exit {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("connections.json");
+    let route = route.map_or(String::new(), |route| format!(r#","saprouter":"{route}""#));
+    let config = format!(
+        r#"{{"servers":[{{"systemId":"{system_id}","id":"ONE","host":"example.com","port":443,"clients":["100"],"rfc":{{"ashost":"example.com","sysnr":"00"{route}}}}}]}}"#
+    );
+
+    fs::write(&path, config).unwrap();
+
+    let env = BTreeMap::from([
+        ("ABAP_CONNECTIONS".to_owned(), path.display().to_string()),
+        ("ONE_100_USER".to_owned(), "user".to_owned()),
+        ("ONE_100_PASS".to_owned(), password.to_owned()),
+    ]);
+    let args = [
+        "abapreach",
+        "ping",
+        "--conn",
+        "one_100",
+        "--backend",
+        backend,
+    ];
+
+    run(args.map(str::to_owned).to_vec(), env, &mut fake)
+}
+
+/// The feed whose application server is the instance `name`.
+fn feed(name: &str) -> Result<Response, TransportError> {
+    Ok(Response::text(
+        200,
+        format!(
+            r#"<atom:feed xmlns:atom="http://www.w3.org/2005/Atom"><atom:entry><atom:id>ApplicationServerName</atom:id><atom:title>{name}</atom:title></atom:entry></atom:feed>"#
+        ),
+    ))
+}
+
+fn answer(instance: &str, system_id: &str) -> SystemInfo {
+    SystemInfo {
+        instance: instance.to_owned(),
+        system_id: system_id.to_owned(),
+        ..common::system_info()
+    }
+}
+
+/// The RFC answer `instance` / `system_id` against a `systemId` of `configured` and `password`.
+fn over_rfc(configured: &str, password: &str, instance: &str, system_id: &str) -> Exit {
+    let fake = rfc_fake(Ok(answer(instance, system_id))).0;
+
+    ping_configured("rfc", configured, password, None, fake)
+}
+
+#[test]
+fn the_configured_sid_is_compared_and_printed_as_a_cleaned_value() {
+    let configured = format!("S\\u0007{}", "X".repeat(70));
+    let exit = over_rfc(&configured, "secret-pw", "apphost_HD1_00", "HD1");
+
+    expect(&exit, 1, &error(&format!("S{}", "X".repeat(63)), "HD1"));
+
+    // The identities match, so a SID equal to the password prints no line: redaction is display only.
+    let exit = over_rfc("S4D", "S4D", "apphost_S4D_00", "S4D");
+
+    expect(&exit, 0, "");
+
+    // The cleaned SID HD1 (zero-width space dropped) is part of the password `t_HD1`: both sides print `***`.
+    let zwsp = "H\u{200B}D1";
+    let exit = over_rfc(zwsp, "t_HD1", "apphost_S4D_00", "S4D");
+
+    expect(&exit, 1, &error("***", "S4D"));
+
+    let exit = over_rfc(
+        "S4D",
+        &format!("t_{zwsp}"),
+        &format!("apphost_{zwsp}_00"),
+        zwsp,
+    );
+
+    expect(&exit, 1, &error("S4D", "***"));
+
+    // A lower-case RFCSYSID in the password `t_hD1`: the SID is HD1, and the contained text matches in any case.
+    let exit = over_rfc("S4D", "t_hD1", "apphost_hD1_00", "hD1");
+
+    expect(&exit, 1, &error("S4D", "***"));
+}
+
+#[test]
+fn a_format_character_inside_the_adt_name_keeps_the_sid_checked() {
+    for (name, code, stderr, sid) in [
+        ("apphost_H\u{200B}D1_00", 0, String::new(), "HD1"),
+        ("apphost_S\u{200B}4D_00", 1, error("HD1", "S4D"), "S4D"),
+    ] {
+        let (mut fake, _) = adt_fake(feed(name));
+        let exit = ping(&["--conn", "dev_100"], &mut fake);
+
+        assert_eq!(exit.code, code, "{name}: {}", exit.stderr);
+        assert_eq!(exit.stderr, stderr, "{name}");
+        assert!(
+            exit.stdout.contains(&format!("\nsystem id {sid}\n")),
+            "{name}: {}",
+            exit.stdout
+        );
+    }
+}
+
+#[test]
+fn an_adt_sid_that_is_also_the_password_is_taken_from_the_raw_name() {
+    // HD1 is the password, so the cleaned name loses its shape: the SID comes from the raw name.
+    let adt = |system_id: &str, password: &str| {
+        let fake = adt_fake(sysinfo_reply("sysinfo-750.xml")).0;
+
+        ping_configured("adt", system_id, password, None, fake)
+    };
+    let exit = adt("S4D", "HD1");
+
+    expect(&exit, 1, &error("S4D", "***"));
+    assert!(
+        exit.stdout.contains("\ninstance apphost_***_00\n"),
+        "{}",
+        exit.stdout
+    );
+
+    let exit = adt("HD1", "HD1");
+
+    expect(&exit, 0, "");
+    assert_eq!(
+        lines(&exit),
+        [
+            "backend ADT HTTP",
+            "instance apphost_***_00",
+            "kernel 753",
+            "database DB6",
+            "os Linux",
+            "round trip <n> ms (includes logon)",
+        ]
+    );
+
+    // A password spanning the host and the SID: still compared, printed as `***`.
+    let exit = adt("S4D", "t_HD1");
+
+    expect(&exit, 1, &error("S4D", "***"));
+    assert!(!exit.stdout.contains("HD1"), "{}", exit.stdout);
+
+    let exit = adt("HD1", "t_HD1");
+
+    expect(&exit, 0, "");
+}
+
+#[test]
+fn two_secrets_that_hold_or_overlap_a_sid_never_print_a_fragment_of_it() {
+    let adt = |system_id: &str, password: &str, route: &str, name: &str| {
+        let fake = adt_fake(feed(name)).0;
+
+        ping_configured("adt", system_id, password, Some(route), fake)
+    };
+
+    // Password HD1 and route fragment S4D both print `***`, yet S4D against HD1 is a mismatch.
+    let exit = adt("S4D", "HD1", "/H/S4D/S/3299", "apphost_HD1_00");
+
+    expect(&exit, 1, &error("***", "***"));
+
+    let exit = adt("HD1", "HD1", "/H/S4D/S/3299", "apphost_HD1_00");
+
+    expect(&exit, 0, "");
+
+    // Password H and route fragment `t_HD1` overlap: scrubbing alone would leave `***D1`.
+    let exit = adt("HD1", "H", "/H/t_HD1/S/3299", "apphost_S4D_00");
+
+    expect(&exit, 1, &error("***", "S4D"));
+}
+
+#[test]
+fn a_sid_is_read_from_the_whole_adt_name_never_from_its_printed_cut() {
+    let adt = |name: &str, configured: &str| {
+        let fake = adt_fake(feed(name)).0;
+
+        ping_configured("adt", configured, "secret-pw", None, fake)
+    };
+    let host = "h".repeat(70);
+    let exit = adt(&format!("{host}_S4D_00"), "HD1");
+
+    expect(&exit, 1, &error("HD1", "S4D"));
+    assert!(!exit.stdout.contains("system id"), "{}", exit.stdout);
+
+    expect(&adt(&format!("{host}_HD1_00"), "HD1"), 0, "");
+
+    // 57 h and `_HD1_00X` is no instance name, but its printed cut ends in `_HD1_00`: no SID.
+    for configured in ["S4D", "HD1"] {
+        let exit = adt(&format!("{}_HD1_00X", "h".repeat(57)), configured);
+
+        expect(&exit, 0, "W: SID not checked: no system id in the reply");
+        assert!(exit.stdout.contains("\nsystem id HD1\n"), "{}", exit.stdout);
+    }
+}
+
+#[test]
+fn a_blank_rfc_system_id_leaves_the_sid_unchecked() {
+    let (mut fake, _) = rfc_fake(Ok(answer("apphost_HD1_00", "   ")));
+    let exit = ping(&["--conn", "dev_100", "--backend", "rfc"], &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stderr, "W: SID not checked: no system id in the reply");
+    assert!(
+        exit.stdout.contains("\ninstance apphost_HD1_00\n"),
+        "{}",
+        exit.stdout
+    );
 }
 
 #[test]
@@ -475,6 +725,7 @@ fn a_failed_rfc_call_is_the_usual_failure() {
 
         assert_ne!(exit.code, 0, "{text}");
         assert!(exit.stderr.contains(text), "{}", exit.stderr);
+        assert!(!exit.stderr.contains("SID not checked"), "{}", exit.stderr);
         assert_eq!(exit.stdout, "");
     }
 }
@@ -683,7 +934,7 @@ fn a_secret_is_scrubbed_before_the_value_is_cleaned_and_cut() {
 fn a_router_and_its_fragments_are_scrubbed_from_every_value() {
     let directory = tempfile::tempdir().unwrap();
     let config = concat!(
-        r#"{"servers":[{"systemId":"RTR","clients":["100"],"#,
+        r#"{"servers":[{"systemId":"HD1","id":"RTR","clients":["100"],"#,
         r#""rfc":{"ashost":"example.com","sysnr":"00","saprouter":"/H/router.example.net/S/3299/H/gw.example.net"}}]}"#,
     );
 
