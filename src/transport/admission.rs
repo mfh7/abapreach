@@ -77,6 +77,8 @@ enum Part {
     Includes,
     IncludeSource,
     IncludeVersions,
+    /// `<feed>/<yyyymmddhhmmss>/<version>/content`: the source of one version, `read --version`.
+    VersionContent,
     Structure,
     /// `GET <include>/mainprograms`, the master programs of an include.
     MainPrograms,
@@ -775,7 +777,13 @@ fn is_read(uri: &str, path: &str, query: Option<&str>) -> bool {
 
     match (parsed.part, query) {
         (Part::Source | Part::IncludeSource, Some("version=active" | "version=inactive")) => true,
-        (Part::SourceVersions | Part::IncludeVersions | Part::MainPrograms, None) => true,
+        (
+            Part::SourceVersions
+            | Part::IncludeVersions
+            | Part::VersionContent
+            | Part::MainPrograms,
+            None,
+        ) => true,
         (Part::Structure, Some(OBJECT_STRUCTURE)) => true,
         // The metadata the create reconciliation and the group package lookup read, and the
         // read that proves a delete (404 from a fresh session).
@@ -1313,6 +1321,20 @@ fn namespaced_class_part(path: &str) -> Option<Part> {
     part_of(Kind::Clas, tail)
 }
 
+/// `<yyyymmddhhmmss>/<version>/content`, the tail of a version source URI in a version feed.
+fn is_version_content(tail: &str) -> bool {
+    let digits = |text: &str, len: usize| {
+        text.len() == len && text.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let mut parts = tail.split('/');
+
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(stamp), Some(version), Some("content"), None)
+            if digits(stamp, 14) && digits(version, 5)
+    )
+}
+
 /// The first path segment and the rest, which is empty or starts with `/`.
 fn split_segment(rest: &str) -> (&str, &str) {
     match rest.find('/') {
@@ -1329,6 +1351,13 @@ fn part_of(kind: Kind, tail: &str) -> Option<Part> {
         (Kind::Prog | Kind::Func | Kind::Intf | Kind::Incl, "/source/main/versions") => {
             Some(Part::SourceVersions)
         }
+        (Kind::Prog | Kind::Func | Kind::Intf | Kind::Incl, tail)
+            if tail
+                .strip_prefix("/source/main/versions/")
+                .is_some_and(is_version_content) =>
+        {
+            Some(Part::VersionContent)
+        }
         (Kind::Incl, "/mainprograms") => Some(Part::MainPrograms),
         (Kind::Incl, _) => None,
         (Kind::Clas, "/objectstructure") => Some(Part::Structure),
@@ -1338,6 +1367,12 @@ fn part_of(kind: Kind, tail: &str) -> Option<Part> {
 
             if INCLUDES.contains(&include) {
                 return Some(Part::IncludeSource);
+            }
+
+            if let Some((feed, version)) = include.split_once("/versions/") {
+                return ((feed == "main" || INCLUDES.contains(&feed))
+                    && is_version_content(version))
+                .then_some(Part::VersionContent);
             }
 
             let feed = include.strip_suffix("/versions")?;

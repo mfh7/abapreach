@@ -1,28 +1,42 @@
-//! `versions`: the version history of one object through `GET <source>/versions`.
+//! `versions`: the version history of one object through `GET <source>/versions`, and
+//! `read --version`: the source of one entry of that history.
 //!
 //! The feed order is SAP's and is printed as it comes: the newest version first on every probed
 //! release. A `FUNC` resolves its function group first, so the feed URI has the group the search
 //! answered; a class reads the feed of its include, `main` by default.
 
-use crate::adt::parse_version_feed;
+use crate::adt::{INACTIVE_VERSION_ID, VersionEntry, parse_version_feed};
 use crate::backend::Failure;
 use crate::cli::{IncludeKind, ObjectKind};
 use crate::domain::Outcome;
+use crate::hash::normalize;
 use crate::operation::deploy::VERSIONS_ACCEPT;
-use crate::operation::read::{ReadError, resolve_group};
+use crate::operation::read::{ReadError, emit_lines, resolve_group};
 use crate::operation::text::squeeze;
-use crate::transport::{Request, SadtTransport};
+use crate::transport::{Request, SadtTransport, TransportError};
+use std::path::Path;
 
-/// The version history of one object: one `VERSION` line per entry that has an id, then
-/// `VERSIONS: <n>` with the number of printed entries. An entry without an id is skipped and
-/// counted in one `W:` line, so an empty `<atom:entry/>` never becomes a blank line.
-pub fn list(
+/// The warning of `read --version 99999`: the marker goes to stderr, never into the file.
+pub const INACTIVE_WARNING: &str = "W: version 99999 is the inactive version (not activated yet)";
+
+/// One `read --version`: the object as `versions` names it, the five-digit version and the file.
+#[derive(Clone, Copy, Debug)]
+pub struct VersionRead<'a> {
+    pub kind: ObjectKind,
+    pub name: &'a str,
+    pub group: Option<&'a str>,
+    pub include: Option<IncludeKind>,
+    pub version: &'a str,
+    pub out: &'a Path,
+}
+
+fn feed(
     transport: &mut dyn SadtTransport,
     kind: ObjectKind,
     name: &str,
     group: Option<&str>,
     include: Option<IncludeKind>,
-) -> Result<Outcome, ReadError> {
+) -> Result<(String, Vec<VersionEntry>), ReadError> {
     let group = match kind {
         ObjectKind::Func => Some(resolve_group(transport, name, group)?),
         _ => None,
@@ -30,7 +44,7 @@ pub fn list(
     let uri = kind
         .versions_uri(name, group.as_deref(), include)
         .map_err(validation)?;
-    let mut request = Request::get(uri);
+    let mut request = Request::get(uri.clone());
     request
         .headers
         .insert("Accept".to_owned(), VERSIONS_ACCEPT.to_owned());
@@ -55,6 +69,21 @@ pub fn list(
     let entries = parse_version_feed(&body)
         .map_err(|message| validation(format!("cannot read the version list: {message}")))?;
 
+    Ok((uri, entries))
+}
+
+/// The version history of one object: one `VERSION` line per entry that has an id, then
+/// `VERSIONS: <n>` with the number of printed entries. An entry without an id is skipped and
+/// counted in one `W:` line, so an empty `<atom:entry/>` never becomes a blank line.
+pub fn list(
+    transport: &mut dyn SadtTransport,
+    kind: ObjectKind,
+    name: &str,
+    group: Option<&str>,
+    include: Option<IncludeKind>,
+) -> Result<Outcome, ReadError> {
+    let (_, entries) = feed(transport, kind, name, group, include)?;
+
     let mut stdout = String::new();
     let mut listed = 0usize;
     let mut skipped = 0usize;
@@ -78,6 +107,11 @@ pub fn list(
             line.push_str(&request_text);
         }
 
+        // SAP's version management marks the version that is not activated yet; so does the list.
+        if id == INACTIVE_VERSION_ID {
+            line.push_str(" inactive");
+        }
+
         stdout.push_str(&line);
         stdout.push('\n');
         listed += 1;
@@ -96,6 +130,100 @@ pub fn list(
         stdout,
         stderr,
     })
+}
+
+/// The source of one version: the feed gives the entry, `GET <entry content>` the source, which
+/// is written like an active read. Version 99999 adds [`INACTIVE_WARNING`] on stderr.
+pub fn read(
+    transport: &mut dyn SadtTransport,
+    request: &VersionRead<'_>,
+) -> Result<Outcome, ReadError> {
+    let VersionRead {
+        kind,
+        name,
+        group,
+        include,
+        version,
+        out,
+    } = *request;
+    let label = format!(
+        "{} {name}{}",
+        kind.token(),
+        include.map_or_else(String::new, |include| format!(" {}", include.token()))
+    );
+    let (uri, entries) = feed(transport, kind, name, group, include)?;
+    let entry = entries
+        .iter()
+        .find(|entry| squeeze(&entry.id) == version)
+        .ok_or_else(|| {
+            validation(format!(
+                "version {version} is not in the version list of {label}"
+            ))
+        })?;
+    let content = content_uri(&uri, entry).ok_or_else(|| {
+        validation(format!(
+            "the version list gives no readable source for version {version} of {label}"
+        ))
+    })?;
+    let mut get = Request::get(content);
+    get.headers
+        .insert("Accept".to_owned(), "text/plain".to_owned());
+    let response = transport
+        .request(get)
+        .map_err(|error| transport_error(&error))?;
+
+    if let Some(error) = response.authorization_failure() {
+        return Err(transport_error(&error));
+    }
+
+    if response.status != 200 {
+        let error = TransportError::Http {
+            status: response.status,
+            message: String::new(),
+        };
+
+        return Err(ReadError {
+            failure: Failure::from(&error),
+            message: format!("read {label} version {version}: HTTP {}", response.status),
+            stop: false,
+        });
+    }
+
+    let source = String::from_utf8(response.body).map_err(|error| {
+        validation(format!(
+            "read {label} version {version}: response is not UTF-8: {error}"
+        ))
+    })?;
+    let lines = normalize(source.split('\n').map(str::to_owned).collect());
+    let mut outcome = emit_lines(&lines, None, out, None)?;
+
+    if version == INACTIVE_VERSION_ID {
+        outcome.stderr = INACTIVE_WARNING.to_owned();
+    }
+
+    Ok(outcome)
+}
+
+/// The source URI of an entry when it has the one shape every probed release sends:
+/// `<feed>/<yyyymmddhhmmss>/<version>/content` with the entry's own version. Any other value is
+/// never sent, so the feed cannot point the read elsewhere.
+fn content_uri<'a>(feed: &str, entry: &'a VersionEntry) -> Option<&'a str> {
+    let rest = entry.content.strip_prefix(feed)?.strip_prefix('/')?;
+    let (stamp, rest) = rest.split_once('/')?;
+    let (id, tail) = rest.split_once('/')?;
+    let digits = |text: &str, len: usize| {
+        text.len() == len && text.bytes().all(|byte| byte.is_ascii_digit())
+    };
+
+    (digits(stamp, 14) && id == entry.id && tail == "content").then_some(entry.content.as_str())
+}
+
+fn transport_error(error: &TransportError) -> ReadError {
+    ReadError {
+        failure: Failure::from(error),
+        message: error.to_string(),
+        stop: false,
+    }
 }
 
 fn validation(message: String) -> ReadError {
