@@ -1,3 +1,5 @@
+Creates one object; a `PROG` create with a FILE then simulates a deploy of that file
+
 Usage: abapreach create [OPTIONS] --conn <CONN> <KIND> <NAME> [FILE]
 
 Arguments:

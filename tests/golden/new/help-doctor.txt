@@ -1,3 +1,5 @@
+Checks the configuration, the credentials and every path to one system
+
 Usage: abapreach doctor --conn <CONN>
 
 Options:

@@ -400,7 +400,7 @@ fn the_help_of_read_states_the_temporary_class() {
 
 #[test]
 fn the_help_of_simulate_states_the_temporary_class() {
-    for verb in ["deploy", "create", "delete"] {
+    for verb in ["create", "delete"] {
         let text = help(&[verb, "--help"]);
 
         assert!(
@@ -410,6 +410,22 @@ fn the_help_of_simulate_states_the_temporary_class() {
             ),
             "{verb}: {text}"
         );
+    }
+
+    // A missing class include passed with `--create-include` is still checked (deploy_object_test.rs),
+    // so the case with no check names a `PROG` include whose contextual check SAP did not process.
+    let text = help(&["deploy", "--help"]);
+
+    for part in [
+        "PROG, FUNC, CLAS and INTF: runs the SAP syntax check (errors and warnings) on the file and \
+         saves nothing; the object must exist.",
+        "No check runs when the file equals the live source, or when SAP reports the check of a \
+         `PROG` include at its first activation under `--main` as not processed; that case gives \
+         a warning, not a rejection.",
+        "For DTEL, DOMA, TABL and TTYP a simulate still creates and deletes a temporary class in $TMP",
+        "TRAN has no deploy; use create or delete.",
+    ] {
+        assert!(text.contains(part), "deploy: {part}: {text}");
     }
 }
 

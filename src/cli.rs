@@ -21,6 +21,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Reads one object (source, XML or text pool) into a file
     #[command(
         after_help = "DTEL, DOMA, TABL, TTYP, TRAN and TEXT are read through a temporary class \
                       that the command creates in $TMP and deletes again."
@@ -57,14 +58,19 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Writes a file to one existing object; `--simulate` checks it and saves nothing
+    #[command(after_help = "TRAN has no deploy; use create or delete.")]
     Deploy {
         #[arg(value_parser = standard_type::<ObjectKind>())]
         kind: TypeArg<ObjectKind>,
         name: String,
         file: PathBuf,
 
-        /// For DTEL, DOMA, TABL, TTYP and TRAN a simulate still creates and deletes a temporary
-        /// class in $TMP.
+        /// PROG, FUNC, CLAS and INTF: runs the SAP syntax check (errors and warnings) on the file
+        /// and saves nothing; the object must exist. No check runs when the file equals the live
+        /// source, or when SAP reports the check of a `PROG` include at its first activation under
+        /// `--main` as not processed; that case gives a warning, not a rejection. For DTEL, DOMA,
+        /// TABL and TTYP a simulate still creates and deletes a temporary class in $TMP.
         #[arg(long)]
         simulate: bool,
 
@@ -93,6 +99,7 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Creates one object; a `PROG` create with a FILE then simulates a deploy of that file
     Create {
         #[arg(value_parser = standard_type::<CreateKind>())]
         kind: TypeArg<CreateKind>,
@@ -185,7 +192,8 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
-    /// Lists the version history of an object, newest first
+    /// Lists the version history of an object in the order SAP sends it (newest first on every
+    /// tested release)
     Versions {
         kind: ObjectKind,
         name: String,
@@ -393,6 +401,7 @@ pub enum Command {
     },
     /// Serves the MCP tools on stdio.
     Mcp,
+    /// Checks the configuration, the credentials and every path to one system
     Doctor {
         #[arg(long)]
         conn: String,
