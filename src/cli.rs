@@ -52,6 +52,11 @@ pub enum Command {
         #[arg(long)]
         owner: Option<Owner>,
 
+        /// PROG, FUNC, CLAS and INTF: reads this version from the `versions` list (five digits)
+        /// instead of the active source; 99999 is the inactive version
+        #[arg(long, value_parser = version_id)]
+        version: Option<String>,
+
         #[arg(long)]
         backend: Option<Backend>,
 
@@ -892,4 +897,13 @@ impl FromStr for LineRange {
 pub enum Backend {
     Adt,
     Rfc,
+}
+
+/// A version id as `versions` prints it: five digits.
+fn version_id(value: &str) -> Result<String, String> {
+    if value.len() == 5 && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        Ok(value.to_owned())
+    } else {
+        Err("a version is five digits as `versions` prints it, for example 00013".to_owned())
+    }
 }
