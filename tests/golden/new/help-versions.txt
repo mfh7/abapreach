@@ -1,4 +1,4 @@
-Lists the version history of an object, newest first
+Lists the version history of an object in the order SAP sends it (newest first on every tested release)
 
 Usage: abapreach versions [OPTIONS] --conn <CONN> <KIND> <NAME>
 

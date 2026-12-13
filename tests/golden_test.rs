@@ -141,8 +141,22 @@ fn the_cli_golden_texts_name_the_new_types_the_prog_option_and_the_footprint() {
     }
 
     assert!(golden("new", "help-read.txt").contains("temporary class"));
-    // Without the lines of the commands listed in `added`, the top level help equals the old text:
-    // the footprint sits in the help of the subcommands.
+    // The old help had no description for the `described` commands, so their lines are cut to the
+    // name; without the `added` lines the rest still equals the old text.
+    let described = ["read", "deploy", "create", "doctor"];
+    let name_only = |text: &str| -> String {
+        text.lines()
+            .map(|line| {
+                let first = line.split_whitespace().next().unwrap_or("");
+
+                if line.starts_with("  ") && described.contains(&first) {
+                    format!("  {first}\n")
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect()
+    };
     let added = [
         "sql",
         "search",
@@ -167,10 +181,22 @@ fn the_cli_golden_texts_name_the_new_types_the_prog_option_and_the_footprint() {
         .map(|line| format!("{line}\n"))
         .collect();
 
-    assert_eq!(minus_tran(&golden("old", "help-top.txt")), without);
+    assert_eq!(
+        name_only(&minus_tran(&golden("old", "help-top.txt"))),
+        name_only(&without)
+    );
 
     for name in added {
         assert!(top.contains(&format!("  {name} ")), "{name}");
+    }
+
+    for name in described {
+        assert!(
+            top.lines()
+                .any(|line| line.split_whitespace().next() == Some(name)
+                    && line.split_whitespace().count() > 1),
+            "{name} has a description"
+        );
     }
 }
 
