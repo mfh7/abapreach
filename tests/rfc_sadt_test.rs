@@ -962,9 +962,19 @@ fn traversal_empty_and_namespaced_paths_are_refused() {
         Request::get("/sap/bc/adt/functions/groups/../fmodules/zfm/source/main?version=active"),
         Request::get("/sap/bc/adt/functions/groups/zfg/fmodules/../source/main?version=active"),
         Request::get("/sap/bc/adt/oo/classes/zcl a/source/main?version=active"),
-        // Namespaced source paths have no verified form for the new kinds.
-        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/source/main?version=active"),
+        // Namespaced source paths have no verified form for the new kinds, except a class read.
         Request::get("/sap/bc/adt/oo/classes//ns/cl/source/main?version=active"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns/source/main?version=active"),
+        Request::get("/sap/bc/adt/oo/classes/%2f%2fcl/source/main?version=active"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fc-l/source/main?version=active"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/source/main?version=draft"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/source/main?version=inactive"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/includes/testclasses?version=inactive"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/includes/main/versions"),
+        Request::put(
+            "/sap/bc/adt/oo/classes/%2fns%2fcl/source/main?lockHandle=a",
+            Vec::new(),
+        ),
         Request::get("/sap/bc/adt/oo/interfaces/%2Fns%2Fif/source/main/versions"),
         Request::get(
             "/sap/bc/adt/functions/groups/%2fns%2ffg/fmodules/zfm/source/main?version=active",
@@ -978,10 +988,15 @@ fn traversal_empty_and_namespaced_paths_are_refused() {
             Vec::new(),
         ),
     ]);
-    // The evidenced PROG namespace form is retained.
-    assert_admitted(&[Request::get(
-        "/sap/bc/adt/programs/programs/%2fns%2fprog/source/main?version=active",
-    )]);
+    // The evidenced PROG namespace form is retained, and a class is read in the form of probe #37.
+    assert_admitted(&[
+        Request::get("/sap/bc/adt/programs/programs/%2fns%2fprog/source/main?version=active"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/source/main?version=active"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/includes/testclasses?version=active"),
+        Request::get(
+            "/sap/bc/adt/oo/classes/%2fns%2fcl/objectstructure?version=active&withShortDescriptions=true",
+        ),
+    ]);
     // M1 PROG names retain their legal `$` and `-` segment characters.
     assert_admitted(&[
         Request::get("/sap/bc/adt/programs/programs/z$include-1/source/main?version=active"),

@@ -9,7 +9,7 @@ use crate::cli::{IncludeKind, LineRange, ObjectKind};
 use crate::config::{Connection, tls_warning};
 use crate::domain::{Outcome, Status};
 use crate::hash::{normalize, source_hash};
-use crate::object::check_group_match;
+use crate::object::{check_group_match, class_read_uri};
 use crate::operation::include::{Located, ResolveError, locate, resolve_main};
 use crate::transport::{Request, Response, SadtTransport, TransportError};
 use std::fs;
@@ -442,8 +442,9 @@ fn unreadable_class(
         "read CLAS {name}{}: source unavailable (HTTP {status})",
         include_suffix(include)
     );
-    let Ok(uri) = ObjectKind::Clas.object_uri(name, None) else {
-        return ReadError::validation(unreadable);
+    let uri = match class_read_uri(name) {
+        Ok(uri) => uri,
+        Err(message) => return ReadError::validation(message),
     };
     let outcome = transport.request(Request::get(format!("{uri}/{OBJECT_STRUCTURE}")));
 
