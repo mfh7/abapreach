@@ -1,5 +1,7 @@
 use crate::backend::{BackendKind, Failure, OperationKind, Router, Selection, SelectionReason};
-use crate::cli::{Backend, Command, DeleteKind, DeleteTarget, ObjectKind, Subc, TypeArg};
+use crate::cli::{
+    Backend, Command, DeleteKind, DeleteTarget, LineRange, ObjectKind, Subc, TypeArg,
+};
 use crate::config::{
     Config, ConfigPaths, Connection, LocalCredentialsPermission, local_credentials_permission,
     scrub, tls_warning,
@@ -33,7 +35,7 @@ use crate::operation::inactive;
 use crate::operation::payload::Kind;
 use crate::operation::ping;
 use crate::operation::quality;
-use crate::operation::read::{ReadProg, ReadTarget};
+use crate::operation::read::{ReadError, ReadProg, ReadTarget};
 use crate::operation::read_ddic::{self, DdicRead};
 use crate::operation::read_table::{
     CLI_MAX_ROWS, MAX_OUTPUT_BYTES, Query, ReadTable, ReadTableRequest, TableData,
@@ -42,7 +44,7 @@ use crate::operation::runner_tran::{self, TranCreate, TranRead};
 use crate::operation::search::{self, Query as SearchQuery};
 use crate::operation::simulate_ddic::{self, DdicSimulate, Simulation};
 use crate::operation::sql::{self, Query as SqlQuery, TEXT_MAX};
-use crate::operation::versions;
+use crate::operation::versions::{self, VersionRead};
 use crate::operation::where_used::{self, Query as WhereUsedQuery};
 use crate::policy::{RunPolicy, Terminal};
 use crate::runner_cli::{self, CreateOptions, SourceOptions};
@@ -471,6 +473,62 @@ fn rejected_attempt(message: &str) -> Attempt {
         fallback_allowed: false,
         detail: None,
     }
+}
+
+/// The attempt of a read that holds no lock: an outcome, a `STOP` (exit 2) or a failure whose
+/// class decides the fallback.
+fn source_attempt(read: Result<Outcome, ReadError>) -> Attempt {
+    match read {
+        Ok(outcome) => Attempt {
+            outcome,
+            failure: None,
+            fallback_allowed: false,
+            detail: None,
+        },
+        Err(error) if error.stop => stop_attempt(&error.message),
+        Err(error) => Attempt::failed(error.message, error.failure),
+    }
+}
+
+/// `read --version`: the rules of `versions` plus those of a whole-file read, checked before any
+/// connection, then the feed and the content of the version on the `versions` route.
+fn read_version(
+    request: &VersionRead<'_>,
+    (force, lines, main): (bool, Option<LineRange>, Option<&str>),
+    backend: Option<Backend>,
+    connection: &Connection,
+    factories: &mut dyn Factories,
+) -> Exit {
+    if let Err(message) = check_versions(request.kind, request.name, request.include, request.group)
+    {
+        return stop(message);
+    }
+
+    if lines.is_some() || main.is_some() {
+        return stop("--version reads the whole source; it takes no --lines or --main");
+    }
+
+    if request.out.exists() && !force {
+        return stop(format!(
+            "{} already exists; use --force to overwrite",
+            request.out.display()
+        ));
+    }
+
+    route(
+        OperationKind::Versions,
+        backend.map(backend_kind),
+        false,
+        connection,
+        factories,
+        |transport, _, _, _| {
+            let read = versions::read(transport, request);
+            // A read holds no lock, so a failed session end is only a note.
+            let note = end_session(transport);
+
+            source_attempt(read).noted(note)
+        },
+    )
 }
 
 /// A rule the input broke: exit 2, no fallback.
@@ -1031,28 +1089,8 @@ fn execute(
 
                     // A read holds no lock, so a failed session end is only a note.
                     let note = end_session(transport);
-                    let attempt = match listed {
-                        Ok(outcome) => Attempt {
-                            outcome,
-                            failure: None,
-                            fallback_allowed: false,
-                            detail: None,
-                        },
-                        Err(error) if error.stop => Attempt {
-                            outcome: Outcome {
-                                status: None,
-                                exit: 2,
-                                stdout: String::new(),
-                                stderr: format!("STOP: {}", error.message),
-                            },
-                            failure: None,
-                            fallback_allowed: false,
-                            detail: None,
-                        },
-                        Err(error) => Attempt::failed(error.message, error.failure),
-                    };
 
-                    attempt.noted(note)
+                    source_attempt(listed).noted(note)
                 },
             )
         }
@@ -1274,12 +1312,17 @@ fn execute(
             lines,
             main,
             owner,
+            version,
             backend,
             ..
         } => {
             // Before the type split: standard, runner and extension types all refuse it.
             if owner.is_some() && !matches!(kind, TypeArg::Runner(Kind::Text)) {
                 return stop("--owner applies only to TEXT");
+            }
+
+            if version.is_some() && !matches!(kind, TypeArg::Standard(_)) {
+                return stop("--version applies only to PROG, FUNC, CLAS and INTF");
             }
 
             let kind = match kind {
@@ -1347,6 +1390,25 @@ fn execute(
                     );
                 }
             };
+
+            if let Some(version) = version.as_deref() {
+                let request = VersionRead {
+                    kind,
+                    name: &name,
+                    group: fugr.as_deref(),
+                    include,
+                    version,
+                    out: &out,
+                };
+
+                return read_version(
+                    &request,
+                    (force, lines, main.as_deref()),
+                    backend,
+                    connection,
+                    factories,
+                );
+            }
 
             if let Err(message) = check_read(
                 kind,
