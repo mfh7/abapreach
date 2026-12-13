@@ -119,7 +119,7 @@ element and `DD04L` for a domain), tags the line with the table (`via=<table>`) 
 on stderr. A `TABL` takes the `tables` or the `structures` collection by its table class. The line
 format is the reference one (`USED-BY <TYPE> <NAME> package=<P>`, sorted, each once, then
 `WHERE-USED: <n>`) with the added `via=` field. It lists objects only, not lines of code. `MSAG`
-(planned for 0.19.0) and `TRAN` stop, and a reply over 64 MiB is refused. `delete --simulate` keeps its own where-used (difference 11).
+(planned for 0.20.0) and `TRAN` stop, and a reply over 64 MiB is refused. `delete --simulate` keeps its own where-used (difference 11).
 Matrix: `m8-where-used-func`, `m8-where-used-dtel` and `m8-where-used-struct` ran on `v0.18.0-rc.3` on the
 7.50 and 7.40 systems (macOS arm64, Linux x64, Linux arm64, Windows x64 native, Windows x64 emulated on
 arm64) and on the 758 system (macOS arm64, Linux x64), on ADT HTTP, RFC through the SAP GUI library and RFC

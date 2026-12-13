@@ -53,8 +53,9 @@ groups, function modules, classes and interfaces. Later releases added:
 - 0.18.4: it lists the version history of a program, function module, class or interface
   (`versions`) and reads text pools (`read TEXT`).
 
-Every other feature of the earlier internal tool is scheduled for 1.0.0. Message classes, the text
-pool deploy and the read of an old version come first, in 0.19.0; see the [roadmap](#roadmap).
+Every other feature of the earlier internal tool is scheduled for 1.0.0. In 0.19.0, ABAPReach is
+planned to deploy text pools, read an old version, check the syntax of files and create transport
+requests. Message classes follow in 0.20.0. See the [roadmap](#roadmap).
 
 ## Quick start
 
@@ -424,8 +425,12 @@ live test.
     <td align="left"><b>0.18.4</b> <code>versions</code> lists the version history of a program, function module, class or interface; <code>read TEXT</code> reads the text pool of a program, class or function group</td>
   </tr>
   <tr>
-    <td align="left">Messages, text pool deploy</td>
+    <td align="left">Text pool deploy</td>
     <td align="left">planned for 0.19.0</td>
+  </tr>
+  <tr>
+    <td align="left">Messages</td>
+    <td align="left">planned for 0.20.0</td>
   </tr>
   <tr>
     <td align="left">CDS, enhancements</td>
@@ -433,6 +438,10 @@ live test.
   </tr>
   <tr>
     <td align="left">Reading and comparing an old version</td>
+    <td align="left">planned for 0.19.0</td>
+  </tr>
+  <tr>
+    <td align="left">Syntax check of files, creating a transport request</td>
     <td align="left">planned for 0.19.0</td>
   </tr>
   <tr>
@@ -457,8 +466,8 @@ live test.
   </tr>
 </table>
 
-Every planned row is part of 1.0.0; the rows marked 0.19.0 come first. The full list, with the path
-each feature uses, is in [docs/roadmap.md](docs/roadmap.md).
+Every planned row is part of 1.0.0; the rows marked 0.19.0 come first, then 0.20.0. The full
+list, with the path each feature uses, is in [docs/roadmap.md](docs/roadmap.md).
 
 ## Command reference
 
