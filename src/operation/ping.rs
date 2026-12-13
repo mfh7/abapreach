@@ -26,6 +26,8 @@ pub const REQUEST_FAILED: &str = "request failed";
 pub const NO_ANSWER: &str = "no answer";
 pub const NOT_AUTHORIZED: &str = "not authorized";
 pub const UNREADABLE_REPLY: &str = "unreadable reply";
+/// Why the SID is not checked when the reading knows the instance but no system id.
+pub const NO_SYSTEM_ID: &str = "no system id in the reply";
 /// The longest value a line prints; the server decides the text, so it is cut.
 const VALUE_MAX: usize = 64;
 
@@ -46,7 +48,12 @@ pub fn request() -> Request {
 pub struct SystemFacts {
     /// The instance name, or why it is unknown.
     pub instance: Result<String, String>,
+    /// The system id of the instance line.
     pub system_id: Option<String>,
+    /// The SID `check_sid` compares: read from the raw value, before any secret is scrubbed and
+    /// before the cut, with only control and format characters dropped, in upper case; the
+    /// printed name never feeds it. Never printed as it is.
+    sid: Option<String>,
     pub release: Option<String>,
     pub kernel: Option<String>,
     pub database: Option<String>,
@@ -125,6 +132,7 @@ impl SystemFacts {
         Self {
             instance: Err(reason.to_owned()),
             system_id: None,
+            sid: None,
             release: None,
             kernel: None,
             database: None,
@@ -136,12 +144,15 @@ impl SystemFacts {
     /// number, so the system id is read from the instance name.
     fn from_feed(info: SystemInformation, secrets: &[String]) -> Self {
         let clean = |text: &str| clean(text, secrets);
-        let instance = info.application_server.as_deref().and_then(clean);
+        let raw = info.application_server.as_deref();
+        let instance = raw.and_then(clean);
         let system_id = instance.as_deref().and_then(system_id_of);
+        let sid = raw.map(squeeze).as_deref().and_then(system_id_of);
 
         Self {
             instance: instance.ok_or_else(|| UNREADABLE_REPLY.to_owned()),
             system_id,
+            sid,
             release: None,
             kernel: info.kernel_release.as_deref().and_then(clean),
             database: info.database_system.as_deref().and_then(clean),
@@ -152,10 +163,12 @@ impl SystemFacts {
     /// The facts of `RFC_SYSTEM_INFO`. It reports no operating system here.
     fn from_rfc(info: &SystemInfo, secrets: &[String]) -> Self {
         let clean = |text: &str| clean(text, secrets);
+        let sid = squeeze(&info.system_id).to_ascii_uppercase();
 
         Self {
             instance: clean(&info.instance).ok_or_else(|| UNREADABLE_REPLY.to_owned()),
             system_id: clean(&info.system_id),
+            sid: (!sid.is_empty()).then_some(sid),
             release: clean(&info.release),
             kernel: clean(&info.kernel),
             database: clean(&info.database),
@@ -201,6 +214,57 @@ impl SystemFacts {
                     .filter_map(|(label, value)| value.as_ref().map(|v| format!("{label} {v}"))),
             )
             .collect()
+    }
+}
+
+/// The configured `systemId` against the SID a reading reports (`ping` and `doctor` only).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SidCheck {
+    Same,
+    /// The line `ERROR: systemId <configured> but the system answers <real>`.
+    Mismatch(String),
+    /// The line `W: SID not checked: <reason>`: the reading has no system id.
+    Unchecked(String),
+}
+
+impl SystemFacts {
+    /// Compares `configured` with the reported SID before any secret is scrubbed; secrets only
+    /// shape how each SID is printed.
+    pub fn check_sid(&self, configured: &str, secrets: &[String]) -> SidCheck {
+        match (&self.sid, &self.instance) {
+            (Some(real), _) if *real == squeeze(configured).to_ascii_uppercase() => SidCheck::Same,
+            (Some(real), _) => SidCheck::Mismatch(format!(
+                "ERROR: systemId {} but the system answers {}",
+                shown_sid(configured, secrets),
+                shown_sid(real, secrets)
+            )),
+            (None, Err(reason)) => SidCheck::Unchecked(format!("W: SID not checked: {reason}")),
+            (None, Ok(_)) => SidCheck::Unchecked(format!("W: SID not checked: {NO_SYSTEM_ID}")),
+        }
+    }
+}
+
+/// A SID as the ERROR line prints it: [`clean`] on its own, and `***` when the raw SID, its
+/// squeezed form or the printed value is part of a secret (raw or squeezed; ASCII case ignored):
+/// scrubbing can leave a fragment, as `***D1` for secrets `H` and `t_HD1`.
+fn shown_sid(sid: &str, secrets: &[String]) -> String {
+    let Some(shown) = clean(sid, secrets) else {
+        return "***".to_owned();
+    };
+
+    let parts = [sid, &squeeze(sid), &shown].map(str::to_ascii_lowercase);
+
+    let part_of_secret = secrets
+        .iter()
+        .filter(|secret| !secret.is_empty())
+        .flat_map(|secret| [secret.clone(), squeeze(secret)])
+        .map(|secret| secret.to_ascii_lowercase())
+        .any(|secret| parts.iter().any(|part| secret.contains(part.as_str())));
+
+    if part_of_secret {
+        "***".to_owned()
+    } else {
+        shown
     }
 }
 

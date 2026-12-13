@@ -94,17 +94,23 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    rig_with("HD1", PASSWORD, ROUTE)
+}
+
+/// The same three connections, configured as `system_id`, with `password` and the route of RTR.
+fn rig_with(system_id: &str, password: &str, route: &str) -> Rig {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("connections.json");
     let config = format!(
         concat!(
-            r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"#,
+            r#"{{"servers":[{{"systemId":"{system_id}","id":"DEV","host":"example.com","port":443,"clients":["100"],"#,
             r#""rfc":{{"ashost":"example.com","sysnr":"00"}}}},"#,
-            r#"{{"systemId":"QAS","clients":["100"],"rfc":{{"ashost":"example.com","sysnr":"02"}}}},"#,
-            r#"{{"systemId":"RTR","clients":["100"],"#,
+            r#"{{"systemId":"{system_id}","id":"QAS","clients":["100"],"rfc":{{"ashost":"example.com","sysnr":"02"}}}},"#,
+            r#"{{"systemId":"{system_id}","id":"RTR","clients":["100"],"#,
             r#""rfc":{{"ashost":"example.com","sysnr":"00","saprouter":"{route}"}}}}]}}"#,
         ),
-        route = ROUTE
+        system_id = system_id,
+        route = route
     );
 
     fs::write(&path, config).unwrap();
@@ -113,7 +119,7 @@ fn rig() -> Rig {
 
     for system in ["DEV", "QAS", "RTR"] {
         env.insert(format!("{system}_100_USER"), "TESTUSER".to_owned());
-        env.insert(format!("{system}_100_PASS"), PASSWORD.to_owned());
+        env.insert(format!("{system}_100_PASS"), password.to_owned());
     }
 
     Rig {
@@ -263,6 +269,53 @@ fn over_rfc_the_structure_carries_the_six_fields_and_the_timed_invoke() {
 }
 
 #[test]
+fn a_different_sid_is_an_error_result_with_the_error_line() {
+    // `***` for HD1 once the zero-width space is dropped (part of `t_HD1`), and for H with `t_HD1`
+    // (scrubbing alone leaves `***D1`); the password H also masks every h of the tool text.
+    for (sid, password, route, shown) in [
+        ("HD1", "secret-pw", ROUTE, "HD1"),
+        ("H\u{200B}D1", "t_HD1", ROUTE, "***"),
+        ("HD1", "H", "/H/t_HD1/S/3299", "***"),
+    ] {
+        let mut rig = rig_with(sid, password, route);
+
+        rig.rfc(Ok(SystemInfo {
+            instance: "apphost_S4D_00".to_owned(),
+            system_id: "S4D".to_owned(),
+            ..common::system_info()
+        }));
+
+        let result = rig.call(json!({"conn": "RTR_100"}));
+        let text = &result.text;
+
+        assert!(result.is_error, "{text}");
+        assert!(
+            text.starts_with(&format!("ERROR: systemId {shown} but ")),
+            "{text}"
+        );
+        assert!(text.ends_with(" system answers S4D"), "{text}");
+    }
+}
+
+#[test]
+fn a_format_character_inside_a_different_adt_sid_is_still_an_error_result() {
+    let mut rig = rig();
+
+    rig.adt(Ok(Response::text(
+        200,
+        r#"<atom:feed xmlns:atom="http://www.w3.org/2005/Atom"><atom:entry><atom:id>ApplicationServerName</atom:id><atom:title>apphost_S&#x200B;4D_00</atom:title></atom:entry></atom:feed>"#,
+    )));
+
+    let result = rig.call(json!({"conn": "DEV_100"}));
+
+    assert!(result.is_error, "{}", result.text);
+    assert_eq!(
+        result.text,
+        "ERROR: systemId HD1 but the system answers S4D"
+    );
+}
+
+#[test]
 fn a_404_is_an_unknown_instance_and_not_an_error() {
     let mut rig = rig();
 
@@ -277,6 +330,7 @@ fn a_404_is_an_unknown_instance_and_not_an_error() {
             "backend ADT HTTP",
             "instance unknown (no /system/information on this release)",
             "round trip <n> ms (includes logon)",
+            "W: SID not checked: no /system/information on this release",
         ]
     );
     assert_eq!(result.structured["instance"], Value::Null);

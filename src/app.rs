@@ -734,7 +734,20 @@ pub(crate) fn run_ping(
                         backend: selection.backend,
                         reading,
                     };
-                    let outcome = pinged.reading.outcome(pinged.backend);
+                    let mut outcome = pinged.reading.outcome(pinged.backend);
+
+                    match pinged
+                        .reading
+                        .facts
+                        .check_sid(&connection.system_id, &connection.secrets())
+                    {
+                        ping::SidCheck::Same => {}
+                        ping::SidCheck::Mismatch(line) => {
+                            outcome.exit = 1;
+                            outcome.stderr = line;
+                        }
+                        ping::SidCheck::Unchecked(line) => outcome.stderr = line,
+                    }
 
                     *found = Some(pinged);
 
