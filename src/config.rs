@@ -129,6 +129,14 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// The part of `id` before the client: `servers[].id` when set, else the SID. It keys the
+    /// policies of the MCP start snapshot; `system_id` stays the real SID.
+    pub fn prefix(&self) -> &str {
+        self.id
+            .rsplit_once('_')
+            .map_or(&self.id, |(prefix, _)| prefix)
+    }
+
     /// Values that must never be printed: the password and the route, including its sensitive
     /// fragments when an RFC library reports only part of a route. A fragment that equals a
     /// configured server host (`adt.host`, `rfc.ashost`; ASCII case-insensitive) is left out:
@@ -269,9 +277,10 @@ impl McpPolicies {
             .any(|policies| policies.mcp_run != McpRun::Off && policies.run != RunPolicy::Off)
     }
 
-    /// The policies of `system_id` (case-insensitive), `None` for an unknown system.
-    pub fn get(&self, system_id: &str) -> Option<&Policies> {
-        self.by_system.get(&system_id.to_ascii_uppercase())
+    /// The policies of a connection prefix, `id` or else `systemId` (case-insensitive), `None`
+    /// for an unknown one.
+    pub fn get(&self, prefix: &str) -> Option<&Policies> {
+        self.by_system.get(&prefix.to_ascii_uppercase())
     }
 
     /// The policies of a server that was not in the file at start: nothing it could loosen.
@@ -308,12 +317,26 @@ impl Config {
                     server.system_id
                 ));
             }
+            if let Some(id) = &server.id
+                && !is_server_id(id)
+            {
+                return Err(format!(
+                    "{}: id {id:?} in servers[{index}] must be one or more of A-Z, 0-9, _ and -",
+                    paths.connections.display()
+                ));
+            }
             // Case-insensitive, like the policy keys and `parse_id`: two ids that differ only in
             // case would share the policies and the credential keys of one connection.
-            let key = server.system_id.to_ascii_uppercase();
+            let key = server.prefix().to_ascii_uppercase();
             if let Some(first) = first_index.insert(key.clone(), index) {
+                let named = if server.id.is_some() || connections.servers[first].id.is_some() {
+                    "id or systemId"
+                } else {
+                    "systemId"
+                };
+
                 return Err(format!(
-                    "{}: duplicate systemId {key} in servers[{first}] and servers[{index}]",
+                    "{}: duplicate {named} {key} in servers[{first}] and servers[{index}]",
                     paths.connections.display()
                 ));
             }
@@ -380,7 +403,7 @@ impl Config {
                 .iter()
                 .map(|server| {
                     (
-                        server.system_id.to_ascii_uppercase(),
+                        server.prefix().to_ascii_uppercase(),
                         self.effective_policies(server).for_mcp(),
                     )
                 })
@@ -388,7 +411,7 @@ impl Config {
         }
     }
 
-    /// The ids (`SID_client`) of the connections whose server allows MCP writes, in
+    /// The ids (`<prefix>_client`) of the connections whose server allows MCP writes, in
     /// configuration order; the write tool descriptions name them.
     pub fn mcp_writable(&self) -> Vec<String> {
         self.servers
@@ -398,12 +421,12 @@ impl Config {
                 server
                     .clients
                     .iter()
-                    .map(|client| format!("{}_{client}", server.system_id))
+                    .map(|client| format!("{}_{client}", server.prefix()))
             })
             .collect()
     }
 
-    /// The ids (`SID_client`) of the connections whose server allows MCP runs, in configuration
+    /// The ids (`<prefix>_client`) of the connections whose server allows MCP runs, in configuration
     /// order; the `abap_run` description names them.
     pub fn mcp_runnable(&self) -> Vec<String> {
         self.servers
@@ -417,12 +440,12 @@ impl Config {
                 server
                     .clients
                     .iter()
-                    .map(|client| format!("{}_{client}", server.system_id))
+                    .map(|client| format!("{}_{client}", server.prefix()))
             })
             .collect()
     }
 
-    /// Every connection the file names, resolved as it stands now, keyed `<SID>_<client>`. The
+    /// Every connection the file names, resolved as it stands now, keyed `<prefix>_<client>`. The
     /// MCP server keeps this snapshot of its start: a connection that is in it keeps its target
     /// and credentials for the whole session. Keys are upper case. A connection whose resolution fails is kept with
     /// its error.
@@ -436,7 +459,7 @@ impl Config {
                 server
                     .clients
                     .iter()
-                    .map(|client| format!("{}_{client}", server.system_id))
+                    .map(|client| format!("{}_{client}", server.prefix()))
             })
             .map(|id| {
                 let connection = self.resolve(&id, env);
@@ -459,11 +482,12 @@ impl Config {
         connection_id: &str,
         env: &BTreeMap<String, String>,
     ) -> Result<Connection, String> {
+        // `system_id` here is the prefix of the id: `servers[].id` when set, else `systemId`.
         let (system_id, client) = Self::parse_id(connection_id)?;
         let server = self
             .servers
             .iter()
-            .find(|server| server.system_id == system_id)
+            .find(|server| server.prefix() == system_id)
             .ok_or_else(|| format!("unknown system {system_id}"))?;
         let rfc = server.rfc.clone();
         if !server
@@ -492,7 +516,7 @@ impl Config {
 
         Ok(Connection {
             id: format!("{system_id}_{client}"),
-            system_id,
+            system_id: server.system_id.clone(),
             client,
             user,
             password,
@@ -508,8 +532,8 @@ impl Config {
         })
     }
 
-    /// `servers[].rfc.saprouter` is per system, so `<SID>_SAPROUTER` replaces it for every client
-    /// of that system: environment first, then `connections.local.json`, then the config file.
+    /// `servers[].rfc.saprouter` is per system, so `<prefix>_SAPROUTER` replaces it for every
+    /// client of that system: environment first, then `connections.local.json`, then the config file.
     /// The key exists because a route string may carry a `/W/<password>`.
     fn saprouter(
         system_id: &str,
@@ -568,7 +592,7 @@ impl Config {
     pub fn is_configured(&self, connection_id: &str) -> bool {
         Self::parse_id(connection_id).is_ok_and(|(system_id, client)| {
             self.servers.iter().any(|server| {
-                server.system_id == system_id
+                server.prefix() == system_id
                     && server
                         .clients
                         .iter()
@@ -640,6 +664,10 @@ struct ConfigFile {
 #[serde(rename_all = "camelCase")]
 struct Server {
     system_id: String,
+    /// Optional: replaces `systemId` as the prefix of the connection id, the credential keys,
+    /// the route key and the policy key, so two servers can share one SID.
+    #[serde(default)]
+    id: Option<String>,
     /// Optional: without it (and `port`) the server is reachable through RFC only.
     #[serde(default)]
     host: Option<String>,
@@ -658,6 +686,32 @@ struct Server {
     /// The key is snake case on purpose, like the policy keys; `None` selects the default prefix.
     #[serde(default, rename = "runner_prefix")]
     runner_prefix: Option<String>,
+}
+
+impl Server {
+    /// `id` when set, else `systemId`.
+    fn prefix(&self) -> &str {
+        self.id.as_deref().unwrap_or(&self.system_id)
+    }
+}
+
+/// The `--conn` argument of a printed command: `--conn=<id>` for an id that starts with `-`
+/// (a command line parser takes `--conn -ALT_100` as a flag without its value), else
+/// `--conn <id>`.
+pub fn conn_arg(id: &str) -> String {
+    if id.starts_with('-') {
+        format!("--conn={id}")
+    } else {
+        format!("--conn {id}")
+    }
+}
+
+/// Upper-case `A-Z 0-9 _ -`, at least one character.
+fn is_server_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-'))
 }
 
 #[derive(Debug, Deserialize)]

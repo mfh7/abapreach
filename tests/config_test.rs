@@ -1,8 +1,10 @@
+use abapreach::cli::{Cli, Command};
 use abapreach::config::{
     Config, ConfigPaths, Connection, LocalCredentialsPermission, RfcConfig, SaprouterSource,
     classify_credentials_mode, local_credentials_permission, scrub, tls_warning,
 };
 use abapreach::policy::{McpRun, McpRunSnippet};
+use clap::Parser;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -321,6 +323,150 @@ fn a_lower_case_system_id_stops_at_load_naming_the_file_and_the_entry() {
     // Digits and `_` are upper case already.
     write(&["S4D"]);
     Config::load(paths, &env).unwrap();
+}
+
+#[test]
+fn a_server_id_replaces_the_system_id_in_the_connection_id_and_every_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let connections = directory.path().join("connections.json");
+    let local = directory.path().join("connections.local.json");
+    let config = r#"{"servers":[
+        {"systemId":"S4D","host":"a.example.com","port":443,"clients":["100"]},
+        {"systemId":"S4D","id":"BSIM-S4D","host":"b.example.com","port":443,"clients":["100"],
+         "rfc":{"ashost":"b.example.com","sysnr":"00"},
+         "policies":{"mcp_write":"confirm","mcp_run":"confirm"}}]}"#;
+    fs::write(&connections, config).unwrap();
+    fs::write(
+        &local,
+        r#"{"S4D_100_USER":"a-user","S4D_100_PASS":"a-pass","BSIM-S4D_100_USER":"b-user",
+            "BSIM-S4D_100_PASS":"b-pass","BSIM-S4D_SAPROUTER":"/H/router.example.com/S/3299"}"#,
+    )
+    .unwrap();
+    let env = BTreeMap::new();
+    let config = Config::load(ConfigPaths { connections, local }, &env).unwrap();
+    let plain = config.resolve("s4d_100", &env).unwrap();
+    let named = config.resolve("bsim-s4d_100", &env).unwrap();
+
+    assert_eq!(
+        (
+            plain.id.as_str(),
+            plain.system_id.as_str(),
+            plain.user.as_str()
+        ),
+        ("S4D_100", "S4D", "a-user")
+    );
+    assert_eq!(plain.adt.unwrap().host, "a.example.com");
+    assert_eq!(
+        (
+            named.id.as_str(),
+            named.system_id.as_str(),
+            named.user.as_str()
+        ),
+        ("BSIM-S4D_100", "S4D", "b-user")
+    );
+    assert_eq!(named.prefix(), "BSIM-S4D");
+    assert_eq!(named.adt.clone().unwrap().host, "b.example.com");
+    assert_eq!(
+        rfc(&named).saprouter.as_deref(),
+        Some("/H/router.example.com/S/3299")
+    );
+    assert!(config.is_configured("BSIM-S4D_100"));
+    assert_eq!(
+        config
+            .start_connections(&env)
+            .into_keys()
+            .collect::<Vec<_>>(),
+        ["BSIM-S4D_100", "S4D_100"]
+    );
+    assert_eq!(config.mcp_writable(), ["BSIM-S4D_100"]);
+    assert_eq!(config.mcp_runnable(), ["BSIM-S4D_100"]);
+    let policies = config.mcp_policies();
+
+    assert_eq!(policies.get("bsim-s4d").unwrap().mcp_run.token(), "confirm");
+    assert_eq!(policies.get("S4D").unwrap().mcp_run.token(), "off");
+}
+
+#[test]
+fn an_id_outside_the_character_rule_or_a_clashing_prefix_stops_the_load() {
+    let directory = tempfile::tempdir().unwrap();
+    let connections = directory.path().join("connections.json");
+    let paths = ConfigPaths {
+        connections: connections.clone(),
+        local: directory.path().join("connections.local.json"),
+    };
+    let load = |second: &str| {
+        fs::write(
+            &connections,
+            format!(
+                r#"{{"servers":[{{"systemId":"S4D","clients":["100"]}},{{"systemId":"S4D","clients":["100"]{second}}}]}}"#
+            ),
+        )
+        .unwrap();
+
+        Config::load(paths.clone(), &BTreeMap::new())
+    };
+
+    for id in ["", "bsim", "BSIM.S4D"] {
+        let error = load(&format!(r#","id":"{id}""#)).unwrap_err();
+
+        assert!(
+            error.ends_with(&format!(
+                "id {id:?} in servers[1] must be one or more of A-Z, 0-9, _ and -"
+            )),
+            "{error}"
+        );
+    }
+    let clash = load(r#","id":"S4D""#).unwrap_err();
+
+    assert!(
+        clash.ends_with("duplicate id or systemId S4D in servers[0] and servers[1]"),
+        "{clash}"
+    );
+    load(r#","id":"BSIM_S4D-2""#).unwrap();
+    // An explicit null is no id: the prefix is the systemId, so the two S4D servers clash.
+    let null = load(r#","id":null"#).unwrap_err();
+
+    assert!(
+        null.ends_with("duplicate systemId S4D in servers[0] and servers[1]"),
+        "{null}"
+    );
+}
+
+#[test]
+fn a_leading_hyphen_id_is_reached_with_conn_equals() {
+    let directory = tempfile::tempdir().unwrap();
+    let connections = directory.path().join("connections.json");
+    let local = directory.path().join("connections.local.json");
+    fs::write(
+        &connections,
+        r#"{"servers":[{"systemId":"DEV","id":"-ALT","host":"a.example.com","port":443,"clients":["100"]}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        &local,
+        r#"{"-ALT_100_USER":"alt-user","-ALT_100_PASS":"alt-pass"}"#,
+    )
+    .unwrap();
+    let env = BTreeMap::new();
+    let config = Config::load(ConfigPaths { connections, local }, &env).unwrap();
+
+    assert!(Cli::try_parse_from(["abapreach", "ping", "--conn", "-alt_100"]).is_err());
+    let Command::Ping { conn, .. } = Cli::try_parse_from(["abapreach", "ping", "--conn=-alt_100"])
+        .unwrap()
+        .command
+    else {
+        panic!("not ping");
+    };
+    let connection = config.resolve(&conn, &env).unwrap();
+
+    assert_eq!(
+        (
+            connection.id.as_str(),
+            connection.system_id.as_str(),
+            connection.user.as_str()
+        ),
+        ("-ALT_100", "DEV", "alt-user")
+    );
 }
 
 #[test]

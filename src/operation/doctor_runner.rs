@@ -4,7 +4,7 @@
 //! and the two previews of the preflight, all on the session the doctor already opened.
 
 use crate::backend::BackendKind;
-use crate::config::Connection;
+use crate::config::{Connection, conn_arg};
 use crate::operation::runner::{PostTransport, post_transport};
 use crate::operation::runner_evidence::{
     Orphans, OutTypeError, Preflight, classrun_interface, classrun_out_type, preflight,
@@ -415,6 +415,7 @@ pub fn leftovers_line(conn: &str, found: &[Leftover], returned: usize, limit: u3
 
     format!(
         "RUNNER leftovers: {count} ({names}; remove with abapreach delete --simulate \
-         CLAS:<name> --plan <FILE> --conn {conn}, then without --simulate)"
+         CLAS:<name> --plan <FILE> {conn}, then without --simulate)",
+        conn = conn_arg(conn)
     )
 }

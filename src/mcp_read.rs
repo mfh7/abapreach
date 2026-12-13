@@ -183,7 +183,7 @@ impl<'a> ReadTools<'a> {
             .resolve(id, &self.env)
             .map_or_else(|_| connection.policies.clone(), |now| now.policies);
         let frozen = if started {
-            reload.start.get(&connection.system_id)
+            reload.start.get(connection.prefix())
         } else {
             None
         }
