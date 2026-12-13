@@ -280,8 +280,10 @@ CLI exits with code 2 and prints:
 STOP: /example/connections.json: systemId dev in servers[1] must be upper case
 ```
 
-Each `systemId` must also be unique, so ABAPReach stops loading the file at the second entry
-with the same `systemId`. For example:
+The `id` of each server, or its `systemId` when it has no `id`, must also be unique, so
+ABAPReach stops loading the file at the second entry with the same one. Two servers with the
+same SID need an `id`; see [Two systems with the same SID](#two-systems-with-the-same-sid).
+For example:
 
 ```text
 STOP: /example/connections.json: duplicate systemId DEV in servers[0] and servers[1]
@@ -289,6 +291,51 @@ STOP: /example/connections.json: duplicate systemId DEV in servers[0] and server
 
 The MCP server re-reads the file and returns the same `STOP:` message on the next call
 that looks up a connection.
+
+### Two systems with the same SID
+
+Two landscapes can each have a system with the same SID. To keep both in one file, give one of
+the servers an `id`. The `id` takes the place of `systemId` in the connection ID, in the
+credential keys and in the SAProuter key. It also names the server in the MCP policies and in
+the connection lists of the MCP tools. `systemId` stays the SID of the system:
+
+```json
+{
+  "servers": [
+    {
+      "systemId": "S4D",
+      "host": "s4d.example.com",
+      "port": 443,
+      "clients": ["100"],
+      "rfc": {"ashost": "s4d.example.com", "sysnr": "00"}
+    },
+    {
+      "systemId": "S4D",
+      "id": "BSIM-S4D",
+      "host": "s4d.bsim.example.com",
+      "port": 443,
+      "clients": ["100"],
+      "rfc": {"ashost": "s4d.bsim.example.com", "sysnr": "00"}
+    }
+  ]
+}
+```
+
+The second server is `--conn BSIM-S4D_100`, with the keys `BSIM-S4D_100_USER`,
+`BSIM-S4D_100_PASS` and `BSIM-S4D_SAPROUTER`. An `id` is one or more upper-case letters,
+digits, `_` and `-`; any other value stops the load. `"id": null` is the same as no `id`. The
+`id` of each server, or its `systemId` when it has no `id`, must be unique, so an `"id": "S4D"`
+next to the first server above stops the load:
+
+```text
+STOP: /example/connections.json: duplicate id or systemId S4D in servers[0] and servers[1]
+```
+
+A POSIX shell cannot export a key with `-`: zsh, sh and bash refuse the name in `export`. Put
+the credentials of such a server in `connections.local.json`. Windows was not checked.
+
+For an `id` that starts with `-`, use `--conn=-ALT_100`, because `--conn -ALT_100` reads as a
+flag without its value. The cleanup commands ABAPReach prints use that form for such an ID.
 
 Example `connections.json` for an ADT HTTP and RFC-capable system:
 

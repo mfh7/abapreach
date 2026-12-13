@@ -85,7 +85,9 @@ requests. Message classes follow in 0.20.0. See the [roadmap](#roadmap).
    `A4H_001_USER` and `A4H_001_PASS`, from the environment or from `connections.local.json`
    next to the file. Leave out `host` and `port` for an RFC-only system. Details:
    [Getting started](docs/getting-started.md#configure-a-connection); for a system behind a
-   router, [Connect through SAProuter](docs/getting-started.md#connect-through-saprouter).
+   router, [Connect through SAProuter](docs/getting-started.md#connect-through-saprouter); for
+   two systems with one SID,
+   [Two systems with the same SID](docs/getting-started.md#two-systems-with-the-same-sid).
 
 3. Check the connection and read a program:
 
