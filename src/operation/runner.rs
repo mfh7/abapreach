@@ -1,6 +1,7 @@
 use crate::adt::{ActivationBody, classify_activation, discovery_collections, parse_messages};
 use crate::backend::{BackendKind, Failure};
 use crate::cli::{CreateKind, Subc};
+use crate::config::conn_arg;
 use crate::domain::Origin;
 use crate::hash::{local_source_lines, source_hash};
 use crate::object::PackageScope;
@@ -477,8 +478,9 @@ impl RunnerRun {
 pub fn leftover_lines(name: &str, conn: &str, directory_only: bool) -> String {
     format!(
         "RUNNER_LEFTOVER: {name}\n\
-         abapreach delete --simulate CLAS:{name} --plan <FILE> --conn {conn}\n\
-         abapreach delete CLAS:{name} --plan <FILE> --conn {conn}{hint}",
+         abapreach delete --simulate CLAS:{name} --plan <FILE> {conn}\n\
+         abapreach delete CLAS:{name} --plan <FILE> {conn}{hint}",
+        conn = conn_arg(conn),
         hint = if directory_only { DIRECTORY_HINT } else { "" }
     )
 }
