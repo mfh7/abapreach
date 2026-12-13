@@ -13,6 +13,7 @@ use crate::operation::quality::QualityError;
 use crate::operation::text::squeeze;
 use crate::transport::rfc::SystemInfo;
 use crate::transport::{Request, SadtTransport, TransportError};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 pub const SYSTEM_INFORMATION_URI: &str = "/sap/bc/adt/system/information";
@@ -105,9 +106,9 @@ impl ReadFailure {
 }
 
 /// An instance name `<host>_<SID>_<NN>` split into its parts: a host (it may hold underscores), three
-/// upper-case letters or digits, and a two-digit instance number. A name of another shape has no
-/// parts.
-fn split_instance(instance: &str) -> Option<(&str, &str, &str)> {
+/// letters or digits (upper case only when `upper`), and a two-digit instance number. A name of
+/// another shape has no parts.
+fn split_instance(instance: &str, upper: bool) -> Option<(&str, &str, &str)> {
     let (rest, number) = instance.rsplit_once('_')?;
     let (host, system) = rest.rsplit_once('_')?;
 
@@ -115,15 +116,17 @@ fn split_instance(instance: &str) -> Option<(&str, &str, &str)> {
         && number.len() == 2
         && number.bytes().all(|byte| byte.is_ascii_digit())
         && system.len() == 3
-        && system
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()))
+        && system.bytes().all(|byte| {
+            byte.is_ascii_digit()
+                || byte.is_ascii_uppercase()
+                || (!upper && byte.is_ascii_lowercase())
+        }))
     .then_some((host, system, number))
 }
 
 /// The system id inside an instance name, when it has the `<host>_<SID>_<NN>` shape.
 fn system_id_of(instance: &str) -> Option<String> {
-    split_instance(instance).map(|(_, system, _)| system.to_owned())
+    split_instance(instance, true).map(|(_, system, _)| system.to_owned())
 }
 
 impl SystemFacts {
@@ -143,35 +146,41 @@ impl SystemFacts {
     /// The facts of the ADT feed. It has no SAP release, and its `SAPSystemID` is a platform
     /// number, so the system id is read from the instance name.
     fn from_feed(info: SystemInformation, secrets: &[String]) -> Self {
-        let clean = |text: &str| clean(text, secrets);
+        let shown = |text: &str| shown(text, secrets);
         let raw = info.application_server.as_deref();
-        let instance = raw.and_then(clean);
-        let system_id = instance.as_deref().and_then(system_id_of);
+        let system_id = raw
+            .and_then(|name| clean(name, secrets))
+            .as_deref()
+            .and_then(system_id_of)
+            .and_then(|sid| shown(&sid));
         let sid = raw.map(squeeze).as_deref().and_then(system_id_of);
 
         Self {
-            instance: instance.ok_or_else(|| UNREADABLE_REPLY.to_owned()),
+            instance: raw
+                .and_then(|name| shown_instance(name, secrets))
+                .ok_or_else(|| UNREADABLE_REPLY.to_owned()),
             system_id,
             sid,
             release: None,
-            kernel: info.kernel_release.as_deref().and_then(clean),
-            database: info.database_system.as_deref().and_then(clean),
-            os: info.os_name.as_deref().and_then(clean),
+            kernel: info.kernel_release.as_deref().and_then(shown),
+            database: info.database_system.as_deref().and_then(shown),
+            os: info.os_name.as_deref().and_then(shown),
         }
     }
 
     /// The facts of `RFC_SYSTEM_INFO`. It reports no operating system here.
     fn from_rfc(info: &SystemInfo, secrets: &[String]) -> Self {
-        let clean = |text: &str| clean(text, secrets);
+        let shown = |text: &str| shown(text, secrets);
         let sid = squeeze(&info.system_id).to_ascii_uppercase();
 
         Self {
-            instance: clean(&info.instance).ok_or_else(|| UNREADABLE_REPLY.to_owned()),
-            system_id: clean(&info.system_id),
+            instance: shown_instance(&info.instance, secrets)
+                .ok_or_else(|| UNREADABLE_REPLY.to_owned()),
+            system_id: shown(&info.system_id),
             sid: (!sid.is_empty()).then_some(sid),
-            release: clean(&info.release),
-            kernel: clean(&info.kernel),
-            database: clean(&info.database),
+            release: shown(&info.release),
+            kernel: shown(&info.kernel),
+            database: shown(&info.database),
             os: None,
         }
     }
@@ -181,7 +190,7 @@ impl SystemFacts {
     /// raw value. An unknown instance keeps its reason.
     pub fn masked_instance_line(&self) -> String {
         match &self.instance {
-            Ok(name) => match split_instance(name) {
+            Ok(name) => match split_instance(name, true) {
                 Some((_, system, number)) => format!("instance ***_{system}_{number}"),
                 None => "instance ***".to_owned(),
             },
@@ -244,28 +253,92 @@ impl SystemFacts {
     }
 }
 
-/// A SID as the ERROR line prints it: [`clean`] on its own, and `***` when the raw SID, its
-/// squeezed form or the printed value is part of a secret (raw or squeezed; ASCII case ignored):
-/// scrubbing can leave a fragment, as `***D1` for secrets `H` and `t_HD1`.
-fn shown_sid(sid: &str, secrets: &[String]) -> String {
-    let Some(shown) = clean(sid, secrets) else {
-        return "***".to_owned();
-    };
+/// Whether any non-empty secret, raw or squeezed, contains one of `parts` (ASCII case ignored).
+fn held(parts: &[&str], secrets: &[String]) -> bool {
+    let parts: Vec<String> = parts.iter().map(|part| part.to_ascii_lowercase()).collect();
 
-    let parts = [sid, &squeeze(sid), &shown].map(str::to_ascii_lowercase);
-
-    let part_of_secret = secrets
+    secrets
         .iter()
         .filter(|secret| !secret.is_empty())
         .flat_map(|secret| [secret.clone(), squeeze(secret)])
         .map(|secret| secret.to_ascii_lowercase())
-        .any(|secret| parts.iter().any(|part| secret.contains(part.as_str())));
+        .any(|secret| parts.iter().any(|part| secret.contains(part.as_str())))
+}
 
-    if part_of_secret {
+/// A value as every line, the doctor and the MCP structure print it: [`clean`] on its own, and `***`
+/// when the raw value, its squeezed form or the printed value is part of a secret (see [`held`]):
+/// scrubbing can leave a fragment, as `***D1` for secrets `H` and `t_HD1`, or a value that is a
+/// fragment of a secret. `None` when nothing is left to print.
+fn shown(text: &str, secrets: &[String]) -> Option<String> {
+    let shown = clean(text, secrets)?;
+
+    Some(if held(&[text, &squeeze(text), &shown], secrets) {
         "***".to_owned()
     } else {
         shown
+    })
+}
+
+/// A SID as the ERROR line prints it: [`shown`], and `***` when there is nothing to show.
+fn shown_sid(sid: &str, secrets: &[String]) -> String {
+    shown(sid, secrets).unwrap_or_else(|| "***".to_owned())
+}
+
+/// The byte ranges of `text` where a non-empty secret, raw or squeezed, occurs (ASCII case ignored).
+fn secret_ranges(text: &str, secrets: &[String]) -> Vec<Range<usize>> {
+    let text = text.to_ascii_lowercase();
+
+    secrets
+        .iter()
+        .filter(|secret| !secret.is_empty())
+        .flat_map(|secret| [secret.clone(), squeeze(secret)])
+        .map(|secret| secret.to_ascii_lowercase())
+        .filter(|secret| !secret.is_empty())
+        .flat_map(|secret| {
+            (0..text.len())
+                .filter(|start| {
+                    text.is_char_boundary(*start) && text[*start..].starts_with(&secret)
+                })
+                .map(|start| start..start + secret.len())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// An instance name as it is printed. The squeezed raw name is split (the scrub can break the shape):
+/// a host or a SID of the `<host>_<SID>_<NN>` shape prints `***` when a secret holds it or when it
+/// overlaps an occurrence of a secret in the name, so no part of a secret stays beside a masked
+/// part. With a part masked, the parts and the number (always kept) are joined, then scrubbed and
+/// cut last, so the cut never hides the shape; with none masked the name prints as [`clean`] prints
+/// it. A name without the shape gets [`shown`] as a whole.
+fn shown_instance(name: &str, secrets: &[String]) -> Option<String> {
+    let squeezed = squeeze(name);
+
+    let Some((host, system, number)) = split_instance(&squeezed, false) else {
+        return shown(name, secrets);
+    };
+
+    let ranges = secret_ranges(&squeezed, secrets);
+    let masked = |part: &str, start: usize| {
+        held(&[part], secrets)
+            || ranges
+                .iter()
+                .any(|range| range.start < start + part.len() && start < range.end)
+    };
+    let (host_masked, system_masked) = (masked(host, 0), masked(system, host.len() + 1));
+
+    if !host_masked && !system_masked {
+        return clean(name, secrets);
     }
+
+    clean(
+        &format!(
+            "{}_{}_{number}",
+            if host_masked { "***" } else { host },
+            if system_masked { "***" } else { system }
+        ),
+        secrets,
+    )
 }
 
 /// A reading with the backend that answered it: what `ping` prints and what the MCP tool returns.

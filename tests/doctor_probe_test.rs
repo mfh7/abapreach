@@ -1982,6 +1982,16 @@ fn a_sid_that_cleans_to_or_overlaps_a_secret_is_masked_in_the_error_line() {
 }
 
 #[test]
+fn a_sid_that_a_secret_holds_in_another_case_is_masked_in_the_instance_line() {
+    // The password `t_hd1` holds the SID HD1 in lower case. A masked SID is `***`, not three upper-case
+    // letters or digits, so `apphost_***_00` has no shape for the doctor line and it is `instance ***`.
+    let exit = adt_doctor_configured(feed("apphost_HD1_00"), "HD1", "t_hd1", None);
+
+    assert_eq!(exit.code, 0, "{}", exit.stdout);
+    assert_eq!(instance_lines(&exit), ["instance ***"], "{}", exit.stdout);
+}
+
+#[test]
 fn a_406_leaves_the_instance_unknown_and_the_verdict_unchanged() {
     let exit = adt_doctor_with_instance(Ok(Response::empty(406)));
 
