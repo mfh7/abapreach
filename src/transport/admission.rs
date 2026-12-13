@@ -764,7 +764,13 @@ fn is_read(uri: &str, path: &str, query: Option<&str>) -> bool {
     }
 
     let Some(parsed) = parse_path(path) else {
-        return false;
+        return namespaced_class_part(path).is_some_and(|part| {
+            matches!(
+                (part, query),
+                (Part::Source | Part::IncludeSource, Some("version=active"))
+                    | (Part::Structure, Some(OBJECT_STRUCTURE))
+            )
+        });
     };
 
     match (parsed.part, query) {
@@ -1292,6 +1298,19 @@ fn parse_path(path: &str) -> Option<Path> {
         kind: Kind::Func,
         part: part_of(Kind::Func, tail)?,
     })
+}
+
+/// `%2f<ns>%2f<name>` under the classes path; `is_read` admits only its active reads.
+fn namespaced_class_part(path: &str) -> Option<Part> {
+    let rest = path.strip_prefix(CLASSES)?.strip_prefix('/')?;
+    let (segment, tail) = split_segment(rest);
+    let (namespace, name) = segment.strip_prefix("%2f")?.split_once("%2f")?;
+
+    if !is_name(namespace, false) || !is_name(name, false) {
+        return None;
+    }
+
+    part_of(Kind::Clas, tail)
 }
 
 /// The first path segment and the rest, which is empty or starts with `/`.

@@ -493,6 +493,69 @@ fn a_fresh_class_whose_structure_is_also_missing_is_reported_as_not_found() {
     );
 }
 
+#[test]
+fn a_namespaced_class_reads_its_main_source_and_includes_under_the_class_resource() {
+    const CLASS: &str = "/sap/bc/adt/oo/classes/%2fui5%2fcl_ui5_app_index";
+    let directory = tempfile::tempdir().unwrap();
+    let cases = [
+        (None, "source/main"),
+        (Some(IncludeKind::Ccimp), "includes/implementations"),
+    ];
+
+    for (include, tail) in cases {
+        let output = directory
+            .path()
+            .join(format!("{tail}.abap").replace('/', "-"));
+        let mut transport = common::ScriptedTransport::replies(vec![Ok(Response::text(
+            200,
+            "class /UI5/CL_UI5_APP_INDEX definition.\r\nendclass.",
+        ))]);
+
+        ReadProg::run_target(
+            &mut transport,
+            ReadTarget::new(ObjectKind::Clas, "/UI5/CL_UI5_APP_INDEX").include(include),
+            &output,
+            false,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(transport.calls.len(), 1);
+        assert_eq!(
+            transport.calls[0].uri,
+            format!("{CLASS}/{tail}?version=active")
+        );
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            "class /UI5/CL_UI5_APP_INDEX definition.\nendclass.\n"
+        );
+    }
+
+    // An unreadable source probes the same class resource.
+    let mut transport = common::ScriptedTransport::replies(vec![
+        Ok(Response::empty(500)),
+        Ok(Response::empty(200)),
+    ]);
+    let error = ReadProg::run_target_classified(
+        &mut transport,
+        ReadTarget::new(ObjectKind::Clas, "/UI5/CL_UI5_APP_INDEX"),
+        &directory.path().join("gone.abap"),
+        false,
+        None,
+    )
+    .unwrap_err();
+
+    assert!(
+        error.message.contains("structure read: 200"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        transport.calls[1].uri,
+        format!("{CLASS}/objectstructure?version=active&withShortDescriptions=true")
+    );
+}
+
 // ---- --lines: the projection after reading and hashing the whole source ---------------
 
 #[test]

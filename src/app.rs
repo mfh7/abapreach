@@ -15,7 +15,7 @@ use crate::mcp_read::ReadTools;
 use crate::mcp_write::{McpTools, TokenGate};
 use crate::object::{
     check_create, check_create_extension, check_deploy_options, check_deploy_source, check_read,
-    check_read_extension,
+    check_read_extension, check_versions,
 };
 use crate::operation::activate::{self, ActivateInput};
 use crate::operation::aunit::{self, Scope};
@@ -1016,15 +1016,7 @@ fn execute(
             backend,
             ..
         } => {
-            if let Err(message) = check_read(
-                kind,
-                &name,
-                Path::new("-"),
-                include,
-                fugr.as_deref(),
-                None,
-                None,
-            ) {
+            if let Err(message) = check_versions(kind, &name, include, fugr.as_deref()) {
                 return stop(message);
             }
 
