@@ -26,7 +26,8 @@ release (0.12.0, 0.13.0, ...); 1.0.0 follows when every feature below is release
 | 0.18.2 | [Retry runner creation](behavior-differences.md#sap-740-runner-creation) once with a fresh class name after confirming the first class is gone, for the matching RFC code 3 exception on any SAP release (released) |
 | 0.18.3 | Duplicate `systemId` entries stop configuration loading; `search` fills in missing packages for supported types; `sql` wraps long statements; the runner retries another activation error; `delete` reports half-deleted classes and programs as `HALF_DELETED`; a data preview reply cut short inside an XML element returns an error (released) |
 | 0.18.4 | `versions` lists the version history of a `PROG`, `FUNC`, `CLAS` or `INTF`; `read TEXT` reads a text pool; a CLI `deploy` of a DDIC object and a CLI `delete` batch of two or more DDIC or `TRAN` rows use one temporary runner class; `delete` reports `HALF_DELETED` after an OK delete and for an interface; the runner retries a disturbed write or activation up to three times, except after a retried runner creation; a `systemId` that is not upper case stops configuration loading (released) |
-| 0.19.0 | Message classes (`MSAG`): read, deploy and where-used; `TEXT` deploy; reading an old version and its diff (`versions` part 2) (planned) |
+| 0.19.0 | `TEXT` deploy; reading an old version and its diff (`versions` part 2); `abapreach check <dir>` checks the syntax of the ABAP files under a directory (#21); create a transport request (#23); a connection ID prefix per server (#29); `read` of namespaced classes (#37); remove the remains of a half-deleted class (#38) (planned) |
+| 0.20.0 | Message classes (`MSAG`): read, deploy and where-used (planned) |
 | later | The remaining features below, one milestone at a time |
 
 Platforms come before new features, so every feature after 0.12.0 is built and tested on
@@ -189,7 +190,7 @@ All of them are read-only and use standard SAP paths. `sql` keeps the `read-tabl
 tables, row limits) and fails closed on views: a view is read only when its base tables are all
 allowed. `read-table` has the same check, and a dictionary refusal there is now `STOP` with exit 2.
 In MCP, every deploy is refused when the live source holds a configured secret. Where-used for
-`MSAG` is planned for 0.19.0. The behavior, the limits per release and the differences from the
+`MSAG` is planned for 0.20.0. The behavior, the limits per release and the differences from the
 earlier tooling are in [Getting started](getting-started.md), [MCP server](mcp.md),
 [Behavior differences](behavior-differences.md) and the [changelog](../CHANGELOG.md).
 
@@ -248,7 +249,8 @@ reading an old version, and deploy, create or delete of `TEXT`. The behavior and
 
 | Feature | Reference command | Path |
 | :--- | :--- | :--- |
-| Message classes, text pool deploy (planned for 0.19.0; the read of a text pool shipped in 0.18.4) | `MSAG` `TEXT` | ADT? |
+| Text pool deploy (planned for 0.19.0; the read of a text pool shipped in 0.18.4) | `TEXT` | ADT? |
+| Message classes (planned for 0.20.0) | `MSAG` | ADT? |
 | CDS views | `DDLS` | ADT? |
 | Enhancement implementations | `ENHO` | ADT? |
 
@@ -262,8 +264,8 @@ reading an old version, and deploy, create or delete of `TEXT`. The behavior and
 | Package export and drift | `export`, `drift` | standard? |
 | Own locks (SM12), unlock | `locks`, `unlock` | standard? |
 | ATC | `atc` | ADT |
-| `check`: syntax-check ABAP source files without writing, even for objects that do not exist yet (#21) | new | ADT? |
-| Create a transport request (#23) | new | ADT? |
+| `check <dir>`: syntax-check the ABAP files under a directory, also for objects that do not exist yet; whether that needs a temporary object on the system is decided in its design note (#21, planned for 0.19.0) | new | ADT? |
+| Create a transport request (#23, planned for 0.19.0) | new | ADT? |
 
 ### SAP_BASIS 758 follow-ups
 
@@ -300,7 +302,7 @@ decided later.
 | Feature | Reference command | Path |
 | :--- | :--- | :--- |
 | `doctor`: installed objects, capabilities | new | ADT, RFC |
-| Connection ID prefix per server so systems with the same SID can share one configuration file (#29) | new | none (configuration) |
+| Connection ID prefix per server so systems with the same SID can share one configuration file (#29, planned for 0.19.0) | new | none (configuration) |
 
 ## MCP server (0.14.0)
 
