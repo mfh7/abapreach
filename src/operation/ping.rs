@@ -254,6 +254,7 @@ impl SystemFacts {
 }
 
 /// Whether any non-empty secret, raw or squeezed, contains one of `parts` (ASCII case ignored).
+/// Scrubbing alone can leave a fragment of a secret, as `***D1` for secrets `H` and `t_HD1`.
 fn held(parts: &[&str], secrets: &[String]) -> bool {
     let parts: Vec<String> = parts.iter().map(|part| part.to_ascii_lowercase()).collect();
 
@@ -266,9 +267,8 @@ fn held(parts: &[&str], secrets: &[String]) -> bool {
 }
 
 /// A value as every line, the doctor and the MCP structure print it: [`clean`] on its own, and `***`
-/// when the raw value, its squeezed form or the printed value is part of a secret (see [`held`]):
-/// scrubbing can leave a fragment, as `***D1` for secrets `H` and `t_HD1`, or a value that is a
-/// fragment of a secret. `None` when nothing is left to print.
+/// when the raw value, its squeezed form or the printed value is part of a secret (see [`held`]).
+/// `None` when nothing is left to print.
 fn shown(text: &str, secrets: &[String]) -> Option<String> {
     let shown = clean(text, secrets)?;
 
@@ -306,11 +306,11 @@ fn secret_ranges(text: &str, secrets: &[String]) -> Vec<Range<usize>> {
 }
 
 /// An instance name as it is printed. The squeezed raw name is split (the scrub can break the shape):
-/// a host or a SID of the `<host>_<SID>_<NN>` shape prints `***` when a secret holds it or when it
-/// overlaps an occurrence of a secret in the name, so no part of a secret stays beside a masked
-/// part. With a part masked, the parts and the number (always kept) are joined, then scrubbed and
-/// cut last, so the cut never hides the shape; with none masked the name prints as [`clean`] prints
-/// it. A name without the shape gets [`shown`] as a whole.
+/// a host or a SID of the `<host>_<SID>_<NN>` shape prints `***` when a secret holds it, as the cut
+/// leaves it, or when it overlaps an occurrence of a secret in the name, so no part of a secret
+/// stays beside a masked part. With a part masked, the parts and the number are joined, then
+/// scrubbed and cut last, so the cut never hides the shape; with none masked the name prints as
+/// [`clean`] prints it. A name without the shape gets [`shown`] as a whole.
 fn shown_instance(name: &str, secrets: &[String]) -> Option<String> {
     let squeezed = squeeze(name);
 
@@ -319,18 +319,46 @@ fn shown_instance(name: &str, secrets: &[String]) -> Option<String> {
     };
 
     let ranges = secret_ranges(&squeezed, secrets);
-    let masked = |part: &str, start: usize| {
-        held(&[part], secrets)
+    // The cut runs last, so a part is tested as the characters it still prints: the 64 characters of
+    // `x` + 64 `h` + `y` are all of the 65 `h` host that prints, and a host that long leaves the SID
+    // two characters or none. `***` is three characters, the length of a SID, so masking a part does
+    // not change what the other one prints.
+    let printed = |part: &str, start: usize| -> String {
+        part.chars()
+            .take(VALUE_MAX.saturating_sub(start))
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    };
+    let masked = |texts: &[&str], start: usize, len: usize| {
+        let texts: Vec<&str> = texts
+            .iter()
+            .copied()
+            .filter(|text| !text.is_empty())
+            .collect();
+
+        held(&texts, secrets)
             || ranges
                 .iter()
-                .any(|range| range.start < start + part.len() && start < range.end)
+                .any(|range| range.start < start + len && start < range.end)
     };
-    let (host_masked, system_masked) = (masked(host, 0), masked(system, host.len() + 1));
+    let host_printed = printed(host, 0);
+    let system_printed = printed(system, host.chars().count() + 1);
+    let (host_masked, system_masked) = (
+        masked(&[host.trim(), &host_printed], 0, host.len()),
+        masked(
+            &[system.trim(), &system_printed],
+            host.len() + 1,
+            system.len(),
+        ),
+    );
 
     if !host_masked && !system_masked {
         return clean(name, secrets);
     }
 
+    // The number is never tested, but the scrub still runs last: when the number is itself a whole
+    // secret it prints `***`, as any other value does.
     clean(
         &format!(
             "{}_{}_{number}",

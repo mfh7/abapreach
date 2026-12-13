@@ -615,6 +615,32 @@ fn an_adt_instance_name_masks_the_parts_a_secret_holds_or_overlaps_and_is_cut_la
 }
 
 #[test]
+fn a_host_that_is_a_fragment_of_a_secret_once_cut_or_trimmed_is_masked() {
+    let adt = |name: &str, password: &str| {
+        let fake = adt_fake(feed(name)).0;
+        let exit = ping_configured("adt", "HD1", password, None, fake);
+
+        expect(&exit, 0, "");
+
+        exit.stdout
+    };
+    let line = |stdout: &str| stdout.lines().nth(1).unwrap().to_owned();
+
+    // The cut would print the 64 `h` of the password inside the 65 `h` host: all of it.
+    let password = format!("x{}y", "h".repeat(64));
+    let stdout = adt(&format!("{}_HD1_00", "h".repeat(65)), &password);
+
+    assert_eq!(line(&stdout), "instance ***_HD1_00");
+    assert!(!stdout.contains("hhhh"), "{stdout}");
+
+    // The space between host and SID is no part of `xapphosty`: the host prints trimmed, so it goes.
+    let stdout = adt("apphost _HD1_00", "xapphosty");
+
+    assert_eq!(line(&stdout), "instance ***_HD1_00");
+    assert!(!stdout.contains("apphost"), "{stdout}");
+}
+
+#[test]
 fn a_format_character_inside_the_adt_name_keeps_the_sid_checked() {
     for (name, code, stderr, sid) in [
         ("apphost_H\u{200B}D1_00", 0, String::new(), "HD1"),
