@@ -16,8 +16,7 @@ use crate::operation::text::squeeze;
 use crate::transport::{Request, SadtTransport, TransportError};
 use std::path::Path;
 
-/// The warning of `read --version 99999`: the file holds the source unchanged, so it stays
-/// deployable, and the marker goes to stderr.
+/// The warning of `read --version 99999`: the marker goes to stderr, never into the file.
 pub const INACTIVE_WARNING: &str = "W: version 99999 is the inactive version (not activated yet)";
 
 /// One `read --version`: the object as `versions` names it, the five-digit version and the file.
