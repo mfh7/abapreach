@@ -269,6 +269,29 @@ fn over_rfc_the_structure_carries_the_six_fields_and_the_timed_invoke() {
 }
 
 #[test]
+fn a_host_that_is_a_fragment_of_a_secret_once_cut_is_masked_in_the_structure() {
+    // The password starts at the first character and holds 64 `h`: the cut would print them all out
+    // of the 65 `h` host, in the text and in the structure.
+    let mut rig = rig_with("HD1", &format!("x{}y", "h".repeat(64)), ROUTE);
+
+    rig.rfc(Ok(SystemInfo {
+        instance: format!("{}_HD1_00", "h".repeat(65)),
+        ..common::system_info()
+    }));
+
+    let result = rig.call(json!({"conn": "QAS_100"}));
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.structured["instance"], "***_HD1_00");
+    assert!(
+        !result.structured.to_string().contains("hhhh"),
+        "{}",
+        result.structured
+    );
+    assert!(!result.text.contains("hhhh"), "{}", result.text);
+}
+
+#[test]
 fn a_sid_that_a_secret_holds_is_masked_in_the_text_and_the_structure() {
     // The password `t_hD1` holds the RFCSYSID `hD1`: the structure carries `***`, as the text does.
     let mut rig = rig_with("HD1", "t_hD1", ROUTE);
