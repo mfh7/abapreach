@@ -806,7 +806,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             None => TypeArg::Standard(parse::<CreateKind>(
                 type_text,
                 &format!(
-                    "type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN{}",
+                    "type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT{}",
                     extension_kinds
                         .iter()
                         .map(|kind| format!(", {}", kind.token()))

@@ -182,13 +182,13 @@ fn an_extension_that_defines_text_is_refused() {
 }
 
 #[test]
-#[should_panic(expected = "extension option prog is a standard create argument")]
+#[should_panic(expected = "extension colliding: option prog is a standard create argument")]
 fn an_extension_option_with_the_id_prog_is_refused() {
     let _ = Registry::new().with(Colliding { kinds: &PROG_KINDS });
 }
 
 #[test]
-#[should_panic(expected = "extension option prog is a standard create argument")]
+#[should_panic(expected = "extension colliding: option prog is a standard create argument")]
 fn an_extension_option_with_the_long_flag_prog_is_refused() {
     let _ = Registry::new().with(Colliding {
         kinds: &PROG_LONG_KINDS,

@@ -332,7 +332,8 @@ fn the_tool_schemas_carry_the_m5_arguments() {
         assert_eq!(
             kinds,
             [
-                "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN"
+                "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN",
+                "TEXT"
             ],
             "{name}"
         );

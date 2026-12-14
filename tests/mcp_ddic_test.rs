@@ -258,6 +258,15 @@ fn answer(source: &str, secret: &Rc<RefCell<Option<String>>>, live: &LiveText) -
 
             run_output(&nonce, "DEPLOY", &body, "ACTIVE")
         }
+        "CREATE" if text => run_output(
+            &nonce,
+            "CREATE",
+            &[
+                fact("FILE_HASH", &file_hash(POOL)),
+                fact("RESULT_HASH", &file_hash(POOL)),
+            ],
+            "ACTIVE",
+        ),
         "CREATE_SIM" => match secret.borrow().as_deref() {
             Some(text) => run_output(&nonce, "CREATE_SIM", &[error(text)], "REJECTED"),
             None => run_output(&nonce, "CREATE_SIM", &[], "SIMULATED_OK"),
@@ -545,7 +554,7 @@ fn the_schemas_name_the_new_types_the_arguments_and_the_footprint() {
         "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"
     ]);
     let create = json!([
-        "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN"
+        "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"
     ]);
 
     for name in ["abap_read_source", "abap_simulate", "abap_deploy"] {
@@ -1710,4 +1719,149 @@ fn under_confirm_a_text_deploy_shows_the_owner_and_the_request_before_run_2() {
 
     assert!(shown.contains("tr: DEVK900001"), "{shown}");
     assert!(shown.contains("owner: FUGR"), "{shown}");
+}
+
+fn text_create(extra: Value) -> Value {
+    with(
+        json!({"conn": "DEV_100", "type": "TEXT", "name": "zprog", "source": POOL}),
+        extra,
+    )
+}
+
+#[test]
+fn a_text_create_takes_the_cli_refusals_before_any_connection() {
+    let mut lab = lab(TOKEN, present());
+    let without_file = json!({"conn": "DEV_100", "type": "TEXT", "name": "zprog"});
+
+    assert_error(
+        &lab.plain("abap_create_simulate", without_file),
+        "source (the XML) is required for TEXT",
+    );
+    assert_error(
+        &lab.plain(
+            "abap_create_simulate",
+            with(text_create(json!({})), json!({"name": "xprog"})),
+        ),
+        "a created name must start with Z or Y: xprog",
+    );
+
+    for (extra, expected) in [
+        (
+            json!({"text": "A description"}),
+            "--text and --package do not apply to TEXT: the owner decides",
+        ),
+        (
+            json!({"package": "ZPKG"}),
+            "--text and --package do not apply to TEXT: the owner decides",
+        ),
+        (json!({"prog": "ZREPORT"}), "prog only applies to TRAN"),
+        (json!({"fugr": "ZFUGR"}), "--fugr is only valid for FUNC"),
+        (json!({"subc": "1"}), "--subc only applies to PROG"),
+        (
+            json!({"owner": "DTEL"}),
+            "owner must be one of PROG, CLAS, FUGR",
+        ),
+    ] {
+        assert_error(
+            &lab.plain("abap_create_simulate", text_create(extra)),
+            expected,
+        );
+    }
+
+    // An owner is a TEXT argument: a DDIC create refuses it as the CLI does.
+    assert_error(
+        &lab.plain(
+            "abap_create_simulate",
+            with(dtel_create(), json!({"owner": "PROG"})),
+        ),
+        "owner only applies to TEXT",
+    );
+    assert_eq!((lab.opened(), lab.posts()), ((0, 0), 0));
+}
+
+#[test]
+fn a_text_create_simulates_and_writes_under_one_token_and_binds_the_owner() {
+    let mut lab = lab(TOKEN, present());
+    let arguments = text_create(json!({"owner": "PROG", "tr": "DEVK900001"}));
+    let simulated = lab.plain("abap_create_simulate", arguments.clone());
+
+    assert_ok(&simulated);
+    assert_eq!(simulated.structured["status"], "SIMULATED_OK");
+
+    let payloads = posted(&lab);
+
+    assert_eq!(value(&payloads[0], "MODE"), "CREATE_SIM");
+    assert_eq!(value(&payloads[0], "OWNER"), "PROG");
+    assert_eq!(value(&payloads[0], "TR"), "DEVK900001");
+
+    // The token binds the owner, the request and the pool: a call that differs redeems nothing.
+    for change in [
+        json!({"owner": "CLAS"}),
+        json!({"tr": "DEVK900002"}),
+        json!({"source": old_pool()}),
+    ] {
+        let other = with(arguments.clone(), change);
+        let wrong = lab.plain("abap_create", with_token(other, &token_of(&simulated)));
+
+        assert_error(&wrong, "does not match");
+    }
+
+    assert_eq!(lab.posts(), 1);
+
+    let created = lab.plain("abap_create", with_token(arguments, &token_of(&simulated)));
+
+    assert_ok(&created);
+    assert_eq!(created.structured["status"], "ACTIVE");
+    assert!(created.text.contains("CREATE: ACTIVE"), "{}", created.text);
+    assert_eq!((lab.posts(), lab.classes()), (2, 0));
+
+    let payloads = posted(&lab);
+
+    assert_eq!(value(&payloads[1], "MODE"), "CREATE");
+    assert_eq!(value(&payloads[1], "OWNER"), "PROG");
+    assert_eq!(value(&payloads[1], "TR"), "DEVK900001");
+}
+
+#[test]
+fn a_text_create_refuses_an_owner_that_already_has_a_pool_as_the_cli_does() {
+    let mut lab = lab(TOKEN, present());
+
+    *lab.secret.borrow_mut() =
+        Some("zprog already has a text pool in EN; use deploy TEXT".to_owned());
+
+    let simulated = lab.plain(
+        "abap_create_simulate",
+        text_create(json!({"owner": "PROG"})),
+    );
+
+    assert!(simulated.is_error, "{}", simulated.text);
+    assert_eq!(simulated.structured["status"], "REJECTED");
+    assert!(
+        simulated.text.contains("already has a text pool"),
+        "{}",
+        simulated.text
+    );
+    assert!(simulated.structured.get("plan_token").is_none());
+    assert_eq!(lab.posts(), 1);
+}
+
+#[test]
+fn under_confirm_a_text_create_shows_the_owner_before_it_writes() {
+    let mut lab = lab(CONFIRM, present());
+    let arguments = text_create(json!({"owner": "PROG"}));
+    let token = token_of(&lab.plain("abap_create_simulate", arguments));
+    let mut session = FakeSession::typing("ZPROG");
+    let created = lab.call(
+        &mut session,
+        "abap_create",
+        with_token(text_create(json!({"owner": "PROG"})), &token),
+    );
+
+    assert_ok(&created);
+    assert_eq!(session.asked(), 1);
+
+    let shown = &session.forms[0].0.message;
+
+    assert!(shown.contains("CREATE on DEV_100"), "{shown}");
+    assert!(shown.contains("owner: PROG"), "{shown}");
 }

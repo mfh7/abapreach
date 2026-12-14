@@ -1866,7 +1866,7 @@ fn the_tool_list_offers_the_type_and_the_option_where_the_hook_says() {
             properties["type"]["enum"],
             json!([
                 "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN",
-                "XTEST"
+                "TEXT", "XTEST"
             ]),
             "{name}"
         );
@@ -1928,7 +1928,7 @@ fn the_unknown_type_texts_of_the_tools_list_the_extension_type() {
 
     assert_eq!(
         created.text,
-        "STOP: type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, XTEST"
+        "STOP: type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, XTEST"
     );
     assert!(
         deleted
@@ -2631,7 +2631,7 @@ static SAME_OPTION_KINDS: [ExtensionKind; 2] = [
 static YOPT_KIND_B: KindSpec = spec_with(&YOPT, "YOTHER");
 
 #[test]
-#[should_panic(expected = "extension option text is a standard create argument")]
+#[should_panic(expected = "extension colliding: option text is a standard create argument")]
 fn an_option_id_that_is_a_standard_argument_is_refused() {
     let _ = Registry::new().with(Colliding {
         kinds: &TEXT_ID_KINDS,
@@ -2640,7 +2640,7 @@ fn an_option_id_that_is_a_standard_argument_is_refused() {
 }
 
 #[test]
-#[should_panic(expected = "extension option source is a standard create argument")]
+#[should_panic(expected = "extension colliding: option source is a standard create argument")]
 fn the_ddic_source_option_is_reserved_against_an_extension() {
     let _ = Registry::new().with(Colliding {
         kinds: &SOURCE_ID_KINDS,
@@ -2649,7 +2649,7 @@ fn the_ddic_source_option_is_reserved_against_an_extension() {
 }
 
 #[test]
-#[should_panic(expected = "extension option package is a standard create argument")]
+#[should_panic(expected = "extension colliding: option package is a standard create argument")]
 fn an_option_long_that_is_a_standard_argument_is_refused() {
     let _ = Registry::new().with(Colliding {
         kinds: &PACKAGE_LONG_KINDS,
