@@ -1498,10 +1498,15 @@ fn execute(
             tr,
             simulate,
             backend,
+            owner,
             ..
         } => {
             if prog.is_some() && !matches!(kind, TypeArg::Runner(Kind::Tran)) {
                 return stop(runner_cli::PROG_RULE);
+            }
+
+            if owner.is_some() && !matches!(kind, TypeArg::Runner(Kind::Text)) {
+                return stop("--owner applies only to TEXT");
             }
 
             let kind = match kind {
@@ -1553,6 +1558,7 @@ fn execute(
                                 package: package.as_deref(),
                                 text: text.as_deref(),
                                 tr: tr.as_deref(),
+                                owner,
                             };
 
                             return create_ddic::create(
@@ -1572,7 +1578,7 @@ fn execute(
                                 package: package.as_deref(),
                                 text: text.as_deref(),
                             },
-                            owner: None,
+                            owner,
                         };
 
                         return simulate_ddic::simulate(

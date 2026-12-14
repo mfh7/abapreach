@@ -110,14 +110,14 @@ pub enum Command {
     },
     /// Creates one object; a `PROG` create with a FILE then simulates a deploy of that file
     Create {
-        #[arg(value_parser = standard_type::<CreateKind>())]
+        #[arg(value_parser = create_type::<CreateKind>())]
         kind: TypeArg<CreateKind>,
         name: String,
 
-        /// A `PROG` create only: the source a simulate deploy checks after `CREATE: ACTIVE`.
+        /// A `PROG` create: the source a simulate deploy checks after `CREATE: ACTIVE`. DTEL, DOMA, TABL, TTYP and TEXT: the XML file; for TEXT the shape `read TEXT` writes.
         file: Option<PathBuf>,
 
-        /// Required except for DTEL, DOMA, TABL and TTYP, whose description is in the XML file.
+        /// Required except for DTEL, DOMA, TABL and TTYP, whose description is in the XML file, and for TEXT, which takes none.
         #[arg(long, required_if_eq_any = TEXT_REQUIRED)]
         text: Option<String>,
 
@@ -138,13 +138,17 @@ pub enum Command {
         #[arg(long)]
         tr: Option<String>,
 
-        /// For DTEL, DOMA, TABL, TTYP and TRAN a simulate still creates and deletes a temporary
-        /// class in $TMP.
+        /// For DTEL, DOMA, TABL, TTYP, TRAN and TEXT a simulate still creates and deletes a
+        /// temporary class in $TMP.
         #[arg(long)]
         simulate: bool,
 
         #[arg(long)]
         backend: Option<Backend>,
+
+        /// A `TEXT` create only: the owner of the pool when several objects share the name.
+        #[arg(long)]
+        owner: Option<Owner>,
 
         #[arg(long)]
         conn: String,
@@ -484,7 +488,7 @@ impl AlvColumns {
 pub const RUNNER_KINDS: [Kind; 5] = [Kind::Dtel, Kind::Doma, Kind::Tabl, Kind::Ttyp, Kind::Tran];
 
 /// The types `read` and `deploy` take through the temporary class: [`RUNNER_KINDS`] and the text
-/// pool, which has no create or delete.
+/// pool, which has no delete.
 pub const READ_RUNNER_KINDS: [Kind; 6] = [
     Kind::Dtel,
     Kind::Doma,
@@ -493,6 +497,10 @@ pub const READ_RUNNER_KINDS: [Kind; 6] = [
     Kind::Tran,
     Kind::Text,
 ];
+
+/// The types `create` takes through the temporary class: [`RUNNER_KINDS`] and the text pool. `delete`
+/// and the MCP write tool keep [`RUNNER_KINDS`].
+pub const CREATE_RUNNER_KINDS: [Kind; 6] = READ_RUNNER_KINDS;
 
 /// The `kind` values of `create` that need `--text`: a DDIC object takes its description from the
 /// XML file, every other type has none.
@@ -628,13 +636,13 @@ impl<K: PartialEq> PartialEq<K> for TypeArg<K> {
     }
 }
 
-/// The standard types plus the DDIC and transaction types.
-fn standard_type<K: ValueEnum + Clone + Send + Sync + 'static>()
+/// The standard types plus the types of [`CREATE_RUNNER_KINDS`].
+fn create_type<K: ValueEnum + Clone + Send + Sync + 'static>()
 -> impl TypedValueParser<Value = TypeArg<K>> {
-    extended_type::<K>(&RUNNER_KINDS, Vec::new())
+    extended_type::<K>(&CREATE_RUNNER_KINDS, Vec::new())
 }
 
-/// [`standard_type`] for `read` and `deploy`, which also take `TEXT`.
+/// The standard types plus the types of [`READ_RUNNER_KINDS`], for `read` and `deploy`.
 fn read_type<K: ValueEnum + Clone + Send + Sync + 'static>()
 -> impl TypedValueParser<Value = TypeArg<K>> {
     extended_type::<K>(&READ_RUNNER_KINDS, Vec::new())
@@ -727,7 +735,10 @@ pub fn command(registry: &Registry) -> clap::Command {
         .mut_subcommand("create", positional(["kind", "name", "file"]))
         .mut_subcommand("create", |sub| {
             sub.mut_arg("kind", |arg| {
-                arg.value_parser(extended_type::<CreateKind>(&RUNNER_KINDS, creates.clone()))
+                arg.value_parser(extended_type::<CreateKind>(
+                    &CREATE_RUNNER_KINDS,
+                    creates.clone(),
+                ))
             })
         })
         // An extension type has no XML description either: its create needs `--text`.
