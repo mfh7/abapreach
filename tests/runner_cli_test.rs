@@ -329,15 +329,25 @@ fn delete_accepts_the_new_types_and_refuses_bad_names_before_a_connection() {
         "write and delete accept only Z and Y names: ADTEL",
     );
     assert_stop(
+        &["delete", "TEXT:ABC", "--plan", "p"],
+        "write and delete accept only Z and Y names: ABC",
+    );
+    assert_stop(
+        &[
+            "delete", "PROG:ZP", "DTEL:ZD", "--owner", "CLAS", "--plan", "p",
+        ],
+        "--owner applies only to TEXT",
+    );
+    assert_stop(
         &["delete", "DTEL", "--plan", "p"],
         "error: invalid value 'DTEL' for '<TYPE:NAME>...': delete target must be TYPE:NAME \
-         (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN): \"DTEL\"\n\n\
+         (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT): \"DTEL\"\n\n\
          For more information, try '--help'.",
     );
     assert_stop(
         &["delete", "VIEW:ZV", "--plan", "p"],
         "error: invalid value 'VIEW:ZV' for '<TYPE:NAME>...': delete target must be TYPE:NAME \
-         (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN): \"VIEW:ZV\"\n\n\
+         (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT): \"VIEW:ZV\"\n\n\
          For more information, try '--help'.",
     );
 }
@@ -402,7 +412,7 @@ fn the_help_of_read_states_the_temporary_class() {
 fn the_help_of_simulate_states_the_temporary_class() {
     for (verb, types) in [
         ("create", "DTEL, DOMA, TABL, TTYP, TRAN and TEXT"),
-        ("delete", "DTEL, DOMA, TABL, TTYP and TRAN"),
+        ("delete", "DTEL, DOMA, TABL, TTYP, TRAN and TEXT"),
     ] {
         let text = help(&[verb, "--help"]);
 

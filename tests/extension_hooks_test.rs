@@ -639,7 +639,7 @@ fn the_unknown_type_texts_list_the_extension_type() {
         "{create}"
     );
     assert!(
-        delete.contains("delete target must be TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|XTEST)"),
+        delete.contains("delete target must be TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT|XTEST)"),
         "{delete}"
     );
 }
@@ -663,7 +663,7 @@ fn without_an_extension_the_type_is_an_unknown_type() {
         "{read}"
     );
     assert!(
-        delete.contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN)"),
+        delete.contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT)"),
         "{delete}"
     );
     assert!(option.contains("unexpected argument '--note'"), "{option}");
@@ -777,6 +777,70 @@ fn an_option_of_the_type_given_with_a_standard_type_is_refused_before_any_connec
 
     assert_eq!(message, "STOP: --note only applies to XTEST");
     assert!(state.borrow().runs.is_empty());
+}
+
+#[test]
+fn an_owner_of_a_text_row_stops_the_batch_before_the_extension_dispatches() {
+    let (registry, state) = registry();
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json").display().to_string();
+    let mut fake = Fake::default();
+    let exit = cli(
+        &[
+            "delete",
+            "XTEST:ZX",
+            "--simulate",
+            "--owner",
+            "CLAS",
+            "--plan",
+            &plan,
+            "--conn",
+            "dev_100",
+        ],
+        directory.path(),
+        &mut fake,
+        &registry,
+    );
+
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert_eq!(exit.stderr, "STOP: --owner applies only to TEXT");
+    assert_eq!(fake.opens(), (0, 0, 0, 0));
+    // The extension is never asked: the option rule comes before its preflight.
+    assert!(state.borrow().preflights.is_empty());
+    assert!(!directory.path().join("plan.json").exists());
+}
+
+#[test]
+fn a_text_row_and_an_extension_type_are_refused_before_a_backend_is_opened() {
+    let (registry, _) = registry();
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json").display().to_string();
+
+    let cases: [(&[&str], &[&str]); 3] = [
+        (&["XTEST:ZX", "TEXT:ZT"], &["--simulate"]),
+        (&["XTEST:ZX", "TEXT:ZT"], &["--simulate", "--owner", "CLAS"]),
+        (&["TEXT:ZT", "XTEST:ZX"], &[]),
+    ];
+
+    for (rows, extra) in cases {
+        let mut args = vec!["delete", rows[0], rows[1], "--plan", &plan];
+
+        args.extend(extra.iter().copied());
+        args.extend(["--conn", "dev_100"]);
+
+        let mut fake = Fake::default();
+        let exit = cli(&args, directory.path(), &mut fake, &registry);
+
+        assert_eq!(exit.code, 2, "{args:?}: {}", exit.stderr);
+        assert_eq!(
+            exit.stderr,
+            "STOP: a TEXT row cannot share a batch with an extension type; delete the pool in \
+             its own command",
+            "{args:?}"
+        );
+        assert_eq!(fake.opens(), (0, 0, 0, 0), "{args:?}");
+        assert!(!directory.path().join("plan.json").exists(), "{args:?}");
+    }
 }
 
 // ---- hook g: read and create outside the router ----------------------------------------------

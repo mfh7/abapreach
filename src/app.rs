@@ -1,6 +1,6 @@
 use crate::backend::{BackendKind, Failure, OperationKind, Router, Selection, SelectionReason};
 use crate::cli::{
-    Backend, Command, DeleteKind, DeleteTarget, LineRange, ObjectKind, Subc, TypeArg,
+    Backend, Command, DeleteKind, DeleteTarget, LineRange, ObjectKind, Owner, Subc, TypeArg,
 };
 use crate::config::{
     Config, ConfigPaths, Connection, LocalCredentialsPermission, local_credentials_permission,
@@ -967,6 +967,14 @@ fn execute(
     registry: &Registry,
     options: &ExtensionOptions,
 ) -> Exit {
+    // The option rules of a delete batch come first: the extension path below dispatches a batch
+    // before the rows of the temporary class are checked.
+    if let Command::Delete { targets, owner, .. } = &command
+        && let Err(message) = runner_cli::check_delete_owner(targets, *owner)
+    {
+        return stop(message);
+    }
+
     // A batch with an extension type is refused by the extension before the first object, and
     // before any connection; its rows never run over ADT.
     if let Command::Delete {
@@ -979,15 +987,22 @@ fn execute(
         && let Some(refusal) = extension_delete_refusal(targets, registry, connection)
     {
         return match refusal {
-            Ok(()) => delete_with_extension(
-                targets,
-                *simulate,
-                tr.as_deref(),
-                plan,
-                connection,
-                factories,
-                registry,
-            ),
+            Ok(()) => {
+                // A text pool runs in the temporary class, which the extension path does not hold.
+                if let Err(message) = runner_cli::check_delete_extension_batch(targets) {
+                    return stop(message);
+                }
+
+                delete_with_extension(
+                    targets,
+                    *simulate,
+                    tr.as_deref(),
+                    plan,
+                    connection,
+                    factories,
+                    registry,
+                )
+            }
             Err(message) => stop(message),
         };
     }
@@ -1173,6 +1188,7 @@ fn execute(
             simulate,
             tr,
             plan,
+            owner,
             ..
         } => route(
             OperationKind::Delete,
@@ -1192,6 +1208,7 @@ fn execute(
                         tr.as_deref(),
                         simulate,
                         &plan,
+                        owner,
                     );
                 }
 
@@ -1983,6 +2000,7 @@ fn delete_runner_attempt(
     tr: Option<&str>,
     simulate: bool,
     plan: &Path,
+    owner: Option<Owner>,
 ) -> Attempt {
     // The ADT side needs a stateful session for its own rows and the runner cycle needs one on
     // ADT HTTP; a release without one runs the batch over RFC.
@@ -2030,6 +2048,7 @@ fn delete_runner_attempt(
             cancel.clone(),
         )
         .with_class_reuse()
+        .with_owner(owner)
         .with_announce(announce_on_stderr);
         let mut outcome = runner.guarded(targets, |runner| {
             let mut outcome = {

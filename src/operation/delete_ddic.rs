@@ -31,7 +31,7 @@
 //! held, because a Ctrl-C after the guard ends leaves the process before the outcome is printed.
 
 use crate::backend::{BackendKind, Failure};
-use crate::cli::{DeleteKind, DeleteTarget};
+use crate::cli::{DeleteKind, DeleteTarget, Owner};
 use crate::config::Connection;
 use crate::domain::{Outcome, Status};
 use crate::operation::delete::{DeleteBackend, DeleteReply, ObjectFacts, Reconcile, RowPlan};
@@ -44,7 +44,7 @@ use crate::operation::runner::{
 };
 use crate::operation::runner_evidence::{Expect, Proof, confirm, judge, read_evidence};
 use crate::operation::runner_reconcile::{
-    Clock, Intent, ReadRun, Subject, SystemClock, Verdict, reconcile, settle,
+    Clock, Intent, ReadRun, Subject, SystemClock, Verdict, reconcile, settle, uncertainty,
 };
 use crate::operation::runner_route::random_nonce;
 use crate::operation::runner_template::{OutType, TEMPLATES, generate_for};
@@ -99,7 +99,8 @@ pub struct DdicDelete<'a> {
     cancel: CancelFlag,
     nonce: Box<dyn FnMut() -> String + 'a>,
     clock: Box<dyn Clock + 'a>,
-    /// `TYPE`, `NAME` of every row of the batch in execution order.
+    /// `TYPE`, `NAME` of every row of the batch in execution order, but a text pool, which no row
+    /// depends on.
     rows: Vec<(String, String)>,
     /// Printed for the row just handled.
     lines: Vec<String>,
@@ -119,6 +120,8 @@ pub struct DdicDelete<'a> {
     unsent: Option<(Failure, String)>,
     /// The runner class of the last run, for the reconciliation.
     runner: Option<String>,
+    /// The owner of every `TEXT` row of the batch; the other rows carry none.
+    owner: Option<Owner>,
     /// The CLI turns the shared class of a multi-row batch on; MCP leaves it off.
     reuse: bool,
     /// Where the name of the shared class is printed; the CLI sets it.
@@ -145,6 +148,7 @@ impl<'a> DdicDelete<'a> {
             started: 0,
             unsent: None,
             runner: None,
+            owner: None,
             reuse: false,
             announce: None,
             scope: None,
@@ -155,6 +159,13 @@ impl<'a> DdicDelete<'a> {
     /// batch with fewer than two runner rows keeps the cycle of a single run.
     pub fn with_class_reuse(mut self) -> Self {
         self.reuse = true;
+
+        self
+    }
+
+    /// The owner every `TEXT` row of the batch names, for a name that several objects share.
+    pub fn with_owner(mut self, owner: Option<Owner>) -> Self {
+        self.owner = owner;
 
         self
     }
@@ -309,6 +320,7 @@ impl<'a> DdicDelete<'a> {
         request.tr = tr;
         request.plan = plan;
         request.batch = &pairs;
+        request.owner = self.owner.filter(|_| kind == Kind::Text);
 
         let lines = payload::encode(&request)?;
         let run_mode = match mode {
@@ -324,7 +336,13 @@ impl<'a> DdicDelete<'a> {
             &self.cancel,
         )?;
 
-        settle(&mut run, &nonce, run_mode);
+        if kind == Kind::Text {
+            // A text pool is never reconciled, so the note of `settle` would announce what does
+            // not happen.
+            run.uncertain = uncertainty(&run.end, &nonce, run_mode).is_some();
+        } else {
+            settle(&mut run, &nonce, run_mode);
+        }
 
         // An answered POST whose status cannot be believed retires the class of the batch: its
         // run may still be going, so the close must not delete it.
@@ -396,9 +414,15 @@ impl<'a> DdicDelete<'a> {
         }
     }
 
-    /// The definition and the TADIR row must be gone in a new session; the run's word alone does
-    /// not make a delete.
+    /// A DDIC or transaction row: the definition and the TADIR row must be gone in a new session;
+    /// the run's word alone does not make a delete. A text pool is the exception below.
     fn confirm_gone(&mut self, kind: Kind, name: &str) -> DeleteReply {
+        // A text pool has no definition table for a new session to read: the read-back of the run
+        // is its proof, as for `deploy TEXT`.
+        if kind == Kind::Text {
+            return DeleteReply::Deleted;
+        }
+
         let runner = self.runner.clone().unwrap_or_default();
         let mut evidence = read_evidence(&mut *self.open, kind, name, &runner);
 
@@ -435,6 +459,14 @@ impl DeleteBackend for DdicDelete<'_> {
         let DeleteKind::Runner(kind) = kind else {
             return Reconcile::Failed(format!("{kind} is not a runner type"));
         };
+
+        if kind == Kind::Text {
+            return Reconcile::Failed(
+                "a text pool cannot be settled from a new session; check with read before retrying"
+                    .to_owned(),
+            );
+        }
+
         // The class belongs to the batch: one it retired may still be going and is reported by
         // its run, never proven. The read takes a class name, so it takes one no class has.
         let runner = match self.scope {
@@ -502,6 +534,7 @@ impl DeleteBackend for DdicDelete<'_> {
     fn begin(&mut self, rows: &[(DeleteKind, String)], tr: Option<&str>) -> Result<(), String> {
         self.rows = rows
             .iter()
+            .filter(|(kind, _)| *kind != DeleteKind::Runner(Kind::Text))
             .map(|(kind, name)| (kind.token().to_owned(), name.clone()))
             .collect();
 
@@ -720,9 +753,15 @@ fn cycle(
     payload_lines: &[String],
     cancel: &CancelFlag,
 ) -> Result<RunnerRun, String> {
+    // The text pool runs the shared DDIC body, as `read` does; the payload names the type.
+    let name = if kind == Kind::Text {
+        Kind::Dtel.token()
+    } else {
+        kind.token()
+    };
     let template = TEMPLATES
         .iter()
-        .find(|template| template.name == kind.token())
+        .find(|template| template.name == name)
         .ok_or_else(|| format!("no runner template for {}", kind.token()))?;
     let build = |class: &str, out: OutType| generate_for(template, class, payload_lines, out);
     let operation = format!("delete {}", kind.token());
@@ -801,14 +840,24 @@ fn ready(kind: Kind, name: &str, report: &Report) -> RowPlan {
 
     let value = |key: &str| fact(report, key).unwrap_or("-");
     let request = value("REQUEST");
-    let mut lines = vec![format!(
-        "DELETE {} {name} package {} author {} TR {request}",
-        kind.token(),
-        value("PACKAGE"),
-        value("AUTHOR")
-    )];
+    let mut lines = vec![if kind == Kind::Text {
+        format!(
+            "DELETE TEXT {name} program {} package {} TR {request}",
+            value("PROGRAM"),
+            value("PACKAGE")
+        )
+    } else {
+        format!(
+            "DELETE {} {name} package {} author {} TR {request}",
+            kind.token(),
+            value("PACKAGE"),
+            value("AUTHOR")
+        )
+    }];
 
-    if kind == Kind::Tran {
+    if kind == Kind::Text {
+        lines.push(format!("SOURCE TEXTPOOL {hash}"));
+    } else if kind == Kind::Tran {
         // The hashed definition is the six live lines; a missing transaction is NOT_FOUND, so
         // there is no `NO_ACTIVE` marker. The program and cinfo are shown with the plan.
         lines.push(format!("PROGRAM {}", value("PROGRAM")));

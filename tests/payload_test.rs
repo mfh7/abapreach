@@ -1265,23 +1265,43 @@ fn a_text_read_carries_the_name_and_the_owner_only_when_given() {
 }
 
 #[test]
-fn the_owner_is_refused_outside_a_text_read_simulate_deploy_or_create() {
-    // None of these modes takes an XML file.
-    let mut others = vec![
-        valid(Mode::Read, Kind::Dtel, ""),
-        valid(Mode::Delete, Kind::Dtel, ""),
-    ];
+fn the_owner_is_refused_for_every_type_but_text() {
+    for mode in [Mode::Read, Mode::DeleteSim, Mode::Delete] {
+        for kind in ALL_KINDS {
+            let mut request = valid(mode, kind, "");
 
-    others.extend(
-        ALL_MODES
-            .into_iter()
-            .filter(|mode| matches!(mode, Mode::DeleteSim | Mode::Delete))
-            .map(|mode| Request::new(mode, Kind::Text, "ZPROG", NONCE)),
-    );
+            request.owner = Some(Owner::Prog);
 
-    for mut request in others {
-        request.owner = Some(Owner::Prog);
-
-        assert_eq!(err(&request), "--owner does not apply to this operation");
+            assert_eq!(
+                err(&request),
+                "--owner does not apply to this operation",
+                "{mode:?} {kind:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn a_text_delete_carries_the_owner_and_the_request_and_no_batch_entry_of_its_own() {
+    for mode in [Mode::DeleteSim, Mode::Delete] {
+        let mut request = valid(mode, Kind::Text, "");
+
+        request.owner = Some(Owner::Clas);
+        request.tr = Some("DEVK900001");
+
+        let doc = decode(&encoded(&request));
+
+        assert_eq!(one(&doc, "OWNER"), "CLAS");
+        assert_eq!(one(&doc, "TR"), "DEVK900001");
+        assert_eq!(one(&doc, "TYPE"), "TEXT");
+    }
+}
+
+#[test]
+fn only_the_deploy_simulate_of_a_text_pool_refuses_a_request() {
+    let mut request = Request::new(Mode::Simulate, Kind::Text, "ZPROG", NONCE);
+
+    request.tr = Some("DEVK900001");
+
+    assert_eq!(err(&request), "--tr does not apply to this operation");
 }

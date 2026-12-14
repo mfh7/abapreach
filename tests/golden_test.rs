@@ -126,7 +126,8 @@ fn the_cli_golden_texts_name_the_new_types_the_prog_option_and_the_footprint() {
 
     for file in ["err-delete-unknown-type.txt", "err-delete-bad-target.txt"] {
         assert!(
-            golden("new", file).contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN)"),
+            golden("new", file)
+                .contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT)"),
             "{file}"
         );
     }
@@ -440,4 +441,13 @@ fn an_unknown_mcp_type_is_refused_with_the_list_that_names_the_ddic_and_transact
         ),
         "{message}"
     );
+
+    // The MCP write tool does not take `TEXT` yet.
+    let (is_error, message) = mcp_text(
+        "abap_delete_simulate",
+        json!({"conn": "DEV_100", "objects": ["TEXT:ZT"]}),
+    );
+
+    assert!(is_error);
+    assert!(message.ends_with("TTYP|TRAN): \"TEXT:ZT\""), "{message}");
 }

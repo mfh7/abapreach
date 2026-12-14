@@ -65,14 +65,12 @@ impl DeleteKind {
             Self::Intf => 3,
             Self::Prog => 4,
             Self::Fugr => 5,
-            Self::Runner(Kind::Tran) => 0,
+            // A text pool goes before its owner.
+            Self::Runner(Kind::Tran | Kind::Text) => 0,
             Self::Runner(Kind::Ttyp) => 6,
             Self::Runner(Kind::Tabl) => 7,
             Self::Runner(Kind::Dtel) => 8,
             Self::Runner(Kind::Doma) => 9,
-            // TEXT is not a delete type, so `Runner(Kind::Text)` is never built; the arm only
-            // keeps the match exhaustive.
-            Self::Runner(Kind::Text) => unreachable!("TEXT has no delete"),
             Self::Extension(kind) => kind.spec().delete_rank,
         }
     }
