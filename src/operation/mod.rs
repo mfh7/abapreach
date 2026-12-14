@@ -3,6 +3,7 @@ pub mod aunit;
 pub mod check;
 pub mod create;
 pub mod create_ddic;
+pub mod create_tr;
 pub mod delete;
 pub mod delete_adt;
 pub mod delete_ddic;
