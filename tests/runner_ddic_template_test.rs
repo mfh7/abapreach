@@ -187,9 +187,10 @@ fn the_dispatcher_serves_all_seven_modes_and_refuses_tran() {
 #[test]
 fn every_mode_handler_ends_only_in_statuses_its_modes_accept() {
     // The sets are the statuses the parser accepts for the modes a handler serves.
-    let handlers: [(&str, &[&str]); 8] = [
+    let handlers: [(&str, &[&str]); 9] = [
         ("do_read", &["OK", "NOT_FOUND", "REJECTED"]),
         ("simulate_text", &["SIMULATED_OK", "NO_CHANGES", "REJECTED"]),
+        ("create_text", &["SIMULATED_OK", "REJECTED"]),
         ("write_text", &["ACTIVE", "REJECTED"]),
         (
             "do_deploy",
@@ -245,7 +246,7 @@ fn a_text_simulate_reads_the_pool_parses_the_file_and_writes_nothing() {
     let pool = body(&all, "read_text_pool");
 
     assert!(body(&all, "run_type").contains(
-        "IF mv_type = `TEXT` AND mv_mode <> `READ` AND mv_mode <> `SIMULATE` AND mv_mode <> `DEPLOY`."
+        "IF mv_type = `TEXT` AND mv_mode <> `READ` AND mv_mode <> `SIMULATE` AND mv_mode <> `DEPLOY`\n       AND mv_mode <> `CREATE_SIM` AND mv_mode <> `CREATE`."
     ));
     assert_order(
         &body(&all, "do_deploy"),
@@ -398,6 +399,60 @@ fn a_text_deploy_records_the_request_writes_the_logon_language_and_proves_the_re
     // Only the logon language is written, and nothing deletes a pool.
     for other in ["DELETE TEXTPOOL", "COMMIT"] {
         assert!(!write.contains(other), "{other}");
+    }
+}
+
+#[test]
+fn a_text_create_needs_an_owner_without_a_pool_and_writes_through_the_deploy_write() {
+    let all = text("DTEL");
+    let create = body(&all, "create_text");
+
+    assert_order(
+        &body(&all, "do_create"),
+        &[
+            "IF mv_type = `TEXT`.",
+            "create_text( )",
+            "create_package( )",
+        ],
+    );
+    assert!(
+        body(&all, "check_values")
+            .contains("AND mv_mode <> `CREATE_SIM` AND mv_mode <> `CREATE` )")
+    );
+    // The pool is read and refused first, the package and request come before the plan, only CREATE writes.
+    assert_order(
+        &create,
+        &[
+            "read_live( )",
+            "IF mt_tpool IS NOT INITIAL.",
+            "already has a text pool in { sy-langu }; use deploy TEXT",
+            "parse_file( )",
+            "object_package( )",
+            "check_transport(",
+            "CREATE TEXT { mv_name } program { mv_text_program } package { mv_devclass } TR",
+            "IF mv_mode = `CREATE_SIM`.",
+            "finish( `SIMULATED_OK` )",
+            "write_text( )",
+        ],
+    );
+    // The write refuses a pool that appeared since the simulate, under the lock, before it replaces it.
+    assert_order(
+        &body(&all, "write_text"),
+        &[
+            "lock_object(",
+            "IF mv_mode = `CREATE` AND mt_tpool IS NOT INITIAL.",
+            "mt_tpool = lt_write.",
+            "INSERT TEXTPOOL",
+        ],
+    );
+
+    for write in [
+        "INSERT TEXTPOOL",
+        "lock_object(",
+        "record_object(",
+        "COMMIT",
+    ] {
+        assert!(!create.contains(write), "{write}");
     }
 }
 
