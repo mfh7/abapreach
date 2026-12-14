@@ -1265,7 +1265,7 @@ fn a_text_read_carries_the_name_and_the_owner_only_when_given() {
 }
 
 #[test]
-fn the_owner_is_refused_outside_a_text_read_or_simulate() {
+fn the_owner_is_refused_outside_a_text_read_simulate_or_deploy() {
     // None of these modes takes an XML file.
     let mut others = vec![
         valid(Mode::Read, Kind::Dtel, ""),
@@ -1275,7 +1275,7 @@ fn the_owner_is_refused_outside_a_text_read_or_simulate() {
     others.extend(
         ALL_MODES
             .into_iter()
-            .filter(|mode| !matches!(mode, Mode::Read | Mode::Simulate))
+            .filter(|mode| !matches!(mode, Mode::Read | Mode::Simulate | Mode::Deploy))
             .map(|mode| Request::new(mode, Kind::Text, "ZPROG", NONCE)),
     );
 

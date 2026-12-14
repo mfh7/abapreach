@@ -1713,10 +1713,6 @@ fn execute(
 
                     let checked = runner_cli::check_deploy(kind, &name, tr.as_deref(), &options);
 
-                    if kind == Kind::Text && !simulate && checked.is_ok() {
-                        return stop("deploy TEXT writes nothing yet; run it with --simulate");
-                    }
-
                     if simulate && checked.is_ok() {
                         let xml = match read_xml(&file) {
                             Ok(xml) => xml,
@@ -1754,6 +1750,7 @@ fn execute(
                             tr: tr.as_deref(),
                             base: base.as_deref(),
                             origin: Origin::Cli,
+                            owner,
                         };
 
                         return deploy_ddic::deploy(
