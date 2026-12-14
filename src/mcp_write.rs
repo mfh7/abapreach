@@ -574,9 +574,11 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         let mut deadline = Deadline::start(self.limits.call);
         let connection = self.writer(arguments)?;
 
-        if let Some(kind) = runner::runner_type_of(arguments) {
+        if let Some(kind) = runner::runner_read_type_of(arguments) {
             return self.runner_deploy(connection, kind, arguments, execute, session, deadline);
         }
+
+        runner::owner_of(arguments, None)?;
 
         let kind = parse::<ObjectKind>(required(arguments, "type")?, READ_TYPES)?;
         let name = required(arguments, "name")?;
@@ -1684,7 +1686,7 @@ fn listing_of(report: &delete::DeleteReport) -> Vec<String> {
 }
 
 /// Whether the operation of a ticket runs a temporary class: its type, or a row of its batch, is
-/// a DDIC or transaction type.
+/// a DDIC or transaction type or `TEXT`.
 fn uses_runner(ticket: &Ticket) -> bool {
     let rows = ticket.fields.get("objects").map_or("", String::as_str);
 
@@ -1932,7 +1934,7 @@ pub fn confirmation_summary_with(
         let keys = ["type", "name", "prog", "subc"]
             .into_iter()
             .chain(options)
-            .chain(["include", "fugr", "package", "tr", "text"]);
+            .chain(["include", "fugr", "package", "tr", "text", "owner"]);
 
         for key in keys {
             if let Some(value) = ticket.fields.get(key) {
@@ -2039,7 +2041,7 @@ impl<G: WriteGate> McpTools<'_, G> {
             "abap_activate" => self.activate(arguments, true, session),
             "abap_aunit" => self.aunit(arguments, session),
             "abap_run" => self.run(arguments, session),
-            "abap_read_source" if runner::runner_type_of(arguments).is_some() => {
+            "abap_read_source" if runner::runner_read_type_of(arguments).is_some() => {
                 self.runner_read(arguments, session)
             }
             _ => {

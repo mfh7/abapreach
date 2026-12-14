@@ -483,7 +483,9 @@ fn tool_arguments_follow_the_contract() {
 
     assert_eq!(
         properties("abap_read_source"),
-        set(&["conn", "type", "name", "include", "fugr", "main", "lines"])
+        set(&[
+            "conn", "type", "name", "include", "fugr", "main", "owner", "lines"
+        ])
     );
     assert_eq!(
         properties("abap_read_table"),
@@ -503,6 +505,7 @@ fn tool_arguments_follow_the_contract() {
             "fugr",
             "create_include",
             "main",
+            "owner",
             "plan_token"
         ])
     );

@@ -2,7 +2,7 @@
 //! (framing, negotiation, discovery); what a tool does lives behind [`ToolHandler`], and a write
 //! is never decided by anything a client sends.
 
-use crate::cli::RUNNER_KINDS;
+use crate::cli::{READ_RUNNER_KINDS, RUNNER_KINDS};
 use crate::extension::{ExtensionKind, Verbs};
 use crate::operation::deploy::CancelFlag;
 use crate::operation::read_table::MCP_MAX_ROWS;
@@ -62,13 +62,14 @@ pub const WRITE_TOOLS: [&str; 8] = [
 /// offered on its own opt-in (`mcp_run`), not on `mcp_write`.
 pub const RUN_TOOLS: [&str; 2] = ["abap_run", "abap_aunit"];
 
-/// Whether `token` names a DDIC or transaction type: the types that run through a temporary class.
+/// Whether `token` names a DDIC or transaction type or `TEXT`: the types that run through a
+/// temporary class.
 pub fn is_runner_type(token: &str) -> bool {
-    RUNNER_KINDS.iter().any(|kind| kind.token() == token)
+    READ_RUNNER_KINDS.iter().any(|kind| kind.token() == token)
 }
 
-/// Whether a call takes the single in-flight slot: a write tool, and a read of a DDIC or
-/// transaction type, which creates and deletes a temporary class.
+/// Whether a call takes the single in-flight slot: a write tool, and a read of a DDIC,
+/// transaction or text pool type, which creates and deletes a temporary class.
 pub fn holds_slot(name: &str, arguments: Option<&Map<String, Value>>) -> bool {
     WRITE_TOOLS.contains(&name)
         || RUN_TOOLS.contains(&name)
@@ -1001,6 +1002,14 @@ fn build_tools(
         "string",
         "plan_token from the matching simulate call with identical arguments",
     );
+    let deploy_token = property(
+        "string",
+        "plan_token from the matching simulate call with identical arguments. A TEXT deploy is the exception: tr goes on this call only.",
+    );
+    let owner = property(
+        "string",
+        "TEXT only: the owner of the text pool when several objects share the name: PROG, CLAS or FUGR",
+    );
     let source = property(
         "string",
         "Full source, sent as is (exactly one of source or edits)",
@@ -1026,7 +1035,7 @@ fn build_tools(
         "boolean",
         "Create the include of a program if it does not exist",
     );
-    let runner_tokens: Vec<&str> = RUNNER_KINDS.iter().map(|kind| kind.token()).collect();
+    let runner_tokens: Vec<&str> = READ_RUNNER_KINDS.iter().map(|kind| kind.token()).collect();
     let source_kinds: Vec<&str> = ["PROG", "FUNC", "CLAS", "INTF"]
         .into_iter()
         .chain(runner_tokens.iter().copied())
@@ -1037,14 +1046,16 @@ fn build_tools(
             .filter(move |kind| kind.spec().verbs.contains(verb))
             .map(|kind| kind.token())
     };
+    // Create and delete keep the plain runner types: create over MCP has no text pool yet, and
+    // delete refuses TEXT until E-e2.
     let create_kinds: Vec<&str> = ["PROG", "FUGR", "FUNC", "CLAS", "INTF"]
         .into_iter()
-        .chain(runner_tokens.iter().copied())
+        .chain(RUNNER_KINDS.iter().map(|kind| kind.token()))
         .chain(with_verb(Verbs::CREATE))
         .collect();
     let delete_kinds: Vec<&str> = ["PROG", "FUGR", "FUNC", "CLAS", "INTF"]
         .into_iter()
-        .chain(runner_tokens.iter().copied())
+        .chain(RUNNER_KINDS.iter().map(|kind| kind.token()))
         .chain(with_verb(Verbs::DELETE))
         .collect();
     let main = property(
@@ -1060,7 +1071,7 @@ fn build_tools(
         "conn": conn, "type": object_type(&source_kinds), "name": name, "source": source,
         "edits": edits, "base": base,
         "tr": tr, "include": include, "fugr": fugr, "create_include": create_include,
-        "main": main,
+        "main": main, "owner": owner,
     });
     let mut create_properties = json!({
         "conn": conn, "type": object_type(&create_kinds), "name": name,
@@ -1080,7 +1091,7 @@ fn build_tools(
     }
 
     let delete_properties = json!({"conn": conn, "objects": objects, "tr": tr});
-    let with_token = |properties: &Value| {
+    let with_token = |properties: &Value, token: &Value| {
         let mut properties = properties.clone();
 
         properties["plan_token"] = token.clone();
@@ -1089,10 +1100,10 @@ fn build_tools(
     let mut tools = vec![
         tool(
             "abap_read_source",
-            "Read live source and its hash. Read-only for PROG, FUNC, CLAS and INTF. For DTEL, DOMA, TABL, TTYP and TRAN it creates and deletes a temporary class in $TMP on the SAP system (no definition is written), takes the single in-flight slot, and returns the XML (TRAN: six lines) and its hash.",
+            "Read live source and its hash. Read-only for PROG, FUNC, CLAS and INTF. For DTEL, DOMA, TABL, TTYP, TRAN and TEXT it creates and deletes a temporary class in $TMP on the SAP system (no definition is written), takes the single in-flight slot, and returns the XML (TRAN: six lines) and its hash.",
             json!({
                 "conn": conn, "type": object_type(&source_kinds), "name": name,
-                "include": include, "fugr": fugr, "main": main,
+                "include": include, "fugr": fugr, "main": main, "owner": owner,
                 "lines": property("string", "Line range A-B (one-based, inclusive); returns a partial excerpt and the hash of the whole source"),
             }),
             &["conn", "type", "name"],
@@ -1192,14 +1203,14 @@ fn build_tools(
         tools.extend([
             write_tool(
                 "abap_simulate",
-                "Simulate a source or XML deploy, or an edits deploy (diff and checks). For DTEL, DOMA, TABL and TTYP it creates and deletes a temporary class in $TMP (no definition is written). Issues a plan_token only if the simulation is OK.",
+                "Simulate a source or XML deploy, or an edits deploy (diff and checks). For DTEL, DOMA, TABL, TTYP and TEXT it creates and deletes a temporary class in $TMP (no definition is written); a TEXT simulate takes no tr. Issues a plan_token only if the simulation is OK.",
                 deploy_properties.clone(),
                 &["conn", "type", "name"],
             ),
             write_tool(
                 "abap_deploy",
-                "Deploy source, XML or edits to SAP (WRITE). TRAN has no deploy. Needs a plan_token from abap_simulate with identical arguments; single use, 15 minutes.",
-                with_token(&deploy_properties),
+                "Deploy source, XML or edits to SAP (WRITE). TRAN has no deploy. TEXT replaces the text pool of the logon language and takes tr on this call only (the simulate takes none and the token does not bind it). Needs a plan_token from abap_simulate with identical arguments; single use, 15 minutes.",
+                with_token(&deploy_properties, &deploy_token),
                 &["conn", "type", "name", "plan_token"],
             ),
             write_tool(
@@ -1211,7 +1222,7 @@ fn build_tools(
             write_tool(
                 "abap_create",
                 "Create a new object in SAP (WRITE, without source except the XML of DTEL, DOMA, TABL and TTYP). Needs a plan_token from abap_create_simulate with identical arguments.",
-                with_token(&create_properties),
+                with_token(&create_properties, &token),
                 &["conn", "type", "name", "plan_token"],
             ),
             write_tool(
@@ -1223,7 +1234,7 @@ fn build_tools(
             write_tool(
                 "abap_delete",
                 "Delete objects in SAP (WRITE, permanent; the user always confirms). Needs a plan_token from abap_delete_simulate with the same objects and tr.",
-                with_token(&delete_properties),
+                with_token(&delete_properties, &token),
                 &["conn", "objects", "plan_token"],
             ),
             write_tool(
@@ -1235,7 +1246,7 @@ fn build_tools(
             write_tool(
                 "abap_activate",
                 "Activate own inactive Z/Y objects in SAP (WRITE). Needs a plan_token from abap_activate_simulate with the same objects.",
-                with_token(&activate_properties),
+                with_token(&activate_properties, &token),
                 &["conn", "objects", "plan_token"],
             ),
         ]);
@@ -1419,7 +1430,7 @@ mod tests {
                    "params": {"name": "abap_read_source", "arguments": {"type": kind}}})
         };
 
-        for kind in ["DTEL", "DOMA", "TABL", "TTYP", "TRAN"] {
+        for kind in ["DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"] {
             let (reply, calls, shutdown) = call_after_eof(&read(kind));
             let reply = reply.unwrap();
 

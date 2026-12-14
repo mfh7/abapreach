@@ -57,6 +57,7 @@ const TOKEN: &str = r#"{"mcp_write":"token"}"#;
 const CONFIRM: &str = r#"{"mcp_write":"confirm"}"#;
 const OFF: &str = r#"{"mcp_write":"off"}"#;
 const LIVE: &str = include_str!("fixtures/m6/read_dtel.xml");
+const POOL: &str = include_str!("fixtures/m6/text_pool.xml");
 const PREFIX: &str = "YCL_ABAPREACH_RUN_";
 const PAYLOAD_PREFIX: &str = "    lv_b64 = lv_b64 && '";
 const TCODE: &str = "ZTRAN";
@@ -106,6 +107,10 @@ fn rows_of(xml: &str) -> Vec<String> {
         .split('\n')
         .map(str::to_owned)
         .collect()
+}
+
+fn old_pool() -> String {
+    POOL.replace("Test program", "Old program")
 }
 
 fn changed() -> String {
@@ -171,8 +176,33 @@ fn answer(source: &str, secret: &Rc<RefCell<Option<String>>>, live: &LiveText) -
     let payload = payload_of(source);
     let nonce = value(&payload, "NONCE");
     let tran = value(&payload, "TYPE") == "TRAN";
+    let text = value(&payload, "TYPE") == "TEXT";
 
     match value(&payload, "MODE").as_str() {
+        "READ" if text => {
+            let mut body: Vec<String> = rows_of(POOL).iter().map(|text| row(text)).collect();
+
+            body.push(fact("HASH", &file_hash(POOL)));
+
+            run_output(&nonce, "READ", &body, "OK")
+        }
+        "SIMULATE" if text => {
+            let mut body = vec![fact("HASH", &file_hash(&old_pool()))];
+
+            body.extend(rows_of(&old_pool()).iter().map(|text| row(text)));
+
+            run_output(&nonce, "SIMULATE", &body, "SIMULATED_OK")
+        }
+        "DEPLOY" if text => {
+            let body = vec![
+                fact("HASH", &file_hash(&old_pool())),
+                fact("PACKAGE", "$TMP"),
+                fact("FILE_HASH", &file_hash(POOL)),
+                fact("RESULT_HASH", &file_hash(POOL)),
+            ];
+
+            run_output(&nonce, &value(&payload, "MODE"), &body, "ACTIVE")
+        }
         "READ" if tran => {
             let lines = [
                 format!("TRAN {TCODE}"),
@@ -512,7 +542,7 @@ fn the_schemas_name_the_new_types_the_arguments_and_the_footprint() {
     let find = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
     let types = |name: &str| find(name)["inputSchema"]["properties"]["type"]["enum"].clone();
     let source = json!([
-        "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN"
+        "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"
     ]);
     let create = json!([
         "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN"
@@ -1555,4 +1585,129 @@ fn the_tools_name_no_new_write_tool() {
             "abap_activate"
         ]
     );
+}
+
+// ---- the text pool -------------------------------------------------------------------------------
+
+fn with(mut arguments: Value, extra: Value) -> Value {
+    for (key, value) in extra.as_object().unwrap() {
+        arguments[key] = value.clone();
+    }
+
+    arguments
+}
+
+fn text_deploy(extra: Value) -> Value {
+    with(
+        json!({"conn": "DEV_100", "type": "TEXT", "name": "zprog", "source": POOL}),
+        extra,
+    )
+}
+
+/// The payloads of the classrun POSTs the fake SAP got, in order.
+fn posted(lab: &Lab) -> Vec<Vec<(String, String)>> {
+    let sap = lab.sessions.sap.borrow();
+
+    sap.posted.iter().map(|source| payload_of(source)).collect()
+}
+
+#[test]
+fn a_text_read_takes_the_owner_and_the_slot_and_returns_the_pool() {
+    let mut lab = lab(TOKEN, present());
+    let mut session = FakeSession::new(true);
+    let arguments = json!({"conn": "DEV_100", "type": "TEXT", "name": "zprog", "owner": "CLAS"});
+    let result = lab.call(&mut session, "abap_read_source", arguments);
+
+    assert_ok(&result);
+    assert_eq!(session.asked(), 0);
+    assert_eq!(result.structured["source"], rows_of(POOL).join("\n"));
+    assert_eq!(result.structured["hash"], file_hash(POOL));
+    assert_eq!((lab.posts(), lab.classes()), (1, 0));
+    assert_eq!(value(&posted(&lab)[0], "OWNER"), "CLAS");
+}
+
+#[test]
+fn the_owner_is_refused_for_every_type_but_text_and_must_name_an_owner_kind() {
+    let mut lab = lab(TOKEN, present());
+    let cases = [
+        ("abap_read_source", json!({"type": "DTEL", "name": "ZDTEL"})),
+        ("abap_read_source", json!({"type": "PROG", "name": "ZPROG"})),
+        ("abap_simulate", dtel(LIVE)),
+        (
+            "abap_simulate",
+            json!({"type": "PROG", "name": "ZP", "source": "x"}),
+        ),
+    ];
+
+    for (tool, arguments) in cases {
+        let arguments = with(arguments, json!({"conn": "DEV_100", "owner": "PROG"}));
+
+        assert_error(&lab.plain(tool, arguments), "owner only applies to TEXT");
+    }
+
+    let bad = text_deploy(json!({"owner": "XYZ"}));
+
+    assert_error(
+        &lab.plain("abap_simulate", bad),
+        "owner must be one of PROG, CLAS, FUGR",
+    );
+    assert_eq!((lab.opened(), lab.posts()), ((0, 0), 0));
+}
+
+#[test]
+fn a_text_deploy_simulates_without_a_request_and_writes_with_it_under_one_token() {
+    let mut lab = lab(TOKEN, present());
+    let with_request = text_deploy(json!({"tr": "DEVK900001"}));
+
+    assert_error(
+        &lab.plain("abap_simulate", with_request),
+        "--tr does not apply to this operation",
+    );
+    assert_eq!(lab.posts(), 0);
+
+    let simulated = lab.plain("abap_simulate", text_deploy(json!({"owner": "PROG"})));
+
+    assert_ok(&simulated);
+    assert_eq!(simulated.structured["status"], "SIMULATED_OK");
+
+    let token = token_of(&simulated);
+    let other = text_deploy(json!({"owner": "CLAS", "tr": "DEVK900001"}));
+    let wrong = lab.plain("abap_deploy", with_token(other, &token));
+
+    assert_error(&wrong, "does not match");
+    assert_eq!(lab.posts(), 1);
+
+    let write = text_deploy(json!({"owner": "PROG", "tr": "devk900001"}));
+    let deployed = lab.plain("abap_deploy", with_token(write, &token));
+
+    assert_ok(&deployed);
+    assert_eq!(deployed.structured["status"], "ACTIVE");
+    assert_eq!((lab.posts(), lab.classes()), (3, 0));
+
+    let payloads = posted(&lab);
+
+    for (index, request) in [(0, ""), (1, ""), (2, "DEVK900001")] {
+        assert_eq!(value(&payloads[index], "OWNER"), "PROG", "{index}");
+        assert_eq!(value(&payloads[index], "TR"), request, "{index}");
+    }
+
+    assert_eq!(value(&payloads[2], "MODE"), "DEPLOY");
+    assert_eq!(value(&payloads[2], "BASE"), file_hash(&old_pool()));
+}
+
+#[test]
+fn under_confirm_a_text_deploy_shows_the_owner_and_the_request_before_run_2() {
+    let mut lab = lab(CONFIRM, present());
+    let token = token_of(&lab.plain("abap_simulate", text_deploy(json!({"owner": "FUGR"}))));
+    let mut session = FakeSession::typing("ZPROG");
+    let write = text_deploy(json!({"owner": "FUGR", "tr": "DEVK900001"}));
+    let deployed = lab.call(&mut session, "abap_deploy", with_token(write, &token));
+
+    assert_ok(&deployed);
+    assert_eq!(session.asked(), 1);
+
+    let shown = &session.forms[0].0.message;
+
+    assert!(shown.contains("tr: DEVK900001"), "{shown}");
+    assert!(shown.contains("owner: FUGR"), "{shown}");
 }
