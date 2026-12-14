@@ -1572,6 +1572,7 @@ fn execute(
                                 package: package.as_deref(),
                                 text: text.as_deref(),
                             },
+                            owner: None,
                         };
 
                         return simulate_ddic::simulate(
@@ -1692,8 +1693,14 @@ fn execute(
             create_include,
             fugr,
             main,
+            owner,
             ..
         } => {
+            // Before the type split, as for `read`.
+            if owner.is_some() && !matches!(kind, TypeArg::Runner(Kind::Text)) {
+                return stop("--owner applies only to TEXT");
+            }
+
             let kind = match kind {
                 TypeArg::Standard(kind) => kind,
                 TypeArg::Runner(kind) => {
@@ -1705,6 +1712,10 @@ fn execute(
                     };
 
                     let checked = runner_cli::check_deploy(kind, &name, tr.as_deref(), &options);
+
+                    if kind == Kind::Text && !simulate && checked.is_ok() {
+                        return stop("deploy TEXT writes nothing yet; run it with --simulate");
+                    }
 
                     if simulate && checked.is_ok() {
                         let xml = match read_xml(&file) {
@@ -1720,6 +1731,7 @@ fn execute(
                                 base: base.as_deref(),
                                 origin: Origin::Cli,
                             },
+                            owner,
                         };
 
                         return simulate_ddic::simulate(

@@ -1244,6 +1244,7 @@ fn a_secret_in_the_live_definition_does_not_stop_the_cli_deploy_simulate() {
             base: None,
             origin: Origin::Cli,
         },
+        owner: None,
     };
     let exit = simulate(&connection, None, &request, &mut lab.sessions);
 

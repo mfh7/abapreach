@@ -23,6 +23,7 @@
 
 use crate::app::{Exit, Factories, Opened, stop};
 use crate::backend::{BackendKind, Failure, Selection};
+use crate::cli::Owner;
 use crate::config::Connection;
 use crate::domain::Origin;
 use crate::hash::{local_source_lines, normalize, source_hash};
@@ -97,6 +98,8 @@ pub struct DdicSimulate<'a> {
     pub xml: &'a str,
     pub tr: Option<&'a str>,
     pub simulation: Simulation<'a>,
+    /// `TEXT` only: the owner of the text pool, when more than one object bears the name.
+    pub owner: Option<Owner>,
 }
 
 pub fn simulate(
@@ -158,6 +161,7 @@ fn payload(
 
     run.xml = Some(request.xml);
     run.tr = request.tr;
+    run.owner = request.owner;
 
     match request.simulation {
         Simulation::Deploy { base, .. } => run.base = base.filter(|_| validate_base),
@@ -609,7 +613,10 @@ fn confirm(
     expect: &Expect<'_>,
     print: &mut Print,
 ) -> Option<String> {
-    let (None, Some(runner)) = (&run.leftover, &run.name) else {
+    // A text pool has no definition table that a new session could read.
+    let (None, Some(runner), false) =
+        (&run.leftover, &run.name, attempt.request.kind == Kind::Text)
+    else {
         return None;
     };
     let open = attempt.open;
@@ -643,15 +650,20 @@ struct Live {
     hash: String,
 }
 
+/// The `HASH` fact of a run, when it reported one.
+fn reported_hash(report: &Report) -> Option<&str> {
+    report
+        .facts
+        .iter()
+        .find(|fact| fact.key == "HASH")
+        .map(|fact| fact.value.as_str())
+}
+
 /// The rows and the hash of the live definition. A run that rejected before it read the definition
 /// has neither. The rows are data from a remote system: they must be deployable XML, and their
 /// hash must be the hash the run reported.
 fn live_of(report: &Report) -> Result<Option<Live>, String> {
-    let reported = report
-        .facts
-        .iter()
-        .find(|fact| fact.key == "HASH")
-        .map(|fact| fact.value.as_str());
+    let reported = reported_hash(report);
     let lines: Vec<String> = report
         .lines
         .iter()
@@ -689,6 +701,23 @@ fn live_of(report: &Report) -> Result<Option<Live>, String> {
     Ok(Some(Live { rows, hash }))
 }
 
+/// A `TEXT` run that did not reject has read the live pool, an empty one included, and reports
+/// its hash: no hash is a broken run, never a way past `--base`.
+fn text_live(
+    kind: Kind,
+    report: &Report,
+    live: Result<Option<Live>, String>,
+) -> Result<Option<Live>, String> {
+    // The fact comes before the rows: a run with rows and no hash would fail the row hash compare
+    // first, which is the wrong reason.
+    if kind == Kind::Text && report.status != RunStatus::Rejected && reported_hash(report).is_none()
+    {
+        return Err("the runner returned no live hash for the text pool".to_owned());
+    }
+
+    live
+}
+
 fn join(lines: &[String]) -> String {
     let mut text = lines.join("\n");
 
@@ -706,7 +735,7 @@ fn deploy_report(
     (base, origin): (Option<&str>, Origin),
     mut print: Print,
 ) -> Flow {
-    let live = match live_of(report) {
+    let live = match text_live(attempt.request.kind, report, live_of(report)) {
         Ok(live) => live,
         Err(message) => {
             print.stderr.push(format!(
@@ -756,6 +785,11 @@ fn deploy_report(
         return Flow::Done(match confirm(attempt, run, &expect, &mut print) {
             Some(why) => partial_deploy(run, report.status.token(), &why, print),
             None => {
+                // A text pool shows its live hash on every outcome that read it.
+                if let (Kind::Text, Some(live)) = (attempt.request.kind, &live) {
+                    print.stdout.push(format!("live hash {}", live.hash));
+                }
+
                 print.stdout.push("no changes".to_owned());
 
                 print.finish(run, 0)
@@ -777,6 +811,12 @@ fn deploy_report(
         }
 
         print.stdout.push(format!("live hash {}", live.hash));
+    } else if attempt.request.kind == Kind::Text
+        && let Some(hash) = reported_hash(report)
+    {
+        // A wide row ends the run after the hash with no rows back: the pool was read, so a text
+        // pool shows its hash too.
+        print.stdout.push(format!("live hash {hash}"));
     }
 
     print.stdout.extend(texts(report, Level::Info));

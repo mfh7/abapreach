@@ -187,8 +187,9 @@ fn the_dispatcher_serves_all_seven_modes_and_refuses_tran() {
 #[test]
 fn every_mode_handler_ends_only_in_statuses_its_modes_accept() {
     // The sets are the statuses the parser accepts for the modes a handler serves.
-    let handlers: [(&str, &[&str]); 6] = [
+    let handlers: [(&str, &[&str]); 7] = [
         ("do_read", &["OK", "NOT_FOUND", "REJECTED"]),
+        ("simulate_text", &["SIMULATED_OK", "NO_CHANGES", "REJECTED"]),
         (
             "do_deploy",
             &[
@@ -234,6 +235,66 @@ fn every_mode_handler_ends_only_in_statuses_its_modes_accept() {
             }
         }
     }
+}
+
+#[test]
+fn a_text_simulate_reads_the_pool_parses_the_file_and_writes_nothing() {
+    let all = text("DTEL");
+    let simulate = body(&all, "simulate_text");
+    let pool = body(&all, "read_text_pool");
+
+    assert!(
+        body(&all, "run_type")
+            .contains("IF mv_type = `TEXT` AND mv_mode <> `READ` AND mv_mode <> `SIMULATE`.")
+    );
+    assert_order(
+        &body(&all, "do_deploy"),
+        &["IF mv_type = `TEXT`.", "simulate_text( )", "read_live( )"],
+    );
+    assert_order(
+        &simulate,
+        &[
+            "read_live( )",
+            "iv_key = `HASH`",
+            "emit_rows( )",
+            "parse_file( )",
+            "rows_hash( lt_file )",
+            "finish( `NO_CHANGES` )",
+            "finish( `SIMULATED_OK` )",
+        ],
+    );
+
+    for write in [
+        "INSERT TEXTPOOL",
+        "DELETE TEXTPOOL",
+        "lock_object(",
+        "COMMIT",
+    ] {
+        assert!(!simulate.contains(write), "{write}");
+    }
+
+    // No text pool is an empty one, and the info line counts its rows in the singular too.
+    assert_order(
+        &pool,
+        &[
+            "READ TEXTPOOL lv_program INTO mt_tpool",
+            "IF sy-subrc <> 0.",
+            "CLEAR mt_tpool.",
+        ],
+    );
+    assert!(simulate.contains("lv_unit = COND #( WHEN lv_count = 1 THEN `row` ELSE `rows` )."));
+
+    // SIMULATE cannot end NOT_FOUND: a missing owner is a rejection there.
+    assert!(pool.contains("COND #( WHEN mv_mode = `READ` THEN `NOT_FOUND` ELSE `REJECTED` )"));
+    assert!(!pool.contains("finish( `NOT_FOUND` )"));
+    assert_order(
+        &body(&all, "parse_file"),
+        &[
+            "RESULT tpool = mt_file_tpool",
+            "DELETE ADJACENT DUPLICATES FROM lt_keys COMPARING id key",
+            "TEXT file has more than one row with the same ID and KEY",
+        ],
+    );
 }
 
 #[test]

@@ -66,7 +66,7 @@ pub enum Command {
     /// Writes a file to one existing object; `--simulate` checks it and saves nothing
     #[command(after_help = "TRAN has no deploy; use create or delete.")]
     Deploy {
-        #[arg(value_parser = standard_type::<ObjectKind>())]
+        #[arg(value_parser = read_type::<ObjectKind>())]
         kind: TypeArg<ObjectKind>,
         name: String,
         file: PathBuf,
@@ -75,7 +75,7 @@ pub enum Command {
         /// and saves nothing; the object must exist. No check runs when the file equals the live
         /// source, or when SAP reports the check of a `PROG` include at its first activation under
         /// `--main` as not processed; that case gives a warning, not a rejection. For DTEL, DOMA,
-        /// TABL and TTYP a simulate still creates and deletes a temporary class in $TMP.
+        /// TABL, TTYP and TEXT a simulate still creates and deletes a temporary class in $TMP.
         #[arg(long)]
         simulate: bool,
 
@@ -100,6 +100,10 @@ pub enum Command {
         /// The main program of a `PROG` include, as `INCLUDE <NAME>.` names it.
         #[arg(long)]
         main: Option<String>,
+
+        /// A `TEXT` deploy only: the owner of the pool when several objects share the name.
+        #[arg(long)]
+        owner: Option<Owner>,
 
         #[arg(long)]
         conn: String,
@@ -479,8 +483,8 @@ impl AlvColumns {
 /// lists them.
 pub const RUNNER_KINDS: [Kind; 5] = [Kind::Dtel, Kind::Doma, Kind::Tabl, Kind::Ttyp, Kind::Tran];
 
-/// The types `read` takes through the temporary class: [`RUNNER_KINDS`] and the text pool, which
-/// has no deploy, create or delete.
+/// The types `read` and `deploy` take through the temporary class: [`RUNNER_KINDS`] and the text
+/// pool, which has no create or delete.
 pub const READ_RUNNER_KINDS: [Kind; 6] = [
     Kind::Dtel,
     Kind::Doma,
@@ -630,7 +634,7 @@ fn standard_type<K: ValueEnum + Clone + Send + Sync + 'static>()
     extended_type::<K>(&RUNNER_KINDS, Vec::new())
 }
 
-/// [`standard_type`] for `read`, which also takes `TEXT`.
+/// [`standard_type`] for `read` and `deploy`, which also take `TEXT`.
 fn read_type<K: ValueEnum + Clone + Send + Sync + 'static>()
 -> impl TypedValueParser<Value = TypeArg<K>> {
     extended_type::<K>(&READ_RUNNER_KINDS, Vec::new())
@@ -717,7 +721,7 @@ pub fn command(registry: &Registry) -> clap::Command {
         .mut_subcommand("deploy", positional(["kind", "name", "file"]))
         .mut_subcommand("deploy", |sub| {
             sub.mut_arg("kind", |arg| {
-                arg.value_parser(extended_type::<ObjectKind>(&RUNNER_KINDS, deploys))
+                arg.value_parser(extended_type::<ObjectKind>(&READ_RUNNER_KINDS, deploys))
             })
         })
         .mut_subcommand("create", positional(["kind", "name", "file"]))

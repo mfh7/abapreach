@@ -1,4 +1,4 @@
-//! `read TEXT` over the temporary runner class, driven through the command line against a fake
+//! `read TEXT` and `deploy TEXT --simulate` over the temporary runner class, driven through the command line against a fake
 //! SAP as `runner_read_ddic_test.rs` does. The fake answers the classrun POST with a run bound to
 //! the nonce of the generated payload. Each row takes the shape of the live runner output, a
 //! `<TEXTPOOL>` element inside `<TPOOL>`, with values that are made up. No SAP.
@@ -71,7 +71,11 @@ fn hex(text: &str) -> String {
 
 /// A whole run: BEGIN, the body, the status, and the closing count, as the classrun frames it.
 fn run_output(nonce: &str, body: &[String], status: &str) -> String {
-    let mut lines = vec!["BEGIN:READ".to_owned()];
+    run_output_as("READ", nonce, body, status)
+}
+
+fn run_output_as(mode: &str, nonce: &str, body: &[String], status: &str) -> String {
+    let mut lines = vec![format!("BEGIN:{mode}")];
 
     lines.extend(body.iter().cloned());
     lines.push(format!("STATUS:{status}"));
@@ -263,7 +267,15 @@ impl Done {
 /// `abapreach <args> --conn DEV_100` against a fake SAP that answers the POST with `script`;
 /// `open` says whether the command may connect.
 fn command(args: &[&str], open: bool, script: Script) -> Done {
+    command_with(args, open, script, POOL_XML)
+}
+
+/// [`command`] with `file` written to the path that `FILE` in `args` stands for.
+fn command_with(args: &[&str], open: bool, script: Script, file: &str) -> Done {
     let directory = tempfile::tempdir().unwrap();
+    let file_path = directory.path().join("pool.xml");
+
+    fs::write(&file_path, file).unwrap();
     let config = r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"}}]}"#;
     let path = directory.path().join("connections.json");
 
@@ -277,10 +289,10 @@ fn command(args: &[&str], open: bool, script: Script) -> Done {
     let out = directory.path().join("out.xml");
     let mut all = vec!["abapreach".to_owned()];
 
-    all.extend(
-        args.iter()
-            .map(|arg| arg.replace("OUT", &out.display().to_string())),
-    );
+    all.extend(args.iter().map(|arg| {
+        arg.replace("OUT", &out.display().to_string())
+            .replace("FILE", &file_path.display().to_string())
+    }));
     all.extend(["--conn".to_owned(), "DEV_100".to_owned()]);
 
     let world = World {
@@ -479,9 +491,8 @@ fn owner_on_another_type_and_a_long_name_stop_before_a_connection() {
 }
 
 #[test]
-fn text_is_a_type_of_read_only() {
+fn text_has_no_create_or_delete() {
     for args in [
-        &["deploy", "TEXT", "ZP", "OUT"][..],
         &["create", "TEXT", "ZP", "--text", "t"][..],
         &["delete", "TEXT:ZP", "--plan", "p"][..],
     ] {
@@ -496,5 +507,319 @@ fn text_is_a_type_of_read_only() {
             "{args:?}: {}",
             exit.stderr
         );
+    }
+}
+
+/// The pool of the file: the title row is gone and the selection text changed (full replace).
+const CHANGED_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<abapGit version="v1.0.0" serializer="LCL_OBJECT_TEXT" serializer_version="v1.0.0">
+ <asx:abap xmlns:asx="http://www.sap.com/abapxml" version="1.0">
+  <asx:values>
+   <TPOOL>
+    <TEXTPOOL>
+     <ID>S</ID>
+     <KEY>P_NAME</KEY>
+     <ENTRY>        Name &amp; type</ENTRY>
+     <LENGTH>20</LENGTH>
+    </TEXTPOOL>
+   </TPOOL>
+  </asx:values>
+ </asx:abap>
+</abapGit>
+"#;
+const INFO: &str = "TEXT ZPROG: 1 row for program ZPROG in the logon language";
+
+/// A simulate run over the live pool `POOL_XML` that ends in `status`, with `info` as its message.
+fn simulate_reply(status: &'static str, info: &'static str) -> Script {
+    simulate_reply_of((POOL_XML, POOL_HASH), status, info)
+}
+
+/// [`simulate_reply`] over the live rows `xml`, which the runner reports with `hash`.
+fn simulate_reply_of(
+    (xml, hash): (&'static str, &'static str),
+    status: &'static str,
+    info: &'static str,
+) -> Script {
+    reply(move |nonce| {
+        let mut body: Vec<String> = xml
+            .trim_end_matches('\n')
+            .split('\n')
+            .map(|row| format!("LINE:{}", hex(row)))
+            .collect();
+
+        body.push(format!("FACT:HASH:{}", hex(hash)));
+        body.push(format!("MSG:I:{}", hex(info)));
+
+        run_output_as("SIMULATE", nonce, &body, status)
+    })
+}
+
+fn simulate_text(file: &str, extra: &[&str], script: Script) -> Done {
+    let mut args = vec!["deploy", "TEXT", "zprog", "FILE", "--simulate"];
+
+    args.extend(extra);
+
+    command_with(&args, true, script, file)
+}
+
+#[test]
+fn a_text_simulate_shows_the_full_replace_diff_and_the_live_hash_on_adt_http_and_on_rfc() {
+    for extra in [
+        &["--owner", "PROG"][..],
+        &["--owner", "PROG", "--backend", "rfc"][..],
+    ] {
+        let done = simulate_text(CHANGED_XML, extra, simulate_reply("SIMULATED_OK", INFO));
+        let payloads = done.payloads();
+        let stdout = &done.exit.stdout;
+        let tail = stdout.split_once(&format!("{PREFLIGHT}\n")).unwrap().1;
+
+        assert_eq!(done.exit.code, 0, "{extra:?}: {}", done.exit.stderr);
+        assert_eq!(done.exit.stderr, "", "{extra:?}");
+        assert_eq!(payloads.len(), 1, "{extra:?}");
+
+        let rows: String = CHANGED_XML
+            .lines()
+            .map(|row| format!("XML={row}\n"))
+            .collect();
+
+        assert_eq!(
+            payloads[0],
+            format!(
+                "FORMAT=1\nNONCE={}\nMODE=SIMULATE\nTYPE=TEXT\nNAME=ZPROG\nOWNER=PROG\nXMLROWS={}\n{rows}",
+                nonce_of(&payloads[0]),
+                CHANGED_XML.lines().count()
+            ),
+            "{extra:?}"
+        );
+        // The row missing from the file is a `-` line: the deploy would delete it (E1).
+        assert!(tail.starts_with("--- live\n+++ file\n"), "{tail}");
+        assert!(tail.contains("\n-     <ID>R</ID>\n"), "{tail}");
+        assert!(
+            tail.contains("\n-     <ENTRY>        Name &amp; kind</ENTRY>\n"),
+            "{tail}"
+        );
+        assert!(
+            tail.contains("\n+     <ENTRY>        Name &amp; type</ENTRY>\n"),
+            "{tail}"
+        );
+        assert!(
+            tail.ends_with(&format!("\nlive hash {POOL_HASH}\n{INFO}\nSIMULATED_OK")),
+            "{tail}"
+        );
+        // No evidence read follows: a text pool has no definition table.
+        assert_eq!(done.fake.sap.borrow().previews, PREVIEWS, "{extra:?}");
+        done.assert_clean();
+    }
+}
+
+#[test]
+fn a_text_simulate_ends_in_no_changes_a_moved_base_or_the_rejection_of_the_run() {
+    let same = simulate_text(
+        POOL_XML,
+        &[],
+        simulate_reply("NO_CHANGES", "No change: file equals active definition"),
+    );
+
+    assert_eq!(same.exit.code, 0, "{}", same.exit.stderr);
+    // The live hash is shown on this outcome too, before the verdict.
+    assert!(
+        same.exit
+            .stdout
+            .ends_with(&format!("\nlive hash {POOL_HASH}\nno changes")),
+        "{}",
+        same.exit.stdout
+    );
+
+    let other = "f".repeat(64);
+    let moved = simulate_text(
+        CHANGED_XML,
+        &["--base", &other],
+        simulate_reply("SIMULATED_OK", INFO),
+    );
+
+    assert_eq!(moved.exit.code, 2);
+    assert_eq!(
+        moved.exit.stderr,
+        format!("STOP: live changed: live hash {POOL_HASH} != --base {other}")
+    );
+    assert!(!moved.exit.stdout.contains("SIMULATED_OK"));
+
+    let text = "TEXT ZPROG: no program, class or function group of that name";
+    let body = format!("MSG:E:{}", hex(text));
+    let missing = simulate_text(
+        CHANGED_XML,
+        &[],
+        reply(move |nonce| {
+            run_output_as("SIMULATE", nonce, std::slice::from_ref(&body), "REJECTED")
+        }),
+    );
+
+    assert_eq!(missing.exit.code, 1);
+    assert!(
+        missing
+            .exit
+            .stdout
+            .ends_with(&format!("\nREJECTED: {text}")),
+        "{}",
+        missing.exit.stdout
+    );
+    missing.assert_clean();
+}
+
+#[test]
+fn a_text_simulate_of_a_program_without_a_pool_diffs_against_an_empty_pool() {
+    // The runner reads no pool as an empty one: the envelope without rows, and its hash.
+    let done = simulate_text(
+        POOL_XML,
+        &[],
+        simulate_reply_of(
+            (EMPTY_XML, EMPTY_HASH),
+            "SIMULATED_OK",
+            "TEXT ZPROG: 2 rows for program ZPROG in the logon language",
+        ),
+    );
+    let stdout = &done.exit.stdout;
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert!(stdout.contains("\n--- live\n+++ file\n"), "{stdout}");
+    assert!(stdout.contains("\n-   <TPOOL/>\n"), "{stdout}");
+    assert!(stdout.contains("\n+     <ID>R</ID>\n"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("\nlive hash {EMPTY_HASH}\n")),
+        "{stdout}"
+    );
+    assert!(stdout.ends_with("\nSIMULATED_OK"), "{stdout}");
+    done.assert_clean();
+
+    // The same empty pool against a file that equals it: no changes, the hash still shown.
+    let same = simulate_text(
+        EMPTY_XML,
+        &[],
+        simulate_reply_of(
+            (EMPTY_XML, EMPTY_HASH),
+            "NO_CHANGES",
+            "No change: file equals active definition",
+        ),
+    );
+
+    assert_eq!(same.exit.code, 0, "{}", same.exit.stderr);
+    assert!(
+        same.exit
+            .stdout
+            .ends_with(&format!("\nlive hash {EMPTY_HASH}\nno changes")),
+        "{}",
+        same.exit.stdout
+    );
+}
+
+#[test]
+fn a_text_simulate_that_succeeds_without_a_live_hash_is_an_error_whatever_the_base() {
+    let other = "f".repeat(64);
+    let rows: Vec<String> = POOL_XML
+        .trim_end_matches('\n')
+        .split('\n')
+        .map(|row| format!("LINE:{}", hex(row)))
+        .collect();
+    let info = format!("MSG:I:{}", hex(INFO));
+    // The rows and no hash, and neither: the cause is the missing fact, not the row hash compare.
+    let shapes = [vec![info.clone()], [rows, vec![info]].concat()];
+
+    for status in ["SIMULATED_OK", "NO_CHANGES"] {
+        for shape in &shapes {
+            for extra in [&[][..], &["--base", other.as_str()][..]] {
+                let body = shape.clone();
+                let done = simulate_text(
+                    CHANGED_XML,
+                    extra,
+                    reply(move |nonce| run_output_as("SIMULATE", nonce, &body, status)),
+                );
+
+                assert_eq!(done.exit.code, 1, "{status} {extra:?}");
+                assert_eq!(
+                    done.exit.stderr,
+                    "ERROR: deploy TEXT ZPROG: the runner returned no live hash for the text pool; \
+                     nothing was written",
+                    "{status} {extra:?}"
+                );
+                assert!(!done.exit.stdout.contains(status), "{status} {extra:?}");
+                assert!(
+                    !done.exit.stdout.contains("live hash"),
+                    "{status} {extra:?}"
+                );
+                done.assert_clean();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_text_simulate_that_rejects_after_the_hash_still_shows_the_live_hash() {
+    // A live row wider than the protocol allows ends the run after the HASH fact with no rows:
+    // the pool was read, so the rejection of a text pool carries its hash.
+    let text = "XML row longer than 255 characters (row 2)";
+    let done = simulate_text(
+        CHANGED_XML,
+        &[],
+        reply(move |nonce| {
+            let body = [
+                format!("FACT:HASH:{}", hex(POOL_HASH)),
+                format!("MSG:E:{}", hex(text)),
+            ];
+
+            run_output_as("SIMULATE", nonce, &body, "REJECTED")
+        }),
+    );
+
+    assert_eq!(done.exit.code, 1, "{}", done.exit.stderr);
+    assert!(
+        done.exit
+            .stdout
+            .ends_with(&format!("\nlive hash {POOL_HASH}\nREJECTED: {text}")),
+        "{}",
+        done.exit.stdout
+    );
+    done.assert_clean();
+}
+
+#[test]
+fn a_text_deploy_stops_before_a_connection() {
+    for (args, stop) in [
+        (
+            &["deploy", "TEXT", "ZP", "FILE"][..],
+            "STOP: deploy TEXT writes nothing yet; run it with --simulate",
+        ),
+        (
+            &[
+                "deploy",
+                "TEXT",
+                "ZP",
+                "FILE",
+                "--simulate",
+                "--tr",
+                "DEVK900001",
+            ][..],
+            "STOP: --tr does not apply to this operation",
+        ),
+        (
+            &["deploy", "TEXT", "/UI2/SDTX", "FILE", "--simulate"][..],
+            "STOP: write and delete accept only Z and Y names: /UI2/SDTX",
+        ),
+        (
+            &[
+                "deploy",
+                "PROG",
+                "ZP",
+                "FILE",
+                "--simulate",
+                "--owner",
+                "PROG",
+            ][..],
+            "STOP: --owner applies only to TEXT",
+        ),
+    ] {
+        let exit = command(args, false, pool()).exit;
+
+        assert_eq!(exit.code, 2, "{args:?}");
+        assert_eq!(exit.stderr, stop, "{args:?}");
     }
 }

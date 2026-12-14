@@ -233,8 +233,8 @@
       RETURN.
     ENDIF.
     IF line_exists( mt_pairs[ pname = `OWNER` ] )
-       AND ( mv_mode <> `READ` OR value_of( `TYPE` ) <> `TEXT` ).
-      reject( `OWNER applies only to reading TEXT` ).
+       AND ( ( mv_mode <> `READ` AND mv_mode <> `SIMULATE` ) OR value_of( `TYPE` ) <> `TEXT` ).
+      reject( `OWNER applies only to reading or simulating TEXT` ).
       RETURN.
     ENDIF.
     IF mv_mode = `RUN_PROG` OR mv_mode = `RUN_SNIPPET`.

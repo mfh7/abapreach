@@ -3,7 +3,7 @@
       reject( `This runner has no template for the requested type` ).
       RETURN.
     ENDIF.
-    IF mv_type = `TEXT` AND mv_mode <> `READ`.
+    IF mv_type = `TEXT` AND mv_mode <> `READ` AND mv_mode <> `SIMULATE`.
       reject( |TEXT has no { mv_mode } mode| ).
       RETURN.
     ENDIF.
@@ -55,6 +55,10 @@
     DATA:
       lv_live_hash TYPE string.
 
+    IF mv_type = `TEXT`.
+      simulate_text( ).
+      RETURN.
+    ENDIF.
     IF read_live( ) = abap_false.
       reject( |{ mv_type } { mv_name } active version not found| ).
       RETURN.
@@ -113,6 +117,43 @@
       RETURN.
     ENDIF.
     write_definition( abap_false ).
+  ENDMETHOD.
+
+
+  METHOD simulate_text.
+    " The file is the whole pool of the logon language (full replace): nothing is written.
+    DATA:
+      lt_file TYPE string_table.
+
+    DATA:
+      lv_count TYPE i,
+      lv_unit  TYPE string.
+
+    IF read_live( ) = abap_false.
+      IF mv_text_done = abap_false.
+        " The error message of the failed transformation is already written.
+        finish( `REJECTED` ).
+      ENDIF.
+      RETURN.
+    ENDIF.
+    fact( iv_key = `HASH` iv_text = mv_live_hash ).
+    IF emit_rows( ) = abap_false.
+      RETURN.
+    ENDIF.
+    IF parse_file( ) = abap_false.
+      RETURN.
+    ENDIF.
+    lt_file = mt_xml.
+    normalize_rows( CHANGING ct_rows = lt_file ).
+    IF rows_hash( lt_file ) = mv_live_hash.
+      msg( iv_level = `I` iv_text = `No change: file equals active definition` ).
+      finish( `NO_CHANGES` ).
+      RETURN.
+    ENDIF.
+    lv_count = lines( mt_file_tpool ).
+    lv_unit = COND #( WHEN lv_count = 1 THEN `row` ELSE `rows` ).
+    msg( iv_level = `I` iv_text = |TEXT { mv_name }: { lv_count } { lv_unit } for program { mv_text_program } in the logon language| ).
+    finish( `SIMULATED_OK` ).
   ENDMETHOD.
 
 
@@ -555,6 +596,7 @@
       lt_owners TYPE string_table.
 
     DATA:
+      lv_missing TYPE string,
       lv_given   TYPE string,
       lv_owner   TYPE string,
       lv_list    TYPE string,
@@ -565,6 +607,8 @@
       lv_count   TYPE i,
       lv_second  TYPE i.
 
+    " A simulate cannot end NOT_FOUND: a missing owner is a rejection there.
+    lv_missing = COND #( WHEN mv_mode = `READ` THEN `NOT_FOUND` ELSE `REJECTED` ).
     lv_given = value_of( `OWNER` ).
     IF lv_given IS INITIAL OR lv_given = `PROG`.
       lv_prog = mv_name.
@@ -603,7 +647,7 @@
     IF lt_owners IS INITIAL.
       mv_text_done = abap_true.
       msg( iv_level = `E` iv_text = |TEXT { mv_name }: no program, class or function group of that name| ).
-      finish( `NOT_FOUND` ).
+      finish( lv_missing ).
       RETURN.
     ENDIF.
     IF lines( lt_owners ) > 1.
@@ -616,10 +660,15 @@
     IF lv_count = 0.
       mv_text_done = abap_true.
       msg( iv_level = `E` iv_text = |TEXT { mv_name }: program { lv_program } of the { lv_owner } does not exist| ).
-      finish( `NOT_FOUND` ).
+      finish( lv_missing ).
       RETURN.
     ENDIF.
+    mv_text_program = lv_program.
     READ TEXTPOOL lv_program INTO mt_tpool LANGUAGE sy-langu STATE 'A'.
+    IF sy-subrc <> 0.
+      " A program or class without a text pool has an empty one, not a missing one.
+      CLEAR mt_tpool.
+    ENDIF.
     SORT mt_tpool BY id key.
     mt_rows = serialize( ms_live ).
     IF mt_rows IS INITIAL.
@@ -653,6 +702,9 @@
     " describe exactly this object.
     DATA:
       lx_error TYPE REF TO cx_root.
+
+    DATA:
+      lt_keys TYPE STANDARD TABLE OF textpool WITH DEFAULT KEY.
 
     DATA:
       lv_text      TYPE string,
@@ -693,11 +745,26 @@
           WHEN `TTYP`.
             CALL TRANSFORMATION id SOURCE XML lv_xml
               RESULT dd40v = ms_file-dd40v dd42v = ms_file-dd42v dd43v = ms_file-dd43v.
+          WHEN `TEXT`.
+            CALL TRANSFORMATION id SOURCE XML lv_xml
+              RESULT tpool = mt_file_tpool.
         ENDCASE.
       CATCH cx_root INTO lx_error.
         reject( |XML file cannot be read: { lx_error->get_text( ) }| ).
         RETURN.
     ENDTRY.
+    IF mv_type = `TEXT`.
+      " A text pool file names no object; one row per ID and KEY, as in the pool.
+      lt_keys = mt_file_tpool.
+      SORT lt_keys BY id key.
+      DELETE ADJACENT DUPLICATES FROM lt_keys COMPARING id key.
+      IF lines( lt_keys ) <> lines( mt_file_tpool ).
+        reject( `TEXT file has more than one row with the same ID and KEY` ).
+        RETURN.
+      ENDIF.
+      rv_ok = abap_true.
+      RETURN.
+    ENDIF.
     lv_file_name = SWITCH string( mv_type
                      WHEN `DTEL` THEN |{ ms_file-dd04v-rollname }|
                      WHEN `DOMA` THEN |{ ms_file-dd01v-domname }|
