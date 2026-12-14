@@ -268,6 +268,10 @@ fn matches(
     let body = format!("SELECT TRKORR, AS4TEXT FROM E07T WHERE TRKORR IN ( {list} )");
     let data = fetch(transport, "E07T", &body, TEXT_ROWS).map_err(message)?;
 
+    if data.rows.len() >= TEXT_ROWS as usize {
+        return Err(format!("the E07T read reached its {TEXT_ROWS} row cap"));
+    }
+
     let (Some(number), Some(label)) = (
         data.columns.iter().position(|column| column == "TRKORR"),
         data.columns.iter().position(|column| column == "AS4TEXT"),
@@ -292,11 +296,93 @@ fn matches(
     Ok(numbers)
 }
 
-fn reply_line(response: &Response) -> String {
+fn location(response: &Response) -> Option<&str> {
+    response
+        .headers
+        .iter()
+        .find(|(header, _)| header.eq_ignore_ascii_case("location"))
+        .map(|(_, value)| value.as_str())
+        .filter(|value| !value.is_empty())
+}
+
+/// The number at the end of a `Location` value: the segment after the last `/`, with a query
+/// or a fragment (`?` or `#`, and everything after it) dropped before the shape is checked.
+fn number_at_end(value: &str) -> Option<String> {
+    let path = value.split(['?', '#']).next().unwrap_or("");
+
+    // A host is not a request number, so an authority is skipped when it is at the start.
+    let path = after_authority(path).unwrap_or(path);
+
+    let segment = path.rsplit('/').next().unwrap_or("");
+
+    request_number(segment)
+}
+
+/// The path after the authority, when the value starts with a scheme (`letters` then `://`)
+/// or with the protocol-relative `//`; an authority-only URL has an empty path.
+fn after_authority(value: &str) -> Option<&str> {
+    let rest = value.strip_prefix("//").or_else(|| {
+        value
+            .split_once("://")
+            .filter(|(head, _)| is_scheme(head))
+            .map(|(_, tail)| tail)
+    })?;
+
+    Some(rest.split_once('/').map_or("", |(_, tail)| tail))
+}
+
+/// Whether the text is a URL scheme: a first letter and then only letters, digits and
+/// `+`, `-` or `.`.
+fn is_scheme(head: &str) -> bool {
+    head.starts_with(|c: char| c.is_ascii_alphabetic())
+        && head
+            .chars()
+            .skip(1)
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// A number in the reply: one of `Location` and the body, whichever names one.
+fn reply_number(response: &Response) -> Option<String> {
+    let body = String::from_utf8_lossy(&response.body);
+
+    [
+        location(response).and_then(number_at_end).as_deref(),
+        Some(body.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|value| request_number(value.rsplit('/').next().unwrap_or("")))
+}
+
+/// A number named by `Location` and by the body; the guard checks each so one source cannot
+/// mask a conflict in the other.
+fn reply_numbers(response: &Response) -> (Option<String>, Option<String>) {
+    let from_location = location(response).and_then(number_at_end);
+
+    let from_body = {
+        let body = String::from_utf8_lossy(&response.body);
+
+        body.rsplit('/').next().and_then(request_number)
+    };
+
+    (from_location, from_body)
+}
+
+fn reply_line(response: &Response, number: Option<&str>) -> String {
+    let location = location(response).map(|value| {
+        value
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect::<String>()
+    });
+
     format!(
-        "reply: HTTP {}, {} bytes",
+        "reply: HTTP {}, {} bytes, number {}, Location {}",
         response.status,
-        response.body.len()
+        response.body.len(),
+        number.unwrap_or("none"),
+        location.as_deref().unwrap_or("none")
     )
 }
 
@@ -338,7 +424,7 @@ pub fn create(transport: &mut dyn SadtTransport, input: &CreateInput) -> Result<
         reply,
     };
     let reply = match (&response, &lost) {
-        (Some(response), _) => reply_line(response),
+        (Some(response), _) => reply_line(response, reply_number(response).as_deref()),
         (None, lost) => format!("reply: none ({})", lost.as_deref().unwrap_or("lost")),
     };
     let status = response.as_ref().map(|response| response.status);
@@ -371,7 +457,24 @@ pub fn create(transport: &mut dyn SadtTransport, input: &CreateInput) -> Result<
             reason: "SAP did not refuse, but no new request of the logon user with this text is visible; check SE09".to_owned(),
             numbers: Vec::new(),
         },
-        ([number], false) => Verdict::Created(number.clone()),
+        ([number], false) => {
+            let (from_location, from_body) = response
+                .as_ref()
+                .map_or((None, None), reply_numbers);
+
+            let answered = [from_location, from_body]
+                .into_iter()
+                .flatten()
+                .find(|answered| answered != number);
+
+            match answered {
+                Some(answered) => Verdict::Unknown {
+                    reason: format!("the reply names {answered} but the read-back found {number}"),
+                    numbers: vec![number.clone()],
+                },
+                None => Verdict::Created(number.clone()),
+            }
+        }
         ([number], true) => Verdict::Unknown {
             reason: "SAP refused the create but a matching request appeared".to_owned(),
             numbers: vec![number.clone()],
