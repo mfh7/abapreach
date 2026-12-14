@@ -219,7 +219,10 @@ single program that the include's `mainprograms` lists.
 ## Lost create and delete replies
 
 A `create` or `delete` whose reply is lost is settled by one read from a new
-connection. It is never sent again, and no rollback is attempted. Exit codes:
+connection. It is never sent again, and no rollback is attempted.
+`create TEXT` is the exception: ABAPReach does not read from a new connection and reports
+`PARTIAL: reconciliation incomplete; ...` with exit 1; see
+[Create a text pool](getting-started.md#create-a-text-pool). Other exit codes:
 - `CREATE: PARTIAL` (exit 1): the object is found, or the read fails.
 - `DELETED (reconciled)` (exit 1): a new connection no longer finds the object.
 - `PARTIAL` (exit 1): the state is unknown.
@@ -253,11 +256,12 @@ the local file. Possible reports are `ACTIVE (reconciled)`, `INACTIVE`,
 `PARTIAL: outcome unknown`, `PARTIAL: unexpected state`, and
 `PARTIAL: reconciliation incomplete, inactive source unreadable (<reason>)`. **Every
 reconciliation result exits 1**, including `ACTIVE (reconciled)`, and tells
-you to check with `read` before retrying. ABAPReach never reconciles an uncertain `TEXT` deploy;
-see [Text pool deploy](#text-pool-deploy).
+you to check with `read` before retrying. ABAPReach never reconciles an uncertain `TEXT` deploy or
+create; see [Text pool deploy](#text-pool-deploy).
 
-The same read-only rule applies to an uncertain create (`CREATE: PARTIAL` or `CREATE: REJECTED`,
-see [Create](#create)) and to an uncertain `--create-include` POST (see
+The same read-only rule applies to an uncertain create other than `create TEXT` (see
+[Create](#create) for `CREATE: PARTIAL` or `CREATE: REJECTED`). It also applies to an uncertain
+`--create-include` POST (see
 [Classes, local includes and interfaces](#classes-local-includes-and-interfaces)).
 
 Do not automate a retry solely from the exit code. Re-read the object and

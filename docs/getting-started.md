@@ -1211,11 +1211,12 @@ abapreach read TEXT ZCL_DEMO ./ZCL_DEMO_TEXT.xml --owner CLAS --conn A4H_001
 
 ABAPReach looks for a program, a class and a function group of that name. If more than one exists,
 `read` stops with `TEXT <NAME> names more than one owner: <list>; give --owner`. `--owner PROG`,
-`CLAS` or `FUGR` picks one; the flag applies only to `read TEXT`, `deploy TEXT --simulate` and
-`deploy TEXT` (`STOP: --owner applies only to TEXT` for other types on `read` or `deploy`).
+`CLAS` or `FUGR` picks one; the flag applies only to `read TEXT`, `deploy TEXT --simulate`,
+`deploy TEXT` and `create TEXT` (`STOP: --owner applies only to TEXT` for other types).
 If no object of that name exists, the result is `NOT_FOUND`. An existing object whose text pool is
-empty is not an error. The runner rules above apply to this read. `create`, `delete` and the MCP
-server refuse `TEXT`. For `deploy TEXT`, see [Deploy a text pool](#deploy-a-text-pool).
+empty is not an error. The runner rules above apply to this read. `delete` and the MCP server
+refuse `TEXT`. For `deploy TEXT`, see [Deploy a text pool](#deploy-a-text-pool); for `create TEXT`,
+see [Create a text pool](#create-a-text-pool).
 
 Starting with ABAPReach 0.18.2, if runner creation over RFC fails with
 `protocol error: RfcInvoke: An exception has occurred that was not caught. (RFC code 3)`,
@@ -1369,6 +1370,117 @@ edit either file and use the hash from the recovery read as the new `--base`.
 As with `read TEXT`, both runs need a system that allows repository changes and developer access
 for the class. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran) and
 [Text pool deploy](deploy-safety.md#text-pool-deploy).
+
+### Create a text pool
+
+`create TEXT <NAME> <FILE>` writes the whole file as the first text pool in the logon language of
+an existing program, class or function group. Use `deploy TEXT` if that pool exists. Other languages
+stay unchanged. Use the XML from `read TEXT`: `TEXTPOOL` rows in `TPOOL` inside `abapGit`. The file
+names no object, so you can edit a file read from another program and use it here.
+
+```sh
+abapreach create TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --simulate --tr DEVK900001 --conn A4H_001
+abapreach create TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --tr DEVK900001 --conn A4H_001
+```
+
+Before connecting, the CLI checks the `--tr` format and stops with exit 2 for errors such as:
+
+- `STOP: create TEXT needs FILE (XML)`
+- `STOP: a created name must start with Z or Y: <name>`
+- `STOP: --text and --package do not apply to TEXT: the owner decides`
+- `STOP: --owner applies only to TEXT`
+
+A pool takes its owner's package and has no description of its own. Empty files and XML with no
+text rows give the same `STOP:` messages as in [Deploy a text pool](#deploy-a-text-pool). There is
+no `--base` because there is no live pool to compare.
+
+`--simulate` runs once and writes no pool, but it creates and removes a temporary class in `$TMP`.
+It accepts `--tr` (unlike a deploy simulation) and needs it for a transportable owner. The plan
+comes first, then a unified diff against an empty pool. Each XML line starts with `+` in the diff:
+
+```text
+CREATE TEXT <NAME> program <program> package <package> TR <request>
+--- live
++++ file
+@@ -0,0 +1,<n> @@
++<file line>
+WILL CREATE TEXT <NAME> in package <package> (request <request>)
+CREATE_SIM: SIMULATED_OK
+validated; nothing was written
+```
+
+Without a request, the plan shows `TR -` and `WILL CREATE` omits the parentheses. A successful
+simulation exits 0 if the class is removed, or 1 with `RUNNER_LEFTOVER` on stderr if it stays.
+Both modes use the owner's package (`TADIR`) and the request rules and package rejections in
+[Deploy a text pool](#deploy-a-text-pool): a local package (starting with `$`) takes no request;
+a transportable one needs `--tr` with a modifiable workbench request you own or that contains
+one of your modifiable tasks.
+
+If objects share the name, use `--owner PROG|CLAS|FUGR` as for `read TEXT`, with the same ambiguity
+message. If no object has the name, `create` rejects it with the same reason as deploy:
+`TEXT <NAME>: no program, class or function group of that name`.
+
+An empty pool counts as no pool. With a nonempty pool in the logon language, either mode exits 1
+without writing a pool. A create rejection prints `CREATE: REJECTED` and its reason on stdout:
+
+```text
+CREATE: REJECTED
+<NAME> already has a text pool in <language>; use deploy TEXT
+```
+
+`<language>` is the one-character SAP key for the logon language, such as `E`. The write locks
+the program and records the owner on any request before reading the pool again. A failed lock
+(`Lock of TEXT <NAME> failed (rc=<n>): <SAP text>`) or request check can stop it before that read.
+If a pool appeared after the simulation, the check under the lock rejects it with the same
+message. None of these failures replaces a pool, and a rejection ends without a commit.
+
+A successful write prints the plan and then:
+
+```text
+read-back hash <hash>
+CREATE: ACTIVE
+TEXT <NAME> created (request <request>)
+```
+
+Without `--tr`, the last line omits the parentheses. As in
+[Deploy a text pool](#deploy-a-text-pool), `FILE_HASH` and `RESULT_HASH` must each be exactly 64 hex
+digits in the reply and match ignoring case. There is no definition table to check from a second
+session. If the runner reports `ACTIVE` but the hash check fails, the CLI exits 1 and prints this
+on stdout instead of `read-back hash` (`missing` for an absent hash):
+
+```text
+CREATE: PARTIAL
+the run reported ACTIVE but the read-back text pool does not match the file (file hash <hash>, read-back hash <hash>); check with read before retrying
+```
+
+A successful write exits 0 only if the class is removed. If the class stays, the command exits 1
+with `RUNNER_LEFTOVER` on stderr even though the pool was written. A signal gives exit 130.
+
+A lost, cut or broken write reply, a timeout after sending (ADT HTTP allows 60 seconds per request),
+or an HTTP 5xx status leaves the outcome uncertain. The CLI neither resends the write nor checks
+from a new session. It prints this on stdout and exits 1 even if the class stays (130 on interrupt):
+
+```text
+PARTIAL: reconciliation incomplete; the reply of the create was lost and a text pool cannot be settled; check with read before retrying
+```
+
+A lost reply and a timeout after sending add these respective lines on stderr. A broken or empty
+body or an HTTP 500 response adds no `W:` line for the reply itself.
+
+```text
+W: runner POST failed: post-send outcome uncertain: reply lost
+W: runner POST failed: post-send outcome uncertain: HTTP timeout after request send
+```
+
+SAP may still be running the create after a lost reply. Wait for it to finish, then run
+`read TEXT <NAME> <NEW_FILE>` with the same connection, owner and logon language. Use a new path
+as in [Deploy a text pool](#deploy-a-text-pool) and compare the rows with the input file. Another
+user may have created the pool. If the rows match, use `deploy TEXT` for further changes. If no
+pool exists, the create did not take effect and you can retry. A hard kill can leave a class that
+`abapreach doctor` may list; see [Leftover reports](deploy-safety.md#leftover-reports).
+
+`create TEXT` runs once through the temporary class and follows the runner rules above, like
+`read TEXT` and `deploy TEXT`. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran).
 
 ## Run a class, a report or a snippet
 
