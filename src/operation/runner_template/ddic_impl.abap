@@ -3,7 +3,7 @@
       reject( `This runner has no template for the requested type` ).
       RETURN.
     ENDIF.
-    IF mv_type = `TEXT` AND mv_mode <> `READ` AND mv_mode <> `SIMULATE`.
+    IF mv_type = `TEXT` AND mv_mode <> `READ` AND mv_mode <> `SIMULATE` AND mv_mode <> `DEPLOY`.
       reject( |TEXT has no { mv_mode } mode| ).
       RETURN.
     ENDIF.
@@ -121,7 +121,8 @@
 
 
   METHOD simulate_text.
-    " The file is the whole pool of the logon language (full replace): nothing is written.
+    " The file is the whole pool of the logon language (full replace). SIMULATE writes nothing;
+    " DEPLOY goes on with the write.
     DATA:
       lt_file TYPE string_table.
 
@@ -137,23 +138,129 @@
       RETURN.
     ENDIF.
     fact( iv_key = `HASH` iv_text = mv_live_hash ).
-    IF emit_rows( ) = abap_false.
+    IF mv_mode = `SIMULATE` AND emit_rows( ) = abap_false.
       RETURN.
     ENDIF.
     IF parse_file( ) = abap_false.
       RETURN.
     ENDIF.
+    " The client refuses such a file first; an empty pool is never written.
+    IF mt_file_tpool IS INITIAL.
+      reject( `The file has no text rows` ).
+      RETURN.
+    ENDIF.
     lt_file = mt_xml.
     normalize_rows( CHANGING ct_rows = lt_file ).
-    IF rows_hash( lt_file ) = mv_live_hash.
+    IF mv_mode = `SIMULATE` AND rows_hash( lt_file ) = mv_live_hash.
       msg( iv_level = `I` iv_text = `No change: file equals active definition` ).
       finish( `NO_CHANGES` ).
+      RETURN.
+    ENDIF.
+    IF mv_mode = `DEPLOY`.
+      " Only the write resolves the package and the request: a simulate of TEXT carries neither.
+      IF object_package( ) = abap_false OR check_transport( |{ mv_devclass }| ) = abap_false.
+        RETURN.
+      ENDIF.
+      write_text( ).
       RETURN.
     ENDIF.
     lv_count = lines( mt_file_tpool ).
     lv_unit = COND #( WHEN lv_count = 1 THEN `row` ELSE `rows` ).
     msg( iv_level = `I` iv_text = |TEXT { mv_name }: { lv_count } { lv_unit } for program { mv_text_program } in the logon language| ).
     finish( `SIMULATED_OK` ).
+  ENDMETHOD.
+
+
+  METHOD write_text.
+    " Locks the program, records the pool in the request, writes the file as the pool of the logon
+    " language, and proves it by reading it back. A deploy that does not reach ACTIVE rolls back.
+    DATA:
+      lt_write TYPE STANDARD TABLE OF textpool WITH DEFAULT KEY.
+
+    DATA:
+      lv_bound    TYPE progname,
+      lv_owner    TYPE trobjtype,
+      lv_objname  TYPE sobj_name,
+      lv_program  TYPE trobj_name,
+      lv_trkorr   TYPE trkorr,
+      lv_hash     TYPE string,
+      lv_recorded TYPE i,
+      lv_rc       TYPE sysubrc.
+
+    " The program that is locked and recorded is the one written: a later read must resolve the same.
+    lv_bound = mv_text_program.
+    " A pool that is open for edit in SE38 or SE80 is refused, not overwritten.
+    IF lock_object( iv_object = |{ lv_bound }| iv_class = `ABAP` ) = abap_false.
+      RETURN.
+    ENDIF.
+    IF mv_local = abap_false
+       AND record_object( iv_devclass = |{ mv_devclass }| iv_mode = `` iv_key = |{ lv_bound }| ) = abap_false.
+      RETURN.
+    ENDIF.
+    " The base is read once more with the request taken. A failed read has already ended the
+    " run with its own message; only a failed transformation leaves the status to this method.
+    IF read_live( ) = abap_false.
+      IF mv_text_done = abap_false.
+        finish( `REJECTED` ).
+      ENDIF.
+      RETURN.
+    ENDIF.
+    IF mv_text_program <> lv_bound.
+      reject( |The owner of TEXT { mv_name } resolved to another program during the write; nothing was written| ).
+      RETURN.
+    ENDIF.
+    IF check_base( mv_live_hash ) = abap_false.
+      RETURN.
+    ENDIF.
+    lt_write = mt_file_tpool.
+    SORT lt_write BY id key.
+    mt_tpool = lt_write.
+    mt_rows = serialize( ms_live ).
+    IF mt_rows IS INITIAL.
+      finish( `REJECTED` ).
+      RETURN.
+    ENDIF.
+    normalize_rows( CHANGING ct_rows = mt_rows ).
+    lv_hash = rows_hash( mt_rows ).
+    INSERT TEXTPOOL lv_bound FROM lt_write LANGUAGE sy-langu STATE 'A'.
+    IF sy-subrc <> 0.
+      lv_rc = sy-subrc.
+      reject( |INSERT TEXTPOOL { lv_bound } failed (rc={ lv_rc })| ).
+      RETURN.
+    ENDIF.
+    IF read_live( ) = abap_false.
+      IF mv_text_done = abap_false.
+        finish( `REJECTED` ).
+      ENDIF.
+      RETURN.
+    ENDIF.
+    IF mv_text_program <> lv_bound.
+      reject( |The owner of TEXT { mv_name } resolved to another program during the write; nothing was written| ).
+      RETURN.
+    ENDIF.
+    IF mv_live_hash <> lv_hash.
+      reject( |The read-back text pool of { mv_text_program } differs from the file; nothing was written| ).
+      RETURN.
+    ENDIF.
+    IF mv_local = abap_false.
+      " The request holds the pool as LIMU REPT of the program or as the owner object itself.
+      lv_trkorr = mv_tr.
+      lv_program = lv_bound.
+      lv_owner = mv_text_owner.
+      lv_objname = mv_name.
+      SELECT COUNT(*) FROM e071
+        WHERE ( ( pgmid = 'LIMU' AND object = 'REPT' AND obj_name = @lv_program )
+             OR ( pgmid = 'R3TR' AND object = @lv_owner AND obj_name = @lv_objname ) )
+          AND ( trkorr = @lv_trkorr OR trkorr IN ( SELECT trkorr FROM e070 WHERE strkorr = @lv_trkorr ) )
+        INTO @lv_recorded.
+      IF lv_recorded = 0.
+        reject( |Text pool { mv_text_program } is not recorded in { mv_tr }; nothing was written| ).
+        RETURN.
+      ENDIF.
+    ENDIF.
+    fact( iv_key = `FILE_HASH` iv_text = lv_hash ).
+    fact( iv_key = `RESULT_HASH` iv_text = mv_live_hash ).
+    finish( `ACTIVE` ).
   ENDMETHOD.
 
 
@@ -664,6 +771,7 @@
       RETURN.
     ENDIF.
     mv_text_program = lv_program.
+    mv_text_owner = lv_owner.
     READ TEXTPOOL lv_program INTO mt_tpool LANGUAGE sy-langu STATE 'A'.
     IF sy-subrc <> 0.
       " A program or class without a text pool has an empty one, not a missing one.
@@ -879,13 +987,14 @@
       lv_object  TYPE trobjtype,
       lv_objname TYPE sobj_name.
 
-    lv_object = mv_type.
+    " A text pool belongs to its owner: the program, class or function group.
+    lv_object = COND trobjtype( WHEN mv_type = `TEXT` THEN mv_text_owner ELSE mv_type ).
     lv_objname = mv_name.
     SELECT SINGLE devclass FROM tadir
       WHERE pgmid = 'R3TR' AND object = @lv_object AND obj_name = @lv_objname
       INTO @mv_devclass.
     IF sy-subrc <> 0.
-      reject( |{ mv_type } { mv_name } has no TADIR R3TR { mv_type }| ).
+      reject( |{ mv_type } { mv_name } has no TADIR R3TR { lv_object }| ).
       RETURN.
     ENDIF.
     mv_local = xsdbool( substring( val = |{ mv_devclass }| len = 1 ) = `$` ).
