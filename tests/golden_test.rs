@@ -341,6 +341,26 @@ fn the_mcp_tool_list_is_the_golden_schema_of_the_m6_contract() {
             "{name}"
         );
     }
+
+    // The TEXT deploy exception is on that tool only: a create binds tr, and a delete and an
+    // activate never take a request of their own.
+    let plain = "plan_token from the matching simulate call with identical arguments";
+
+    for name in ["abap_create", "abap_delete", "abap_activate"] {
+        assert_eq!(
+            find(name)["inputSchema"]["properties"]["plan_token"]["description"],
+            plain,
+            "{name}"
+        );
+    }
+
+    assert!(
+        find("abap_deploy")["inputSchema"]["properties"]["plan_token"]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{plain}. A TEXT deploy is the exception")),
+        "abap_deploy"
+    );
 }
 
 // ---- the MCP type errors ------------------------------------------------------------------------
@@ -399,7 +419,8 @@ fn mcp_text(tool: &str, arguments: Value) -> (bool, String) {
 
 #[test]
 fn an_unknown_mcp_type_is_refused_with_the_list_that_names_the_ddic_and_transaction_types() {
-    let source = "STOP: type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN";
+    let source =
+        "STOP: type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT";
     let create =
         "STOP: type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN";
 

@@ -31,7 +31,7 @@ use std::path::Path;
 
 /// The refusal of a type no read tool knows.
 pub(crate) const READ_TYPES: &str =
-    "type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN";
+    "type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT";
 
 /// The refusal of a connection id that names no configured system and client. It does not quote
 /// the id: an MCP client may have sent anything, a secret included, and a refusal comes back in
@@ -207,11 +207,15 @@ impl<'a> ReadTools<'a> {
         let kind = required(arguments, "type")?;
         let token = kind;
 
-        // A DDIC or transaction read needs the policy and the slot of the write tools.
+        // A DDIC, transaction or text pool read needs the policy and the slot of the write tools.
         if is_runner_type(token) {
             return Err(format!(
                 "reading {token} needs the write-capable MCP tools of the server (a temporary class)"
             ));
+        }
+
+        if optional(arguments, "owner")?.is_some() {
+            return Err("owner only applies to TEXT".to_owned());
         }
 
         let kind = ObjectKind::from_str(token, false).map_err(|_| {

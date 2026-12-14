@@ -1,4 +1,5 @@
-//! The MCP tools for the DDIC types (`DTEL`, `DOMA`, `TABL`, `TTYP`) and `TRAN` (M6 Task 26).
+//! The MCP tools for the DDIC types (`DTEL`, `DOMA`, `TABL`, `TTYP`), `TRAN` (M6 Task 26) and the
+//! text pool (`TEXT`).
 //!
 //! These types run through a temporary class in `$TMP` (see `operation/runner.rs`), so every
 //! operation, `read` and the simulations included, is more than a read: it takes the single
@@ -11,7 +12,7 @@ use super::{
     parse,
 };
 use crate::app::Exit;
-use crate::cli::{DeleteKind, DeleteTarget, RUNNER_KINDS, Subc};
+use crate::cli::{DeleteKind, DeleteTarget, Owner, READ_RUNNER_KINDS, RUNNER_KINDS, Subc};
 use crate::config::Connection;
 use crate::domain::{Origin, Status};
 use crate::hash::source_hash;
@@ -40,14 +41,39 @@ pub(super) const MAX_RUNNER_ROWS: usize = 1;
 const BUSY_WAITING: &str =
     "STOP: busy: a DDIC deploy is waiting for its confirmation; read again afterwards";
 
-/// The DDIC or transaction type a call names, if it names one.
-pub(super) fn runner_type_of(arguments: &Map<String, Value>) -> Option<Kind> {
+/// The type a call names, if it names one of `kinds`.
+fn type_of(arguments: &Map<String, Value>, kinds: &[Kind]) -> Option<Kind> {
     let token = arguments.get("type")?.as_str()?;
 
-    RUNNER_KINDS
-        .iter()
-        .find(|kind| kind.token() == token)
-        .copied()
+    kinds.iter().find(|kind| kind.token() == token).copied()
+}
+
+/// The DDIC or transaction type a create call names, if it names one. `TEXT` is not one: create
+/// over MCP has no text pool yet.
+pub(super) fn runner_type_of(arguments: &Map<String, Value>) -> Option<Kind> {
+    type_of(arguments, &RUNNER_KINDS)
+}
+
+/// The type a read or deploy call names: like [`runner_type_of`], plus `TEXT`.
+pub(super) fn runner_read_type_of(arguments: &Map<String, Value>) -> Option<Kind> {
+    type_of(arguments, &READ_RUNNER_KINDS)
+}
+
+/// The `owner` of a call: only `TEXT` takes one, and it is `PROG`, `CLAS` or `FUGR`. `kind` is the
+/// type the call names, `None` for a type that runs over ADT.
+pub(super) fn owner_of(
+    arguments: &Map<String, Value>,
+    kind: Option<Kind>,
+) -> Result<Option<Owner>, String> {
+    let Some(owner) = optional(arguments, "owner")? else {
+        return Ok(None);
+    };
+
+    if kind != Some(Kind::Text) {
+        return Err("owner only applies to TEXT".to_owned());
+    }
+
+    parse::<Owner>(owner, "owner must be one of PROG, CLAS, FUGR").map(Some)
 }
 
 /// An option these types do not take is refused, never ignored. `false` is the same as absent.
@@ -173,15 +199,16 @@ impl Drop for Scratch {
 }
 
 impl<G: WriteGate> McpTools<'_, G> {
-    /// `abap_read_source` of a DDIC or transaction type. It creates and deletes a temporary
-    /// class, so it is refused where MCP writes are off; under `confirm` and `token` it runs
-    /// without a question and without a token, because nothing outlives it.
+    /// `abap_read_source` of a DDIC, transaction or text pool type. It creates and deletes a
+    /// temporary class, so it is refused where MCP writes are off; under `confirm` and `token` it
+    /// runs without a question and without a token, because nothing outlives it.
     pub(super) fn runner_read(
         &mut self,
         arguments: &Map<String, Value>,
         session: &mut dyn Session,
     ) -> Result<ToolResult, String> {
-        let kind = runner_type_of(arguments).ok_or("type must be a DDIC or transaction type")?;
+        let kind = runner_read_type_of(arguments)
+            .ok_or("type must be a DDIC, transaction or text pool type")?;
         let connection = self.read.connection(arguments)?;
 
         if connection.policies.mcp_write == McpWrite::Off {
@@ -193,6 +220,7 @@ impl<G: WriteGate> McpTools<'_, G> {
         }
 
         let name = required(arguments, "name")?;
+        let owner = owner_of(arguments, Some(kind))?;
 
         reject_options(arguments, kind, &["lines", "include", "fugr", "main"])?;
 
@@ -222,7 +250,7 @@ impl<G: WriteGate> McpTools<'_, G> {
                     name,
                     out: &out,
                     force: false,
-                    owner: None,
+                    owner,
                 },
                 &mut factories,
             )
@@ -271,9 +299,9 @@ impl<G: WriteGate> McpTools<'_, G> {
         Ok(result)
     }
 
-    /// `abap_simulate` and `abap_deploy` of a DDIC type. A deploy is two runs: run 1 shows the
-    /// diff and the live hash, and under `confirm` the human is asked with that diff before run 2
-    /// writes anything.
+    /// `abap_simulate` and `abap_deploy` of a DDIC type or the text pool. A deploy is two runs:
+    /// run 1 shows the diff and the live hash, and under `confirm` the human is asked with that
+    /// diff before run 2 writes anything.
     pub(super) fn runner_deploy(
         &mut self,
         connection: Connection,
@@ -285,6 +313,7 @@ impl<G: WriteGate> McpTools<'_, G> {
     ) -> Result<ToolResult, String> {
         let name = required(arguments, "name")?;
         let tr = optional(arguments, "tr")?;
+        let owner = owner_of(arguments, Some(kind))?;
 
         reject_options(
             arguments,
@@ -304,16 +333,18 @@ impl<G: WriteGate> McpTools<'_, G> {
 
         let xml = required(arguments, "source")?;
         let upper = name.to_ascii_uppercase();
+        // The token of a TEXT deploy leaves tr out: its simulate takes none and the write does.
+        let text = kind == Kind::Text;
         let request = DdicSimulate {
             kind,
             name: &upper,
             xml,
-            tr,
+            tr: tr.filter(|_| !(text && execute)),
             simulation: Simulation::Deploy {
                 base: None,
                 origin: Origin::Mcp,
             },
-            owner: None,
+            owner,
         };
 
         simulate_ddic::check(&request, &upper)?;
@@ -322,7 +353,8 @@ impl<G: WriteGate> McpTools<'_, G> {
             ("type", Some(kind.token().to_owned())),
             ("name", Some(upper.clone())),
             ("source_sha256", Some(sha256_hex(xml))),
-            ("tr", tr.map(str::to_ascii_uppercase)),
+            ("tr", tr.filter(|_| !text).map(str::to_ascii_uppercase)),
+            ("owner", owner.map(|owner| owner.token().to_owned())),
         ]);
         let ticket = Ticket::new(Operation::Deploy, connection.id.clone(), fields);
         let admitted = if execute {
@@ -350,7 +382,7 @@ impl<G: WriteGate> McpTools<'_, G> {
                     tr,
                     base: stored.base.as_deref(),
                     origin: Origin::Mcp,
-                    owner: None,
+                    owner,
                 };
                 let mut gate = |preview: &Preview<'_>| -> Result<(), String> {
                     if !confirm {
@@ -358,6 +390,13 @@ impl<G: WriteGate> McpTools<'_, G> {
                     }
 
                     let mut shown = stored.clone();
+
+                    // The ticket of a TEXT deploy binds no tr, so the question shows it here.
+                    if text && let Some(tr) = tr {
+                        shown
+                            .fields
+                            .insert("tr".to_owned(), tr.to_ascii_uppercase());
+                    }
 
                     shown.ddic = Some(DdicPreview::of(preview.runner, preview.printed));
 

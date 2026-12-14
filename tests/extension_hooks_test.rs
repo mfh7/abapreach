@@ -1893,7 +1893,7 @@ fn the_tool_list_offers_the_type_and_the_option_where_the_hook_says() {
         assert_eq!(
             find(name)["inputSchema"]["properties"]["type"]["enum"],
             json!([
-                "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN"
+                "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"
             ]),
             "{name}"
         );
@@ -1943,7 +1943,7 @@ fn the_unknown_type_texts_of_the_tools_list_the_extension_type() {
     );
     assert_eq!(
         unknown.text,
-        "STOP: type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN"
+        "STOP: type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT"
     );
     assert_eq!(rig.fake.opens(), (0, 0, 0, 0));
 }
@@ -2031,6 +2031,48 @@ fn a_refusal_of_the_type_comes_before_the_token_and_any_connection() {
         rig.state.borrow().preflights,
         ["create None", "create None", "delete None"]
     );
+}
+
+static TWIN_NOTES: [OptionSpec; 1] = [OptionSpec {
+    id: "note",
+    long: "note",
+    value_name: "NOTE",
+    help: "",
+    mcp_description: "XTWIN only: the other note",
+    normalize: Normalize::Upper,
+    misuse: "--note only applies to XTWIN",
+}];
+
+static XTWIN: KindSpec = KindSpec {
+    token: "XTWIN",
+    help: "",
+    verbs: Verbs::CREATE,
+    deploy_refusal: None,
+    max_name: 20,
+    max_text: 36,
+    create_options: &TWIN_NOTES,
+    delete_rank: 0,
+    backend_label: LABEL,
+    plan_backend_optional: true,
+    is_self: None,
+    mcp_read_refusal: None,
+};
+
+#[test]
+fn two_kinds_that_take_the_same_option_show_the_last_kinds_text() {
+    let kinds = [xtest(), ExtensionKind::new(&XTWIN)];
+    let tools = abapreach::mcp::tool_list_with(&["DEV_100".to_owned()], &kinds);
+    let find = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
+
+    // The kinds share the option but carry different texts: the last kind's text wins, as the
+    // discovery loop has always had it.
+    for name in ["abap_create_simulate", "abap_create"] {
+        assert_eq!(
+            find(name)["inputSchema"]["properties"]["note"]["description"],
+            "XTWIN only: the other note",
+            "{name}"
+        );
+    }
 }
 
 #[test]
