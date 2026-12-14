@@ -227,6 +227,19 @@ the first run is sent. Both backends use the same text pool steps, and offline t
 simulation and write cases on both. Live timing and any differences between ADT HTTP, RFC-GUI and
 RFC-SDK are for the release checks.
 
+### 18. `check <dir>` has a time limit over ADT HTTP only (0.19.0)
+
+ADT HTTP has a 60-second limit per HTTP exchange. A token refresh after a challenged POST is a
+separate exchange. If the check request times out after sending, that object's files get
+`UNCHECKED <file>: the check failed: no answer`. Files for later objects that would have been sent
+get `UNCHECKED <file>: not checked: the connection failed`. Files already unchecked without a
+request keep their reason. The RFC library has no call timeout, so the check waits for SAP to reply.
+
+Both backends use the same check request, output format and exit codes. See
+[Check a directory](getting-started.md#check-a-directory). There is no earlier command to compare.
+Offline tests cover both backends. Live timing and any differences between ADT HTTP, RFC-GUI and
+RFC-SDK are for the release checks.
+
 ## `create PROG` grammar (0.15.0)
 
 The 0.15.0 grammar covers the create and delete cases of the reference test suite

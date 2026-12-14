@@ -486,6 +486,7 @@ abapreach create PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT <NAME> [
     [--tr <request>] [--simulate] [--owner PROG|CLAS|FUGR] [--backend adt|rfc] --conn <SID>_<client>
 abapreach delete TYPE:NAME... [--simulate] [--tr <request>] [--owner PROG|CLAS|FUGR]
     --plan <FILE> --conn <SID>_<client>
+abapreach check <DIR> [--backend adt|rfc] --conn <SID>_<client>
 abapreach run CLAS|PROG|SNIPPET <NAME|FILE> [--simulate] [--plan <FILE>] [--param NAME=VALUE]...
     [--variant <V>] [--alv on|off] [--alv-columns visible|all] [--allow-standard] [--timeout <s>]
     [--max-output <bytes>] [--backend adt|rfc] --conn <SID>_<client>
@@ -520,6 +521,9 @@ program, class or function group; see
 has one; see [Create a text pool](docs/getting-started.md#create-a-text-pool).
 `delete TEXT` (0.19.0) removes the pool of the logon language from a plan written by `--simulate`;
 see [Delete a text pool](docs/getting-started.md#delete-a-text-pool).
+[`check` (0.19.0)](docs/getting-started.md#check-a-directory) syntax-checks abapGit `*.abap` files
+below a directory without saving anything and exits 0 on a pass, 1 on a syntax error, or 2 on a
+refusal or unchecked files without a syntax error.
 `versions` (0.18.4) lists the version history of an object; see
 [Getting started](docs/getting-started.md#list-the-versions-of-an-object). `sql`, `search`,
 `where-used`, `dumps`, `dump` and `ping` (0.18.0) are read-only; see
