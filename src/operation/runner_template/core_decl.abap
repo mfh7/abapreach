@@ -141,6 +141,9 @@
         VALUE(rv_ok) TYPE abap_bool.
 
     METHODS lock_object
+      IMPORTING
+        iv_object    TYPE string OPTIONAL
+        iv_class     TYPE string OPTIONAL
       RETURNING
         VALUE(rv_ok) TYPE abap_bool.
 
@@ -150,6 +153,7 @@
       IMPORTING
         iv_devclass  TYPE string
         iv_mode      TYPE string
+        iv_key       TYPE string OPTIONAL
       RETURNING
         VALUE(rv_ok) TYPE abap_bool.
 

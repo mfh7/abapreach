@@ -233,8 +233,8 @@
       RETURN.
     ENDIF.
     IF line_exists( mt_pairs[ pname = `OWNER` ] )
-       AND ( ( mv_mode <> `READ` AND mv_mode <> `SIMULATE` ) OR value_of( `TYPE` ) <> `TEXT` ).
-      reject( `OWNER applies only to reading or simulating TEXT` ).
+       AND ( ( mv_mode <> `READ` AND mv_mode <> `SIMULATE` AND mv_mode <> `DEPLOY` ) OR value_of( `TYPE` ) <> `TEXT` ).
+      reject( `OWNER applies only to reading, simulating or deploying TEXT` ).
       RETURN.
     ENDIF.
     IF mv_mode = `RUN_PROG` OR mv_mode = `RUN_SNIPPET`.
@@ -569,16 +569,26 @@
 
 
   METHOD lock_object.
-    " The DDIC lock of SE11 (mode MODIFY, global). It ends with the request; free_object ends it early.
+    " The DDIC lock of SE11 (mode MODIFY, global); a text pool locks its program as an ABAP object.
+    " It ends with the request; free_object ends it early.
     DATA:
-      lv_rc TYPE sysubrc.
+      lv_class  TYPE trobjtype,
+      lv_object TYPE e071-obj_name,
+      lv_rc     TYPE sysubrc.
+
+    lv_class = 'DICT'.
+    lv_object = |{ mv_type }{ mv_name }|.
+    IF iv_object IS NOT INITIAL.
+      lv_class = iv_class.
+      lv_object = iv_object.
+    ENDIF.
 
     CALL FUNCTION 'RS_ACCESS_PERMISSION'
       EXPORTING
         global_lock              = 'X'
         mode                     = 'MODIFY'
-        object                   = CONV e071-obj_name( |{ mv_type }{ mv_name }| )
-        object_class             = 'DICT'
+        object                   = lv_object
+        object_class             = lv_class
         suppress_corr_check      = 'X'
         suppress_language_check  = 'X'
       EXCEPTIONS
@@ -621,7 +631,8 @@
 
   METHOD record_object.
     " Records the object in its package and request (mode I) or removes the entry (mode D).
-    " A transaction uses its own object class and key, a DDIC object the class DICT.
+    " A transaction uses its own object class and key, a text pool the class ABAP and its program,
+    " a DDIC object the class DICT.
     DATA:
       lv_devclass TYPE devclass,
       lv_trkorr   TYPE trkorr,
@@ -638,6 +649,9 @@
       lv_class = 'TRAN'.
       lv_key = mv_name.
       lv_language = sy-langu.
+    ELSEIF mv_type = `TEXT`.
+      lv_class = 'ABAP'.
+      lv_key = iv_key.
     ELSE.
       lv_class = 'DICT'.
       lv_key = |{ mv_type }{ mv_name }|.
