@@ -171,7 +171,7 @@ pub fn encode(request: &Request<'_>) -> Result<Vec<String>, String> {
     let owner = applies(
         "--owner",
         request.owner.map(Owner::token),
-        matches!(mode, Mode::Read | Mode::Simulate | Mode::Deploy) && kind == Kind::Text,
+        !mode.deletes() && kind == Kind::Text,
         false,
     )?;
     let package = applies("--package", request.package, mode.creates(), false)?
@@ -181,8 +181,10 @@ pub fn encode(request: &Request<'_>) -> Result<Vec<String>, String> {
             })
         })
         .transpose()?;
-    // A text pool is recorded on a request only by the write; its simulate resolves no request.
-    let takes_tr = mode != Mode::Read && (kind != Kind::Text || mode == Mode::Deploy);
+    // A text pool is recorded on a request by a write and by the create simulate; the deploy
+    // simulate resolves no request.
+    let takes_tr = mode != Mode::Read
+        && (kind != Kind::Text || matches!(mode, Mode::Deploy | Mode::CreateSim | Mode::Create));
     let tr = applies("--tr", request.tr, takes_tr, false)?
         .map(|value| {
             token("--tr", value, MAX_TR, "A-Z 0-9", |c| {

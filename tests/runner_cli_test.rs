@@ -355,7 +355,7 @@ fn an_unknown_type_lists_the_new_types() {
         ),
         (
             "create",
-            "PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN",
+            "PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT",
         ),
     ] {
         let exit = exit_of(&[verb, "BOGUS", "x", "y"]);
@@ -400,14 +400,16 @@ fn the_help_of_read_states_the_temporary_class() {
 
 #[test]
 fn the_help_of_simulate_states_the_temporary_class() {
-    for verb in ["create", "delete"] {
+    for (verb, types) in [
+        ("create", "DTEL, DOMA, TABL, TTYP, TRAN and TEXT"),
+        ("delete", "DTEL, DOMA, TABL, TTYP and TRAN"),
+    ] {
         let text = help(&[verb, "--help"]);
 
         assert!(
-            text.contains(
-                "For DTEL, DOMA, TABL, TTYP and TRAN a simulate still creates and deletes a \
-                 temporary class in $TMP"
-            ),
+            text.contains(&format!(
+                "For {types} a simulate still creates and deletes a temporary class in $TMP"
+            )),
             "{verb}: {text}"
         );
     }

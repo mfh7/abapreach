@@ -79,7 +79,8 @@ pub fn check_deploy(
 }
 
 /// `create [--simulate] <TYPE> <NAME> ...`: a DDIC object takes its XML FILE, a transaction takes
-/// `--prog` and `--text` and no FILE.
+/// `--prog` and `--text` and no FILE, a text pool takes its FILE and `--tr` and neither a package
+/// nor a text: its package is the one of its owner.
 pub fn check_create(kind: Kind, name: &str, options: &CreateOptions<'_>) -> Result<(), String> {
     let tran = kind == Kind::Tran;
 
@@ -115,6 +116,14 @@ pub fn check_create(kind: Kind, name: &str, options: &CreateOptions<'_>) -> Resu
 
     if options.fugr.is_some() {
         return Err("--fugr is only valid for FUNC".to_owned());
+    }
+
+    if kind == Kind::Text {
+        if options.text.is_some() || options.package.is_some() {
+            return Err("--text and --package do not apply to TEXT: the owner decides".to_owned());
+        }
+
+        return options.tr.map_or(Ok(()), check_request);
     }
 
     check_package_scope(options.package, options.tr)

@@ -491,23 +491,16 @@ fn owner_on_another_type_and_a_long_name_stop_before_a_connection() {
 }
 
 #[test]
-fn text_has_no_create_or_delete() {
-    for args in [
-        &["create", "TEXT", "ZP", "--text", "t"][..],
-        &["delete", "TEXT:ZP", "--plan", "p"][..],
-    ] {
-        let exit = refused(args);
+fn text_has_no_delete() {
+    let exit = refused(&["delete", "TEXT:ZP", "--plan", "p"]);
 
-        assert_eq!(exit.code, 2, "{args:?}");
-        assert!(
-            exit.stderr.contains("invalid value 'TEXT'")
-                || exit
-                    .stderr
-                    .contains("TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN)"),
-            "{args:?}: {}",
-            exit.stderr
-        );
-    }
+    assert_eq!(exit.code, 2);
+    assert!(
+        exit.stderr
+            .contains("TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN)"),
+        "{}",
+        exit.stderr
+    );
 }
 
 /// The pool of the file: the title row is gone and the selection text changed (full replace).
@@ -1077,4 +1070,299 @@ fn a_lost_reply_of_the_text_write_is_reported_and_never_resent() {
         done.exit.stderr,
         "W: runner POST failed: post-send outcome uncertain: reply lost"
     );
+}
+
+const CREATE_INFO: &str = "CREATE TEXT ZPROG program ZPROG package ZPKG TR DEVK900001";
+const HAS_POOL: &str = "ZPROG already has a text pool in E; use deploy TEXT";
+
+/// A `mode` run of the class that ends in `status` after the plan message and the package fact, then
+/// `facts`.
+fn create_run(mode: &'static str, status: &'static str, facts: &[(&str, &str)]) -> Script {
+    let mut body = vec![
+        format!("MSG:I:{}", hex(CREATE_INFO)),
+        format!("FACT:PACKAGE:{}", hex("ZPKG")),
+    ];
+
+    body.extend(
+        facts
+            .iter()
+            .map(|(key, value)| format!("FACT:{key}:{}", hex(value))),
+    );
+
+    reply(move |nonce| run_output_as(mode, nonce, &body, status))
+}
+
+/// The `CREATE` run that reports `file` and `read` as the hash of the file and of the pool it read back.
+fn created(file: &str, read: &str) -> Script {
+    create_run(
+        "CREATE",
+        "ACTIVE",
+        &[("FILE_HASH", file), ("RESULT_HASH", read)],
+    )
+}
+
+fn create_text(extra: &[&str], script: Script) -> Done {
+    let mut args = vec!["create", "TEXT", "zprog", "FILE"];
+
+    args.extend(extra);
+
+    command_with(&args, true, script, CHANGED_XML)
+}
+
+#[test]
+fn a_text_create_sends_the_owner_and_the_request_and_prints_the_read_back_proof_on_adt_http_and_on_rfc()
+ {
+    for extra in [
+        &["--owner", "PROG", "--tr", "DEVK900001"][..],
+        &["--owner", "PROG", "--tr", "DEVK900001", "--backend", "rfc"][..],
+    ] {
+        let done = create_text(extra, created(WRITTEN_HASH, WRITTEN_HASH));
+        let payloads = done.payloads();
+        let lines: Vec<&str> = payloads[0].lines().collect();
+
+        assert_eq!(done.exit.code, 0, "{extra:?}: {}", done.exit.stderr);
+        assert_eq!(payloads.len(), 1, "{extra:?}");
+
+        for line in [
+            "MODE=CREATE",
+            "TYPE=TEXT",
+            "NAME=ZPROG",
+            "OWNER=PROG",
+            "TR=DEVK900001",
+        ] {
+            assert!(lines.contains(&line), "{extra:?}: {line}");
+        }
+
+        // A text pool has the package of its owner and no base: a create has no live pool to compare.
+        for key in ["PACKAGE=", "BASE=", "TEXT="] {
+            assert!(!lines.iter().any(|line| line.starts_with(key)), "{key}");
+        }
+
+        assert!(
+            done.exit.stdout.ends_with(&format!(
+                "{CREATE_INFO}\nread-back hash {WRITTEN_HASH}\nCREATE: ACTIVE\nTEXT ZPROG created \
+                 (request DEVK900001)"
+            )),
+            "{}",
+            done.exit.stdout
+        );
+        assert_eq!(done.fake.sap.borrow().posts, 1, "{extra:?}");
+        done.assert_clean();
+    }
+}
+
+#[test]
+fn a_text_create_simulate_shows_the_rows_and_the_planned_request_and_writes_nothing() {
+    let script = create_run("CREATE_SIM", "SIMULATED_OK", &[]);
+    let done = create_text(&["--simulate", "--tr", "DEVK900001"], script);
+    let stdout = &done.exit.stdout;
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert!(
+        done.payloads()[0]
+            .lines()
+            .any(|line| line == "MODE=CREATE_SIM")
+            && done.payloads()[0]
+                .lines()
+                .any(|line| line == "TR=DEVK900001")
+    );
+    let diff = stdout.find("--- live\n+++ file\n@@ -0,0 +1,").unwrap();
+
+    assert!(stdout.find(CREATE_INFO).unwrap() < diff, "{stdout}");
+    assert!(stdout.contains("+     <KEY>P_NAME</KEY>\n"), "{stdout}");
+    assert!(
+        stdout.ends_with(
+            "\nWILL CREATE TEXT ZPROG in package ZPKG (request DEVK900001)\n\
+             CREATE_SIM: SIMULATED_OK\nvalidated; nothing was written"
+        ),
+        "{stdout}"
+    );
+    assert_eq!(done.fake.sap.borrow().posts, 1);
+    done.assert_clean();
+}
+
+#[test]
+fn a_text_create_simulate_shows_the_last_row_with_its_trailing_tab() {
+    let file = format!("{}\t\n", CHANGED_XML.trim_end_matches('\n'));
+    let script = create_run("CREATE_SIM", "SIMULATED_OK", &[]);
+    let args = ["create", "TEXT", "zprog", "FILE", "--simulate"];
+    let done = command_with(&args, true, script, &file);
+    let stdout = &done.exit.stdout;
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert!(
+        done.payloads()[0]
+            .lines()
+            .any(|line| line == "XML=</abapGit>\t"),
+        "the tab is in the payload"
+    );
+    assert!(
+        stdout.contains("+</abapGit>\t\n"),
+        "the diff shows the row the payload sent: {stdout:?}"
+    );
+}
+
+#[test]
+fn a_create_of_an_owner_that_has_a_pool_is_rejected_and_nothing_is_written() {
+    for (mode, extra) in [("CREATE_SIM", &["--simulate"][..]), ("CREATE", &[][..])] {
+        let body = format!("MSG:E:{}", hex(HAS_POOL));
+        let script =
+            reply(move |nonce| run_output_as(mode, nonce, std::slice::from_ref(&body), "REJECTED"));
+        let done = create_text(extra, script);
+
+        assert_eq!(done.exit.code, 1, "{mode}: {}", done.exit.stderr);
+        assert!(
+            done.exit
+                .stdout
+                .ends_with(&format!("CREATE: REJECTED\n{HAS_POOL}")),
+            "{mode}: {}",
+            done.exit.stdout
+        );
+        assert!(!done.exit.stdout.contains("read-back hash"), "{mode}");
+        assert_eq!(done.fake.sap.borrow().posts, 1, "{mode}");
+        done.assert_clean();
+    }
+}
+
+#[test]
+fn a_text_create_with_a_wrong_option_or_file_stops_before_any_connection() {
+    let package_text = "STOP: --text and --package do not apply to TEXT: the owner decides";
+
+    for (args, stop) in [
+        (
+            &["create", "TEXT", "ZP", "FILE", "--package", "ZPKG"][..],
+            package_text,
+        ),
+        (
+            &["create", "TEXT", "ZP", "FILE", "--text", "t"][..],
+            package_text,
+        ),
+        (
+            &["create", "TEXT", "ZP"][..],
+            "STOP: create TEXT needs FILE (XML)",
+        ),
+        (
+            &["create", "TEXT", "ZP", "FILE", "--tr", "bad-1"][..],
+            "STOP: invalid --tr: bad-1",
+        ),
+        (
+            &["create", "DTEL", "ZD", "FILE", "--owner", "PROG"][..],
+            "STOP: --owner applies only to TEXT",
+        ),
+    ] {
+        let exit = command(args, false, pool()).exit;
+
+        assert_eq!(exit.code, 2, "{args:?}");
+        assert_eq!(exit.stderr, stop, "{args:?}");
+    }
+
+    // A file with no text row is refused as for a deploy, with and without --simulate.
+    for extra in [&[][..], &["--simulate"][..]] {
+        let mut args = vec!["create", "TEXT", "ZP", "FILE"];
+
+        args.extend(extra);
+
+        let exit = command_with(&args, false, pool(), EMPTY_XML).exit;
+
+        assert_eq!(exit.code, 2, "{extra:?}");
+        assert_eq!(
+            exit.stderr, "STOP: the file has no text rows; use delete TEXT to remove the pool",
+            "{extra:?}"
+        );
+    }
+}
+
+#[test]
+fn a_text_create_whose_read_back_is_not_the_file_is_partial() {
+    let other = "f".repeat(64);
+    let done = create_text(&[], created(WRITTEN_HASH, &other));
+    let stdout = &done.exit.stdout;
+
+    assert_eq!(done.exit.code, 1, "{}", done.exit.stderr);
+    assert!(
+        stdout.ends_with(&format!(
+            "CREATE: PARTIAL\nthe run reported ACTIVE but the read-back text pool does not match \
+             the file (file hash {WRITTEN_HASH}, read-back hash {other}); check with read before \
+             retrying"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.starts_with("read-back hash ")),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("CREATE: ACTIVE"), "{stdout}");
+}
+
+#[test]
+fn a_text_create_whose_reply_does_not_come_back_is_reported_and_never_resent() {
+    const UNSETTLED: &str = "PARTIAL: reconciliation incomplete; the reply of the create was lost \
+                             and a text pool cannot be settled; check with read before retrying";
+    type Cause = (&'static str, fn() -> PostReply, &'static str);
+    let causes: [Cause; 5] = [
+        (
+            "lost",
+            || PostReply::Lost,
+            "W: runner POST failed: post-send outcome uncertain: reply lost",
+        ),
+        (
+            "timeout after the send",
+            || {
+                PostReply::Error(TransportError::PostSendUncertain(
+                    "HTTP timeout after request send".to_owned(),
+                ))
+            },
+            "W: runner POST failed: post-send outcome uncertain: HTTP timeout after request send",
+        ),
+        (
+            "broken body",
+            || PostReply::Output("this is not a runner reply".to_owned()),
+            "",
+        ),
+        ("empty body", || PostReply::Output(String::new()), ""),
+        ("HTTP 500", || PostReply::Status(500, "boom".to_owned()), ""),
+    ];
+
+    for (cause, reply, stderr) in causes {
+        let done = create_text(&[], Rc::new(move |_| reply()));
+
+        assert_eq!(done.exit.code, 1, "{cause}: {}", done.exit.stderr);
+        assert!(
+            done.exit.stdout.ends_with(UNSETTLED),
+            "{cause}: {}",
+            done.exit.stdout
+        );
+        assert_eq!(done.payloads().len(), 1, "{cause}");
+        // The run's own line only, per cause: no line announces a reconciliation that does not happen.
+        assert_eq!(done.exit.stderr, stderr, "{cause}");
+    }
+}
+
+#[test]
+fn a_text_create_simulate_prints_the_package_as_a_ddic_create_does() {
+    // No PACKAGE fact: the default package. A blank one prints blank. Both are what `create DTEL` prints.
+    for (fact, line) in [
+        (None, "WILL CREATE TEXT ZPROG in package $TMP"),
+        (Some(""), "WILL CREATE TEXT ZPROG in package "),
+    ] {
+        let mut body = vec![format!("MSG:I:{}", hex(CREATE_INFO))];
+
+        body.extend(fact.map(|package| format!("FACT:PACKAGE:{}", hex(package))));
+
+        let script: Script =
+            reply(move |nonce| run_output_as("CREATE_SIM", nonce, &body, "SIMULATED_OK"));
+        let done = create_text(&["--simulate"], script);
+        let lines: Vec<&str> = done.exit.stdout.lines().collect();
+
+        assert_eq!(done.exit.code, 0, "{fact:?}: {}", done.exit.stderr);
+        assert_eq!(done.exit.stderr, "", "{fact:?}");
+        assert!(lines.contains(&line), "{fact:?}: {line:?} in {lines:?}");
+        assert_eq!(
+            lines.last(),
+            Some(&"validated; nothing was written"),
+            "{fact:?}"
+        );
+    }
 }

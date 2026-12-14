@@ -800,14 +800,10 @@ fn deploy_report(
     let file = normalize(local_source_lines(attempt.request.xml));
 
     if let Some(live) = &live {
-        let diff = TextDiff::from_lines(join(&live.rows), join(&file))
-            .unified_diff()
-            .context_radius(3)
-            .header("live", "file")
-            .to_string();
+        let diff = unified(&live.rows, &file);
 
         if !diff.is_empty() {
-            print.stdout.push(diff.trim_end().to_owned());
+            print.stdout.push(diff);
         }
 
         print.stdout.push(format!("live hash {}", live.hash));
@@ -837,6 +833,21 @@ fn deploy_report(
     Flow::Verified {
         print,
         base: live.map(|live| live.hash),
+    }
+}
+
+/// The unified diff of the live rows against the rows of the file, without its last line feed. Only
+/// that line feed goes: a trailing tab of the last row belongs to the row.
+fn unified(live: &[String], file: &[String]) -> String {
+    let diff = TextDiff::from_lines(join(live), join(file))
+        .unified_diff()
+        .context_radius(3)
+        .header("live", "file")
+        .to_string();
+
+    match diff.strip_suffix('\n') {
+        Some(stripped) => stripped.to_owned(),
+        None => diff,
     }
 }
 
@@ -927,6 +938,13 @@ fn create_report(
             |fact| fact.value.clone(),
         );
     let kind = attempt.request.kind.token();
+
+    // A text pool is created from nothing: the rows it would write are the whole file.
+    if attempt.request.kind == Kind::Text {
+        let file = normalize(local_source_lines(attempt.request.xml));
+
+        print.stdout.push(unified(&[], &file));
+    }
 
     print.stdout.push(match attempt.request.tr {
         Some(request) => format!(

@@ -522,6 +522,28 @@ fn text_read_back(
     report: &Report,
     mut print: Print,
 ) -> Done {
+    match read_back(run, nonce, report) {
+        Ok(read) => {
+            print.stdout.push(format!("read-back hash {read}"));
+            print.stdout.push("ACTIVE".to_owned());
+
+            print.finish(run, 0)
+        }
+        Err(shown) => {
+            print.stderr.push(format!(
+                "ERROR: {} {}: the read-back text pool does not match the file ({shown}); check \
+                 with read before retrying",
+                attempt.operation, attempt.name
+            ));
+
+            print.finish(run, 1)
+        }
+    }
+}
+
+/// The hash of the pool a text run read back, when it equals the hash of the file; otherwise the
+/// two hashes as the error line shows them. Shared by the text deploy and the text create.
+pub(crate) fn read_back(run: &RunnerRun, nonce: &Nonce, report: &Report) -> Result<String, String> {
     let exact = |key: &str, value: &str| {
         value.len() == 64
             && value.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -534,23 +556,13 @@ fn text_read_back(
                 && exact("RESULT_HASH", &read)
                 && file.eq_ignore_ascii_case(&read) =>
         {
-            print.stdout.push(format!("read-back hash {read}"));
-            print.stdout.push("ACTIVE".to_owned());
-
-            print.finish(run, 0)
+            Ok(read)
         }
-        (file, read) => {
-            print.stderr.push(format!(
-                "ERROR: {} {}: the read-back text pool does not match the file (file hash {}, \
-                 read-back hash {}); check with read before retrying",
-                attempt.operation,
-                attempt.name,
-                file.as_deref().unwrap_or("missing"),
-                read.as_deref().unwrap_or("missing")
-            ));
-
-            print.finish(run, 1)
-        }
+        (file, read) => Err(format!(
+            "file hash {}, read-back hash {}",
+            file.as_deref().unwrap_or("missing"),
+            read.as_deref().unwrap_or("missing")
+        )),
     }
 }
 

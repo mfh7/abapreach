@@ -634,7 +634,7 @@ fn the_unknown_type_texts_list_the_extension_type() {
     );
     assert!(
         create.contains(
-            "[possible values: PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, XTEST]"
+            "[possible values: PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, XTEST]"
         ),
         "{create}"
     );
