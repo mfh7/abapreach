@@ -153,6 +153,22 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Syntax-checks every abapGit source file below a directory on the server, saving nothing
+    #[command(
+        after_help = "One line per file (OK, ERROR after its E/W lines, SKIPPED, UNCHECKED), then \
+                      SUMMARY. Exit 0: no error and nothing unchecked; 1: a syntax error; 2: a \
+                      refusal, or files left unchecked without an error."
+    )]
+    Check {
+        /// Every *.abap file below it; hidden directories are skipped
+        dir: PathBuf,
+
+        #[arg(long)]
+        backend: Option<Backend>,
+
+        #[arg(long)]
+        conn: String,
+    },
     /// Reads rows of one table through the ADT data preview.
     ReadTable {
         table: String,

@@ -21,6 +21,7 @@ use crate::object::{
 };
 use crate::operation::activate::{self, ActivateInput};
 use crate::operation::aunit::{self, Scope};
+use crate::operation::check;
 use crate::operation::create::{CreateInput, CreateProg};
 use crate::operation::create_ddic::{self, DdicCreate};
 use crate::operation::delete::{self, Context};
@@ -397,6 +398,7 @@ fn connection_id(command: &Command) -> Option<&str> {
         Command::Read { conn, .. }
         | Command::Deploy { conn, .. }
         | Command::Create { conn, .. }
+        | Command::Check { conn, .. }
         | Command::ReadTable { conn, .. }
         | Command::Sql { conn, .. }
         | Command::Search { conn, .. }
@@ -1267,6 +1269,34 @@ fn execute(
                     quality::attempt(result, end_session(transport))
                 },
             )
+        }
+        Command::Check { dir, backend, .. } => {
+            let plan = match check::plan(&dir) {
+                Ok(plan) => plan,
+                Err(message) => return stop(message),
+            };
+
+            if let Some(outcome) = check::offline(&plan) {
+                return exit_of_outcome(outcome);
+            }
+
+            let exit = route(
+                OperationKind::Check,
+                backend.map(backend_kind),
+                false,
+                connection,
+                factories,
+                |transport, _, _, _| {
+                    quality::attempt(check::run(transport, &plan), end_session(transport))
+                },
+            );
+
+            // A route that ends without a result (no `SUMMARY:` line) is a refusal, not a syntax error.
+            if exit.code == 1 && !exit.stdout.lines().any(|line| line.starts_with("SUMMARY:")) {
+                return Exit { code: 2, ..exit };
+            }
+
+            exit
         }
         Command::Aunit {
             kind,

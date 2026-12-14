@@ -1,0 +1,13 @@
+Syntax-checks every abapGit source file below a directory on the server, saving nothing
+
+Usage: abapreach check [OPTIONS] --conn <CONN> <DIR>
+
+Arguments:
+  <DIR>  Every *.abap file below it; hidden directories are skipped
+
+Options:
+      --backend <BACKEND>  [possible values: adt, rfc]
+      --conn <CONN>        
+  -h, --help               Print help
+
+One line per file (OK, ERROR after its E/W lines, SKIPPED, UNCHECKED), then SUMMARY. Exit 0: no error and nothing unchecked; 1: a syntax error; 2: a refusal, or files left unchecked without an error.

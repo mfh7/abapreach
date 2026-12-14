@@ -73,7 +73,7 @@ fn clean(text: &str, secrets: &[String]) -> Option<String> {
 }
 
 /// The fixed reason of a failed call; never the text of the error.
-fn reason_of(error: &TransportError) -> String {
+pub(crate) fn reason_of(error: &TransportError) -> String {
     match error {
         TransportError::Authorization(_) => NOT_AUTHORIZED.to_owned(),
         TransportError::Http { status, .. } => format!("HTTP {status}"),
