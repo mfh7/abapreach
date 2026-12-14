@@ -351,7 +351,7 @@ fn an_unknown_type_lists_the_new_types() {
         ),
         (
             "deploy",
-            "PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN",
+            "PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT",
         ),
         (
             "create",
@@ -422,7 +422,8 @@ fn the_help_of_simulate_states_the_temporary_class() {
         "No check runs when the file equals the live source, or when SAP reports the check of a \
          `PROG` include at its first activation under `--main` as not processed; that case gives \
          a warning, not a rejection.",
-        "For DTEL, DOMA, TABL and TTYP a simulate still creates and deletes a temporary class in $TMP",
+        "For DTEL, DOMA, TABL, TTYP and TEXT a simulate still creates and deletes a temporary class \
+         in $TMP",
         "TRAN has no deploy; use create or delete.",
     ] {
         assert!(text.contains(part), "deploy: {part}: {text}");

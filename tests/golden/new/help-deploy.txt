@@ -3,12 +3,12 @@ Writes a file to one existing object; `--simulate` checks it and saves nothing
 Usage: abapreach deploy [OPTIONS] --conn <CONN> <KIND> <NAME> <FILE>
 
 Arguments:
-  <KIND>  [possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN]
+  <KIND>  [possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT]
   <NAME>  
   <FILE>  
 
 Options:
-      --simulate           PROG, FUNC, CLAS and INTF: runs the SAP syntax check (errors and warnings) on the file and saves nothing; the object must exist. No check runs when the file equals the live source, or when SAP reports the check of a `PROG` include at its first activation under `--main` as not processed; that case gives a warning, not a rejection. For DTEL, DOMA, TABL and TTYP a simulate still creates and deletes a temporary class in $TMP
+      --simulate           PROG, FUNC, CLAS and INTF: runs the SAP syntax check (errors and warnings) on the file and saves nothing; the object must exist. No check runs when the file equals the live source, or when SAP reports the check of a `PROG` include at its first activation under `--main` as not processed; that case gives a warning, not a rejection. For DTEL, DOMA, TABL, TTYP and TEXT a simulate still creates and deletes a temporary class in $TMP
       --base <BASE>        
       --tr <TR>            
       --backend <BACKEND>  [possible values: adt, rfc]
@@ -16,6 +16,7 @@ Options:
       --create-include     
       --fugr <FUGR>        
       --main <MAIN>        The main program of a `PROG` include, as `INCLUDE <NAME>.` names it
+      --owner <OWNER>      A `TEXT` deploy only: the owner of the pool when several objects share the name [possible values: PROG, CLAS, FUGR]
       --conn <CONN>        
   -h, --help               Print help
 

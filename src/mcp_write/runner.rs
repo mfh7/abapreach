@@ -313,6 +313,7 @@ impl<G: WriteGate> McpTools<'_, G> {
                 base: None,
                 origin: Origin::Mcp,
             },
+            owner: None,
         };
 
         simulate_ddic::check(&request, &upper)?;
@@ -469,6 +470,7 @@ impl<G: WriteGate> McpTools<'_, G> {
                 xml,
                 tr,
                 simulation,
+                owner: None,
             };
 
             simulate_ddic::check(&request, &upper)?;
@@ -532,6 +534,7 @@ impl<G: WriteGate> McpTools<'_, G> {
                     xml,
                     tr,
                     simulation,
+                    owner: None,
                 };
 
                 simulate_ddic::simulate(&connection, None, &request, &mut factories)

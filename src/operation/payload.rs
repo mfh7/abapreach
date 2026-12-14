@@ -75,7 +75,7 @@ pub enum Kind {
     Tabl,
     Ttyp,
     Tran,
-    /// The text pool of a program, class or function group; `read` only.
+    /// The text pool of a program, class or function group; `read` and `deploy --simulate`.
     Text,
 }
 
@@ -132,7 +132,7 @@ pub struct Request<'a> {
     pub batch: &'a [(&'a str, &'a str)],
     /// The text of the XML file of a DDIC object.
     pub xml: Option<&'a str>,
-    /// Read of `TEXT` only: the owner of the text pool, when the name is ambiguous.
+    /// Read and simulate of `TEXT` only: the owner of the text pool, when the name is ambiguous.
     pub owner: Option<Owner>,
 }
 
@@ -171,7 +171,7 @@ pub fn encode(request: &Request<'_>) -> Result<Vec<String>, String> {
     let owner = applies(
         "--owner",
         request.owner.map(Owner::token),
-        mode == Mode::Read && kind == Kind::Text,
+        matches!(mode, Mode::Read | Mode::Simulate) && kind == Kind::Text,
         false,
     )?;
     let package = applies("--package", request.package, mode.creates(), false)?
@@ -181,7 +181,9 @@ pub fn encode(request: &Request<'_>) -> Result<Vec<String>, String> {
             })
         })
         .transpose()?;
-    let tr = applies("--tr", request.tr, mode != Mode::Read, false)?
+    // A text pool is not yet recorded on a request, so its simulate takes none.
+    let takes_tr = mode != Mode::Read && kind != Kind::Text;
+    let tr = applies("--tr", request.tr, takes_tr, false)?
         .map(|value| {
             token("--tr", value, MAX_TR, "A-Z 0-9", |c| {
                 c.is_ascii_uppercase() || c.is_ascii_digit()
@@ -529,7 +531,8 @@ fn xml_rows(xml: &str, kind: Kind, name: &str, text: Option<&str>) -> Result<Vec
     let found = scan(&rows.join("\n"), kind)?;
     let file_name = found.name.as_deref().unwrap_or_default();
 
-    if file_name != name {
+    // A text pool file names no object: the owner is resolved on the server.
+    if kind != Kind::Text && file_name != name {
         return Err(wrong_object(file_name, kind, name));
     }
 

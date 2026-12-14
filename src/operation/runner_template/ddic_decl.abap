@@ -51,9 +51,16 @@
       mt_tpool     TYPE STANDARD TABLE OF textpool WITH DEFAULT KEY,
       mv_text_done TYPE abap_bool.
 
+    " TEXT simulate only: the pool of the file and the program that carries the live pool.
+    DATA:
+      mt_file_tpool   TYPE STANDARD TABLE OF textpool WITH DEFAULT KEY,
+      mv_text_program TYPE progname.
+
     METHODS do_read.
 
     METHODS do_deploy.
+
+    METHODS simulate_text.
 
     METHODS do_create.
 
