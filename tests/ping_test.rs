@@ -529,6 +529,118 @@ fn the_configured_sid_is_compared_and_printed_as_a_cleaned_value() {
 }
 
 #[test]
+fn a_reported_value_that_is_part_of_a_secret_prints_as_stars() {
+    // The password `t_hD1` holds the RFCSYSID `hD1` (the SID is a fragment of it) and the host and
+    // the number do not: only the SID is masked, in the instance name and in the `system id` line.
+    let exit = over_rfc("HD1", "t_hD1", "appx_hD1_00", "hD1");
+
+    expect(&exit, 0, "");
+    assert_eq!(
+        lines(&exit),
+        [
+            "backend RFC SADT",
+            "instance appx_***_00",
+            "system id ***",
+            "release 750",
+            "kernel 753",
+            "database DB6",
+            "round trip <n> ms",
+        ]
+    );
+    assert!(
+        !exit.stdout.to_ascii_lowercase().contains("hd1"),
+        "{}",
+        exit.stdout
+    );
+
+    // A field that is no SID follows the same rule, ASCII case ignored: `7s3` is part of `x7S3y`.
+    for (kernel, printed) in [
+        ("753", "kernel ***"),
+        ("7s3", "kernel ***"),
+        ("754", "kernel 754"),
+    ] {
+        let info = SystemInfo {
+            kernel: kernel.to_owned(),
+            ..answer("apphost_HD1_00", "HD1")
+        };
+        let fake = rfc_fake(Ok(info)).0;
+        let exit = ping_configured("rfc", "HD1", "x7S3y_x753y", None, fake);
+
+        expect(&exit, 0, "");
+        assert!(
+            lines(&exit).contains(&printed.to_owned()),
+            "{kernel}: {}",
+            exit.stdout
+        );
+    }
+}
+
+#[test]
+fn an_adt_instance_name_masks_the_parts_a_secret_holds_or_overlaps_and_is_cut_last() {
+    let adt = |name: &str, password: &str, route: Option<&str>| {
+        let fake = adt_fake(feed(name)).0;
+        let exit = ping_configured("adt", "HD1", password, route, fake);
+
+        expect(&exit, 0, "");
+
+        exit.stdout
+    };
+    let line = |stdout: &str| stdout.lines().nth(1).unwrap().to_owned();
+    let host = "h".repeat(60);
+
+    // The 64-character cut would end the name in `_HD1`, which has no shape: the SID is masked first.
+    let stdout = adt(&format!("{host}_HD1_00"), "t_hd1", None);
+
+    assert_eq!(line(&stdout), format!("instance {host}_***"));
+
+    // A name no secret holds or overlaps prints as `clean` prints it, inner space included.
+    let stdout = adt("apphost _HD1_00", "secret-pw", None);
+
+    assert_eq!(line(&stdout), "instance apphost _HD1_00");
+
+    // `t_hd1` overlaps the end of the host and the SID: both are masked, no `t_` stays beside them.
+    // The password H and the route fragment `t_HD1` give the same line.
+    for (password, route) in [("t_hd1", None), ("H", Some("/H/t_HD1/S/3299"))] {
+        let stdout = adt("apphost_HD1_00", password, route);
+
+        assert_eq!(line(&stdout), "instance ***_***_00");
+
+        for fragment in ["t_", "d1"] {
+            assert!(
+                !stdout.to_ascii_lowercase().contains(fragment),
+                "{password} {fragment}: {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_host_that_is_a_fragment_of_a_secret_once_cut_or_trimmed_is_masked() {
+    let adt = |name: &str, password: &str| {
+        let fake = adt_fake(feed(name)).0;
+        let exit = ping_configured("adt", "HD1", password, None, fake);
+
+        expect(&exit, 0, "");
+
+        exit.stdout
+    };
+    let line = |stdout: &str| stdout.lines().nth(1).unwrap().to_owned();
+
+    // The cut would print the 64 `h` of the password inside the 65 `h` host: all of it.
+    let password = format!("x{}y", "h".repeat(64));
+    let stdout = adt(&format!("{}_HD1_00", "h".repeat(65)), &password);
+
+    assert_eq!(line(&stdout), "instance ***_HD1_00");
+    assert!(!stdout.contains("hhhh"), "{stdout}");
+
+    // The space between host and SID is no part of `xapphosty`: the host prints trimmed, so it goes.
+    let stdout = adt("apphost _HD1_00", "xapphosty");
+
+    assert_eq!(line(&stdout), "instance ***_HD1_00");
+    assert!(!stdout.contains("apphost"), "{stdout}");
+}
+
+#[test]
 fn a_format_character_inside_the_adt_name_keeps_the_sid_checked() {
     for (name, code, stderr, sid) in [
         ("apphost_H\u{200B}D1_00", 0, String::new(), "HD1"),

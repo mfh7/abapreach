@@ -269,6 +269,61 @@ fn over_rfc_the_structure_carries_the_six_fields_and_the_timed_invoke() {
 }
 
 #[test]
+fn a_host_that_is_a_fragment_of_a_secret_once_cut_is_masked_in_the_structure() {
+    // The password starts at the first character and holds 64 `h`: the cut would print them all out
+    // of the 65 `h` host, in the text and in the structure.
+    let mut rig = rig_with("HD1", &format!("x{}y", "h".repeat(64)), ROUTE);
+
+    rig.rfc(Ok(SystemInfo {
+        instance: format!("{}_HD1_00", "h".repeat(65)),
+        ..common::system_info()
+    }));
+
+    let result = rig.call(json!({"conn": "QAS_100"}));
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.structured["instance"], "***_HD1_00");
+    assert!(
+        !result.structured.to_string().contains("hhhh"),
+        "{}",
+        result.structured
+    );
+    assert!(!result.text.contains("hhhh"), "{}", result.text);
+}
+
+#[test]
+fn a_sid_that_a_secret_holds_is_masked_in_the_text_and_the_structure() {
+    // The password `t_hD1` holds the RFCSYSID `hD1`: the structure carries `***`, as the text does.
+    let mut rig = rig_with("HD1", "t_hD1", ROUTE);
+
+    rig.rfc(Ok(SystemInfo {
+        instance: "appx_hD1_00".to_owned(),
+        system_id: "hD1".to_owned(),
+        ..common::system_info()
+    }));
+
+    let result = rig.call(json!({"conn": "QAS_100"}));
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.structured["system_id"], "***");
+    assert_eq!(result.structured["instance"], "appx_***_00");
+    assert!(
+        lines(&result).contains(&"system id ***".to_owned()),
+        "{}",
+        result.text
+    );
+    assert!(
+        !result
+            .structured
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("hd1"),
+        "{}",
+        result.structured
+    );
+}
+
+#[test]
 fn a_different_sid_is_an_error_result_with_the_error_line() {
     // `***` for HD1 once the zero-width space is dropped (part of `t_HD1`), and for H with `t_HD1`
     // (scrubbing alone leaves `***D1`); the password H also masks every h of the tool text.
