@@ -2095,7 +2095,7 @@ fn targets(
             object
                 .as_str()
                 .ok_or_else(|| "objects must be strings of the form TYPE:NAME".to_owned())
-                .and_then(|text| DeleteTarget::parse_cli(text, extensions))
+                .and_then(|text| DeleteTarget::parse_mcp(text, extensions))
         })
         .collect()
 }

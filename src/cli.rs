@@ -286,8 +286,8 @@ pub enum Command {
         #[arg(required = true, value_name = "TYPE:NAME")]
         targets: Vec<DeleteTarget>,
 
-        /// For DTEL, DOMA, TABL, TTYP and TRAN a simulate still creates and deletes a temporary
-        /// class in $TMP.
+        /// For DTEL, DOMA, TABL, TTYP, TRAN and TEXT a simulate still creates and deletes a
+        /// temporary class in $TMP.
         #[arg(long)]
         simulate: bool,
 
@@ -296,6 +296,10 @@ pub enum Command {
 
         #[arg(long)]
         plan: PathBuf,
+
+        /// `TEXT` rows only: the owner of each pool when several objects share a name.
+        #[arg(long)]
+        owner: Option<Owner>,
 
         #[arg(long)]
         conn: String,
@@ -488,7 +492,7 @@ impl AlvColumns {
 pub const RUNNER_KINDS: [Kind; 5] = [Kind::Dtel, Kind::Doma, Kind::Tabl, Kind::Ttyp, Kind::Tran];
 
 /// The types `read` and `deploy` take through the temporary class: [`RUNNER_KINDS`] and the text
-/// pool, which has no delete.
+/// pool.
 pub const READ_RUNNER_KINDS: [Kind; 6] = [
     Kind::Dtel,
     Kind::Doma,
@@ -498,9 +502,12 @@ pub const READ_RUNNER_KINDS: [Kind; 6] = [
     Kind::Text,
 ];
 
-/// The types `create` takes through the temporary class: [`RUNNER_KINDS`] and the text pool. `delete`
-/// and the MCP write tool keep [`RUNNER_KINDS`].
+/// The types `create` takes through the temporary class: [`RUNNER_KINDS`] and the text pool. The
+/// MCP write tool keeps [`RUNNER_KINDS`].
 pub const CREATE_RUNNER_KINDS: [Kind; 6] = READ_RUNNER_KINDS;
+
+/// The types the command line `delete` takes through the temporary class, as `create` does.
+pub const DELETE_RUNNER_KINDS: [Kind; 6] = READ_RUNNER_KINDS;
 
 /// The `kind` values of `create` that need `--text`: a DDIC object takes its description from the
 /// XML file, every other type has none.
@@ -549,11 +556,11 @@ impl DeleteKind {
             })
     }
 
-    /// [`DeleteKind::parse`] for the command line, which also knows the DDIC and transaction types.
-    pub fn parse_cli(token: &str, extensions: &[ExtensionKind]) -> Option<Self> {
+    /// [`DeleteKind::parse`] that also knows the types of `runners`.
+    fn parse_with(token: &str, extensions: &[ExtensionKind], runners: &[Kind]) -> Option<Self> {
         Self::parse(token, &[])
             .or_else(|| {
-                RUNNER_KINDS
+                runners
                     .iter()
                     .find(|kind| kind.token() == token)
                     .map(|kind| Self::Runner(*kind))
@@ -572,22 +579,31 @@ pub struct DeleteTarget {
 impl DeleteTarget {
     /// `TYPE:NAME` for a standard type or one of `extensions`.
     pub fn parse(text: &str, extensions: &[ExtensionKind]) -> Result<Self, String> {
-        Self::parse_with(text, extensions, false)
+        Self::parse_with(text, extensions, &[])
     }
 
     /// [`DeleteTarget::parse`] for the command line, which also knows the DDIC and transaction
-    /// types.
+    /// types and `TEXT`.
     pub fn parse_cli(text: &str, extensions: &[ExtensionKind]) -> Result<Self, String> {
-        Self::parse_with(text, extensions, true)
+        Self::parse_with(text, extensions, &DELETE_RUNNER_KINDS)
     }
 
-    fn parse_with(text: &str, extensions: &[ExtensionKind], runners: bool) -> Result<Self, String> {
+    /// [`DeleteTarget::parse`] for the MCP write tool, which knows the DDIC and transaction types
+    /// but not `TEXT`.
+    pub fn parse_mcp(text: &str, extensions: &[ExtensionKind]) -> Result<Self, String> {
+        Self::parse_with(text, extensions, &RUNNER_KINDS)
+    }
+
+    fn parse_with(
+        text: &str,
+        extensions: &[ExtensionKind],
+        runners: &[Kind],
+    ) -> Result<Self, String> {
         let invalid = || {
-            let runner_tokens = RUNNER_KINDS.iter().map(|kind| kind.token());
             let types = DeleteKind::STANDARD
                 .iter()
                 .map(|(token, _)| *token)
-                .chain(runner_tokens.filter(|_| runners))
+                .chain(runners.iter().map(|kind| kind.token()))
                 .chain(extensions.iter().map(|kind| kind.token()))
                 .collect::<Vec<_>>()
                 .join("|");
@@ -595,12 +611,7 @@ impl DeleteTarget {
             format!("delete target must be TYPE:NAME ({types}): {text:?}")
         };
         let (kind, name) = text.split_once(':').ok_or_else(invalid)?;
-        let kind = if runners {
-            DeleteKind::parse_cli(kind, extensions)
-        } else {
-            DeleteKind::parse(kind, extensions)
-        }
-        .ok_or_else(invalid)?;
+        let kind = DeleteKind::parse_with(kind, extensions, runners).ok_or_else(invalid)?;
 
         if name.is_empty() {
             return Err(invalid());

@@ -1,7 +1,7 @@
 //! The local rules of the DDIC and `TRAN` commands: which options a type takes and the limits of
 //! its names, decided before any connection is opened. Every `Err` is the text of a `STOP`.
 
-use crate::cli::{DeleteKind, DeleteTarget, IncludeKind, LineRange, Subc};
+use crate::cli::{DeleteKind, DeleteTarget, IncludeKind, LineRange, Owner, Subc};
 use crate::hash::validate_name_within;
 use crate::object::{check_package_scope, check_request};
 use crate::operation::payload::Kind;
@@ -139,6 +139,37 @@ pub fn check_delete(targets: &[DeleteTarget], tr: Option<&str>) -> Result<(), St
     }
 
     tr.map_or(Ok(()), check_request)
+}
+
+/// `delete --owner` names the owner of a `TEXT` row, so a batch without one refuses it.
+pub fn check_delete_owner(targets: &[DeleteTarget], owner: Option<Owner>) -> Result<(), String> {
+    let text = DeleteKind::Runner(Kind::Text);
+
+    if owner.is_some() && targets.iter().all(|target| target.kind != text) {
+        return Err("--owner applies only to TEXT".to_owned());
+    }
+
+    Ok(())
+}
+
+/// A text pool runs in the temporary class, so a batch that also names an extension type cannot
+/// carry it: the extension path sends every other row to an ADT backend.
+pub fn check_delete_extension_batch(targets: &[DeleteTarget]) -> Result<(), String> {
+    let text = DeleteKind::Runner(Kind::Text);
+    let pool = targets.iter().any(|target| target.kind == text);
+    let extension = targets
+        .iter()
+        .any(|target| matches!(target.kind, DeleteKind::Extension(_)));
+
+    if pool && extension {
+        return Err(
+            "a TEXT row cannot share a batch with an extension type; delete the pool in its own \
+             command"
+                .to_owned(),
+        );
+    }
+
+    Ok(())
 }
 
 /// The type of the first DDIC or transaction row of a batch.

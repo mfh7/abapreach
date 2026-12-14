@@ -490,19 +490,6 @@ fn owner_on_another_type_and_a_long_name_stop_before_a_connection() {
     );
 }
 
-#[test]
-fn text_has_no_delete() {
-    let exit = refused(&["delete", "TEXT:ZP", "--plan", "p"]);
-
-    assert_eq!(exit.code, 2);
-    assert!(
-        exit.stderr
-            .contains("TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN)"),
-        "{}",
-        exit.stderr
-    );
-}
-
 /// The pool of the file: the title row is gone and the selection text changed (full replace).
 const CHANGED_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <abapGit version="v1.0.0" serializer="LCL_OBJECT_TEXT" serializer_version="v1.0.0">

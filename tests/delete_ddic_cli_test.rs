@@ -412,6 +412,10 @@ fn payload_mode(source: &str) -> String {
 }
 
 fn payload_value(source: &str, key: &str) -> String {
+    payload_line(source, key).expect("a key in the payload")
+}
+
+fn payload_line(source: &str, key: &str) -> Option<String> {
     let encoded: String = source
         .lines()
         .filter_map(|line| {
@@ -423,7 +427,121 @@ fn payload_value(source: &str, key: &str) -> String {
     base64_decode(&encoded)
         .lines()
         .find_map(|line| line.strip_prefix(key).map(str::to_owned))
-        .expect("a key in the payload")
+}
+
+#[test]
+fn a_text_row_takes_the_owner_of_the_command_and_a_ddic_row_takes_none() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan_arg = directory.path().join("plan.json").display().to_string();
+    let sap = sap_with(true);
+
+    answering_tran(&sap);
+
+    let mut sessions = Sessions {
+        sap: sap.clone(),
+        adt_ok: usize::MAX,
+        adt_calls: 0,
+        rfc_calls: 0,
+        cancel: CancelFlag::new(),
+        adt_error: None,
+    };
+    let rows = [
+        "TEXT:zprog",
+        "DTEL:zdtel",
+        "--owner",
+        "CLAS",
+        "--plan",
+        &plan_arg,
+    ];
+
+    for simulate in [true, false] {
+        let mut args = rows.to_vec();
+
+        if simulate {
+            args.insert(0, "--simulate");
+        }
+
+        let done = run_delete(&mut sessions, directory.path(), false, &args);
+
+        assert_eq!(done.code, 0, "{} {}", done.stdout, done.stderr);
+    }
+
+    let owners: Vec<(String, String, Option<String>)> = sap
+        .borrow()
+        .posted
+        .iter()
+        .map(|source| {
+            (
+                payload_value(source, "MODE="),
+                payload_value(source, "TYPE="),
+                payload_line(source, "OWNER="),
+            )
+        })
+        .collect();
+    let clas = Some("CLAS".to_owned());
+
+    assert_eq!(
+        owners,
+        [
+            ("DELETE_SIM".to_owned(), "TEXT".to_owned(), clas.clone()),
+            ("DELETE_SIM".to_owned(), "DTEL".to_owned(), None),
+            ("DELETE".to_owned(), "TEXT".to_owned(), clas),
+            ("DELETE".to_owned(), "DTEL".to_owned(), None),
+        ]
+    );
+}
+
+#[test]
+fn a_text_delete_under_another_owner_than_its_plan_sends_that_owner_and_the_plan_hash_unchanged() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan_arg = directory.path().join("plan.json").display().to_string();
+    let sap = sap_with(true);
+
+    // The class hashes the owner's program with the rows, so only the planned owner matches.
+    sap.borrow_mut().reply_with = Some(Box::new(|source: &str| {
+        let nonce = nonce_of(source);
+        let facts = [format!("FACT:HASH:{}", hex(HASH))];
+
+        if payload_mode(source) == "DELETE_SIM" {
+            output(&nonce, "DELETE_SIM", &facts, "SIMULATED_OK")
+        } else if payload_value(source, "OWNER=") == "CLAS" {
+            output(&nonce, "DELETE", &[], "DELETED")
+        } else {
+            output(&nonce, "DELETE", &[], "REJECTED")
+        }
+    }));
+
+    let mut sessions = Sessions {
+        sap: sap.clone(),
+        adt_ok: usize::MAX,
+        adt_calls: 0,
+        rfc_calls: 0,
+        cancel: CancelFlag::new(),
+        adt_error: None,
+    };
+    let dir = directory.path();
+    let sim = [
+        "--simulate",
+        "TEXT:zprog",
+        "--owner",
+        "CLAS",
+        "--plan",
+        &plan_arg,
+    ];
+    let run = ["TEXT:zprog", "--owner", "FUGR", "--plan", &plan_arg];
+
+    assert_eq!(run_delete(&mut sessions, dir, false, &sim).code, 0);
+
+    let real = run_delete(&mut sessions, dir, false, &run);
+
+    assert_eq!(real.code, 1, "{}", real.stdout);
+    assert!(real.stdout.contains("DELETE: REJECTED"), "{}", real.stdout);
+    assert!(!real.stdout.contains("PARTIAL"), "{}", real.stdout);
+
+    let posted = sap.borrow().posted.clone();
+
+    assert_eq!(payload_value(&posted[1], "OWNER="), "FUGR");
+    assert_eq!(payload_value(&posted[1], "PLAN="), HASH);
 }
 
 #[test]
