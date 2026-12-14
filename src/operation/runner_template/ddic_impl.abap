@@ -3,8 +3,7 @@
       reject( `This runner has no template for the requested type` ).
       RETURN.
     ENDIF.
-    IF mv_type = `TEXT` AND mv_mode <> `READ` AND mv_mode <> `SIMULATE` AND mv_mode <> `DEPLOY`
-       AND mv_mode <> `CREATE_SIM` AND mv_mode <> `CREATE`.
+    IF mv_type = `TEXT` AND ( mv_mode = `RUN_PROG` OR mv_mode = `RUN_SNIPPET` ).
       reject( |TEXT has no { mv_mode } mode| ).
       RETURN.
     ENDIF.
@@ -179,14 +178,9 @@
       lt_write TYPE STANDARD TABLE OF textpool WITH DEFAULT KEY.
 
     DATA:
-      lv_bound    TYPE progname,
-      lv_owner    TYPE trobjtype,
-      lv_objname  TYPE sobj_name,
-      lv_program  TYPE trobj_name,
-      lv_trkorr   TYPE trkorr,
-      lv_hash     TYPE string,
-      lv_recorded TYPE i,
-      lv_rc       TYPE sysubrc.
+      lv_bound TYPE progname,
+      lv_hash  TYPE string,
+      lv_rc    TYPE sysubrc.
 
     " The program that is locked and recorded is the one written: a later read must resolve the same.
     lv_bound = mv_text_program.
@@ -248,21 +242,9 @@
       reject( |The read-back text pool of { mv_text_program } differs from the file; nothing was written| ).
       RETURN.
     ENDIF.
-    IF mv_local = abap_false.
-      " The request holds the pool as LIMU REPT of the program or as the owner object itself.
-      lv_trkorr = mv_tr.
-      lv_program = lv_bound.
-      lv_owner = mv_text_owner.
-      lv_objname = mv_name.
-      SELECT COUNT(*) FROM e071
-        WHERE ( ( pgmid = 'LIMU' AND object = 'REPT' AND obj_name = @lv_program )
-             OR ( pgmid = 'R3TR' AND object = @lv_owner AND obj_name = @lv_objname ) )
-          AND ( trkorr = @lv_trkorr OR trkorr IN ( SELECT trkorr FROM e070 WHERE strkorr = @lv_trkorr ) )
-        INTO @lv_recorded.
-      IF lv_recorded = 0.
-        reject( |Text pool { mv_text_program } is not recorded in { mv_tr }; nothing was written| ).
-        RETURN.
-      ENDIF.
+    IF text_recorded( ) = abap_false.
+      reject( |Text pool { mv_text_program } is not recorded in { mv_tr }; nothing was written| ).
+      RETURN.
     ENDIF.
     fact( iv_key = `FILE_HASH` iv_text = lv_hash ).
     fact( iv_key = `RESULT_HASH` iv_text = mv_live_hash ).
@@ -271,8 +253,7 @@
 
 
   METHOD create_text.
-    " The owner must exist and have no text pool in the logon language: a pool that exists is
-    " deployed, not created. CREATE_SIM reports and writes nothing; CREATE goes on with the write.
+    " A pool that exists is deployed, not created.
     IF read_live( ) = abap_false.
       IF mv_text_done = abap_false.
         " The error message of the failed transformation is already written.
@@ -303,6 +284,32 @@
       RETURN.
     ENDIF.
     write_text( ).
+  ENDMETHOD.
+
+
+  METHOD text_recorded.
+    " The request holds the text pool as LIMU REPT of the program or as the owner object itself.
+    DATA:
+      lv_owner    TYPE trobjtype,
+      lv_objname  TYPE sobj_name,
+      lv_program  TYPE trobj_name,
+      lv_trkorr   TYPE trkorr,
+      lv_recorded TYPE i.
+
+    IF mv_local = abap_true.
+      rv_ok = abap_true.
+      RETURN.
+    ENDIF.
+    lv_trkorr = mv_tr.
+    lv_program = mv_text_program.
+    lv_owner = mv_text_owner.
+    lv_objname = mv_name.
+    SELECT COUNT(*) FROM e071
+      WHERE ( ( pgmid = 'LIMU' AND object = 'REPT' AND obj_name = @lv_program )
+           OR ( pgmid = 'R3TR' AND object = @lv_owner AND obj_name = @lv_objname ) )
+        AND ( trkorr = @lv_trkorr OR trkorr IN ( SELECT trkorr FROM e070 WHERE strkorr = @lv_trkorr ) )
+      INTO @lv_recorded.
+    rv_ok = xsdbool( lv_recorded > 0 ).
   ENDMETHOD.
 
 
@@ -352,6 +359,10 @@
       lv_state   TYPE string,
       lv_hash    TYPE string.
 
+    IF mv_type = `TEXT`.
+      delete_text( ).
+      RETURN.
+    ENDIF.
     IF exists_object( abap_false ) = abap_false.
       msg( iv_level = `E` iv_text = |Object { mv_type } { mv_name } does not exist| ).
       finish( `NOT_FOUND` ).
@@ -409,6 +420,111 @@
       RETURN.
     ENDIF.
     delete_definition( ).
+  ENDMETHOD.
+
+
+  METHOD text_plan_hash.
+    " The plan of a delete names the program and the logon language as well as the rows, so a delete
+    " run that resolves another program or runs in another language cannot match the plan.
+    DATA:
+      lt_bound TYPE string_table.
+
+    APPEND |PROGRAM { mv_text_program }| TO lt_bound.
+    APPEND |LANGUAGE { sy-langu }| TO lt_bound.
+    APPEND LINES OF mt_rows TO lt_bound.
+    rv_hash = rows_hash( lt_bound ).
+  ENDMETHOD.
+
+
+  METHOD delete_text.
+    " Only the pool of the logon language goes. The owner and the pools of other languages stay.
+    IF read_live( ) = abap_false.
+      IF mv_text_done = abap_false.
+        finish( `REJECTED` ).
+      ENDIF.
+      RETURN.
+    ENDIF.
+    IF mt_tpool IS INITIAL.
+      msg( iv_level = `E` iv_text = |TEXT { mv_name } has no text pool in { sy-langu }| ).
+      finish( `NOT_FOUND` ).
+      RETURN.
+    ENDIF.
+    IF object_package( ) = abap_false OR check_transport( |{ mv_devclass }| ) = abap_false.
+      RETURN.
+    ENDIF.
+    IF mv_mode = `DELETE`.
+      drop_text( ).
+      RETURN.
+    ENDIF.
+    fact( iv_key = `PACKAGE` iv_text = |{ mv_devclass }| ).
+    fact( iv_key = `PROGRAM` iv_text = |{ mv_text_program }| ).
+    fact( iv_key = `REQUEST` iv_text = COND #( WHEN mv_tr IS INITIAL THEN `-` ELSE mv_tr ) ).
+    fact( iv_key = `HASH` iv_text = text_plan_hash( ) ).
+    LOOP AT mt_tpool INTO DATA(ls_row) TO 50.
+      msg( iv_level = `I` iv_text = |ROW { ls_row-id } { ls_row-key } { ls_row-entry }| ).
+    ENDLOOP.
+    IF lines( mt_tpool ) > 50.
+      msg( iv_level = `I` iv_text = |{ lines( mt_tpool ) } rows, the first 50 are listed| ).
+    ENDIF.
+    finish( `SIMULATED_OK` ).
+  ENDMETHOD.
+
+
+  METHOD drop_text.
+    " A delete that does not reach DELETED rolls back, so a rejection leaves the pool as it was.
+    DATA:
+      lv_bound TYPE progname,
+      lv_rc    TYPE sysubrc.
+
+    " The program that is locked and recorded is the one deleted: a later read must resolve the same.
+    lv_bound = mv_text_program.
+    IF lock_object( iv_object = |{ lv_bound }| iv_class = `ABAP` ) = abap_false.
+      RETURN.
+    ENDIF.
+    IF mv_local = abap_false
+       AND record_object( iv_devclass = |{ mv_devclass }| iv_mode = `` iv_key = |{ lv_bound }| ) = abap_false.
+      RETURN.
+    ENDIF.
+    mv_text_locked = abap_true.
+    IF read_live( ) = abap_false.
+      IF mv_text_done = abap_false.
+        finish( `REJECTED` ).
+      ENDIF.
+      RETURN.
+    ENDIF.
+    IF mv_text_program <> lv_bound.
+      reject( |The owner of TEXT { mv_name } resolved to another program during the delete; nothing was deleted| ).
+      RETURN.
+    ENDIF.
+    IF mv_plan <> text_plan_hash( ).
+      reject( `Plan changed since simulate; simulate again` ).
+      RETURN.
+    ENDIF.
+    DELETE TEXTPOOL lv_bound LANGUAGE sy-langu STATE 'A'.
+    IF sy-subrc <> 0.
+      lv_rc = sy-subrc.
+      reject( |DELETE TEXTPOOL { lv_bound } failed (rc={ lv_rc })| ).
+      RETURN.
+    ENDIF.
+    IF read_live( ) = abap_false.
+      IF mv_text_done = abap_false.
+        finish( `REJECTED` ).
+      ENDIF.
+      RETURN.
+    ENDIF.
+    IF mv_text_program <> lv_bound.
+      reject( |The owner of TEXT { mv_name } resolved to another program during the delete; nothing was deleted| ).
+      RETURN.
+    ENDIF.
+    IF mt_tpool IS NOT INITIAL.
+      reject( |The text pool of { mv_text_program } is still there after the delete; nothing was deleted| ).
+      RETURN.
+    ENDIF.
+    IF text_recorded( ) = abap_false.
+      reject( |Text pool { mv_text_program } is not recorded in { mv_tr }; nothing was deleted| ).
+      RETURN.
+    ENDIF.
+    finish( `DELETED` ).
   ENDMETHOD.
 
 
@@ -760,8 +876,10 @@
       lv_count   TYPE i,
       lv_second  TYPE i.
 
-    " A simulate cannot end NOT_FOUND: a missing owner is a rejection there.
-    lv_missing = COND #( WHEN mv_mode = `READ` THEN `NOT_FOUND` ELSE `REJECTED` ).
+    " A read and a delete end NOT_FOUND for a missing owner; a locked read during the delete rejects.
+    lv_missing = COND #( WHEN mv_text_locked = abap_false
+                           AND ( mv_mode = `READ` OR mv_mode = `DELETE_SIM` OR mv_mode = `DELETE` ) THEN `NOT_FOUND`
+                          ELSE `REJECTED` ).
     lv_given = value_of( `OWNER` ).
     IF lv_given IS INITIAL OR lv_given = `PROG`.
       lv_prog = mv_name.
