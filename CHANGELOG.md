@@ -42,6 +42,15 @@ internal repository where that implementation was developed. See the
   A lost reply gives `PARTIAL` and exits 1 without resending (#27):
   `a text pool cannot be settled from a new session; check with read before retrying`.
   See [Delete a text pool](docs/getting-started.md#delete-a-text-pool).
+- `abapreach check <DIR> --conn <ID>` walks a directory and maps abapGit file names to programs,
+  interfaces, classes and class includes. It checks them in SAP without saving anything (#21).
+  Each file gets `OK`, `ERROR`, `SKIPPED` or `UNCHECKED`, followed at the end of the run by
+  `SUMMARY: <n> files, <e> with errors, <u> unchecked`. A missing object is `UNCHECKED`; a function
+  group file is `SKIPPED`. Exit 0 means no errors or unchecked files. Any syntax error gives 1,
+  even with unchecked files. Unchecked files without a syntax error, or a refusal, give 2.
+  If backend attempts produce no result, the exit is 2 with no `SUMMARY:` line. Use
+  `--backend adt|rfc` to select one backend. The MCP server has no `check` tool.
+  See [Check a directory](docs/getting-started.md#check-a-directory).
 
 ## [0.18.4] - 2026-12-12
 

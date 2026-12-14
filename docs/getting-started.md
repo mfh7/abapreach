@@ -537,8 +537,9 @@ permissions of its own.
 
 ## Syntax check
 
-`deploy --simulate` is the ABAPReach syntax check. It sends your source to the SAP syntax check,
-saves nothing and then tries to release the lock. ABAPReach has no separate check command.
+`deploy --simulate` checks one source file against one existing object in SAP. It saves nothing
+and then tries to release the lock. Use [`check <DIR>`](#check-a-directory) to check the abapGit
+source files below a directory.
 
 ```sh
 ./target/release/abapreach deploy PROG ZDEMO ./ZDEMO.abap --simulate --conn A4H_001
@@ -645,6 +646,128 @@ ADT HTTP and RFC run the same check and print the same lines. A deploy without `
 the messages of the activation in the same form (`E row N: <text>`). For the DDIC types and `TRAN`,
 `--simulate` works another way: it creates and deletes a temporary class in `$TMP`; see
 [DDIC objects and transaction codes](#ddic-objects-and-transaction-codes).
+
+### Check a directory
+
+`check` sends abapGit source files to SAP for a syntax check. It takes no lock, writes no source
+and creates no object, so you can use it as a test command in a CI job or for a coding agent.
+
+```sh
+abapreach check ./src --conn A4H_001
+```
+
+The command walks the directory and its subdirectories. It does not enter subdirectories whose
+names start with `.` or follow symbolic links to files or directories. It considers only names
+ending in lowercase `.abap`. Files such as `x.prog.ABAP` and `.xml` files are not read or counted.
+
+| File name | SAP source |
+| :--- | :--- |
+| `<name>.prog.abap` | Program |
+| `<name>.intf.abap` | Interface |
+| `<name>.clas.abap` | Main source of a class |
+| `<name>.clas.locals_def.abap` | Local definitions include |
+| `<name>.clas.locals_imp.abap` | Local implementations include |
+| `<name>.clas.macros.abap` | Macros include |
+| `<name>.clas.testclasses.abap` | Test classes include |
+
+The suffixes in the table must be lowercase. `<name>` can be in any case: ABAPReach converts it to
+uppercase and replaces `#` with `/`. The object must already exist in SAP. ABAPReach sends all
+files for one class in one request. It assigns a message to the file whose SAP source URI is a
+prefix of the message location. Without a match, the message goes to the main source, or to the
+first file in path order if there is no main source file.
+
+The command prints these lines without reading the skipped source:
+
+- `SKIPPED <file>: function group files are not checked yet` for `<name>.fugr.<...>.abap` files.
+- `SKIPPED <file>: unknown abapGit name` for unrecognized `.abap` names such as `zr_a.PROG.abap`.
+- `SKIPPED <file>: file name is not UTF-8` for a non-UTF-8 directory name or a non-UTF-8 name ending
+  in `.abap`. Each counts as one file. ABAPReach does not enter that directory and ignores other
+  non-UTF-8 names that do not end in `.abap`.
+
+Stdout has one block per file, sorted by relative path, with `/` as the separator. For a checked
+file, SAP messages come before `OK <file>` or `ERROR <file>`. The message formats are
+`E row N: <text>`, `W row N: <text>` and `I row N: <text>`; see [Read the result](#read-the-result)
+for `N`. Only an `E` makes a file `ERROR`. After 100 messages for a file, the line
+`... <n> more messages not shown` stands for the rest. Omitted errors still make the file fail.
+ABAPReach replaces control characters and Unicode line and paragraph separators with spaces in
+per-file output. It displays invalid UTF-8 in names as `U+FFFD`. The last line counts skipped
+files too: `SUMMARY: <n> files, <e> with errors, <u> unchecked`.
+
+```text
+UNCHECKED #ui5#cl_x.clas.abap: a namespaced CLAS name has no verified source path yet: /UI5/CL_X
+W row 1: <text>
+OK zcl_a.clas.abap
+E row 4: <text>
+ERROR zcl_a.clas.locals_imp.abap
+SKIPPED zcl_a.clas.zz.abap: unknown abapGit name
+OK zr_a.prog.abap
+SUMMARY: 5 files, 1 with errors, 1 unchecked
+```
+
+`UNCHECKED <file>: <reason>` means the file has no syntax verdict. If a file cannot be sent, the
+command leaves all files for its object unchecked so SAP does not check a class with a part missing.
+
+| Reason before sending a request | When it applies |
+| :--- | :--- |
+| `cannot read: <error>` | ABAPReach could not read the source as UTF-8. |
+| `source file is empty` | Nothing remains after normalizing the source. |
+| `line <n> length <length> > 255 characters (no automatic wrap)` | A line exceeds 255 characters after removing its trailing carriage return and spaces. |
+| `same object file as <path>` | Another file maps to the same source or include. |
+| `<path> of the same object is not checked` | Another file for this object cannot be sent. |
+| `a namespaced CLAS name has no verified source path yet: <NAME>` | The class is namespaced. Interfaces give the same reason with `INTF`. |
+
+An invalid or too-long object name also leaves the object unchecked. Once SAP answers, the reason
+can be one of these:
+
+| Reason after a reply | When it applies |
+| :--- | :--- |
+| `object does not exist` | SAP marks the check `notProcessed` and its reason contains `does not exist`. ABAPReach does not create a temporary object. |
+| `not processed: <text>` | SAP reports that it did not process the check for another reason. |
+| `the check answered HTTP <n>` | The reply had a status other than 200. The command continues checking other objects. |
+| `unreadable reply` | The reply did not pass the XML checks. It must be one complete XML document with at least one report. Each report must have status `processed` or `notProcessed`, and every message must be `E`, `W` or `I`. |
+| `the reply is larger than 4194304 bytes` | ABAPReach reads the whole reply before applying this limit to parsing. |
+
+If the transport reports that it sent the failed request, or an earlier object got a reply, the
+command neither resends the request nor switches backends. The affected files get
+`the check failed: <reason>`, where the reason is `no answer`, `not authorized`, `HTTP <n>` or
+`request failed`. Later objects that would have been sent get `not checked: the connection failed`.
+Files that need no request keep their own reason. The run still prints its summary. If the first
+request fails before the transport reports sending it, the fallback rules below apply instead.
+
+| Exit | Meaning |
+| :---: | :--- |
+| 0 | No `ERROR` or `UNCHECKED` files. `SKIPPED` never changes the exit code. An empty directory prints `SUMMARY: 0 files, 0 with errors, 0 unchecked`. |
+| 1 | At least one `ERROR`, even if other files are `UNCHECKED`. |
+| 2 | At least one `UNCHECKED` and no `ERROR`, a command-line usage error, a refusal before checking, or backend attempts that end without a result. |
+
+For example, an unreadable starting directory gives `STOP: cannot read <DIR>/: <error>` on stderr.
+This line shows the path without replacing control characters. When there is an object to send and
+ABAPReach refuses the backend before any request, stderr starts with `STOP: <message>`.
+
+If ADT HTTP is configured, ABAPReach tries it first. Otherwise it uses RFC SADT if configured.
+ABAPReach falls back to RFC SADT when available if ADT HTTP cannot connect or if the first check
+request fails with a connectivity error and the transport does not report sending it. Stderr has
+`NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT`.
+The second check saves nothing in SAP, even if ADT HTTP sent a POST before a token refresh got no
+answer. `--backend adt|rfc` selects one backend and disables fallback.
+
+When backend attempts produce no result, stdout has no `SUMMARY:` line. Stderr has
+`ERROR: <reason>` and the exit code is 2. This includes both backends failing before a result, a
+pinned backend failing before a result, or an authorization failure before the transport reports
+sending the first request. For example, a connection failure with `--backend adt` gives:
+
+```text
+ERROR: pre-send connectivity failure: <cause>
+NOTE: check cannot fall back after pre-send connectivity: --backend pins the backend
+```
+
+If no object needs a request, ABAPReach opens no SAP connection. This includes an empty directory or
+one with only skipped files and files that are unchecked before sending. The command keeps results
+in memory and prints them at the end. It saves no checkpoint, so a new run walks the directory
+again. An abrupt kill before cleanup prints no results and may leave a session open. Two runs can
+go at the same time: each uses its own session if needed and takes no lock.
+Beyond the source line and reply limits above, the command sets no limit on file count or tree size.
+The MCP server has no `check` tool.
 
 ## Other source objects
 
