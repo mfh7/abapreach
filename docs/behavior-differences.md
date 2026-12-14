@@ -206,15 +206,17 @@ names `rfc-read versions` as the reference command, and `rfc-read version` for r
 This repository does not describe the output of those commands, so this entry states what
 ABAPReach prints and makes no field-by-field comparison.
 
-### 17. `read TEXT`, `deploy TEXT` and `create TEXT` go through a temporary class (0.18.4, 0.19.0)
+### 17. Text pool commands use a temporary class (0.18.4, 0.19.0)
 
 `read TEXT <NAME> <OUT>` reads the active text pool of a program, a class or a function group in the
 logon language through a temporary runner class in `$TMP`, so it needs developer authorization
 for that class and follows the runner rules of the DDIC types. It writes the rows as XML to the
 output file and prints their hash. If more than one object has the name, `--owner PROG|CLAS|FUGR`
-picks one. `delete` refuses `TEXT` (#27), and the MCP tool `abap_read_source` takes no
-`TEXT`. In 0.19.0, `deploy TEXT <NAME> <FILE>` writes the file as the pool in the logon language.
+picks one. The MCP tool `abap_read_source` takes no `TEXT`, and neither does the MCP write tool.
+In 0.19.0, `deploy TEXT <NAME> <FILE>` writes the file as the pool in the logon language.
 `create TEXT <NAME> <FILE>` writes the first pool and refuses an owner with one in that language.
+`delete TEXT:<NAME>` removes the pool in the logon language from a plan written by `--simulate`
+and does not read the pool from a new session after the delete.
 Use a separate `--simulate` to see the diff before deploying. The roadmap names
 `rfc-deploy read TEXT` as the reference for the read. This repository does not describe the
 reference command for the write or the output of the reference command for the read, so this entry

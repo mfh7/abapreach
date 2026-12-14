@@ -23,8 +23,8 @@ internal repository where that implementation was developed. See the
   if the pool changed. Use `--tr` only on the write and `--owner PROG|CLAS|FUGR` if the name is
   ambiguous. An empty file is refused. `read-back hash <hash>` and `ACTIVE` require matching
   file and read-back hashes. A lost write reply gives `PARTIAL: reconciliation incomplete; ...`
-  and exits 1 without resending the write. `delete TEXT` is still refused, and the MCP server
-  has no `TEXT` type (#27). See [Deploy a text pool](docs/getting-started.md#deploy-a-text-pool).
+  and exits 1 without resending the write. The MCP server has no `TEXT` type (#27).
+  See [Deploy a text pool](docs/getting-started.md#deploy-a-text-pool).
 - `abapreach create TEXT <NAME> <FILE> --conn <ID>` writes the first text pool in the logon language
   of a program, class or function group. If a pool exists, it prints `CREATE: REJECTED` and
   `<NAME> already has a text pool in <language>; use deploy TEXT`. `--simulate` shows a diff against
@@ -33,6 +33,15 @@ internal repository where that implementation was developed. See the
   `read-back hash <hash>` and `CREATE: ACTIVE` require matching file and read-back hashes. A lost
   reply gives `PARTIAL: reconciliation incomplete; ...` and exits 1 without resending (#27).
   See [Create a text pool](docs/getting-started.md#create-a-text-pool).
+- `abapreach delete TEXT:<NAME> --plan <FILE> --conn <ID>` removes the logon-language text pool of
+  a program, class or function group. The owner and other languages stay. Run `--simulate` first
+  to write the plan and see the program, package, request, first 50 rows and plan hash. The hash
+  covers the program, logon language and all rows. A mismatch gives
+  `Plan changed since simulate; simulate again`. A pool missing on the first read gives `NOT_FOUND`.
+  In both runs, use `--tr` for transportable owners and `--owner PROG|CLAS|FUGR` for shared names.
+  A lost reply gives `PARTIAL` and exits 1 without resending (#27):
+  `a text pool cannot be settled from a new session; check with read before retrying`.
+  See [Delete a text pool](docs/getting-started.md#delete-a-text-pool).
 
 ## [0.18.4] - 2026-12-12
 
