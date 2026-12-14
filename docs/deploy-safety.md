@@ -220,9 +220,10 @@ single program that the include's `mainprograms` lists.
 
 A `create` or `delete` whose reply is lost is settled by one read from a new
 connection. It is never sent again, and no rollback is attempted.
-`create TEXT` is the exception: ABAPReach does not read from a new connection and reports
-`PARTIAL: reconciliation incomplete; ...` with exit 1; see
-[Create a text pool](getting-started.md#create-a-text-pool). Other exit codes:
+`create TEXT` and `delete TEXT` are the exceptions: ABAPReach does not read from a new connection.
+A create reports `PARTIAL: reconciliation incomplete; ...` and a delete reports `PARTIAL` with
+`W:` lines, both with exit 1. See [Create a text pool](getting-started.md#create-a-text-pool) and
+[Delete a text pool](getting-started.md#delete-a-text-pool). Other exit codes:
 - `CREATE: PARTIAL` (exit 1): the object is found, or the read fails.
 - `DELETED (reconciled)` (exit 1): a new connection no longer finds the object.
 - `PARTIAL` (exit 1): the state is unknown.
@@ -256,8 +257,8 @@ the local file. Possible reports are `ACTIVE (reconciled)`, `INACTIVE`,
 `PARTIAL: outcome unknown`, `PARTIAL: unexpected state`, and
 `PARTIAL: reconciliation incomplete, inactive source unreadable (<reason>)`. **Every
 reconciliation result exits 1**, including `ACTIVE (reconciled)`, and tells
-you to check with `read` before retrying. ABAPReach never reconciles an uncertain `TEXT` deploy or
-create; see [Text pool deploy](#text-pool-deploy).
+you to check with `read` before retrying. ABAPReach never reconciles an uncertain `TEXT` deploy,
+create or delete; see [Text pool deploy](#text-pool-deploy).
 
 The same read-only rule applies to an uncertain create other than `create TEXT` (see
 [Create](#create) for `CREATE: PARTIAL` or `CREATE: REJECTED`). It also applies to an uncertain
@@ -287,6 +288,8 @@ their transport request and where-used references; no object is changed.
     `check before retrying`, and the exit code is 1.
   - `PARTIAL`: the status is unknown. The object still exists, or the check failed. The message
     names a possible remaining lock. Read the object before any retry.
+  A TEXT row is the exception: ABAPReach does not read from a new session, reports `PARTIAL` with
+  the reason `a text pool cannot be settled from a new session`, and does not resend the delete.
   The objects after the uncertain one are `SKIPPED`; the batch stops.
 - **Half-deleted objects (0.18.3; interface 0.18.4).** If ADT does not find a class (`CLAS`),
   program (`PROG`) or interface (`INTF`), `delete --simulate` and `delete` check for its object

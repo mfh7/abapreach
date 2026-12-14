@@ -484,7 +484,8 @@ abapreach deploy PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TEXT <NAME> <FILE> [--s
 abapreach create PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT <NAME> [FILE]
     [--text '<text>'] [--package <PACKAGE>] [--subc 1|I] [--fugr <GROUP>] [--prog <REPORT>]
     [--tr <request>] [--simulate] [--owner PROG|CLAS|FUGR] [--backend adt|rfc] --conn <SID>_<client>
-abapreach delete TYPE:NAME... [--simulate] [--tr <request>] --plan <FILE> --conn <SID>_<client>
+abapreach delete TYPE:NAME... [--simulate] [--tr <request>] [--owner PROG|CLAS|FUGR]
+    --plan <FILE> --conn <SID>_<client>
 abapreach run CLAS|PROG|SNIPPET <NAME|FILE> [--simulate] [--plan <FILE>] [--param NAME=VALUE]...
     [--variant <V>] [--alv on|off] [--alv-columns visible|all] [--allow-standard] [--timeout <s>]
     [--max-output <bytes>] [--backend adt|rfc] --conn <SID>_<client>
@@ -511,12 +512,14 @@ switches to the other one. `--include` and `--create-include` apply to `CLAS` on
 a `PROG` include only. `--subc` applies to `PROG` only. `--prog` is required for `TRAN` and applies to
 `TRAN` only. `--text` is required except for `DTEL`, `DOMA`, `TABL` and `TTYP`, whose description is in
 the XML file, and for `TEXT`, which takes none. `read TEXT` (0.18.4) reads the text pool of a
-program, class or function group. `TEXT` has no delete (see
-[Getting started](docs/getting-started.md#ddic-objects-and-transaction-codes)).
+program, class or function group; see
+[Getting started](docs/getting-started.md#ddic-objects-and-transaction-codes).
 `deploy TEXT` (0.19.0) writes the pool in the logon language; see
 [Getting started](docs/getting-started.md#deploy-a-text-pool).
 `create TEXT` (0.19.0) writes the first pool of an owner that has none and refuses an owner that
 has one; see [Create a text pool](docs/getting-started.md#create-a-text-pool).
+`delete TEXT` (0.19.0) removes the pool of the logon language from a plan written by `--simulate`;
+see [Delete a text pool](docs/getting-started.md#delete-a-text-pool).
 `versions` (0.18.4) lists the version history of an object; see
 [Getting started](docs/getting-started.md#list-the-versions-of-an-object). `sql`, `search`,
 `where-used`, `dumps`, `dump` and `ping` (0.18.0) are read-only; see

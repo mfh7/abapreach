@@ -1212,11 +1212,11 @@ abapreach read TEXT ZCL_DEMO ./ZCL_DEMO_TEXT.xml --owner CLAS --conn A4H_001
 ABAPReach looks for a program, a class and a function group of that name. If more than one exists,
 `read` stops with `TEXT <NAME> names more than one owner: <list>; give --owner`. `--owner PROG`,
 `CLAS` or `FUGR` picks one; the flag applies only to `read TEXT`, `deploy TEXT --simulate`,
-`deploy TEXT` and `create TEXT` (`STOP: --owner applies only to TEXT` for other types).
-If no object of that name exists, the result is `NOT_FOUND`. An existing object whose text pool is
-empty is not an error. The runner rules above apply to this read. `delete` and the MCP server
-refuse `TEXT`. For `deploy TEXT`, see [Deploy a text pool](#deploy-a-text-pool); for `create TEXT`,
-see [Create a text pool](#create-a-text-pool).
+`deploy TEXT`, `create TEXT` and `delete TEXT`. For other types, the CLI gives
+`STOP: --owner applies only to TEXT`. If no such object exists, `read TEXT` gives `NOT_FOUND`.
+An existing object whose text pool is empty is not an error. The runner rules above apply to this
+read. The MCP server refuses `TEXT`. See [Deploy a text pool](#deploy-a-text-pool),
+[Create a text pool](#create-a-text-pool) and [Delete a text pool](#delete-a-text-pool).
 
 Starting with ABAPReach 0.18.2, if runner creation over RFC fails with
 `protocol error: RfcInvoke: An exception has occurred that was not caught. (RFC code 3)`,
@@ -1268,7 +1268,7 @@ STOP: the file has no text rows; use delete TEXT to remove the pool
 A row counts only at `ABAPGIT/ABAP/VALUES/TPOOL/TEXTPOOL` or `ABAP/VALUES/TPOOL/TEXTPOOL`, from the
 XML root. Stray `TEXTPOOL` elements and pools under an extra outer element do not count. No live
 SAP check has measured an empty `INSERT TEXTPOOL`, so deploy cannot remove a whole pool. The
-message names `delete TEXT`, which this version refuses.
+message names `delete TEXT`, which removes the pool; see [Delete a text pool](#delete-a-text-pool).
 
 `--simulate` stops after run 1 and writes no pool. Its unified diff compares the live rows with the
 file rows. A live row missing from the file appears as a `-` line:
@@ -1481,6 +1481,121 @@ pool exists, the create did not take effect and you can retry. A hard kill can l
 
 `create TEXT` runs once through the temporary class and follows the runner rules above, like
 `read TEXT` and `deploy TEXT`. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran).
+
+### Delete a text pool
+
+`delete TEXT:<NAME>` removes the whole text pool in the logon language of a program, class or
+function group. The owner and other languages stay. Run `--simulate` first to write the plan.
+
+```sh
+abapreach delete --simulate TEXT:ZEXAMPLE_REPORT --plan delete.plan --tr DEVK900001 --conn A4H_001
+abapreach delete TEXT:ZEXAMPLE_REPORT --plan delete.plan --tr DEVK900001 --conn A4H_001
+```
+
+The CLI checks `TYPE:NAME` and the `--tr` format before connecting. These errors exit 2:
+
+- `STOP: write and delete accept only Z and Y names: <NAME>`
+- `STOP: --owner applies only to TEXT` (the batch contains no `TEXT` row)
+- `STOP: a TEXT row cannot share a batch with an extension type; delete the pool in its own command`
+
+`--simulate` runs once and does not change the pool. It creates and removes a temporary class in
+`$TMP` and checks the package and request, so a transportable owner needs `--tr`. For one pool:
+
+```text
+== TEXT <NAME> ==
+DELETE TEXT <NAME> program <program> package <package> TR <request>
+SOURCE TEXTPOOL <hash>
+ROW <id> <key> <entry>
+plan hash <hash>
+DELETE_SIM: SIMULATED_OK
+SUMMARY: 1 OK, 0 FAILED, 0 SKIPPED
+plan -> <file>
+```
+
+Without a request, the plan line shows `TR -`. After up to 50 `ROW` lines, the preview adds
+`<n> rows, the first 50 are listed` if there are more. The hash covers every row. The plan stores
+one hash per object, so its size does not depend on the pool. Success exits 0 if the class is
+removed, or 1 with `RUNNER_LEFTOVER` on stderr if it stays.
+
+A missing owner or empty pool gives `DELETE_SIM: NOT_FOUND` and `FAILED TEXT <NAME>: NOT_FOUND`
+with exit 1. A lost or broken simulation reply gives `REJECTED` with
+`the simulation status is uncertain: <reason>`. The CLI still writes a plan, with only ready rows.
+
+As in [Deploy a text pool](#deploy-a-text-pool), the owner's package decides: local (`$` prefix)
+takes no request; transportable needs a modifiable workbench request you own or that holds one of
+your modifiable tasks. Supply `--tr` to both commands when required. The package errors are
+`Package <package> is local: a request does not apply` and
+`Package <package> is transportable: a request is required`.
+Use the same connection, objects and `--tr` in both commands. Naming an omitted row or changing
+those arguments gives `STOP: plan does not match the arguments (conn/objects/--tr); simulate again`.
+
+For a shared name, use `--owner PROG|CLAS|FUGR` as for `read TEXT`, with the same ambiguity message.
+Give it to both commands: the plan does not store it. Choosing another program fails the hash check,
+or gives `NOT_FOUND` if that owner has no pool.
+
+The class reads the pool first. If it is gone, the CLI exits 1 with `DELETE: NOT_FOUND` before
+locking. The class checks the package and request, locks the program and, for a transportable
+owner, records the pool on the `--tr` request. A failed check stops the write before the second
+read. A refused lock gives `Lock of TEXT <NAME> failed (rc=<n>): <SAP text>`.
+
+Under the lock, the class reads the pool again and hashes the program, logon language and all rows.
+If this differs from the plan, even if the pool is now empty, the class rejects the write with
+`Plan changed since simulate; simulate again`. If the owner disappears under the lock, the reason
+is `TEXT <NAME>: no program, class or function group of that name`. A single rejected write exits 1:
+
+```text
+ERROR: <reason>
+DELETE: REJECTED
+SUMMARY: 0 OK, 1 FAILED, 0 SKIPPED
+FAILED TEXT <NAME>: <reason>
+```
+
+The class checks the `DELETE TEXTPOOL` return code, then reads the pool again. For a transportable
+owner, it checks the request and its tasks for the program's `LIMU REPT` or the owner's `R3TR`
+entry. A different program on either locked read also stops the write. Rejection reasons include:
+
+```text
+DELETE TEXTPOOL <program> failed (rc=<n>)
+The owner of TEXT <NAME> resolved to another program during the delete; nothing was deleted
+The text pool of <program> is still there after the delete; nothing was deleted
+Text pool <program> is not recorded in <request>; nothing was deleted
+```
+
+A rejected write ends without a commit. On success, the class reads back an empty pool in that run.
+There is no definition table to check from a second session and no `read-back hash` line. For a
+single success the CLI prints `DELETE: DELETED` and `SUMMARY: 1 OK, 0 FAILED, 0 SKIPPED`. It exits
+0 if the class is removed, or 1 with `RUNNER_LEFTOVER` on stderr if it stays despite the deletion.
+A signal gives exit 130. See [Leftover reports](deploy-safety.md#leftover-reports).
+
+The reply failures in [Create a text pool](#create-a-text-pool) also leave a delete uncertain.
+The CLI does not resend the delete or check from a new session. It exits 1, marks the rest of the
+batch `SKIPPED` and prints these lines on stdout:
+
+```text
+W: status unknown: reply lost (<reason>); the check failed: a text pool cannot be settled from a new session; check with read before retrying
+W: a lock may remain on the object
+DELETE: PARTIAL
+```
+
+For a lost reply, `<reason>` can be `post-send outcome uncertain: reply lost`, with stderr line
+`W: runner POST failed: post-send outcome uncertain: reply lost`. HTTP 500 adds no such warning.
+
+Wait for the run to end in SAP. Run `read TEXT <NAME> <NEW_FILE>` with a new path and the same
+connection, owner and logon language. A file with no rows means the pool is gone, though another
+user may have removed it. If rows remain, run `--simulate` again and delete from the new plan.
+
+Each `TEXT` row runs once through the temporary class, under the runner rules above. In a batch,
+the pool runs before its owner and `--owner` applies to every `TEXT` row. The MCP write tool still
+refuses `TEXT`. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran) and
+[Deploy safety: Delete](deploy-safety.md#delete).
+
+`--simulate` writes directly to `--plan`, replacing a plan at that path. Use separate paths for
+concurrent simulations. The file errors are `plan file cannot be written: <path>: <error>` and
+`plan file cannot be read: <path>: <error>` (also for a parse error). The CLI checks the arguments
+and hash, not the plan's age. After a crash or kill during simulation, simulate again: the file
+may be old or incomplete. After a sent write, read the pool first. A kill can leave a class that
+`abapreach doctor` may list; see [Leftover reports](deploy-safety.md#leftover-reports).
+ADT HTTP times out after 60 seconds per request. After sending, a timeout leaves the run uncertain.
 
 ## Run a class, a report or a snippet
 
