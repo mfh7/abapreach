@@ -3,7 +3,8 @@
       reject( `This runner has no template for the requested type` ).
       RETURN.
     ENDIF.
-    IF mv_type = `TEXT` AND mv_mode <> `READ` AND mv_mode <> `SIMULATE` AND mv_mode <> `DEPLOY`.
+    IF mv_type = `TEXT` AND mv_mode <> `READ` AND mv_mode <> `SIMULATE` AND mv_mode <> `DEPLOY`
+       AND mv_mode <> `CREATE_SIM` AND mv_mode <> `CREATE`.
       reject( |TEXT has no { mv_mode } mode| ).
       RETURN.
     ENDIF.
@@ -209,6 +210,11 @@
       reject( |The owner of TEXT { mv_name } resolved to another program during the write; nothing was written| ).
       RETURN.
     ENDIF.
+    " A create never replaces a pool that appeared since its simulate.
+    IF mv_mode = `CREATE` AND mt_tpool IS NOT INITIAL.
+      reject( |{ mv_name } already has a text pool in { sy-langu }; use deploy TEXT| ).
+      RETURN.
+    ENDIF.
     IF check_base( mv_live_hash ) = abap_false.
       RETURN.
     ENDIF.
@@ -264,7 +270,47 @@
   ENDMETHOD.
 
 
+  METHOD create_text.
+    " The owner must exist and have no text pool in the logon language: a pool that exists is
+    " deployed, not created. CREATE_SIM reports and writes nothing; CREATE goes on with the write.
+    IF read_live( ) = abap_false.
+      IF mv_text_done = abap_false.
+        " The error message of the failed transformation is already written.
+        finish( `REJECTED` ).
+      ENDIF.
+      RETURN.
+    ENDIF.
+    IF mt_tpool IS NOT INITIAL.
+      reject( |{ mv_name } already has a text pool in { sy-langu }; use deploy TEXT| ).
+      RETURN.
+    ENDIF.
+    IF parse_file( ) = abap_false.
+      RETURN.
+    ENDIF.
+    " The client refuses such a file first; an empty pool is never written.
+    IF mt_file_tpool IS INITIAL.
+      reject( `The file has no text rows` ).
+      RETURN.
+    ENDIF.
+    IF object_package( ) = abap_false OR check_transport( |{ mv_devclass }| ) = abap_false.
+      RETURN.
+    ENDIF.
+    fact( iv_key = `PACKAGE` iv_text = |{ mv_devclass }| ).
+    msg( iv_level = `I`
+         iv_text = |CREATE TEXT { mv_name } program { mv_text_program } package { mv_devclass } TR { COND string( WHEN mv_local = abap_true THEN `-` ELSE mv_tr ) }| ).
+    IF mv_mode = `CREATE_SIM`.
+      finish( `SIMULATED_OK` ).
+      RETURN.
+    ENDIF.
+    write_text( ).
+  ENDMETHOD.
+
+
   METHOD do_create.
+    IF mv_type = `TEXT`.
+      create_text( ).
+      RETURN.
+    ENDIF.
     IF create_package( ) = abap_false.
       RETURN.
     ENDIF.

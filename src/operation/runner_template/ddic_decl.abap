@@ -65,6 +65,8 @@
 
     METHODS write_text.
 
+    METHODS create_text.
+
     METHODS do_create.
 
     METHODS do_delete.
