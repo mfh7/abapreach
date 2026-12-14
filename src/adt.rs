@@ -1,6 +1,6 @@
-use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::escape::{EscapeError, ParseCharRefError, resolve_predefined_entity};
 use quick_xml::events::{BytesRef, BytesStart, Event};
-use quick_xml::{Reader, XmlVersion};
+use quick_xml::{Error, Reader, XmlVersion};
 use std::collections::HashSet;
 
 /// The `atom:id` of the inactive version in the version list of an object.
@@ -1111,21 +1111,7 @@ pub fn check_not_processed(xml: &str) -> Result<Option<String>, String> {
             Event::Start(element) | Event::Empty(element)
                 if local_name(&element) == "checkReport" =>
             {
-                let (mut status, mut text) = (String::new(), String::new());
-
-                for attribute in element.attributes() {
-                    let attribute = attribute.map_err(|error| error.to_string())?;
-                    let value = attribute
-                        .normalized_value(XmlVersion::Implicit1_0)
-                        .map_err(|error| error.to_string())?
-                        .into_owned();
-
-                    match attribute.key.local_name().into_inner() {
-                        "status" => status = value,
-                        "statusText" => text = value,
-                        _ => {}
-                    }
-                }
+                let (status, text) = report_status(&element)?;
 
                 if status == "notProcessed" {
                     return Ok(Some(text));
@@ -1134,6 +1120,243 @@ pub fn check_not_processed(xml: &str) -> Result<Option<String>, String> {
             Event::Eof => return Ok(None),
             _ => {}
         }
+    }
+}
+
+/// Returns the reports and the located messages of one checkrun reply, in reply order, or `Err`
+/// (one line) when the reply is not one complete XML document with at least one report. The reply
+/// fails on an XML error, no root element, more than one root element, text or a reference outside
+/// the root (only space, tab, CR and LF may be there), a declaration that is not the first event, a
+/// doctype, a malformed comment or attribute (also a raw `<` in a value, or attributes without a
+/// separating space), a character XML 1.0 does not allow in a reference in text or in an attribute
+/// value, a declaration of another XML version (only 1.0 is read), invalid UTF-8 or the end of the
+/// text inside an open element. Every report has the status `processed` or `notProcessed` and every
+/// message the type `E`, `W` or `I`. Other XML rules are not checked.
+pub fn check_reply(body: &[u8]) -> Result<CheckReply, String> {
+    read_reply(body).map_err(|reason| {
+        // One line: a reason may quote reply text, such as a bad reference name.
+        reason
+            .chars()
+            .flat_map(|c| {
+                if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+                    c.escape_default().collect()
+                } else {
+                    vec![c]
+                }
+            })
+            .collect()
+    })
+}
+
+fn read_reply(body: &[u8]) -> Result<CheckReply, String> {
+    let xml = std::str::from_utf8(body).map_err(|_| "the reply is not valid UTF-8".to_owned())?;
+    let mut reader = Reader::from_str(xml);
+    let mut reply = CheckReply::default();
+    let (mut depth, mut opened, mut closed, mut started) = (0usize, false, false, false);
+
+    reader.config_mut().check_comments = true;
+
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|error| format!("XML error: {error}"))?;
+
+        match &event {
+            Event::Start(element) | Event::Empty(element) => {
+                if depth == 0 && closed {
+                    return Err("an element after the root element".to_owned());
+                }
+
+                strict_attributes(element)?;
+
+                // The decoder refuses a reference to NUL, a surrogate or a code point above
+                // U+10FFFF before the character rule below can see the character. This pass runs
+                // before the status read so that reason also wins in statusText, and it maps only
+                // that error, so an earlier malformed or too large reference keeps its text.
+                for attribute in element.attributes() {
+                    let value = attribute
+                        .map_err(|error| format!("malformed attribute: {error}"))?
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .map_err(attribute_error)?;
+
+                    allowed_characters(&value)?;
+                }
+
+                // Every element is read, so a malformed attribute fails anywhere.
+                let (status, text) = report_status(element)
+                    .map_err(|error| format!("malformed attribute: {error}"))?;
+
+                match local_name(element) {
+                    "checkReport" if matches!(status.as_str(), "processed" | "notProcessed") => {
+                        reply.reports.push((status, text));
+                    }
+                    "checkReport" => return Err(format!("a report with the status {status:?}")),
+                    "checkMessage" => {
+                        let (location, message) = located_message(element, "shortText", "uri")?;
+
+                        if !matches!(message.kind.as_str(), "E" | "W" | "I") {
+                            return Err(format!("a message of the type {:?}", message.kind));
+                        }
+
+                        reply.messages.push((location, message));
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(text) => {
+                let text = text.xml_content(XmlVersion::Implicit1_0);
+
+                if depth == 0 && text.contains(|c: char| !" \t\r\n".contains(c)) {
+                    return Err("text outside the root element".to_owned());
+                }
+            }
+            Event::CData(_) | Event::GeneralRef(_) if depth == 0 => {
+                return Err("text outside the root element".to_owned());
+            }
+            Event::GeneralRef(reference) => {
+                if let Some((code, "")) = numeric_reference(reference)
+                    && is_refused_codepoint(code)
+                {
+                    return Err(forbidden_character(code));
+                }
+
+                let text =
+                    reference_text(reference).map_err(|error| format!("XML error: {error}"))?;
+
+                allowed_characters(&text)?;
+            }
+            Event::Decl(_) if started => return Err("a declaration that is not first".to_owned()),
+            Event::Decl(declaration) => {
+                let version = declaration
+                    .version()
+                    .map_err(|error| format!("XML error: {error}"))?;
+
+                if version != "1.0" {
+                    return Err(format!("XML error: unsupported XML version {version}"));
+                }
+            }
+            Event::DocType(_) => return Err("a doctype".to_owned()),
+            Event::Eof if opened && closed && depth == 0 => {
+                return if reply.reports.is_empty() {
+                    Err("the reply has no checkReport".to_owned())
+                } else {
+                    Ok(reply)
+                };
+            }
+            Event::Eof if opened => return Err("the reply ends inside an open element".to_owned()),
+            Event::Eof => return Err("the reply has no root element".to_owned()),
+            _ => {}
+        }
+
+        match event {
+            Event::Start(_) => {
+                opened = true;
+                depth += 1;
+            }
+            Event::End(_) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| "an end element without a start".to_owned())?;
+                closed = depth == 0;
+            }
+            Event::Empty(_) if depth == 0 => {
+                opened = true;
+                closed = true;
+            }
+            _ => {}
+        }
+
+        started = true;
+    }
+}
+
+/// What [`check_reply`] reads: `(status, statusText)` of every `checkReport`, and every
+/// `checkMessage` with its `uri`.
+#[derive(Debug, Default)]
+pub struct CheckReply {
+    pub reports: Vec<(String, String)>,
+    pub messages: Vec<(String, AdtMessage)>,
+}
+
+fn report_status(element: &BytesStart<'_>) -> Result<(String, String), String> {
+    let (mut status, mut text) = (String::new(), String::new());
+
+    for attribute in element.attributes() {
+        let attribute = attribute.map_err(|error| error.to_string())?;
+        let value = attribute
+            .normalized_value(XmlVersion::Implicit1_0)
+            .map_err(|error| error.to_string())?
+            .into_owned();
+
+        match attribute.key.local_name().into_inner() {
+            "status" => status = value,
+            "statusText" => text = value,
+            _ => {}
+        }
+    }
+
+    Ok((status, text))
+}
+
+/// What the quick-xml attribute reader accepts but XML does not, read along the real attribute
+/// boundaries (name, `=`, quoted value): a quote in a name, a raw `<` in a value and two attributes
+/// without a space between them.
+fn strict_attributes(element: &BytesStart<'_>) -> Result<(), String> {
+    let tag = element.as_ref().as_bytes();
+    let space = |byte: u8| b" \t\r\n".contains(&byte);
+    let malformed = |reason: &str| Err(format!("malformed attribute: {reason}"));
+    let skip = |from: usize| from + tag[from..].iter().take_while(|&&byte| space(byte)).count();
+    let mut at = tag
+        .iter()
+        .position(|&byte| space(byte))
+        .unwrap_or(tag.len());
+
+    loop {
+        let start = skip(at);
+
+        if start == tag.len() {
+            return Ok(());
+        }
+
+        if start == at {
+            return Err("attributes without a separating space".to_owned());
+        }
+
+        let name = tag[start..]
+            .iter()
+            .take_while(|&&byte| byte != b'=' && !space(byte))
+            .count();
+
+        if tag[start..start + name]
+            .iter()
+            .any(|&byte| byte == b'"' || byte == b'\'')
+        {
+            return malformed("a quote in an attribute name");
+        }
+
+        let value = skip(start + name);
+        let quote = match tag.get(value) {
+            Some(b'=') => tag.get(skip(value + 1)).copied(),
+            _ => None,
+        };
+        let Some(quote @ (b'"' | b'\'')) = quote else {
+            return malformed("no quoted value");
+        };
+        let open = skip(value + 1) + 1;
+        let length = tag[open..]
+            .iter()
+            .take_while(|&&byte| byte != quote)
+            .count();
+
+        if tag[open..open + length].contains(&b'<') {
+            return Err("a raw < in an attribute value".to_owned());
+        }
+
+        if open + length == tag.len() {
+            return malformed("no closing quote");
+        }
+
+        at = open + length + 1;
     }
 }
 
@@ -1149,6 +1372,61 @@ pub fn format_messages(xml: &str) -> Vec<String> {
 
 fn local_name<'a>(element: &'a BytesStart<'_>) -> &'a str {
     element.local_name().into_inner()
+}
+
+/// `Err` when a decoded reference or attribute value holds a character XML 1.0 does not allow.
+fn allowed_characters(text: &str) -> Result<(), String> {
+    match text.chars().find(|&character| !is_xml_char(character)) {
+        Some(character) => Err(forbidden_character(character as u32)),
+        None => Ok(()),
+    }
+}
+
+/// The character rule on top of the decoder's own error for an attribute value: the decoder's
+/// refusal of a NUL, a surrogate or a code point above U+10FFFF becomes the character reason, and
+/// any other error keeps the decoder text, so an earlier malformed or too large reference is not
+/// masked.
+fn attribute_error(error: Error) -> String {
+    match error {
+        Error::Escape(EscapeError::InvalidCharRef(
+            ParseCharRefError::IllegalCharacter(code) | ParseCharRefError::InvalidCodepoint(code),
+        )) => forbidden_character(code),
+        error => format!("malformed attribute: {error}"),
+    }
+}
+
+/// The code point of the reference content after `&` (such as `#10` or `#xA`) and the rest after
+/// its digits, when that content is a number.
+fn numeric_reference(content: &str) -> Option<(u32, &str)> {
+    let numbers = content.strip_prefix('#')?;
+    let (radix, digits) = match numbers.strip_prefix('x') {
+        Some(hex) => (16, hex),
+        None => (10, numbers),
+    };
+    let length = digits
+        .find(|character: char| !character.is_digit(radix))
+        .unwrap_or(digits.len());
+    let code = u32::from_str_radix(&digits[..length], radix).ok()?;
+
+    Some((code, &digits[length..]))
+}
+
+fn forbidden_character(code: u32) -> String {
+    format!("XML error: a reference to the character U+{code:04X}, which XML does not allow")
+}
+
+/// The characters XML 1.0 allows in a document.
+fn is_xml_char(character: char) -> bool {
+    matches!(character, '\t' | '\n' | '\r')
+        || ('\u{20}'..='\u{D7FF}').contains(&character)
+        || ('\u{E000}'..='\u{FFFD}').contains(&character)
+        || character >= '\u{10000}'
+}
+
+/// A code point the quick-xml decoder refuses before it yields a character, so the character rule
+/// cannot see it: a NUL, a surrogate and a code point above U+10FFFF.
+fn is_refused_codepoint(code: u32) -> bool {
+    code == 0 || char::from_u32(code).is_none()
 }
 
 /// Text of a `&name;` or `&#nnn;` reference inside element text.
@@ -1171,6 +1449,14 @@ fn message_from(
     text_attribute: &str,
     location_attribute: &str,
 ) -> Result<AdtMessage, String> {
+    located_message(element, text_attribute, location_attribute).map(|(_, message)| message)
+}
+
+fn located_message(
+    element: &BytesStart<'_>,
+    text_attribute: &str,
+    location_attribute: &str,
+) -> Result<(String, AdtMessage), String> {
     let (mut kind, mut text, mut location, mut line) =
         (String::new(), String::new(), String::new(), String::new());
 
@@ -1192,7 +1478,7 @@ fn message_from(
 
     let row = row_of(&location).or_else(|| line.parse().ok()).unwrap_or(0);
 
-    Ok(AdtMessage { kind, row, text })
+    Ok((location, AdtMessage { kind, row, text }))
 }
 
 fn row_of(location: &str) -> Option<u32> {
