@@ -2351,25 +2351,38 @@ pub fn checkrun_xml(name: &str, file: &[String]) -> String {
 /// The checkrun of any object: `object_uri` is the object that is checked and `source_uri` the
 /// source that carries `file`, which for a class include is the include of the class.
 pub fn checkrun_xml_for(object_uri: &str, source_uri: &str, file: &[String]) -> String {
-    let uri = escape(object_uri);
-    let source = escape(source_uri);
-    let content = base64(join(file).as_bytes());
+    checkrun_xml_artifacts(object_uri, &[(source_uri, file)])
+}
 
-    format!(
+/// The checkrun of one object with several sources, such as a class with its local includes: one
+/// artifact per `(source_uri, file)`, in the order given.
+pub fn checkrun_xml_artifacts(object_uri: &str, artifacts: &[(&str, &[String])]) -> String {
+    let mut body = format!(
         concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             r#"<chkrun:checkObjectList xmlns:chkrun="http://www.sap.com/adt/checkrun" "#,
             r#"xmlns:adtcore="http://www.sap.com/adt/core">"#,
             r#"<chkrun:checkObject adtcore:uri="{uri}" chkrun:version="active">"#,
-            r#"<chkrun:artifacts><chkrun:artifact "#,
-            r#"chkrun:contentType="text/plain; charset=utf-8" chkrun:uri="{source}">"#,
-            r#"<chkrun:content>{content}</chkrun:content></chkrun:artifact>"#,
-            r#"</chkrun:artifacts></chkrun:checkObject></chkrun:checkObjectList>"#,
+            r#"<chkrun:artifacts>"#,
         ),
-        uri = uri,
-        source = source,
-        content = content
-    )
+        uri = escape(object_uri)
+    );
+
+    for &(source, file) in artifacts {
+        body.push_str(&format!(
+            concat!(
+                r#"<chkrun:artifact "#,
+                r#"chkrun:contentType="text/plain; charset=utf-8" chkrun:uri="{source}">"#,
+                r#"<chkrun:content>{content}</chkrun:content></chkrun:artifact>"#,
+            ),
+            source = escape(source),
+            content = base64(join(file).as_bytes())
+        ));
+    }
+
+    body.push_str("</chkrun:artifacts></chkrun:checkObject></chkrun:checkObjectList>");
+
+    body
 }
 
 /// Request body of `POST /sap/bc/adt/activation`; name and uri are XML-escaped values.
