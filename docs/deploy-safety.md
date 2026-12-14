@@ -253,7 +253,8 @@ the local file. Possible reports are `ACTIVE (reconciled)`, `INACTIVE`,
 `PARTIAL: outcome unknown`, `PARTIAL: unexpected state`, and
 `PARTIAL: reconciliation incomplete, inactive source unreadable (<reason>)`. **Every
 reconciliation result exits 1**, including `ACTIVE (reconciled)`, and tells
-you to check with `read` before retrying.
+you to check with `read` before retrying. ABAPReach never reconciles an uncertain `TEXT` deploy;
+see [Text pool deploy](#text-pool-deploy).
 
 The same read-only rule applies to an uncertain create (`CREATE: PARTIAL` or `CREATE: REJECTED`,
 see [Create](#create)) and to an uncertain `--create-include` POST (see
@@ -382,8 +383,9 @@ every MCP call keep a class for each run. What a shared class prints:
   more to the class, never removes it, and reports it as `RUNNER_LEFTOVER` with the hint
   `hint: the classrun of this class may still be in progress; delete the class only after that run has ended`
   and no delete command. The `RUNNER:` line of that run ends with `retired, left in SAP`.
-- **Leftover reports.** A class that stays is `RUNNER_LEFTOVER`, as above. The command exits 1,
-  also when the write succeeded. A signal still gives 130. The printed status does not change.
+- <a name="leftover-reports"></a>**Leftover reports.** A class that stays is `RUNNER_LEFTOVER`,
+  as above. The command exits 1, also when the write succeeded. A signal still gives 130.
+  The printed status does not change.
 - **When the reports print.** The command prints every report on stderr as soon as it closes the
   class, in the order the classes were left. The `I:` line that named the class was printed
   before the create request, so it comes first. The other stderr lines of the command are held
@@ -426,6 +428,46 @@ active definition. The master language fields (`DTELMASTER`, `DOMMASTER`, `MASTE
 that check when the file leaves them empty; SAP fills them, and the result carries the note
 `W: active definition differs from the file (SAP canonical); run read again before the next edit`.
 Read the object again before the next edit, so the file holds the canonical form.
+
+<a name="text-pool-deploy"></a>
+
+**Text pool deploy (0.19.0).** Review the diff and `live hash` in a separate `--simulate`. The CLI
+runs both deploy steps without pausing. Pass the reviewed hash as `--base`; ABAPReach checks it
+after run 1 and again under the program lock. Use `--owner` if several objects share the name.
+Only the write takes `--tr`; simulation refuses it. For a transportable package, the runner
+records the pool with object class `ABAP` and the program as the key, then checks `E071` after the
+insert for `LIMU REPT` of the program or `R3TR` of the owner. Other languages stay unchanged when
+the write replaces the logon-language pool. Since no live check has measured an empty insert,
+the CLI refuses it before connecting, with `STOP: XML file is empty` or
+`STOP: the file has no text rows; use delete TEXT to remove the pool`.
+
+The write prints `read-back hash <hash>` and `ACTIVE` only if the file hash and read-back hash each
+contain exactly 64 hex digits and match ignoring case. If that proof fails, the CLI exits 1 and
+prints this on stderr:
+
+```text
+ERROR: deploy TEXT <NAME>: the read-back text pool does not match the file (file hash <hash>, read-back hash <hash>); check with read before retrying
+```
+
+If class cleanup fails after a verified write, `ACTIVE` still prints, with exit 1 and a
+`RUNNER_LEFTOVER` report. A rejection in run 2 does not prove nothing was written: the request
+check follows `INSERT TEXTPOOL`. Read the pool with `read TEXT` into a new file before retrying.
+If the write reply is lost, the CLI exits 1 without resending or reconciling the write:
+
+```text
+PARTIAL: reconciliation incomplete; the reply of the write was lost and a text pool cannot be settled; check with read before retrying
+```
+
+See [Deploy a text pool](getting-started.md#deploy-a-text-pool) for the commands and recovery steps.
+
+**Gap:** Offline runner and client fixtures cover the write on both backends. No live SAP run has
+exercised the write yet. The following are to be covered by the release checks on ADT HTTP, RFC-GUI
+and RFC-SDK: writes for a program, a class and a function group on a test request, the `LIMU REPT`
+request entry, a write in `$TMP`, a changed base and an ambiguous owner. The checks also cover what
+SAP does with an empty `INSERT TEXTPOOL`, which informs whether the refusal stays in later releases.
+They cover killing the CLI before the POST, during run 2 and after the reply, then checking the
+pool with `read TEXT`, the request entries and `doctor`. A killed CLI cannot print
+`RUNNER_LEFTOVER`, and SAP may still commit the write.
 
 **Conversion.** The verdict is the one SAP activation takes (`DD_DECIDE`), printed as a
 `CONVERSION` line in the simulate output. A change SAP applies directly, such as a new field, is
