@@ -23,9 +23,16 @@ internal repository where that implementation was developed. See the
   if the pool changed. Use `--tr` only on the write and `--owner PROG|CLAS|FUGR` if the name is
   ambiguous. An empty file is refused. `read-back hash <hash>` and `ACTIVE` require matching
   file and read-back hashes. A lost write reply gives `PARTIAL: reconciliation incomplete; ...`
-  and exits 1 without resending the write. `create TEXT` and `delete TEXT` are still refused, and
-  the MCP server has no `TEXT` type (#27). See
-  [Deploy a text pool](docs/getting-started.md#deploy-a-text-pool).
+  and exits 1 without resending the write. `delete TEXT` is still refused, and the MCP server
+  has no `TEXT` type (#27). See [Deploy a text pool](docs/getting-started.md#deploy-a-text-pool).
+- `abapreach create TEXT <NAME> <FILE> --conn <ID>` writes the first text pool in the logon language
+  of a program, class or function group. If a pool exists, it prints `CREATE: REJECTED` and
+  `<NAME> already has a text pool in <language>; use deploy TEXT`. `--simulate` shows a diff against
+  an empty pool and the planned request without writing a pool. Use `--tr` for a transportable
+  owner and `--owner PROG|CLAS|FUGR` for an ambiguous name. It refuses `--package` and `--text`.
+  `read-back hash <hash>` and `CREATE: ACTIVE` require matching file and read-back hashes. A lost
+  reply gives `PARTIAL: reconciliation incomplete; ...` and exits 1 without resending (#27).
+  See [Create a text pool](docs/getting-started.md#create-a-text-pool).
 
 ## [0.18.4] - 2026-12-12
 

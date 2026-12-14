@@ -206,21 +206,22 @@ names `rfc-read versions` as the reference command, and `rfc-read version` for r
 This repository does not describe the output of those commands, so this entry states what
 ABAPReach prints and makes no field-by-field comparison.
 
-### 17. `read TEXT` and `deploy TEXT` go through a temporary class (0.18.4, 0.19.0)
+### 17. `read TEXT`, `deploy TEXT` and `create TEXT` go through a temporary class (0.18.4, 0.19.0)
 
 `read TEXT <NAME> <OUT>` reads the active text pool of a program, a class or a function group in the
 logon language through a temporary runner class in `$TMP`, so it needs developer authorization
 for that class and follows the runner rules of the DDIC types. It writes the rows as XML to the
 output file and prints their hash. If more than one object has the name, `--owner PROG|CLAS|FUGR`
-picks one. `create` and `delete` refuse `TEXT` (#27), and the MCP tool `abap_read_source` takes no
+picks one. `delete` refuses `TEXT` (#27), and the MCP tool `abap_read_source` takes no
 `TEXT`. In 0.19.0, `deploy TEXT <NAME> <FILE>` writes the file as the pool in the logon language.
+`create TEXT <NAME> <FILE>` writes the first pool and refuses an owner with one in that language.
 Use a separate `--simulate` to see the diff before deploying. The roadmap names
 `rfc-deploy read TEXT` as the reference for the read. This repository does not describe the
 reference command for the write or the output of the reference command for the read, so this entry
 states what ABAPReach does and makes no field-by-field comparison.
 
-Deploy takes the same routes as `read TEXT`, but never falls back from ADT HTTP to RFC once run 1
-has been sent. The text pool steps are the same on both backends, and offline tests cover the same
+Deploy and create take the same routes as `read TEXT`, with no fallback from ADT HTTP to RFC once
+the first run is sent. Both backends use the same text pool steps, and offline tests cover the same
 simulation and write cases on both. Live timing and any differences between ADT HTTP, RFC-GUI and
 RFC-SDK are for the release checks.
 
