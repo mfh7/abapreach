@@ -8,7 +8,7 @@ use crate::domain::Outcome;
 use crate::hash::local_source_lines;
 use crate::object::check_deploy_source;
 use crate::operation::deploy::checkrun_xml_artifacts;
-use crate::operation::ping::UNREADABLE_REPLY;
+use crate::operation::ping::{UNREADABLE_REPLY, reason_of};
 use crate::operation::quality::QualityError;
 use crate::transport::{Request, SadtTransport};
 use std::collections::BTreeMap;
@@ -282,6 +282,9 @@ const MISSING: &str = "object does not exist";
 const MAX_REPLY: usize = 4 * 1024 * 1024;
 const MAX_MESSAGES: usize = 100;
 
+/// The reason of every object after a request that failed once it was sent: nothing more is sent.
+const NOT_SENT: &str = "not checked: the connection failed";
+
 type Checked = Vec<(String, FileResult)>;
 
 /// Returns the finished outcome when no object needs a request, such as a plan of namespaced
@@ -299,9 +302,11 @@ pub fn offline(plan: &Plan) -> Option<Outcome> {
     Some(finish(plan, checked))
 }
 
-/// Checks every object of `plan`, one checkrun each; a transport failure ends the run with it.
+/// Checks every object of `plan`, one checkrun each. A first request that fails unsent is
+/// returned for the route; any later failure leaves the rest `UNCHECKED`, with no retry.
 pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, QualityError> {
     let mut checked = Vec::new();
+    let (mut answered, mut failed) = (false, false);
 
     for object in &plan.objects {
         let (uri, sources) = match uris(object) {
@@ -311,11 +316,28 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
                 continue;
             }
         };
-        let response = transport
-            .request(checkrun_request(object, &uri, &sources))
-            .map_err(|error| QualityError::from_transport(&error))?;
 
-        checked.extend(results(object, &sources, response.status, &response.body));
+        if failed {
+            checked.extend(unchecked(object, NOT_SENT));
+            continue;
+        }
+
+        match transport.request(checkrun_request(object, &uri, &sources)) {
+            Ok(response) => {
+                answered = true;
+                checked.extend(results(object, &sources, response.status, &response.body));
+            }
+            Err(error) if !answered && !error.was_sent() => {
+                return Err(QualityError::from_transport(&error));
+            }
+            Err(error) => {
+                failed = true;
+                checked.extend(unchecked(
+                    object,
+                    &format!("the check failed: {}", reason_of(&error)),
+                ));
+            }
+        }
     }
 
     Ok(finish(plan, checked))
@@ -375,8 +397,7 @@ fn checkrun_request(object: &CheckObject, uri: &str, sources: &[String]) -> Requ
     request
 }
 
-/// Maps one answered checkrun to the results of its files; only a reply `check_reply` trusts
-/// checks them.
+/// Maps one answered checkrun to the results of its files.
 fn results(object: &CheckObject, sources: &[String], status: u16, body: &[u8]) -> Checked {
     if status != 200 {
         return unchecked(object, &format!("the check answered HTTP {status}"));

@@ -3,12 +3,14 @@
 
 mod common;
 
+use abapreach::app::{Factories, Opened, RfcLibraryInfo, run};
 use abapreach::cli::{IncludeKind, ObjectKind};
+use abapreach::config::Connection;
 use abapreach::domain::Outcome;
 use abapreach::operation::check::{self, Verdict, object_of};
-use abapreach::operation::quality::QualityError;
 use abapreach::transport::{Response, TransportError};
 use common::ScriptedTransport;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 
 fn reply(body: impl AsRef<[u8]>) -> Result<Response, TransportError> {
@@ -466,20 +468,322 @@ fn a_file_prints_at_most_100_messages_and_a_dropped_error_still_fails_it() {
 }
 
 #[test]
-fn a_transport_failure_ends_the_run_with_its_error_and_no_further_request() {
+fn a_failure_after_sending_leaves_the_rest_unchecked_without_another_request() {
     let dir = tempfile::tempdir().unwrap();
 
-    write(dir.path(), "z00.prog.abap", "REPORT z.\n");
-    write(dir.path(), "z01.prog.abap", "REPORT z.\n");
+    for name in ["z00", "z01", "z02"] {
+        write(dir.path(), &format!("{name}.prog.abap"), "REPORT z.\n");
+    }
 
-    let error = TransportError::PostSendUncertain("HTTP timeout after request send".to_owned());
-    let mut transport = ScriptedTransport::replies(vec![Err(error.clone())]);
     let plan = check::plan(dir.path()).unwrap();
+    let late = TransportError::PreSendConnectivity("refused".to_owned());
+    let mut transport =
+        ScriptedTransport::replies(vec![reply(report("processed", "", "")), Err(late)]);
+    let outcome = check::run(&mut transport, &plan).unwrap();
+
+    assert_eq!(transport.calls.len(), 2);
+    assert_eq!(
+        outcome.stdout,
+        [
+            "OK z00.prog.abap",
+            "UNCHECKED z01.prog.abap: the check failed: request failed",
+            "UNCHECKED z02.prog.abap: not checked: the connection failed",
+            "SUMMARY: 3 files, 0 with errors, 2 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 2);
+
+    let sent = TransportError::PostSendUncertain("HTTP timeout after request send".to_owned());
+    let mut transport = ScriptedTransport::replies(vec![Err(sent)]);
+    let outcome = check::run(&mut transport, &plan).unwrap();
+
+    assert_eq!(transport.calls.len(), 1);
+    assert!(
+        outcome
+            .stdout
+            .starts_with("UNCHECKED z00.prog.abap: the check failed: no answer\n")
+    );
+
+    let first = TransportError::PreSendConnectivity("refused".to_owned());
+    let mut transport = ScriptedTransport::replies(vec![Err(first)]);
+
+    assert!(check::run(&mut transport, &plan).is_err());
+}
+
+/// Hands out the scripted ADT and RFC sessions and records which was opened; any other open
+/// fails the test.
+#[derive(Default)]
+struct Sessions {
+    adt: VecDeque<ScriptedTransport>,
+    rfc: VecDeque<ScriptedTransport>,
+    opened: Vec<&'static str>,
+    /// The connection answers over insecure TLS, so every command prints a warning line first.
+    insecure: bool,
+}
+
+impl Factories for Sessions {
+    fn adt(&mut self, _: &Connection) -> Opened {
+        self.opened.push("adt");
+        Ok(Box::new(
+            self.adt.pop_front().expect("no ADT session scripted"),
+        ))
+    }
+
+    fn rfc(&mut self, _: &Connection) -> Opened {
+        self.opened.push("rfc");
+        Ok(Box::new(
+            self.rfc.pop_front().expect("no RFC session scripted"),
+        ))
+    }
+
+    fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
+        panic!("check probes no library")
+    }
+
+    fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> {
+        panic!("check pings nothing")
+    }
+}
+
+/// Runs `abapreach check --conn DEV_100 <dir> <extra>` (a connection with ADT and RFC) and returns the
+/// exit code, stdout and stderr.
+fn check_command(
+    dir: &std::path::Path,
+    extra: &[&str],
+    sessions: &mut Sessions,
+) -> (i32, String, String) {
+    let config = dir.join("connections.json");
+
+    let adt = if sessions.insecure {
+        r#","adt":{"insecure":true}"#
+    } else {
+        ""
+    };
+
+    fs::write(
+        &config,
+        format!(
+            r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{{"ashost":"example.com","sysnr":"00"}}{adt}}}]}}"#
+        ),
+    )
+    .unwrap();
+
+    let env = BTreeMap::from([
+        ("ABAP_CONNECTIONS".to_owned(), config.display().to_string()),
+        ("DEV_100_USER".to_owned(), "user".to_owned()),
+        ("DEV_100_PASS".to_owned(), "secret-pw".to_owned()),
+    ]);
+    let args = ["abapreach", "check", "--conn", "DEV_100"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain([dir.join("src").display().to_string()])
+        .chain(extra.iter().map(|arg| (*arg).to_owned()))
+        .collect();
+    let exit = run(args, env, sessions);
+
+    (exit.code, exit.stdout, exit.stderr)
+}
+
+#[test]
+fn the_command_checks_over_adt_and_falls_back_to_rfc_only_before_anything_was_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = r#"<chkrun:checkMessage chkrun:uri="/sap/bc/adt/programs/programs/zr_a/source/main#start=3,8" chkrun:type="E" chkrun:shortText="bad"/>"#;
+
+    write(dir.path(), "src/zr_a.prog.abap", "REPORT zr_a.\n");
+
+    let mut sessions = Sessions::default();
+
+    sessions
+        .adt
+        .push_back(ScriptedTransport::replies(vec![reply(report(
+            "processed",
+            "",
+            error,
+        ))]));
+
+    let (code, stdout, stderr) = check_command(dir.path(), &[], &mut sessions);
 
     assert_eq!(
-        check::run(&mut transport, &plan).unwrap_err(),
-        QualityError::from_transport(&error)
+        (
+            code,
+            stdout.as_str(),
+            stderr.as_str(),
+            sessions.opened.as_slice()
+        ),
+        (
+            1,
+            "E row 3: bad\nERROR zr_a.prog.abap\nSUMMARY: 1 files, 1 with errors, 0 unchecked",
+            "",
+            ["adt"].as_slice()
+        )
     );
-    assert_eq!(transport.calls.len(), 1);
-    transport.assert_finished();
+
+    // The second error is what a CSRF refresh that times out after the checkrun POST gives: the
+    // checkrun saves nothing, so the RFC run is a second read-only check and its result is printed.
+    for refused in [
+        TransportError::PreSendConnectivity("refused".to_owned()),
+        TransportError::NoResponse("the token refresh timed out".to_owned()),
+    ] {
+        let mut sessions = Sessions::default();
+
+        sessions
+            .adt
+            .push_back(ScriptedTransport::replies(vec![Err(refused)]));
+        sessions
+            .rfc
+            .push_back(ScriptedTransport::replies(vec![reply(report(
+                "processed",
+                "",
+                "",
+            ))]));
+
+        let (code, stdout, stderr) = check_command(dir.path(), &[], &mut sessions);
+
+        assert_eq!(
+            (code, stdout.as_str(), sessions.opened.as_slice()),
+            (
+                0,
+                "OK zr_a.prog.abap\nSUMMARY: 1 files, 0 with errors, 0 unchecked",
+                ["adt", "rfc"].as_slice()
+            )
+        );
+        assert!(
+            stderr.contains(
+                "NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT"
+            ),
+            "{stderr}"
+        );
+    }
+
+    let mut sessions = Sessions::default();
+
+    sessions
+        .rfc
+        .push_back(ScriptedTransport::replies(vec![reply(report(
+            "processed",
+            "",
+            "",
+        ))]));
+    check_command(dir.path(), &["--backend", "rfc"], &mut sessions);
+
+    assert_eq!(sessions.opened, ["rfc"]);
+}
+
+#[test]
+fn a_plan_that_needs_no_request_opens_no_connection() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(
+        dir.path(),
+        "src/#ui5#cl_x.clas.abap",
+        "CLASS /ui5/cl_x DEFINITION.\n",
+    );
+
+    let mut sessions = Sessions::default();
+    let (code, stdout, stderr) = check_command(dir.path(), &[], &mut sessions);
+
+    assert_eq!(
+        (
+            code,
+            stdout.as_str(),
+            stderr.as_str(),
+            sessions.opened.len()
+        ),
+        (
+            2,
+            concat!(
+                "UNCHECKED #ui5#cl_x.clas.abap: a namespaced CLAS name has no verified source path yet: /UI5/CL_X\n",
+                "SUMMARY: 1 files, 0 with errors, 1 unchecked"
+            ),
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn a_directory_that_cannot_be_read_is_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sessions = Sessions::default();
+    let (code, stdout, stderr) = check_command(dir.path(), &[], &mut sessions);
+
+    assert_eq!((code, stdout.as_str(), sessions.opened.len()), (2, "", 0));
+    assert!(stderr.starts_with("STOP: cannot read "), "{stderr}");
+}
+
+#[test]
+fn a_route_that_ends_without_a_check_result_is_a_refusal_with_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(dir.path(), "src/zr_a.prog.abap", "REPORT zr_a.\n");
+
+    let fail = || {
+        ScriptedTransport::replies(vec![Err(TransportError::PreSendConnectivity(
+            "refused".to_owned(),
+        ))])
+    };
+    let mut sessions = Sessions::default();
+
+    sessions.adt.push_back(fail());
+    sessions.rfc.push_back(fail());
+
+    let (code, stdout, stderr) = check_command(dir.path(), &[], &mut sessions);
+
+    assert_eq!(
+        (code, stdout.as_str(), sessions.opened.as_slice()),
+        (2, "", ["adt", "rfc"].as_slice())
+    );
+    assert!(
+        stderr.contains("ERROR: pre-send connectivity failure: refused"),
+        "{stderr}"
+    );
+
+    let mut sessions = Sessions::default();
+
+    sessions.adt.push_back(fail());
+
+    let (code, stdout, stderr) = check_command(dir.path(), &["--backend", "adt"], &mut sessions);
+
+    assert_eq!(
+        (code, stdout.as_str(), sessions.opened.as_slice()),
+        (2, "", ["adt"].as_slice())
+    );
+    assert!(!stderr.contains("SUMMARY"), "{stderr}");
+}
+
+#[test]
+fn an_insecure_connection_prints_its_warning_first_on_stdout_even_offline() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(
+        dir.path(),
+        "src/#ui5#cl_x.clas.abap",
+        "CLASS /ui5/cl_x DEFINITION.\n",
+    );
+
+    let mut sessions = Sessions {
+        insecure: true,
+        ..Sessions::default()
+    };
+    let (code, stdout, stderr) = check_command(dir.path(), &[], &mut sessions);
+
+    assert_eq!(
+        (
+            code,
+            stdout.as_str(),
+            stderr.as_str(),
+            sessions.opened.len()
+        ),
+        (
+            2,
+            concat!(
+                "WARNING: connection DEV_100 uses insecure TLS or HTTP.\n",
+                "UNCHECKED #ui5#cl_x.clas.abap: a namespaced CLAS name has no verified source path yet: /UI5/CL_X\n",
+                "SUMMARY: 1 files, 0 with errors, 1 unchecked"
+            ),
+            "",
+            0
+        )
+    );
 }

@@ -4,6 +4,7 @@ Commands:
   read        Reads one object (source, XML or text pool) into a file
   deploy      Writes a file to one existing object; `--simulate` checks it and saves nothing
   create      Creates one object; a `PROG` create with a FILE then simulates a deploy of that file
+  check       Syntax-checks every abapGit source file below a directory on the server, saving nothing
   read-table  Reads rows of one table through the ADT data preview
   sql         Runs one read-only SELECT with joins through the ADT freestyle data preview
   search      Finds objects by name pattern through the ADT object search

@@ -85,6 +85,7 @@ pub enum OperationKind {
     Inactive,
     Activate,
     Aunit,
+    Check,
 }
 
 impl fmt::Display for OperationKind {
@@ -107,6 +108,7 @@ impl fmt::Display for OperationKind {
             Self::Inactive => write!(formatter, "inactive"),
             Self::Activate => write!(formatter, "activate"),
             Self::Aunit => write!(formatter, "aunit"),
+            Self::Check => write!(formatter, "check"),
         }
     }
 }
