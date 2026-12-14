@@ -1,10 +1,16 @@
-//! `check <dir>`: the planner of the syntax check of the abapGit source files below a directory.
-//! It maps each file to its object and settles the files that need no server call; the checkrun
-//! itself is not here yet.
+//! `check <dir>`: the syntax check of the abapGit source files below a directory, on the server
+//! and without saving. The planner maps each file to its object and settles the files that need no
+//! server call; then one checkrun per object sends all its files, a class with its local includes.
 
+use crate::adt::check_reply;
 use crate::cli::{IncludeKind, ObjectKind};
+use crate::domain::Outcome;
 use crate::hash::local_source_lines;
 use crate::object::check_deploy_source;
+use crate::operation::deploy::checkrun_xml_artifacts;
+use crate::operation::ping::UNREADABLE_REPLY;
+use crate::operation::quality::QualityError;
+use crate::transport::{Request, SadtTransport};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -76,7 +82,7 @@ impl FileResult {
 
         Self {
             verdict,
-            lines: vec![format!("{word} {path}: {reason}")],
+            lines: vec![one_line(&format!("{word} {path}: {reason}"))],
         }
     }
 }
@@ -265,6 +271,231 @@ fn walk(
     }
 
     Ok(())
+}
+
+/// The reason of an object the server does not have: unchecked, nothing is written (D-507 F1).
+const MISSING: &str = "object does not exist";
+
+/// The largest reply body that is parsed and the most messages printed for one file. The reply
+/// is read in full before this limit applies, so it bounds parsing, not reading. The messages
+/// beyond the cap are counted in one line and still decide the verdict (architect proposals).
+const MAX_REPLY: usize = 4 * 1024 * 1024;
+const MAX_MESSAGES: usize = 100;
+
+type Checked = Vec<(String, FileResult)>;
+
+/// Returns the finished outcome when no object needs a request, such as a plan of namespaced
+/// classes only, so the command opens no connection; `None` when an object goes to the server.
+pub fn offline(plan: &Plan) -> Option<Outcome> {
+    let mut checked = Vec::new();
+
+    for object in &plan.objects {
+        match uris(object) {
+            Ok(_) => return None,
+            Err(reason) => checked.extend(unchecked(object, &reason)),
+        }
+    }
+
+    Some(finish(plan, checked))
+}
+
+/// Checks every object of `plan`, one checkrun each; a transport failure ends the run with it.
+pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, QualityError> {
+    let mut checked = Vec::new();
+
+    for object in &plan.objects {
+        let (uri, sources) = match uris(object) {
+            Ok(uris) => uris,
+            Err(reason) => {
+                checked.extend(unchecked(object, &reason));
+                continue;
+            }
+        };
+        let response = transport
+            .request(checkrun_request(object, &uri, &sources))
+            .map_err(|error| QualityError::from_transport(&error))?;
+
+        checked.extend(results(object, &sources, response.status, &response.body));
+    }
+
+    Ok(finish(plan, checked))
+}
+
+fn unchecked(object: &CheckObject, reason: &str) -> Checked {
+    object
+        .files
+        .iter()
+        .map(|file| {
+            (
+                file.path.clone(),
+                FileResult::settled(Verdict::Unchecked, &file.path, reason),
+            )
+        })
+        .collect()
+}
+
+/// Returns `text` with each control character, such as a decoded `&#10;` or a newline in a
+/// directory name, and U+2028 and U+2029 turned into a space, so a printed line stays one line.
+fn one_line(text: &str) -> String {
+    text.replace(
+        |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+        " ",
+    )
+}
+
+/// Returns the object URI and the source URI of each file; `Err` is the reason no request is sent.
+fn uris(object: &CheckObject) -> Result<(String, Vec<String>), String> {
+    let uri = object.kind.object_uri(&object.name, None)?;
+    let sources = object
+        .files
+        .iter()
+        .map(|file| object.kind.source_uri(&object.name, None, file.include))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok((uri, sources))
+}
+
+fn checkrun_request(object: &CheckObject, uri: &str, sources: &[String]) -> Request {
+    let artifacts: Vec<(&str, &[String])> = sources
+        .iter()
+        .zip(&object.files)
+        .map(|(source, file)| (source.as_str(), file.lines.as_slice()))
+        .collect();
+    let mut request = Request::post(
+        "/sap/bc/adt/checkruns?reporters=abapCheckRun",
+        checkrun_xml_artifacts(uri, &artifacts).into_bytes(),
+    );
+
+    for header in ["Content-Type", "Accept"] {
+        request
+            .headers
+            .insert(header.to_owned(), "application/*".to_owned());
+    }
+
+    request
+}
+
+/// Maps one answered checkrun to the results of its files; only a reply `check_reply` trusts
+/// checks them.
+fn results(object: &CheckObject, sources: &[String], status: u16, body: &[u8]) -> Checked {
+    if status != 200 {
+        return unchecked(object, &format!("the check answered HTTP {status}"));
+    }
+
+    if body.len() > MAX_REPLY {
+        return unchecked(
+            object,
+            &format!("the reply is larger than {MAX_REPLY} bytes"),
+        );
+    }
+
+    let Ok(reply) = check_reply(body) else {
+        return unchecked(object, UNREADABLE_REPLY);
+    };
+
+    if let Some((_, text)) = reply
+        .reports
+        .iter()
+        .find(|(status, _)| status == "notProcessed")
+    {
+        // A missing class answers "Resource CLASS <name> does not exist." (probe T-172).
+        return if text.contains("does not exist") {
+            unchecked(object, MISSING)
+        } else {
+            unchecked(object, &format!("not processed: {text}"))
+        };
+    }
+
+    // A message goes to the file whose source URI its location starts with; any other one to
+    // the main source, or to the first file of an object without it.
+    let fallback = object
+        .files
+        .iter()
+        .position(|file| file.include.is_none())
+        .unwrap_or(0);
+    let mut lines: Vec<Vec<String>> = vec![Vec::new(); object.files.len()];
+    let mut dropped = vec![0usize; object.files.len()];
+    let mut errors = vec![false; object.files.len()];
+
+    for (location, message) in reply.messages {
+        let location = location.to_ascii_lowercase();
+        let index = sources
+            .iter()
+            .position(|source| location.starts_with(&source.to_ascii_lowercase()))
+            .unwrap_or(fallback);
+
+        errors[index] |= message.is_error();
+
+        if lines[index].len() < MAX_MESSAGES {
+            lines[index].push(one_line(&message.render()));
+        } else {
+            dropped[index] += 1;
+        }
+    }
+
+    object
+        .files
+        .iter()
+        .zip(lines.into_iter().zip(dropped.into_iter().zip(errors)))
+        .map(|(file, (mut lines, (dropped, error)))| {
+            let verdict = if error { Verdict::Error } else { Verdict::Ok };
+
+            if dropped > 0 {
+                lines.push(format!("... {dropped} more messages not shown"));
+            }
+
+            lines.push(one_line(&format!(
+                "{} {}",
+                if error { "ERROR" } else { "OK" },
+                file.path
+            )));
+            (file.path.clone(), FileResult { verdict, lines })
+        })
+        .collect()
+}
+
+/// Returns the settled and the checked files in display path order, the `SUMMARY:` line and the
+/// exit code: 1 with any error, else 2 with any unchecked file, else 0.
+pub fn finish(plan: &Plan, checked: Checked) -> Outcome {
+    let mut results: Vec<(String, FileResult)> = plan
+        .settled
+        .iter()
+        .map(|(path, result)| (path.display().to_owned(), result.clone()))
+        .chain(checked)
+        .collect();
+
+    // Stable: two settled files with one lossy display path keep their OS path order.
+    results.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let count = |verdict| {
+        results
+            .iter()
+            .filter(|(_, result)| result.verdict == verdict)
+            .count()
+    };
+    let (errors, unchecked) = (count(Verdict::Error), count(Verdict::Unchecked));
+    let mut stdout: Vec<String> = results
+        .iter()
+        .flat_map(|(_, result)| result.lines.iter().cloned())
+        .collect();
+
+    stdout.push(format!(
+        "SUMMARY: {} files, {errors} with errors, {unchecked} unchecked",
+        results.len()
+    ));
+
+    Outcome {
+        status: None,
+        exit: if errors > 0 {
+            1
+        } else if unchecked > 0 {
+            2
+        } else {
+            0
+        },
+        stdout: stdout.join("\n"),
+        stderr: String::new(),
+    }
 }
 
 #[cfg(test)]

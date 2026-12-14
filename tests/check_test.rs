@@ -1,8 +1,52 @@
-//! `check <dir>` part a: the abapGit file mapping and the directory walk, without a server.
+//! `check <dir>`: the abapGit file mapping, the directory walk and the checkrun outcome of each
+//! file against scripted ADT replies.
+
+mod common;
 
 use abapreach::cli::{IncludeKind, ObjectKind};
+use abapreach::domain::Outcome;
 use abapreach::operation::check::{self, Verdict, object_of};
+use abapreach::operation::quality::QualityError;
+use abapreach::transport::{Response, TransportError};
+use common::ScriptedTransport;
 use std::fs;
+
+fn reply(body: impl AsRef<[u8]>) -> Result<Response, TransportError> {
+    let mut response = Response::text(200, "");
+
+    response.body = body.as_ref().to_vec();
+    Ok(response)
+}
+
+fn report(status: &str, text: &str, messages: &str) -> String {
+    format!(
+        concat!(
+            r#"<chkrun:checkRunReports xmlns:chkrun="http://www.sap.com/adt/checkrun">"#,
+            r#"<chkrun:checkReport chkrun:status="{}" chkrun:statusText="{}">"#,
+            r#"<chkrun:checkMessageList>{}</chkrun:checkMessageList>"#,
+            r#"</chkrun:checkReport></chkrun:checkRunReports>"#,
+        ),
+        status, text, messages
+    )
+}
+
+/// Writes `files` to a new directory, plans it and runs the plan against the scripted `replies`.
+fn run_dir(
+    files: &[(&str, &str)],
+    replies: Vec<Result<Response, TransportError>>,
+) -> (Outcome, ScriptedTransport) {
+    let dir = tempfile::tempdir().unwrap();
+
+    for (path, text) in files {
+        write(dir.path(), path, text);
+    }
+
+    let mut transport = ScriptedTransport::replies(replies);
+    let outcome = check::run(&mut transport, &check::plan(dir.path()).unwrap()).unwrap();
+
+    transport.assert_finished();
+    (outcome, transport)
+}
 
 fn write(dir: &std::path::Path, path: &str, text: &str) {
     let file = dir.join(path);
@@ -203,4 +247,239 @@ fn a_file_name_that_is_not_utf8_is_skipped() {
             "SKIPPED zr_\u{fffd}.prog.abap: file name is not UTF-8",
         ]
     );
+}
+
+#[test]
+fn a_class_is_one_checkrun_and_each_message_goes_to_its_file() {
+    let class = report(
+        "processed",
+        "",
+        concat!(
+            r#"<chkrun:checkMessage chkrun:uri="/sap/bc/adt/oo/classes/zcl_a/includes/implementations#start=4,2" "#,
+            r#"chkrun:type="E" chkrun:shortText="bad&#10;row"/>"#,
+            r#"<chkrun:checkMessage chkrun:line="1" "#,
+            r#"chkrun:type="W" chkrun:shortText="care&#x2028;ful"/>"#,
+        ),
+    );
+    let (outcome, transport) = run_dir(
+        &[
+            ("zcl_a.clas.abap", "CLASS zcl_a DEFINITION.\n"),
+            ("zcl_a.clas.locals_imp.abap", "* local\n"),
+            ("zcl_a.clas.zz.abap", "* other\n"),
+            ("zr_a.prog.abap", "REPORT zr_a.\n"),
+            ("#ui5#cl_x.clas.abap", "CLASS c.\n"),
+        ],
+        vec![reply(class), reply(report("processed", "", ""))],
+    );
+    let body = String::from_utf8(transport.calls[0].body.clone()).unwrap();
+
+    assert_eq!(transport.calls.len(), 2);
+    assert_eq!(transport.calls[0].method.as_str(), "POST");
+    assert_eq!(
+        transport.calls[0].uri,
+        "/sap/bc/adt/checkruns?reporters=abapCheckRun"
+    );
+    for header in ["Content-Type", "Accept"] {
+        assert_eq!(transport.calls[0].headers[header], "application/*");
+    }
+    assert_eq!(body.matches("<chkrun:checkObject ").count(), 1, "{body}");
+    assert_eq!(body.matches("<chkrun:artifact ").count(), 2, "{body}");
+    assert!(body.find("source/main").unwrap() < body.find("includes/implementations").unwrap());
+    for part in [
+        r#"adtcore:uri="/sap/bc/adt/oo/classes/zcl_a""#,
+        r#"zcl_a/source/main"><chkrun:content>Q0xBU1MgemNsX2EgREVGSU5JVElPTi4KCg==<"#,
+        r#"zcl_a/includes/implementations"><chkrun:content>KiBsb2NhbAoK<"#,
+    ] {
+        assert!(body.contains(part), "{body}");
+    }
+    assert_eq!(
+        outcome.stdout,
+        [
+            "UNCHECKED #ui5#cl_x.clas.abap: a namespaced CLAS name has no verified source path yet: /UI5/CL_X",
+            "W row 1: care ful",
+            "OK zcl_a.clas.abap",
+            "E row 4: bad row",
+            "ERROR zcl_a.clas.locals_imp.abap",
+            "SKIPPED zcl_a.clas.zz.abap: unknown abapGit name",
+            "OK zr_a.prog.abap",
+            "SUMMARY: 5 files, 1 with errors, 1 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 1);
+}
+
+#[test]
+fn a_class_the_server_does_not_have_or_did_not_process_stays_unchecked() {
+    let missing = "Resource CLASS ZCL_NEW does not exist.";
+    let (outcome, _) = run_dir(
+        &[
+            ("zcl_new.clas.abap", "CLASS c.\n"),
+            ("zcl_old.clas.abap", "CLASS c.\n"),
+            ("#ui5#cl_x.clas.abap", "CLASS c.\n"),
+        ],
+        vec![
+            reply(report("notProcessed", missing, "")),
+            reply(report("notProcessed", "Object&#10;is locked", "")),
+        ],
+    );
+
+    assert_eq!(
+        outcome.stdout,
+        [
+            "UNCHECKED #ui5#cl_x.clas.abap: a namespaced CLAS name has no verified source path yet: /UI5/CL_X",
+            "UNCHECKED zcl_new.clas.abap: object does not exist",
+            "UNCHECKED zcl_old.clas.abap: not processed: Object is locked",
+            "SUMMARY: 3 files, 0 with errors, 3 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 2);
+}
+
+#[test]
+fn a_reply_that_is_not_trusted_or_too_large_or_not_200_is_never_a_pass() {
+    let sized = |len: usize| {
+        let mut body = report("processed", "", "").into_bytes();
+
+        // Whitespace after the root is allowed, so only the size of the reply differs.
+        body.resize(len, b' ');
+        reply(body)
+    };
+    let (outcome, _) = run_dir(
+        &[
+            ("z00.prog.abap", "R.\n"),
+            ("z01.prog.abap", "R.\n"),
+            ("z02.prog.abap", "R.\n"),
+            ("z03.prog.abap", "R.\n"),
+            ("z04.prog.abap", "R.\n"),
+        ],
+        vec![
+            reply("<other/>"),
+            Ok(Response::text(500, report("processed", "", ""))),
+            sized(4 << 20),
+            sized((4 << 20) + 1),
+            reply(report("processed", "", "")),
+        ],
+    );
+
+    assert_eq!(
+        outcome.stdout,
+        [
+            "UNCHECKED z00.prog.abap: unreadable reply",
+            "UNCHECKED z01.prog.abap: the check answered HTTP 500",
+            "OK z02.prog.abap",
+            "UNCHECKED z03.prog.abap: the reply is larger than 4194304 bytes",
+            "OK z04.prog.abap",
+            "SUMMARY: 5 files, 0 with errors, 3 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 2);
+}
+
+#[test]
+fn a_plan_without_a_request_is_settled_offline_and_no_file_is_exit_zero() {
+    let empty = check::offline(&check::Plan::default()).unwrap();
+
+    assert_eq!(
+        (empty.exit, empty.stdout.as_str()),
+        (0, "SUMMARY: 0 files, 0 with errors, 0 unchecked")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+
+    write(
+        dir.path(),
+        "#ui5#cl_x.clas.abap",
+        "CLASS /ui5/cl_x DEFINITION.\n",
+    );
+
+    let outcome = check::offline(&check::plan(dir.path()).unwrap()).unwrap();
+
+    assert_eq!(
+        outcome.stdout,
+        concat!(
+            "UNCHECKED #ui5#cl_x.clas.abap: a namespaced CLAS name has no verified source path yet: /UI5/CL_X\n",
+            "SUMMARY: 1 files, 0 with errors, 1 unchecked"
+        )
+    );
+    assert_eq!(outcome.exit, 2);
+
+    write(dir.path(), "zr_a.prog.abap", "REPORT zr_a.\n");
+    assert!(check::offline(&check::plan(dir.path()).unwrap()).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_control_character_in_a_path_never_splits_a_line() {
+    let (outcome, _) = run_dir(
+        &[
+            ("a\nb/zr_a.prog.abap", "REPORT zr_a.\n"),
+            ("a\nb/notes.abap", "text\n"),
+        ],
+        vec![reply(report("processed", "", ""))],
+    );
+
+    assert_eq!(
+        outcome.stdout,
+        [
+            "SKIPPED a b/notes.abap: unknown abapGit name",
+            "OK a b/zr_a.prog.abap",
+            "SUMMARY: 2 files, 0 with errors, 0 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 0);
+}
+
+#[test]
+fn a_file_prints_at_most_100_messages_and_a_dropped_error_still_fails_it() {
+    let message = |kind: &str, row: usize| {
+        format!(
+            r#"<chkrun:checkMessage chkrun:uri="/sap/bc/adt/programs/programs/zr_a/source/main#start={row},0" chkrun:type="{kind}" chkrun:shortText="m"/>"#
+        )
+    };
+    let mut messages: String = (1..=100).map(|row| message("W", row)).collect();
+
+    messages.push_str(&(message("W", 101) + &message("E", 102)));
+
+    let (outcome, _) = run_dir(
+        &[("zr_a.prog.abap", "REPORT zr_a.\n")],
+        vec![reply(report("processed", "", &messages))],
+    );
+    let lines: Vec<&str> = outcome.stdout.lines().collect();
+
+    assert_eq!(
+        (lines.len(), lines[0], lines[99]),
+        (103, "W row 1: m", "W row 100: m")
+    );
+    assert_eq!(
+        lines[100..],
+        [
+            "... 2 more messages not shown",
+            "ERROR zr_a.prog.abap",
+            "SUMMARY: 1 files, 1 with errors, 0 unchecked",
+        ]
+    );
+    assert_eq!(outcome.exit, 1);
+}
+
+#[test]
+fn a_transport_failure_ends_the_run_with_its_error_and_no_further_request() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(dir.path(), "z00.prog.abap", "REPORT z.\n");
+    write(dir.path(), "z01.prog.abap", "REPORT z.\n");
+
+    let error = TransportError::PostSendUncertain("HTTP timeout after request send".to_owned());
+    let mut transport = ScriptedTransport::replies(vec![Err(error.clone())]);
+    let plan = check::plan(dir.path()).unwrap();
+
+    assert_eq!(
+        check::run(&mut transport, &plan).unwrap_err(),
+        QualityError::from_transport(&error)
+    );
+    assert_eq!(transport.calls.len(), 1);
+    transport.assert_finished();
 }
