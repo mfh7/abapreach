@@ -1,4 +1,4 @@
-//! `read TEXT` and `deploy TEXT --simulate` over the temporary runner class, driven through the command line against a fake
+//! `read TEXT` and `deploy TEXT` over the temporary runner class, driven through the command line against a fake
 //! SAP as `runner_read_ddic_test.rs` does. The fake answers the classrun POST with a run bound to
 //! the nonce of the generated payload. Each row takes the shape of the live runner output, a
 //! `<TEXTPOOL>` element inside `<TPOOL>`, with values that are made up. No SAP.
@@ -690,26 +690,6 @@ fn a_text_simulate_of_a_program_without_a_pool_diffs_against_an_empty_pool() {
     );
     assert!(stdout.ends_with("\nSIMULATED_OK"), "{stdout}");
     done.assert_clean();
-
-    // The same empty pool against a file that equals it: no changes, the hash still shown.
-    let same = simulate_text(
-        EMPTY_XML,
-        &[],
-        simulate_reply_of(
-            (EMPTY_XML, EMPTY_HASH),
-            "NO_CHANGES",
-            "No change: file equals active definition",
-        ),
-    );
-
-    assert_eq!(same.exit.code, 0, "{}", same.exit.stderr);
-    assert!(
-        same.exit
-            .stdout
-            .ends_with(&format!("\nlive hash {EMPTY_HASH}\nno changes")),
-        "{}",
-        same.exit.stdout
-    );
 }
 
 #[test]
@@ -785,10 +765,6 @@ fn a_text_simulate_that_rejects_after_the_hash_still_shows_the_live_hash() {
 fn a_text_deploy_stops_before_a_connection() {
     for (args, stop) in [
         (
-            &["deploy", "TEXT", "ZP", "FILE"][..],
-            "STOP: deploy TEXT writes nothing yet; run it with --simulate",
-        ),
-        (
             &[
                 "deploy",
                 "TEXT",
@@ -822,4 +798,283 @@ fn a_text_deploy_stops_before_a_connection() {
         assert_eq!(exit.code, 2, "{args:?}");
         assert_eq!(exit.stderr, stop, "{args:?}");
     }
+}
+
+#[test]
+fn a_file_without_text_rows_is_refused_before_any_connection() {
+    for extra in [&[][..], &["--simulate"][..]] {
+        let mut args = vec!["deploy", "TEXT", "ZP", "FILE"];
+
+        args.extend(extra);
+
+        let exit = command_with(&args, false, pool(), EMPTY_XML).exit;
+
+        assert_eq!(exit.code, 2, "{extra:?}");
+        assert_eq!(
+            exit.stderr, "STOP: the file has no text rows; use delete TEXT to remove the pool",
+            "{extra:?}"
+        );
+        assert_eq!(exit.stdout, "", "{extra:?}");
+    }
+}
+
+/// A `TEXTPOOL` element beside `TPOOL`, and a whole pool under an extra outer element: no row of the
+/// pool, because a row counts only at the whole path from the root.
+#[test]
+fn a_textpool_element_outside_the_pool_is_not_a_text_row() {
+    let stray = EMPTY_XML.replace(
+        "<TPOOL/>",
+        "<TPOOL/><TEXTPOOL><ID>R</ID><ENTRY>Stray</ENTRY><LENGTH>5</LENGTH></TEXTPOOL>",
+    );
+    let wrapped = POOL_XML
+        .replace("<asx:abap ", "<outer><asx:abap ")
+        .replace("</asx:abap>", "</asx:abap></outer>");
+
+    assert_ne!(stray, EMPTY_XML);
+    assert_ne!(wrapped, POOL_XML);
+
+    for (name, xml) in [("stray", &stray), ("wrapped", &wrapped)] {
+        for extra in [&[][..], &["--simulate"][..]] {
+            let mut args = vec!["deploy", "TEXT", "ZP", "FILE"];
+
+            args.extend(extra);
+
+            let exit = command_with(&args, false, pool(), xml).exit;
+
+            assert_eq!(exit.code, 2, "{name} {extra:?}");
+            assert_eq!(
+                exit.stderr, "STOP: the file has no text rows; use delete TEXT to remove the pool",
+                "{name} {extra:?}"
+            );
+        }
+    }
+}
+
+/// The hash of the pool the runner read back after the write.
+const WRITTEN_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const BASE_CHANGED: &str = "Base changed since the diff was shown; run deploy again";
+
+/// Run 1 is the simulate over the live pool; run 2 answers with `second`.
+fn deploy_replies(second: impl Fn(&str) -> PostReply + 'static) -> Script {
+    let calls = Cell::new(0);
+    let first = simulate_reply("SIMULATED_OK", INFO);
+
+    Rc::new(move |nonce| {
+        calls.set(calls.get() + 1);
+
+        if calls.get() == 1 {
+            first(nonce)
+        } else {
+            second(nonce)
+        }
+    })
+}
+
+/// The `DEPLOY` run that reports `file` and `read` as the hash of the file and of the pool it read back.
+fn written(file: &str, read: &str) -> impl Fn(&str) -> PostReply + use<> {
+    let (file, read) = (file.to_owned(), read.to_owned());
+
+    move |nonce| {
+        let body = [
+            format!("FACT:HASH:{}", hex(POOL_HASH)),
+            format!("FACT:FILE_HASH:{}", hex(&file)),
+            format!("FACT:RESULT_HASH:{}", hex(&read)),
+        ];
+
+        PostReply::Output(run_output_as("DEPLOY", nonce, &body, "ACTIVE"))
+    }
+}
+
+fn deploy_text(file: &str, extra: &[&str], script: Script) -> Done {
+    let mut args = vec!["deploy", "TEXT", "zprog", "FILE"];
+
+    args.extend(extra);
+
+    command_with(&args, true, script, file)
+}
+
+#[test]
+fn a_text_deploy_writes_after_the_diff_and_prints_the_read_back_hash_on_adt_http_and_on_rfc() {
+    for extra in [
+        &["--owner", "PROG", "--tr", "DEVK900001"][..],
+        &["--owner", "PROG", "--tr", "DEVK900001", "--backend", "rfc"][..],
+    ] {
+        let script = deploy_replies(written(WRITTEN_HASH, WRITTEN_HASH));
+        let done = deploy_text(CHANGED_XML, extra, script);
+        let payloads = done.payloads();
+        let stdout = &done.exit.stdout;
+
+        assert_eq!(done.exit.code, 0, "{extra:?}: {}", done.exit.stderr);
+        assert_eq!(payloads.len(), 2, "{extra:?}");
+
+        let lines: Vec<&str> = payloads[1].lines().collect();
+
+        // Run 1 resolves no request; run 2 carries the base of the diff, the owner and the request.
+        assert!(!payloads[0].lines().any(|line| line.starts_with("TR=")));
+        for line in [
+            "MODE=DEPLOY",
+            "TYPE=TEXT",
+            "NAME=ZPROG",
+            "OWNER=PROG",
+            "TR=DEVK900001",
+            &format!("BASE={POOL_HASH}"),
+        ] {
+            assert!(lines.contains(&line), "{extra:?}: {line}");
+        }
+
+        // The diff and the live hash come before the write result.
+        let diff = stdout.find("--- live\n+++ file\n").unwrap();
+        let live = stdout
+            .find(&format!("live hash {POOL_HASH}\n{INFO}"))
+            .unwrap();
+
+        assert!(diff < live, "{stdout}");
+        assert!(
+            stdout.ends_with(&format!("\nread-back hash {WRITTEN_HASH}\nACTIVE")),
+            "{stdout}"
+        );
+        assert_eq!(done.fake.sap.borrow().posts, 2, "{extra:?}");
+        done.assert_clean();
+    }
+}
+
+#[test]
+fn a_moved_base_stops_before_or_in_the_write_and_nothing_is_written() {
+    // A base that is not the live hash ends the command after run 1: no run 2 is sent.
+    let other = "f".repeat(64);
+    let before = deploy_text(
+        CHANGED_XML,
+        &["--base", &other],
+        deploy_replies(written(WRITTEN_HASH, WRITTEN_HASH)),
+    );
+
+    assert_eq!(before.exit.code, 2);
+    assert!(
+        before.exit.stderr.ends_with(&format!(
+            "STOP: live changed: live hash {POOL_HASH} != --base {other}"
+        )),
+        "{}",
+        before.exit.stderr
+    );
+    assert_eq!(before.payloads().len(), 1);
+
+    // A pool that moved between the two runs: run 2 rejects under the request and nothing is written.
+    let body = format!("MSG:E:{}", hex(BASE_CHANGED));
+    let after = deploy_text(
+        CHANGED_XML,
+        &[],
+        deploy_replies(move |nonce| {
+            PostReply::Output(run_output_as(
+                "DEPLOY",
+                nonce,
+                std::slice::from_ref(&body),
+                "REJECTED",
+            ))
+        }),
+    );
+
+    assert_eq!(after.exit.code, 2, "{}", after.exit.stderr);
+    assert!(
+        after
+            .exit
+            .stderr
+            .ends_with(&format!("STOP: {BASE_CHANGED}")),
+        "{}",
+        after.exit.stderr
+    );
+    assert!(
+        !after.exit.stdout.contains("ACTIVE"),
+        "{}",
+        after.exit.stdout
+    );
+    assert_eq!(after.payloads().len(), 2);
+    after.assert_clean();
+}
+
+#[test]
+fn a_read_back_hash_that_differs_from_the_file_hash_is_an_error() {
+    let other = "f".repeat(64);
+    let done = deploy_text(
+        CHANGED_XML,
+        &[],
+        deploy_replies(written(WRITTEN_HASH, &other)),
+    );
+
+    assert_eq!(done.exit.code, 1);
+    assert!(
+        done.exit.stderr.contains(&format!(
+            "ERROR: deploy TEXT ZPROG: the read-back text pool does not match the file (file hash \
+             {WRITTEN_HASH}, read-back hash {other})"
+        )),
+        "{}",
+        done.exit.stderr
+    );
+    assert!(!done.exit.stdout.contains("ACTIVE"), "{}", done.exit.stdout);
+    assert!(!done.exit.stdout.contains("read-back hash"));
+}
+
+#[test]
+fn a_read_back_pair_that_is_empty_or_not_a_hash_is_an_error() {
+    // Two equal values that are not a SHA-256 in hex.
+    for same in ["", &"z".repeat(64)] {
+        let done = deploy_text(CHANGED_XML, &[], deploy_replies(written(same, same)));
+
+        assert_eq!(done.exit.code, 1, "{same:?}");
+        assert!(
+            done.exit.stderr.contains(&format!(
+                "ERROR: deploy TEXT ZPROG: the read-back text pool does not match the file (file hash \
+                 {same}, read-back hash {same})"
+            )),
+            "{same:?}: {}",
+            done.exit.stderr
+        );
+        assert!(!done.exit.stdout.contains("ACTIVE"), "{}", done.exit.stdout);
+    }
+}
+
+#[test]
+fn a_read_back_fact_with_a_space_around_it_is_an_error() {
+    // The parser scrubs the text of a fact, so each value arrives as the bare hash; the reply wrote
+    // 65 bytes. The wire line of the fact tells the two apart, and a padded value is no hash.
+    for padded in [format!(" {WRITTEN_HASH}"), format!("{WRITTEN_HASH} ")] {
+        let done = deploy_text(
+            CHANGED_XML,
+            &[],
+            deploy_replies(written(&padded, WRITTEN_HASH)),
+        );
+
+        assert_eq!(done.exit.code, 1, "{padded:?}: {}", done.exit.stderr);
+        assert!(
+            done.exit.stderr.contains(
+                "ERROR: deploy TEXT ZPROG: the read-back text pool does not match the file"
+            ),
+            "{padded:?}: {}",
+            done.exit.stderr
+        );
+        assert!(!done.exit.stdout.contains("ACTIVE"), "{padded:?}");
+        assert!(!done.exit.stdout.contains("read-back hash"), "{padded:?}");
+    }
+}
+
+#[test]
+fn a_lost_reply_of_the_text_write_is_reported_and_never_resent() {
+    let done = deploy_text(CHANGED_XML, &[], deploy_replies(|_| PostReply::Lost));
+
+    assert_eq!(done.exit.code, 1, "{}", done.exit.stderr);
+    assert!(
+        done.exit.stdout.contains(
+            "PARTIAL: reconciliation incomplete; the reply of the write was lost and a text pool \
+             cannot be settled; check with read before retrying"
+        ),
+        "{}",
+        done.exit.stdout
+    );
+    assert_eq!(done.payloads().len(), 2);
+    // This stderr holds the run's own line and no line that announces a reconciliation that does
+    // not happen. The class notice and RUNNER_LEFTOVER go to the process stderr, outside this
+    // value.
+    assert_eq!(
+        done.exit.stderr,
+        "W: runner POST failed: post-send outcome uncertain: reply lost"
+    );
 }

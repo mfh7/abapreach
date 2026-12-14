@@ -350,6 +350,7 @@ impl<G: WriteGate> McpTools<'_, G> {
                     tr,
                     base: stored.base.as_deref(),
                     origin: Origin::Mcp,
+                    owner: None,
                 };
                 let mut gate = |preview: &Preview<'_>| -> Result<(), String> {
                     if !confirm {
