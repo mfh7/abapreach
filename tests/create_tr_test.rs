@@ -108,6 +108,17 @@ fn posts(transport: &ScriptedTransport) -> usize {
         .count()
 }
 
+fn located_and_answered(location: &str, body: &str) -> Reply {
+    let mut response = answer(200, &format!("/sap/bc/adt/cts/transportrequests/{body}"));
+
+    response.as_mut().expect("a reply").headers.insert(
+        "Location".to_owned(),
+        format!("/sap/bc/adt/cts/transportrequests/{location}"),
+    );
+
+    response
+}
+
 fn worked(reply: Reply) -> Vec<Reply> {
     vec![
         requests(&[OLD]),
@@ -123,7 +134,10 @@ fn an_empty_reply_and_one_new_request_with_the_text_is_created() {
     let outcome = outcome.expect("the create ran");
 
     assert_eq!(outcome.verdict, Verdict::Created(NEW.to_owned()));
-    assert_eq!(outcome.reply, "reply: HTTP 200, 0 bytes");
+    assert_eq!(
+        outcome.reply,
+        "reply: HTTP 200, 0 bytes, number none, Location none"
+    );
     assert_eq!(transport.calls.len(), 4);
     assert!(transport.calls[0].uri.ends_with("ddicEntityName=E070"));
     assert_eq!(
@@ -375,6 +389,146 @@ fn a_lost_reply_is_read_back_and_the_post_is_not_repeated() {
 }
 
 #[test]
+fn a_number_in_the_reply_is_a_guard_and_never_the_source() {
+    let mut located = answer(200, "");
+
+    located.as_mut().expect("a reply").headers.insert(
+        "Location".to_owned(),
+        format!("/sap/bc/adt/cts/transportrequests/{NEW}"),
+    );
+
+    let (outcome, _) = workbench(worked(located));
+    let outcome = outcome.expect("the create ran");
+
+    assert_eq!(outcome.verdict, Verdict::Created(NEW.to_owned()));
+    assert!(outcome.reply.contains("number S4DK900002"));
+    assert!(
+        outcome
+            .reply
+            .contains("Location /sap/bc/adt/cts/transportrequests/S4DK900002")
+    );
+
+    let (outcome, _) = workbench(worked(answer(200, "/sap/bc/adt/cts/transports/S4DK900009")));
+
+    assert_eq!(
+        verdict(outcome),
+        unknown(
+            "the reply names S4DK900009 but the read-back found S4DK900002",
+            &[NEW]
+        )
+    );
+
+    // A query or a fragment after a conflicting number does not hide it, slashes inside the
+    // suffix included: the suffix is stripped before the path segment is taken.
+    for suffix in ["?sap-client=100", "?next=/path", "#section/path"] {
+        let mut located = answer(200, "");
+
+        located.as_mut().expect("a reply").headers.insert(
+            "Location".to_owned(),
+            format!("/sap/bc/adt/cts/transportrequests/S4DK900009{suffix}"),
+        );
+
+        let (outcome, _) = workbench(worked(located));
+
+        assert_eq!(
+            verdict(outcome),
+            unknown(
+                "the reply names S4DK900009 but the read-back found S4DK900002",
+                &[NEW]
+            ),
+            "{suffix}"
+        );
+    }
+
+    // A `://` deeper in the path is path text, not a scheme: the last segment is still checked.
+    let mut path_scheme = answer(200, "");
+
+    path_scheme.as_mut().expect("a reply").headers.insert(
+        "Location".to_owned(),
+        "/sap/bc/adt/cts/transportrequests/https://S4DK900009".to_owned(),
+    );
+
+    let (outcome, _) = workbench(worked(path_scheme));
+
+    assert_eq!(
+        verdict(outcome),
+        unknown(
+            "the reply names S4DK900009 but the read-back found S4DK900002",
+            &[NEW]
+        )
+    );
+
+    // A host that looks like a number is not one, absolute or protocol-relative: an
+    // authority-only URL has no path, and an empty Location header is no Location at all.
+    let mut authority = answer(200, "");
+
+    authority
+        .as_mut()
+        .expect("a reply")
+        .headers
+        .insert("Location".to_owned(), "https://S4DK900009".to_owned());
+
+    let (outcome, _) = workbench(worked(authority));
+
+    assert_eq!(verdict(outcome), Verdict::Created(NEW.to_owned()));
+
+    let mut protocol_relative = answer(200, "");
+
+    protocol_relative
+        .as_mut()
+        .expect("a reply")
+        .headers
+        .insert("Location".to_owned(), "//S4DK900009".to_owned());
+
+    let (outcome, _) = workbench(worked(protocol_relative));
+
+    assert_eq!(verdict(outcome), Verdict::Created(NEW.to_owned()));
+
+    let mut empty = answer(200, "");
+
+    empty
+        .as_mut()
+        .expect("a reply")
+        .headers
+        .insert("Location".to_owned(), String::new());
+
+    let (outcome, _) = workbench(worked(empty));
+    let outcome = outcome.expect("the create ran");
+
+    assert_eq!(outcome.verdict, Verdict::Created(NEW.to_owned()));
+    assert!(outcome.reply.contains("Location none"), "{}", outcome.reply);
+
+    // A Location that names the read-back number does not mask a body that names another one:
+    // the guard reads both sources on their own.
+    let (outcome, _) = workbench(worked(located_and_answered(NEW, "S4DK900009")));
+
+    assert_eq!(
+        verdict(outcome),
+        unknown(
+            "the reply names S4DK900009 but the read-back found S4DK900002",
+            &[NEW]
+        )
+    );
+
+    let (outcome, _) = workbench(worked(located_and_answered("S4DK900009", NEW)));
+
+    assert_eq!(
+        verdict(outcome),
+        unknown(
+            "the reply names S4DK900009 but the read-back found S4DK900002",
+            &[NEW]
+        )
+    );
+
+    let silent = vec![requests(&[OLD]), answer(200, TASK), requests(&[OLD])];
+
+    assert!(matches!(
+        verdict(workbench(silent).0),
+        Verdict::Unknown { numbers, .. } if numbers.is_empty()
+    ));
+}
+
+#[test]
 fn a_read_that_cannot_prove_a_new_request_stops_or_leaves_it_unknown() {
     let many: Vec<_> = (0..1000).map(|index| format!("S4DK{index:06}")).collect();
     let many: Vec<_> = many.iter().map(String::as_str).collect();
@@ -404,6 +558,25 @@ fn a_read_that_cannot_prove_a_new_request_stops_or_leaves_it_unknown() {
         Verdict::Unknown { reason, .. } if reason.starts_with("the read-back failed")
     ));
     assert_eq!(posts(&transport), 1);
+
+    let capped: Vec<_> = (0..200)
+        .map(|index| format!("S4DK{:06}", 500_000 + index))
+        .collect();
+    let rows: Vec<_> = capped
+        .iter()
+        .map(|number| (number.as_str(), TEXT))
+        .collect();
+    let (outcome, _) = workbench(vec![
+        requests(&[OLD]),
+        answer(200, ""),
+        requests(&[OLD, NEW]),
+        texts(&rows),
+    ]);
+
+    assert!(matches!(
+        verdict(outcome),
+        Verdict::Unknown { reason, numbers } if reason.contains("200 row cap") && numbers.is_empty()
+    ));
 }
 
 #[test]
