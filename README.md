@@ -477,8 +477,9 @@ list, with the path each feature uses, is in [docs/roadmap.md](docs/roadmap.md).
 abapreach read PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT <NAME> <OUT_FILE> [--force]
     [--include CCIMP|CCDEF|CCMAC|CCAU] [--fugr <GROUP>] [--lines A-B] [--main <PROG>]
     [--owner PROG|CLAS|FUGR] [--backend adt|rfc] --conn <SID>_<client>
-abapreach deploy PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP <NAME> <FILE> [--simulate] [--base <hash>]
-    [--tr <request>] [--include CCIMP|CCDEF|CCMAC|CCAU] [--create-include] [--fugr <GROUP>] [--main <PROG>]
+abapreach deploy PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TEXT <NAME> <FILE> [--simulate]
+    [--base <hash>] [--tr <request>] [--include CCIMP|CCDEF|CCMAC|CCAU] [--create-include]
+    [--fugr <GROUP>] [--main <PROG>] [--owner PROG|CLAS|FUGR]
     [--backend adt|rfc] --conn <SID>_<client>
 abapreach create PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN <NAME> [FILE] [--text '<text>']
     [--package <PACKAGE>] [--subc 1|I] [--fugr <GROUP>] [--prog <REPORT>] [--tr <request>] [--simulate]
@@ -510,9 +511,11 @@ switches to the other one. `--include` and `--create-include` apply to `CLAS` on
 a `PROG` include only. `--subc` applies to `PROG` only. `--prog` is required for `TRAN` and applies to
 `TRAN` only. `--text` is required except for `DTEL`, `DOMA`, `TABL` and `TTYP`, whose description is in
 the XML file. `read TEXT` (0.18.4) reads the text pool of a program, class or function group;
-`--owner` applies to `TEXT` only, and `TEXT` has no deploy, create or delete (see
-[Getting started](docs/getting-started.md#ddic-objects-and-transaction-codes)). `versions` (0.18.4)
-lists the version history of an object; see
+`--owner` applies to `TEXT` only, and `TEXT` has no create or delete (see
+[Getting started](docs/getting-started.md#ddic-objects-and-transaction-codes)).
+`deploy TEXT` (0.19.0) writes the pool in the logon language; see
+[Getting started](docs/getting-started.md#deploy-a-text-pool).
+`versions` (0.18.4) lists the version history of an object; see
 [Getting started](docs/getting-started.md#list-the-versions-of-an-object). `sql`, `search`,
 `where-used`, `dumps`, `dump` and `ping` (0.18.0) are read-only; see
 [Getting started](docs/getting-started.md#run-sql-with-joins). `inactive`, `activate` and `aunit` are described in

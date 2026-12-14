@@ -1211,10 +1211,11 @@ abapreach read TEXT ZCL_DEMO ./ZCL_DEMO_TEXT.xml --owner CLAS --conn A4H_001
 
 ABAPReach looks for a program, a class and a function group of that name. If more than one exists,
 `read` stops with `TEXT <NAME> names more than one owner: <list>; give --owner`. `--owner PROG`,
-`CLAS` or `FUGR` picks one; it applies to a `TEXT` read only (`STOP: --owner applies only to TEXT`).
+`CLAS` or `FUGR` picks one; the flag applies only to `read TEXT`, `deploy TEXT --simulate` and
+`deploy TEXT` (`STOP: --owner applies only to TEXT` for other types on `read` or `deploy`).
 If no object of that name exists, the result is `NOT_FOUND`. An existing object whose text pool is
-empty is not an error. `TEXT` is read only: `deploy`, `create` and `delete` refuse it, and the MCP
-server does not take it. The runner rules above apply to this read.
+empty is not an error. The runner rules above apply to this read. `create`, `delete` and the MCP
+server refuse `TEXT`. For `deploy TEXT`, see [Deploy a text pool](#deploy-a-text-pool).
 
 Starting with ABAPReach 0.18.2, if runner creation over RFC fails with
 `protocol error: RfcInvoke: An exception has occurred that was not caught. (RFC code 3)`,
@@ -1227,6 +1228,147 @@ If the same error happens twice, the rejection reason is
 [rejection output for each command](behavior-differences.md#sap-740-runner-creation).
 You no longer need to run commands one at a time to work around this error. Rerun the command only
 if it ends in a rejection.
+
+### Deploy a text pool
+
+`deploy TEXT <NAME> <FILE>` replaces the logon-language pool of the named program, class or
+function group. It removes rows absent from the file and leaves other languages alone.
+
+```sh
+abapreach read TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --conn A4H_001
+abapreach deploy TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --simulate --base HASH_FROM_READ --conn A4H_001
+abapreach deploy TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --base HASH_FROM_READ --tr DEVK900001 --conn A4H_001
+```
+
+Edit `ZEXAMPLE_REPORT_TEXT.xml`: change, add or remove `TEXTPOOL` rows. Keep the `abapGit` envelope
+and the eight leading blanks in a selection text. Use the `HASH` from `read TEXT` as
+`HASH_FROM_READ`. The simulation prints the hash of the same live rows as `live hash`.
+
+The `abapGit` envelope wraps `asx:abap`, with one `TEXTPOOL` element per row inside `TPOOL`.
+The row fields are `ID`, `KEY`, `ENTRY` and `LENGTH`. SAP looks up `<NAME>` as for `read TEXT`;
+the file names no object. A duplicate `ID` and `KEY` pair gives this rejection:
+`TEXT file has more than one row with the same ID and KEY`.
+
+`read TEXT` has no `Z` or `Y` prefix requirement. `deploy TEXT` uppercases the name and accepts
+only names starting with `Z` or `Y`. `deploy TEXT /UI2/SDTX FILE --simulate` exits 2 before connecting:
+
+```text
+STOP: write and delete accept only Z and Y names: /UI2/SDTX
+```
+
+Both modes refuse a file with no text rows before connecting (exit 2). A zero-byte file or one with
+only blank lines gives `STOP: XML file is empty`. XML with an empty pool, such as `<TPOOL/>` inside
+the `abapGit` envelope, gives:
+
+```text
+STOP: the file has no text rows; use delete TEXT to remove the pool
+```
+
+A row counts only at `ABAPGIT/ABAP/VALUES/TPOOL/TEXTPOOL` or `ABAP/VALUES/TPOOL/TEXTPOOL`, from the
+XML root. Stray `TEXTPOOL` elements and pools under an extra outer element do not count. No live
+SAP check has measured an empty `INSERT TEXTPOOL`, so deploy cannot remove a whole pool. The
+message names `delete TEXT`, which this version refuses.
+
+`--simulate` stops after run 1 and writes no pool. Its unified diff compares the live rows with the
+file rows. A live row missing from the file appears as a `-` line:
+
+```text
+--- live
++++ file
+...
+live hash <hash>
+TEXT ZPROG: 1 row for program ZPROG in the logon language
+SIMULATED_OK
+```
+
+The info line uses `rows` for plural counts. An unchanged file prints `live hash <hash>` and
+`no changes`. Both results exit 0 if class cleanup succeeds. A program or class without a pool is
+compared with an empty pool. Simulation resolves no package or request; `--tr` stops it before
+connecting (exit 2):
+
+```text
+STOP: --tr does not apply to this operation
+```
+
+If `--base` differs from the current hash, the simulation stops after run 1 with exit 2:
+
+```text
+STOP: live changed: live hash <live> != --base <base>
+```
+
+A deploy that writes makes two runs in one temporary class without a pause. The CLI prints run 1's
+diff and `live hash` with the result of run 2 when the command ends. Review the diff with a separate
+`deploy TEXT <NAME> <FILE> --simulate`, then pass its `live hash` as `--base` on the deploy. Run 1
+repeats the simulation. A base mismatch gives the same `STOP:` line and prevents run 2. Without
+`--base`, the hash from run 1 becomes the base. An unchanged file ends run 1 without a write.
+
+Run 2 locks the program and, for a transportable package, records the pool on the request. It reads
+the pool under the lock and checks the base before `INSERT TEXTPOOL`. It reads the pool back and
+compares it with the file. A changed base stops the write before the insert (exit 2):
+
+```text
+STOP: Base changed since the diff was shown; run deploy again
+```
+
+A lock held by an edit in SE38 or SE80 prevents the write. A failed lock gives
+`Lock of TEXT <NAME> failed (rc=<n>): <SAP text>`. If no object has the name, the output is
+`REJECTED: TEXT <NAME>: no program, class or function group of that name`.
+Both `REJECTED: <reason>` and `PARTIAL: <reason>` print on stdout with exit 1.
+
+Use `--tr` only on the write. The owner's object directory entry (`TADIR`) gives its package.
+A package starting with `$` is local and takes no request. For a transportable package, supply a
+modifiable workbench request that you own or that contains a modifiable task of yours. Run 2
+checks these rules before locking or writing. The package rejections are:
+
+```text
+Package <package> is local: a request does not apply
+Package <package> is transportable: a request is required
+```
+
+For a transportable package, the runner records the pool with object class `ABAP` and the program
+as the key. After the insert and read-back, it checks the request and its tasks in `E071` for either
+`LIMU REPT` for the program or `R3TR` for the owner. If neither is there, the rejection reason is
+`Text pool <program> is not recorded in <request>; nothing was written`. A run-2 rejection does
+not prove that nothing was written. The insert can fail, and the read-back comparison and request
+check follow the insert. If run 2 ends without `ACTIVE`, follow the recovery steps below.
+
+When a program, class or function group shares the name with another owner, use
+`--owner PROG|CLAS|FUGR` on both the separate simulation and the deploy. The CLI passes the chosen
+owner to both runs of the deploy. The ambiguity message is the same as for `read TEXT`.
+
+For a successful write, the runner reports the file hash (`FILE_HASH`) and the hash of the pool it
+read back (`RESULT_HASH`). Each must contain exactly 64 hex digits in the reply, with no surrounding
+blanks, and they must match ignoring case. Only then does the CLI print `read-back hash <hash>`
+followed by `ACTIVE`. There is no definition table to check in a new session. If the checks fail,
+the CLI omits both lines, exits 1 and prints this on stderr (`missing` for an absent hash):
+
+```text
+ERROR: deploy TEXT <NAME>: the read-back text pool does not match the file (file hash <hash>, read-back hash <hash>); check with read before retrying
+```
+
+A verified write exits 0 if class cleanup succeeds. If the class cannot be removed, the pool was
+still written: the status remains `ACTIVE`, but the command exits 1 with a `RUNNER_LEFTOVER` report
+on stderr. See [Leftover reports](deploy-safety.md#leftover-reports).
+
+If the reply to run 2 is lost, broken or cut short, the CLI does not resend the write or check its
+outcome from a new session. It exits 1 and prints this on stdout:
+
+```text
+PARTIAL: reconciliation incomplete; the reply of the write was lost and a text pool cannot be settled; check with read before retrying
+```
+
+The write warns on stderr, for example `W: runner POST failed: post-send outcome uncertain: reply lost`.
+ABAPReach retires the class as for any uncertain run, without a reconciliation notice.
+
+Before retrying, run `read TEXT <NAME> <NEW_FILE>` with the same connection and owner, if specified.
+Choose a new path: `read TEXT` refuses an existing file with
+`<path> already exists; use --force to overwrite`. Using `--force` on the deployed file would
+overwrite your edits. Compare the new file with the deployed file. If another write is needed,
+edit either file and use the hash from the recovery read as the new `--base`.
+
+As with `read TEXT`, both runs need a system that allows repository changes and developer access
+for the class. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran) and
+[Text pool deploy](deploy-safety.md#text-pool-deploy).
 
 ## Run a class, a report or a snippet
 
