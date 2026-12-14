@@ -512,7 +512,8 @@ fn tool_arguments_follow_the_contract() {
     assert_eq!(
         properties("abap_create_simulate"),
         set(&[
-            "conn", "type", "name", "text", "source", "prog", "package", "tr", "fugr", "subc"
+            "conn", "type", "name", "text", "source", "prog", "package", "tr", "fugr", "owner",
+            "subc"
         ])
     );
     assert_eq!(

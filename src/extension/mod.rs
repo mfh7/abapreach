@@ -56,9 +56,9 @@ const STANDARD_TOKENS: [&str; 11] = [
 ];
 /// The write targets of the standard fault grammar; an extension may not reuse one.
 const STANDARD_FAULT_TARGETS: [&str; 5] = ["PUT", "ACTIVATE", "CREATE", "DELETE", "CLASSRUN"];
-/// The ids and long flags of the standard create arguments and MCP properties; an extension
-/// option may not reuse one.
-const STANDARD_OPTION_NAMES: [&str; 16] = [
+/// The ids and long flags of the standard create arguments and MCP properties, the built-in
+/// `owner` of `TEXT` included; an extension option may not reuse one.
+const STANDARD_OPTION_NAMES: [&str; 17] = [
     "kind",
     "type",
     "name",
@@ -75,6 +75,7 @@ const STANDARD_OPTION_NAMES: [&str; 16] = [
     "conn",
     "plan_token",
     "help",
+    "owner",
 ];
 const ONE_EXTENSION: &str = "only one extension per process";
 
@@ -432,7 +433,8 @@ impl Registry {
             for name in [option.id, option.long] {
                 assert!(
                     !STANDARD_OPTION_NAMES.contains(&name),
-                    "extension option {name} is a standard create argument"
+                    "extension {}: option {name} is a standard create argument",
+                    extension.name()
                 );
             }
 

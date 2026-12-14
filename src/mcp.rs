@@ -2,7 +2,7 @@
 //! (framing, negotiation, discovery); what a tool does lives behind [`ToolHandler`], and a write
 //! is never decided by anything a client sends.
 
-use crate::cli::{READ_RUNNER_KINDS, RUNNER_KINDS};
+use crate::cli::{CREATE_RUNNER_KINDS, READ_RUNNER_KINDS, RUNNER_KINDS};
 use crate::extension::{ExtensionKind, Verbs};
 use crate::operation::deploy::CancelFlag;
 use crate::operation::read_table::MCP_MAX_ROWS;
@@ -1046,11 +1046,11 @@ fn build_tools(
             .filter(move |kind| kind.spec().verbs.contains(verb))
             .map(|kind| kind.token())
     };
-    // Create and delete keep the plain runner types: create over MCP has no text pool yet, and
-    // delete refuses TEXT until E-e2.
+    // Create takes every runner type, the text pool included; delete keeps the plain runner
+    // types: delete refuses TEXT until E-e2.
     let create_kinds: Vec<&str> = ["PROG", "FUGR", "FUNC", "CLAS", "INTF"]
         .into_iter()
-        .chain(RUNNER_KINDS.iter().map(|kind| kind.token()))
+        .chain(CREATE_RUNNER_KINDS.iter().map(|kind| kind.token()))
         .chain(with_verb(Verbs::CREATE))
         .collect();
     let delete_kinds: Vec<&str> = ["PROG", "FUGR", "FUNC", "CLAS", "INTF"]
@@ -1075,10 +1075,11 @@ fn build_tools(
     });
     let mut create_properties = json!({
         "conn": conn, "type": object_type(&create_kinds), "name": name,
-        "text": property("string", "Object description (optional for DTEL, DOMA, TABL and TTYP, whose XML carries it; required for every other type)"),
-        "source": property("string", "XML of the object, sent as is (DTEL, DOMA, TABL and TTYP only)"),
+        "text": property("string", "Object description (optional for DTEL, DOMA, TABL and TTYP, whose XML carries it; required for every other type but TEXT, which takes none)"),
+        "source": property("string", "XML of the object, sent as is (DTEL, DOMA, TABL, TTYP and TEXT only)"),
         "prog": property("string", "Report the transaction starts (TRAN only, required there)"),
         "package": property("string", "Package (required except FUNC)"), "tr": tr, "fugr": fugr,
+        "owner": owner,
         "subc": json!({
             "type": "string",
             "description": "PROG only: 1 for a program (default) or I for an include",
@@ -1215,13 +1216,13 @@ fn build_tools(
             ),
             write_tool(
                 "abap_create_simulate",
-                "Simulate creating a new object. For DTEL, DOMA, TABL, TTYP and TRAN it creates and deletes a temporary class in $TMP (nothing is created). Issues a plan_token only if the simulation is OK.",
+                "Simulate creating a new object. For DTEL, DOMA, TABL, TTYP, TRAN and TEXT it creates and deletes a temporary class in $TMP (nothing is created). Issues a plan_token only if the simulation is OK.",
                 create_properties.clone(),
                 &["conn", "type", "name"],
             ),
             write_tool(
                 "abap_create",
-                "Create a new object in SAP (WRITE, without source except the XML of DTEL, DOMA, TABL and TTYP). Needs a plan_token from abap_create_simulate with identical arguments.",
+                "Create a new object in SAP (WRITE, without source except the XML of DTEL, DOMA, TABL, TTYP and TEXT). Needs a plan_token from abap_create_simulate with identical arguments.",
                 with_token(&create_properties, &token),
                 &["conn", "type", "name", "plan_token"],
             ),

@@ -12,7 +12,7 @@ use super::{
     parse,
 };
 use crate::app::Exit;
-use crate::cli::{DeleteKind, DeleteTarget, Owner, READ_RUNNER_KINDS, RUNNER_KINDS, Subc};
+use crate::cli::{CREATE_RUNNER_KINDS, DeleteKind, DeleteTarget, Owner, READ_RUNNER_KINDS, Subc};
 use crate::config::Connection;
 use crate::domain::{Origin, Status};
 use crate::hash::source_hash;
@@ -48,13 +48,12 @@ fn type_of(arguments: &Map<String, Value>, kinds: &[Kind]) -> Option<Kind> {
     kinds.iter().find(|kind| kind.token() == token).copied()
 }
 
-/// The DDIC or transaction type a create call names, if it names one. `TEXT` is not one: create
-/// over MCP has no text pool yet.
+/// The DDIC, transaction or text pool type a create call names.
 pub(super) fn runner_type_of(arguments: &Map<String, Value>) -> Option<Kind> {
-    type_of(arguments, &RUNNER_KINDS)
+    type_of(arguments, &CREATE_RUNNER_KINDS)
 }
 
-/// The type a read or deploy call names: like [`runner_type_of`], plus `TEXT`.
+/// The type a read or deploy call names; the same list [`runner_type_of`] takes for create.
 pub(super) fn runner_read_type_of(arguments: &Map<String, Value>) -> Option<Kind> {
     type_of(arguments, &READ_RUNNER_KINDS)
 }
@@ -454,7 +453,9 @@ impl<G: WriteGate> McpTools<'_, G> {
         ))
     }
 
-    /// `abap_create_simulate` and `abap_create` of a DDIC type or `TRAN`.
+    /// `abap_create_simulate` and `abap_create` of a DDIC type, `TRAN` or the text pool. A text
+    /// pool create is the CLI one: the first pool of an owner that has none, with the owner
+    /// argument in both runs and bound in the plan token.
     pub(super) fn runner_create(
         &mut self,
         connection: Connection,
@@ -476,6 +477,7 @@ impl<G: WriteGate> McpTools<'_, G> {
             None => None,
         };
         let tran = kind == Kind::Tran;
+        let owner = owner_of(arguments, Some(kind))?;
 
         match (tran, prog, source, text) {
             (true, None, _, _) => return Err("prog is required for TRAN".to_owned()),
@@ -510,7 +512,7 @@ impl<G: WriteGate> McpTools<'_, G> {
                 xml,
                 tr,
                 simulation,
-                owner: None,
+                owner,
             };
 
             simulate_ddic::check(&request, &upper)?;
@@ -524,6 +526,7 @@ impl<G: WriteGate> McpTools<'_, G> {
             ("tr", tr.map(str::to_ascii_uppercase)),
             ("prog", prog.map(str::to_ascii_uppercase)),
             ("source_sha256", source.map(sha256_hex)),
+            ("owner", owner.map(|owner| owner.token().to_owned())),
         ]);
         let ticket = Ticket::new(Operation::Create, connection.id.clone(), fields);
         let stored = if execute {
@@ -563,7 +566,7 @@ impl<G: WriteGate> McpTools<'_, G> {
                     package,
                     text,
                     tr,
-                    owner: None,
+                    owner,
                 };
 
                 create_ddic::create(&connection, explicit, &request, &mut factories)
@@ -575,7 +578,7 @@ impl<G: WriteGate> McpTools<'_, G> {
                     xml,
                     tr,
                     simulation,
-                    owner: None,
+                    owner,
                 };
 
                 simulate_ddic::simulate(&connection, None, &request, &mut factories)

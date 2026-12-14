@@ -519,7 +519,7 @@ pub const READ_RUNNER_KINDS: [Kind; 6] = [
 ];
 
 /// The types `create` takes through the temporary class: [`RUNNER_KINDS`] and the text pool. The
-/// MCP write tool keeps [`RUNNER_KINDS`].
+/// MCP create takes them all as well.
 pub const CREATE_RUNNER_KINDS: [Kind; 6] = READ_RUNNER_KINDS;
 
 /// The types the command line `delete` takes through the temporary class, as `create` does.

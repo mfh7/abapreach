@@ -3,6 +3,12 @@
 //! `tests/golden/README.md` states the rule that relates the two.
 
 use abapreach::config::{Config, ConfigPaths, Connection};
+use abapreach::domain::Outcome;
+use abapreach::extension::{
+    Backend, Connection as ExtensionConnection, CreateRequest, Extension, ExtensionDelete,
+    ExtensionKind, ExtensionOp, KindSpec, Normalize, OptionSpec, ReadRequest, Registry, RunContext,
+    Verbs,
+};
 use abapreach::mcp::{NoTools, Server, ToolHandler, serve};
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{McpTools, TokenGate};
@@ -421,8 +427,7 @@ fn mcp_text(tool: &str, arguments: Value) -> (bool, String) {
 fn an_unknown_mcp_type_is_refused_with_the_list_that_names_the_ddic_and_transaction_types() {
     let source =
         "STOP: type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT";
-    let create =
-        "STOP: type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN";
+    let create = "STOP: type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT";
 
     for (tool, arguments, expected) in [
         (
@@ -473,4 +478,106 @@ fn an_unknown_mcp_type_is_refused_with_the_list_that_names_the_ddic_and_transact
 
     assert!(is_error);
     assert!(message.ends_with("TTYP|TRAN): \"TEXT:ZT\""), "{message}");
+}
+
+// ---- the built-in owner of a TEXT create against the extension options --------------------------
+
+/// One option whose id is the built-in `owner` of a TEXT create.
+static OWNER_OPTION: [OptionSpec; 1] = [OptionSpec {
+    id: "owner",
+    long: "yowner",
+    value_name: "V",
+    help: "",
+    mcp_description: "",
+    normalize: Normalize::Verbatim,
+    misuse: "",
+}];
+
+static OWNER_KIND: KindSpec = KindSpec {
+    token: "YKIND",
+    help: "",
+    verbs: Verbs::CREATE,
+    deploy_refusal: None,
+    max_name: 20,
+    max_text: 36,
+    create_options: &OWNER_OPTION,
+    delete_rank: 0,
+    backend_label: "y (YKIND)",
+    plan_backend_optional: false,
+    is_self: None,
+    mcp_read_refusal: None,
+};
+
+static OWNER_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&OWNER_KIND)];
+
+struct OwnerExtension;
+
+impl Extension for OwnerExtension {
+    fn name(&self) -> &'static str {
+        "owner-taker"
+    }
+
+    fn kinds(&self) -> &'static [ExtensionKind] {
+        &OWNER_KINDS
+    }
+
+    fn preflight(
+        &self,
+        _: ExtensionOp,
+        _: ExtensionKind,
+        _: &ExtensionConnection,
+        _: Option<Backend>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn read(&self, _: ExtensionKind, _: &ReadRequest<'_>, _: RunContext<'_>) -> Outcome {
+        unreachable!()
+    }
+
+    fn create(&self, _: ExtensionKind, _: &CreateRequest<'_>, _: RunContext<'_>) -> Outcome {
+        unreachable!()
+    }
+
+    fn delete_backend<'r>(
+        &'r self,
+        _: RunContext<'r>,
+    ) -> Result<Box<dyn ExtensionDelete + 'r>, Outcome> {
+        unreachable!()
+    }
+}
+
+/// The collision rule of a TEXT create: an extension option that reuses a built-in key is refused
+/// at load with a text that names the extension and the option, and the built-in owner keeps its
+/// meaning and description in the create tools.
+#[test]
+fn an_extension_option_named_owner_is_refused_at_load_and_the_text_owner_keeps_its_description() {
+    let error = std::panic::catch_unwind(|| {
+        let _ = Registry::new().with(OwnerExtension);
+    })
+    .expect_err("an option id owner must be refused at load");
+    let message = error
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| error.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+
+    assert_eq!(
+        message, "extension owner-taker: option owner is a standard create argument",
+        "{message}"
+    );
+
+    // Without the extension, the built-in owner of a TEXT create is in both create tools with
+    // the description it has always had.
+    let tools = tools_list(true);
+    let tools = tools.as_array().unwrap();
+    let find = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
+
+    for name in ["abap_create_simulate", "abap_create"] {
+        assert_eq!(
+            find(name)["inputSchema"]["properties"]["owner"]["description"],
+            "TEXT only: the owner of the text pool when several objects share the name: PROG, CLAS or FUGR",
+            "{name}"
+        );
+    }
 }
