@@ -1,8 +1,15 @@
-//! The create POST of a transport request (`create TR`, issue #23, design note D v3): the two
-//! request shapes and the checks that run before any request is built.
+//! Creating a transport request (`create TR`, issue #23, design note D v3).
+//!
+//! One POST, sent once by this function; only the HTTP transport's CSRF refresh sends it again,
+//! and only after a send that created nothing. The reply may be empty (measured on 7.58), so the
+//! number is never taken from it: it is the single new request of the logon user that an
+//! `E070`/`E07T` read before and after the POST finds.
 
-use crate::transport::Request;
+use crate::operation::deploy::leaf_texts;
+use crate::operation::read_table::{ReadTableError, fetch};
+use crate::transport::{Request, Response, SadtTransport};
 use quick_xml::escape::escape;
+use std::collections::BTreeSet;
 
 /// The create collection of a workbench request (measured on 7.58).
 pub const PATH_WORKBENCH: &str = "/sap/bc/adt/cts/transports";
@@ -18,6 +25,10 @@ pub const ACCEPT_CUSTOMIZING: &str = "application/vnd.sap.adt.transportorganizer
 const TEXT_MAX: usize = 60;
 const USER_MAX: usize = 12;
 const PACKAGE_MAX: usize = 30;
+/// The read before the POST stops here: past it a new request cannot be proved.
+const ROW_BOUND: u32 = 1000;
+/// The `E07T` rows read for the new requests: a text exists in several languages.
+const TEXT_ROWS: u32 = 200;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestType {
@@ -168,4 +179,208 @@ pub fn create_request(input: &CreateInput) -> Result<Request, String> {
     let (user, package) = checked(input)?;
 
     Ok(post(input, &user, package.as_deref()))
+}
+
+/// `(number, status)` of the requests of `user` and the asked type since the date; a task
+/// (`STRKORR` set) is never one.
+fn requests(
+    transport: &mut dyn SadtTransport,
+    input: &CreateInput,
+    user: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let body = format!(
+        "SELECT TRKORR, STRKORR, TRFUNCTION, TRSTATUS, AS4USER FROM E070 WHERE AS4USER IN ( '{user}' ) \
+         AND TRFUNCTION IN ( '{}' ) AND AS4DATE >= '{}'",
+        input.kind.function(),
+        input.since
+    );
+    let data = fetch(transport, "E070", &body, ROW_BOUND).map_err(message)?;
+
+    if data.rows.len() >= ROW_BOUND as usize {
+        return Err(format!(
+            "cannot prove a new request among {ROW_BOUND} requests of {user} since {}",
+            input.since
+        ));
+    }
+
+    let column = |label: &str| data.columns.iter().position(|column| column == label);
+    let (Some(number), Some(owner), Some(function), Some(status), Some(task)) = (
+        column("TRKORR"),
+        column("AS4USER"),
+        column("TRFUNCTION"),
+        column("TRSTATUS"),
+        column("STRKORR"),
+    ) else {
+        return Err("the E070 read did not return the columns asked for".to_owned());
+    };
+
+    data.rows
+        .iter()
+        .map(|row| row.iter().map(|value| value.trim()).collect::<Vec<_>>())
+        .filter(|row| {
+            row[task].is_empty()
+                && row[owner].eq_ignore_ascii_case(user)
+                && row[function] == input.kind.function()
+        })
+        .map(|row| {
+            let key = request_number(row[number]).ok_or_else(|| {
+                format!(
+                    "an E070 row has a blank or malformed TRKORR {:?}",
+                    row[number]
+                )
+            })?;
+
+            Ok((key, row[status].to_owned()))
+        })
+        .collect()
+}
+
+/// A request number as SAP numbers it, `<SID>K<6 digits>`, upper-cased.
+fn request_number(value: &str) -> Option<String> {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+
+    (bytes.len() == 10
+        && bytes[..3].iter().all(u8::is_ascii_alphanumeric)
+        && bytes[3].eq_ignore_ascii_case(&b'K')
+        && bytes[4..].iter().all(u8::is_ascii_digit))
+    .then(|| value.to_ascii_uppercase())
+}
+
+fn message(error: ReadTableError) -> String {
+    match error {
+        ReadTableError::Rejected(message) | ReadTableError::Failed { message, .. } => message,
+    }
+}
+
+/// The new requests in status `D` whose `E07T` text, trimmed, equals `text` as asked (the
+/// description is never trimmed), numbers sorted.
+fn matches(
+    transport: &mut dyn SadtTransport,
+    text: &str,
+    fresh: &[(String, String)],
+) -> Result<Vec<String>, String> {
+    let list = fresh
+        .iter()
+        .map(|(number, _)| format!("'{number}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let body = format!("SELECT TRKORR, AS4TEXT FROM E07T WHERE TRKORR IN ( {list} )");
+    let data = fetch(transport, "E07T", &body, TEXT_ROWS).map_err(message)?;
+
+    let (Some(number), Some(label)) = (
+        data.columns.iter().position(|column| column == "TRKORR"),
+        data.columns.iter().position(|column| column == "AS4TEXT"),
+    ) else {
+        return Err("the E07T read did not return the columns asked for".to_owned());
+    };
+    let found: BTreeSet<String> = data
+        .rows
+        .iter()
+        .filter(|row| row[label].trim() == text)
+        .map(|row| row[number].trim().to_ascii_uppercase())
+        .collect();
+
+    let mut numbers: Vec<String> = fresh
+        .iter()
+        .filter(|(number, status)| status == "D" && found.contains(number))
+        .map(|(number, _)| number.clone())
+        .collect();
+
+    numbers.sort();
+
+    Ok(numbers)
+}
+
+fn reply_line(response: &Response) -> String {
+    format!(
+        "reply: HTTP {}, {} bytes",
+        response.status,
+        response.body.len()
+    )
+}
+
+fn refusal(response: &Response) -> String {
+    let body = String::from_utf8_lossy(&response.body);
+
+    let text = leaf_texts(&body).ok().and_then(|fields| {
+        ["localizedMessage", "message"]
+            .iter()
+            .filter_map(|key| fields.get(*key))
+            .map(|text| text.trim())
+            .find(|text| !text.is_empty())
+            .map(str::to_owned)
+    });
+
+    text.map_or_else(
+        || format!("HTTP {}", response.status),
+        |text| format!("HTTP {}: {text}", response.status),
+    )
+}
+
+/// Creates the request and finds its number by read-back. `Err` is a STOP or a failure before
+/// the POST: nothing was sent. This function sends the POST once and reads a lost reply back
+/// rather than resending it; the only resend is the HTTP transport's CSRF refresh, after a send
+/// that created nothing.
+pub fn create(transport: &mut dyn SadtTransport, input: &CreateInput) -> Result<Outcome, String> {
+    let (user, package) = checked(input)?;
+    let before: BTreeSet<String> = requests(transport, input, &user)?
+        .into_iter()
+        .map(|(number, _)| number)
+        .collect();
+    let (response, lost) = match transport.request(post(input, &user, package.as_deref())) {
+        Ok(response) => (Some(response), None),
+        Err(error) if error.was_sent() => (None, Some(error.to_string())),
+        Err(error) => return Err(format!("the create POST was not sent: {error}")),
+    };
+    let unknown = |reason: String, numbers: Vec<String>, reply: String| Outcome {
+        verdict: Verdict::Unknown { reason, numbers },
+        reply,
+    };
+    let reply = match (&response, &lost) {
+        (Some(response), _) => reply_line(response),
+        (None, lost) => format!("reply: none ({})", lost.as_deref().unwrap_or("lost")),
+    };
+    let status = response.as_ref().map(|response| response.status);
+    let failed = |reason: String| {
+        Ok(unknown(
+            format!("the read-back failed: {reason}"),
+            Vec::new(),
+            reply.clone(),
+        ))
+    };
+    let fresh: Vec<_> = match requests(transport, input, &user) {
+        Ok(after) => after
+            .into_iter()
+            .filter(|(number, _)| !before.contains(number))
+            .collect(),
+        Err(reason) => return failed(reason),
+    };
+    let found = if fresh.is_empty() {
+        Vec::new()
+    } else {
+        match matches(transport, &input.text, &fresh) {
+            Ok(found) => found,
+            Err(reason) => return failed(reason),
+        }
+    };
+    let refused = status.is_some_and(|status| !(200..300).contains(&status));
+    let verdict = match (found.as_slice(), refused) {
+        ([], true) => Verdict::Rejected(response.as_ref().map(refusal).unwrap_or_default()),
+        ([], false) => Verdict::Unknown {
+            reason: "SAP did not refuse, but no new request of the logon user with this text is visible; check SE09".to_owned(),
+            numbers: Vec::new(),
+        },
+        ([number], false) => Verdict::Created(number.clone()),
+        ([number], true) => Verdict::Unknown {
+            reason: "SAP refused the create but a matching request appeared".to_owned(),
+            numbers: vec![number.clone()],
+        },
+        (several, _) => Verdict::Unknown {
+            reason: "several new requests match; none is chosen".to_owned(),
+            numbers: several.to_vec(),
+        },
+    };
+
+    Ok(Outcome { verdict, reply })
 }

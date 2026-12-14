@@ -1,13 +1,24 @@
-//! `create TR`: the create POST and the checks before it. Scripted transports only; no SAP.
+//! `create TR`: the create POST and the read-back that finds its number. Scripted transports
+//! only; no SAP.
 
-use abapreach::operation::create_tr::{CreateInput, RequestType, create_request};
+mod common;
+
+use abapreach::operation::create_tr::{
+    CreateInput, Outcome, RequestType, Verdict, create, create_request,
+};
 use abapreach::transport::{
-    SadtTransport, TransportError,
+    Response, SadtTransport, TransportError,
     rfc::{FakeRfcApi, RfcTransport},
 };
+use common::{ScriptedTransport, preview};
 
 const USER: &str = "HR_ABAP";
 const TEXT: &str = "ABAPReach D-1 probe";
+const OLD: &str = "S4DK900001";
+const NEW: &str = "S4DK900002";
+const TASK: &str = "S4DK900003";
+
+type Reply = Result<Response, TransportError>;
 
 fn input(kind: RequestType, package: Option<&str>) -> CreateInput {
     CreateInput {
@@ -17,6 +28,116 @@ fn input(kind: RequestType, package: Option<&str>) -> CreateInput {
         user: USER.to_owned(),
         since: "20261213".to_owned(),
     }
+}
+
+/// An `E070` answer: (number, strkorr, function, status, owner) per row.
+fn e070(rows: &[(&str, &str, &str, &str, &str)]) -> Reply {
+    let column = |index: usize| -> Vec<Option<&str>> {
+        rows.iter()
+            .map(|row| [row.0, row.1, row.2, row.3, row.4][index])
+            .map(|value| Some(value).filter(|text| !text.is_empty()))
+            .collect()
+    };
+
+    Ok(Response::text(
+        200,
+        preview(&[
+            ("TRKORR", &column(0)),
+            ("STRKORR", &column(1)),
+            ("TRFUNCTION", &column(2)),
+            ("TRSTATUS", &column(3)),
+            ("AS4USER", &column(4)),
+        ]),
+    ))
+}
+
+fn requests(numbers: &[&str]) -> Reply {
+    let rows: Vec<_> = numbers
+        .iter()
+        .map(|number| (*number, "", "K", "D", USER))
+        .collect();
+
+    e070(&rows)
+}
+
+fn texts(rows: &[(&str, &str)]) -> Reply {
+    let numbers: Vec<_> = rows.iter().map(|row| Some(row.0)).collect();
+    let texts: Vec<_> = rows.iter().map(|row| Some(row.1)).collect();
+
+    Ok(Response::text(
+        200,
+        preview(&[("TRKORR", &numbers), ("AS4TEXT", &texts)]),
+    ))
+}
+
+fn answer(status: u16, body: &str) -> Reply {
+    Ok(Response::text(status, body))
+}
+
+fn run(
+    kind: RequestType,
+    package: Option<&str>,
+    replies: Vec<Reply>,
+) -> (Result<Outcome, String>, ScriptedTransport) {
+    let mut transport = ScriptedTransport::replies(replies);
+    let outcome = create(&mut transport, &input(kind, package));
+
+    (outcome, transport)
+}
+
+fn workbench(replies: Vec<Reply>) -> (Result<Outcome, String>, ScriptedTransport) {
+    run(RequestType::Workbench, Some("ZABAPREACH"), replies)
+}
+
+fn verdict(outcome: Result<Outcome, String>) -> Verdict {
+    outcome.expect("the create ran").verdict
+}
+
+fn unknown(reason: &str, numbers: &[&str]) -> Verdict {
+    Verdict::Unknown {
+        reason: reason.to_owned(),
+        numbers: numbers.iter().map(|number| (*number).to_owned()).collect(),
+    }
+}
+
+fn posts(transport: &ScriptedTransport) -> usize {
+    transport
+        .calls
+        .iter()
+        .filter(|call| call.method == "POST" && call.uri.contains("/cts/"))
+        .count()
+}
+
+fn worked(reply: Reply) -> Vec<Reply> {
+    vec![
+        requests(&[OLD]),
+        reply,
+        requests(&[OLD, NEW]),
+        texts(&[(NEW, TEXT)]),
+    ]
+}
+
+#[test]
+fn an_empty_reply_and_one_new_request_with_the_text_is_created() {
+    let (outcome, transport) = workbench(worked(answer(200, "")));
+    let outcome = outcome.expect("the create ran");
+
+    assert_eq!(outcome.verdict, Verdict::Created(NEW.to_owned()));
+    assert_eq!(outcome.reply, "reply: HTTP 200, 0 bytes");
+    assert_eq!(transport.calls.len(), 4);
+    assert!(transport.calls[0].uri.ends_with("ddicEntityName=E070"));
+    assert_eq!(
+        String::from_utf8_lossy(&transport.calls[0].body),
+        "SELECT TRKORR, STRKORR, TRFUNCTION, TRSTATUS, AS4USER FROM E070 WHERE AS4USER IN ( 'HR_ABAP' ) \
+         AND TRFUNCTION IN ( 'K' ) AND AS4DATE >= '20261213'"
+    );
+    assert_eq!(transport.calls[2].body, transport.calls[0].body);
+    assert_eq!(
+        String::from_utf8_lossy(&transport.calls[3].body),
+        format!("SELECT TRKORR, AS4TEXT FROM E07T WHERE TRKORR IN ( '{NEW}' )")
+    );
+    assert_eq!(posts(&transport), 1);
+    transport.assert_finished();
 }
 
 #[test]
@@ -78,7 +199,7 @@ fn the_customizing_post_is_the_organizer_document_and_refuses_a_package() {
 }
 
 #[test]
-fn an_input_that_fails_a_check_builds_no_request() {
+fn an_input_that_fails_a_check_sends_nothing() {
     let long = "x".repeat(61);
     let cases = [
         ("", USER, "20261213", None),
@@ -98,14 +219,270 @@ fn an_input_that_fails_a_check_builds_no_request() {
         bad.text = text.to_owned();
         bad.user = user.to_owned();
         bad.since = since.to_owned();
+        let mut transport = ScriptedTransport::replies(Vec::new());
 
-        assert!(create_request(&bad).is_err(), "{text:?} {user:?}");
+        assert!(create(&mut transport, &bad).is_err(), "{text:?} {user:?}");
+        assert!(transport.calls.is_empty());
     }
 
     let mut neighbour = input(RequestType::Workbench, None);
 
     neighbour.text = "a\u{FFFD}b".to_owned();
     assert!(create_request(&neighbour).is_ok());
+}
+
+#[test]
+fn a_task_row_is_never_a_new_request() {
+    let (outcome, transport) = workbench(vec![
+        requests(&[OLD]),
+        answer(200, ""),
+        e070(&[
+            (OLD, "", "K", "D", USER),
+            (NEW, "", "K", "D", USER),
+            (TASK, NEW, "K", "D", USER),
+        ]),
+        texts(&[(NEW, TEXT), (TASK, TEXT)]),
+    ]);
+
+    assert_eq!(verdict(outcome), Verdict::Created(NEW.to_owned()));
+    assert!(
+        !String::from_utf8_lossy(&transport.calls[3].body).contains(TASK),
+        "the task is not read for text"
+    );
+}
+
+#[test]
+fn an_earlier_request_with_the_same_text_is_not_new() {
+    let rows = vec![requests(&[OLD]), answer(200, ""), requests(&[OLD])];
+    let (outcome, transport) = workbench(rows);
+
+    assert_eq!(
+        verdict(outcome),
+        unknown(
+            "SAP did not refuse, but no new request of the logon user with this text is visible; check SE09",
+            &[]
+        )
+    );
+    assert_eq!(transport.calls.len(), 3);
+
+    let refused = vec![
+        requests(&[OLD]),
+        answer(
+            400,
+            "<exc:exception xmlns:exc=\"http://www.sap.com/abapxml/types/communicationframework\">\
+             <localizedMessage lang=\"EN\">Package is not transportable</localizedMessage></exc:exception>",
+        ),
+        requests(&[OLD]),
+    ];
+
+    assert_eq!(
+        verdict(workbench(refused).0),
+        Verdict::Rejected("HTTP 400: Package is not transportable".to_owned())
+    );
+}
+
+#[test]
+fn a_new_request_that_is_not_a_match_is_not_chosen() {
+    let wrong_text = vec![
+        requests(&[OLD]),
+        answer(200, ""),
+        requests(&[OLD, NEW]),
+        texts(&[(NEW, "another text")]),
+    ];
+    let released = vec![
+        requests(&[OLD]),
+        answer(200, ""),
+        e070(&[(OLD, "", "K", "D", USER), (NEW, "", "K", "R", USER)]),
+        texts(&[(NEW, TEXT)]),
+    ];
+    let other_user = vec![
+        requests(&[OLD]),
+        answer(200, ""),
+        e070(&[(OLD, "", "K", "D", USER), (NEW, "", "K", "D", "OTHER")]),
+    ];
+
+    for replies in [wrong_text, released, other_user] {
+        let outcome = workbench(replies).0.expect("the create ran");
+
+        assert!(
+            matches!(&outcome.verdict, Verdict::Unknown { numbers, .. } if numbers.is_empty()),
+            "{:?}",
+            outcome.verdict
+        );
+    }
+}
+
+#[test]
+fn several_matches_are_listed_and_none_is_chosen() {
+    let second = "S4DK900004";
+    let (outcome, _) = workbench(vec![
+        requests(&[OLD]),
+        answer(200, ""),
+        requests(&[OLD, second, NEW]),
+        texts(&[(NEW, TEXT), (second, TEXT)]),
+    ]);
+
+    assert_eq!(
+        verdict(outcome),
+        unknown("several new requests match; none is chosen", &[NEW, second])
+    );
+}
+
+#[test]
+fn a_refusal_with_a_matching_request_is_not_created() {
+    let (outcome, _) = workbench(worked(answer(500, "")));
+
+    assert_eq!(
+        verdict(outcome),
+        unknown(
+            "SAP refused the create but a matching request appeared",
+            &[NEW]
+        )
+    );
+}
+
+#[test]
+fn a_lost_reply_is_read_back_and_the_post_is_not_repeated() {
+    let lost = || Err(TransportError::PostSendUncertain("timeout".to_owned()));
+    let (outcome, transport) = workbench(worked(lost()));
+    let outcome = outcome.expect("the create ran");
+
+    assert_eq!(outcome.verdict, Verdict::Created(NEW.to_owned()));
+    assert_eq!(
+        outcome.reply,
+        "reply: none (post-send outcome uncertain: timeout)"
+    );
+    assert_eq!(posts(&transport), 1);
+
+    let nothing = vec![requests(&[OLD]), lost(), requests(&[OLD])];
+    let (outcome, transport) = workbench(nothing);
+
+    assert!(matches!(verdict(outcome), Verdict::Unknown { .. }));
+    assert_eq!(posts(&transport), 1);
+
+    let refused = vec![
+        requests(&[OLD]),
+        Err(TransportError::PreSendConnectivity("no route".to_owned())),
+    ];
+    let (outcome, transport) = workbench(refused);
+
+    assert!(
+        outcome
+            .unwrap_err()
+            .starts_with("the create POST was not sent")
+    );
+    assert_eq!(transport.calls.len(), 2);
+}
+
+#[test]
+fn a_read_that_cannot_prove_a_new_request_stops_or_leaves_it_unknown() {
+    let many: Vec<_> = (0..1000).map(|index| format!("S4DK{index:06}")).collect();
+    let many: Vec<_> = many.iter().map(String::as_str).collect();
+    let (outcome, transport) = workbench(vec![requests(&many)]);
+
+    assert!(outcome.unwrap_err().contains("cannot prove a new request"));
+    assert_eq!(transport.calls.len(), 1);
+
+    let (outcome, transport) = workbench(vec![requests(&[OLD]), answer(200, ""), requests(&many)]);
+
+    assert!(matches!(
+        verdict(outcome),
+        Verdict::Unknown { reason, numbers }
+            if reason.starts_with("the read-back failed: cannot prove a new request") && numbers.is_empty()
+    ));
+    assert_eq!(posts(&transport), 1);
+
+    let after = vec![
+        requests(&[OLD]),
+        answer(200, ""),
+        Err(TransportError::NoResponse("reset".to_owned())),
+    ];
+    let (outcome, transport) = workbench(after);
+
+    assert!(matches!(
+        verdict(outcome),
+        Verdict::Unknown { reason, .. } if reason.starts_with("the read-back failed")
+    ));
+    assert_eq!(posts(&transport), 1);
+}
+
+#[test]
+fn the_description_is_compared_unchanged_not_trimmed() {
+    let run = |description: &str, stored: &str| {
+        let mut asked = input(RequestType::Workbench, Some("ZABAPREACH"));
+        asked.text = description.to_owned();
+        let mut transport = ScriptedTransport::replies(vec![
+            requests(&[OLD]),
+            answer(200, ""),
+            requests(&[OLD, NEW]),
+            texts(&[(NEW, stored)]),
+        ]);
+
+        (
+            create(&mut transport, &asked).expect("the create ran"),
+            transport,
+        )
+    };
+
+    let (outcome, transport) = run(&format!(" {TEXT}"), TEXT);
+
+    assert_eq!(
+        outcome.verdict,
+        unknown(
+            "SAP did not refuse, but no new request of the logon user with this text is visible; check SE09",
+            &[]
+        )
+    );
+    assert_eq!(posts(&transport), 1);
+
+    let (outcome, _) = run(TEXT, &format!("{TEXT}  "));
+
+    assert_eq!(outcome.verdict, Verdict::Created(NEW.to_owned()));
+}
+
+#[test]
+fn a_blank_localized_message_keeps_the_message() {
+    let answered = |body: &str| {
+        let replies = vec![requests(&[OLD]), answer(400, body), requests(&[OLD])];
+
+        verdict(workbench(replies).0)
+    };
+    let exception = |localized: &str, message: &str| {
+        format!(
+            "<exc:exception xmlns:exc=\"http://www.sap.com/abapxml/types/communicationframework\">\
+             <localizedMessage lang=\"EN\">{localized}</localizedMessage><message>{message}</message>\
+             </exc:exception>"
+        )
+    };
+
+    assert_eq!(
+        answered(&exception(" ", "Request S4DK900002 already exists")),
+        Verdict::Rejected("HTTP 400: Request S4DK900002 already exists".to_owned())
+    );
+    assert_eq!(
+        answered(&exception("  ", " ")),
+        Verdict::Rejected("HTTP 400".to_owned())
+    );
+}
+
+#[test]
+fn a_blank_or_malformed_request_number_is_a_stop_before_and_unknown_after() {
+    let (outcome, transport) = workbench(vec![e070(&[("", "", "K", "D", USER)])]);
+
+    assert!(outcome.unwrap_err().contains("blank or malformed TRKORR"));
+    assert_eq!(transport.calls.len(), 1);
+
+    let (outcome, transport) = workbench(vec![
+        requests(&[OLD]),
+        answer(200, ""),
+        e070(&[(OLD, "", "K", "D", USER), ("S4DK9", "", "K", "D", USER)]),
+    ]);
+
+    assert!(matches!(
+        verdict(outcome),
+        Verdict::Unknown { reason, numbers } if reason.contains("blank or malformed TRKORR") && numbers.is_empty()
+    ));
+    assert_eq!(posts(&transport), 1);
 }
 
 #[test]
