@@ -35,8 +35,8 @@ ACTIVE
 - **It does not guess.** The live source is hashed before and after the lock. Syntax is
   checked without saving. A write whose outcome is unknown is read back and reported, never
   retried. Another developer's inactive version is not overwritten unless you allow it.
-- **Same commands on both backends.** ADT HTTP is tried first. ABAPReach moves to RFC only
-  when nothing has been sent yet, and never after an authorization error.
+- **Backend selection.** Where a command supports both backends, ABAPReach tries ADT HTTP
+  first. It moves to RFC only before sending a write and never after an authorization error.
 
 ABAPReach reads and deploys existing programs (`PROG`), function modules (`FUNC`), classes with
 their local includes (`CLAS`) and interfaces (`INTF`). It creates function groups, function
@@ -53,9 +53,8 @@ groups, function modules, classes and interfaces. Later releases added:
 - 0.18.4: it lists the version history of a program, function module, class or interface
   (`versions`) and reads text pools (`read TEXT`).
 
-Every other feature of the earlier internal tool is scheduled for 1.0.0. In 0.19.0, ABAPReach is
-planned to deploy text pools, read an old version, check the syntax of files and create transport
-requests. Message classes follow in 0.20.0. See the [roadmap](#roadmap).
+The 0.19.0 command line adds [`create TR`](docs/getting-started.md#create-a-transport-request)
+for SAP transport requests. See the [roadmap](docs/roadmap.md) for the rest of the release plan.
 
 ## Quick start
 
@@ -297,7 +296,7 @@ error. ABAPReach does not fall back to another library in that case.
 
 ## Safety
 
-Every write goes through the same guards, on both backends.
+Source deploys use these guards on both backends.
 
 <table>
   <tr>
@@ -336,9 +335,13 @@ Every write goes through the same guards, on both backends.
 
 `--base` is checked again after the lock, in the same session. `foreign_inactive` is `reject`
 by default and can be set to `ask` or `allow` per system. After a timeout the tool reads the
-active and inactive source and reports what it finds. Creating an object whose outcome is
-uncertain is handled the same way: a read-only check, no second POST, and no automatic rollback.
-[Deploy safety](docs/deploy-safety.md) has the details.
+active and inactive source and reports what it finds. If an object create loses its reply,
+ABAPReach checks for the object where supported. It does not resend the create or roll it back.
+
+`create TR` sends the create POST once. On a CSRF-token refusal, ABAPReach fetches a fresh token
+and resends the same request once, as with any ADT HTTP request. For any other lost or broken reply,
+ABAPReach checks SAP in the same process without resending the create POST.
+See [Deploy safety](docs/deploy-safety.md#create-a-transport-request) before rerunning.
 
 ### Exit codes
 
@@ -443,8 +446,12 @@ live test.
     <td align="left">planned for 0.19.0</td>
   </tr>
   <tr>
-    <td align="left">Syntax check of files, creating a transport request</td>
+    <td align="left">Syntax check of files</td>
     <td align="left">planned for 0.19.0</td>
+  </tr>
+  <tr>
+    <td align="left"><a href="docs/getting-started.md#create-a-transport-request">Create a transport request</a></td>
+    <td align="left">in 0.19.0 (CLI)</td>
   </tr>
   <tr>
     <td align="left">Restore</td>
@@ -484,6 +491,7 @@ abapreach deploy PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TEXT <NAME> <FILE> [--s
 abapreach create PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT <NAME> [FILE]
     [--text '<text>'] [--package <PACKAGE>] [--subc 1|I] [--fugr <GROUP>] [--prog <REPORT>]
     [--tr <request>] [--simulate] [--owner PROG|CLAS|FUGR] [--backend adt|rfc] --conn <SID>_<client>
+abapreach create TR --text '<description>' --conn <id> [--customizing] [--package <pkg>] [--simulate]
 abapreach delete TYPE:NAME... [--simulate] [--tr <request>] [--owner PROG|CLAS|FUGR]
     --plan <FILE> --conn <SID>_<client>
 abapreach check <DIR> [--backend adt|rfc] --conn <SID>_<client>

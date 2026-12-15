@@ -981,6 +981,15 @@ reference side for the same reason as above.
   ABAPReach deploys it and reports `ACTIVE` only after the active class source it reads back equals
   the file. A reread with either tool afterwards shows the appended text in the active source.
 
+## Transport requests
+
+[`create TR`](getting-started.md#create-a-transport-request) uses ADT HTTP to create workbench
+and customizing requests. Both RFC paths (the SAP GUI library and the SAP NetWeaver RFC SDK)
+use the RFC SADT tunnel, which refuses the create POST before sending it to SAP.
+
+The release test plan calls for about five real transport requests per system per release
+candidate. That is planned coverage, not a measured count.
+
 ## Transport requests, inactive versions and related behavior
 
 ### Inactive version after a failed activation

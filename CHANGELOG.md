@@ -17,6 +17,11 @@ internal repository where that implementation was developed. See the
 ## [Unreleased]
 
 ### Added
+- `abapreach create TR --text '<description>' --conn <id>` creates a workbench request over
+  ADT HTTP (#23). Use `--customizing` for a customizing request or `--package` to name a workbench
+  package. `--simulate` prints `WILL CREATE TR` without sending a POST. The CLI confirms the new
+  request by reading it back from SAP. The MCP create tool does not accept `TR`. See
+  [Create a transport request](docs/getting-started.md#create-a-transport-request).
 - `abapreach deploy TEXT <NAME> <FILE> --conn <ID>` replaces the whole logon-language text pool
   of a program, class or function group. Other languages stay unchanged. `--simulate` prints
   the diff and `live hash` without writing the pool. Pass that hash as `--base` to refuse a write
