@@ -634,7 +634,7 @@ fn the_unknown_type_texts_list_the_extension_type() {
     );
     assert!(
         create.contains(
-            "[possible values: PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, XTEST]"
+            "[possible values: PROG, FUGR, FUNC, CLAS, INTF, TR, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, XTEST]"
         ),
         "{create}"
     );
@@ -2536,10 +2536,12 @@ const fn spec(token: &'static str, label: &'static str) -> KindSpec {
 }
 
 static STANDARD_TOKEN: KindSpec = spec("PROG", "x");
+static TR_TOKEN: KindSpec = spec("TR", "x");
 static ADT_LABEL: KindSpec = spec("YKIND", "adt");
 static SADT_LABEL: KindSpec = spec("YKIND", "rfc (SADT)");
 static FINE: KindSpec = spec("YKIND", "y (YKIND)");
 static STANDARD_TOKEN_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&STANDARD_TOKEN)];
+static TR_TOKEN_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&TR_TOKEN)];
 static ADT_LABEL_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&ADT_LABEL)];
 static SADT_LABEL_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&SADT_LABEL)];
 static TWICE_KINDS: [ExtensionKind; 2] = [ExtensionKind::new(&FINE), ExtensionKind::new(&FINE)];
@@ -2550,6 +2552,15 @@ static FINE_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&FINE)];
 fn a_type_token_that_is_a_standard_token_is_refused() {
     let _ = Registry::new().with(Colliding {
         kinds: &STANDARD_TOKEN_KINDS,
+        faults: &[],
+    });
+}
+
+#[test]
+#[should_panic(expected = "extension type TR is a standard type")]
+fn the_tr_type_token_is_reserved_against_an_extension() {
+    let _ = Registry::new().with(Colliding {
+        kinds: &TR_TOKEN_KINDS,
         faults: &[],
     });
 }
@@ -2595,6 +2606,7 @@ const fn option(id: &'static str, long: &'static str) -> OptionSpec {
 
 static TEXT_ID: [OptionSpec; 1] = [option("text", "ytext")];
 static PACKAGE_LONG: [OptionSpec; 1] = [option("ypackage", "package")];
+static CUSTOMIZING_LONG: [OptionSpec; 1] = [option("ycustomizing", "customizing")];
 static SHARED_ID: [OptionSpec; 1] = [option("yopt", "other")];
 static SHARED_LONG: [OptionSpec; 1] = [option("yother", "yopt")];
 static YOPT: [OptionSpec; 1] = [option("yopt", "yopt")];
@@ -2610,12 +2622,14 @@ const fn spec_with(options: &'static [OptionSpec], token: &'static str) -> KindS
 static TEXT_ID_KIND: KindSpec = spec_with(&TEXT_ID, "YKIND");
 static SOURCE_ID_KIND: KindSpec = spec_with(&SOURCE_ID, "YKIND");
 static PACKAGE_LONG_KIND: KindSpec = spec_with(&PACKAGE_LONG, "YKIND");
+static CUSTOMIZING_LONG_KIND: KindSpec = spec_with(&CUSTOMIZING_LONG, "YKIND");
 static YOPT_KIND: KindSpec = spec_with(&YOPT, "YKIND");
 static SHARED_ID_KIND: KindSpec = spec_with(&SHARED_ID, "YOTHER");
 static SHARED_LONG_KIND: KindSpec = spec_with(&SHARED_LONG, "YOTHER");
 static TEXT_ID_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&TEXT_ID_KIND)];
 static SOURCE_ID_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&SOURCE_ID_KIND)];
 static PACKAGE_LONG_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&PACKAGE_LONG_KIND)];
+static CUSTOMIZING_LONG_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&CUSTOMIZING_LONG_KIND)];
 static SHARED_ID_KINDS: [ExtensionKind; 2] = [
     ExtensionKind::new(&YOPT_KIND),
     ExtensionKind::new(&SHARED_ID_KIND),
@@ -2653,6 +2667,15 @@ fn the_ddic_source_option_is_reserved_against_an_extension() {
 fn an_option_long_that_is_a_standard_argument_is_refused() {
     let _ = Registry::new().with(Colliding {
         kinds: &PACKAGE_LONG_KINDS,
+        faults: &[],
+    });
+}
+
+#[test]
+#[should_panic(expected = "extension colliding: option customizing is a standard create argument")]
+fn the_customizing_option_is_reserved_against_an_extension() {
+    let _ = Registry::new().with(Colliding {
+        kinds: &CUSTOMIZING_LONG_KINDS,
         faults: &[],
     });
 }

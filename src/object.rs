@@ -171,6 +171,8 @@ impl CreateKind {
             Self::Func => "FUNC",
             Self::Clas => "CLAS",
             Self::Intf => "INTF",
+            // Never asked of an object: `create TR` names no object.
+            Self::Tr => "TR",
         }
     }
 
@@ -179,6 +181,7 @@ impl CreateKind {
             Self::Prog => 40,
             Self::Fugr => MAX_GROUP,
             Self::Func | Self::Clas | Self::Intf => 30,
+            Self::Tr => 0,
         }
     }
 
@@ -189,12 +192,16 @@ impl CreateKind {
             Self::Fugr => 40,
             Self::Func => 74,
             Self::Clas | Self::Intf => 60,
+            // `create TR` checks its own text length before any object check runs.
+            Self::Tr => 60,
         }
     }
 
     /// The URI the create POST goes to. A FUNC is created inside its function group.
     pub fn creation_uri(self, group: Option<&str>) -> Result<String, String> {
         match self {
+            // Never asked: `create TR` posts through the transport service, not here.
+            Self::Tr => Err(self.not_created_here()),
             Self::Prog => Err(self.not_created_here()),
             Self::Fugr => Ok("/sap/bc/adt/functions/groups".to_owned()),
             Self::Clas => Ok("/sap/bc/adt/oo/classes".to_owned()),
@@ -228,7 +235,7 @@ impl CreateKind {
     /// The metadata URI of the created object, which the reconciliation of an uncertain create
     /// reads. A FUNC needs its function group.
     pub fn object_uri(self, name: &str, group: Option<&str>) -> Result<String, String> {
-        if self == Self::Prog {
+        if matches!(self, Self::Prog | Self::Tr) {
             return Err(self.not_created_here());
         }
 
@@ -236,7 +243,7 @@ impl CreateKind {
             Self::Fugr | Self::Func => ObjectKind::Func,
             Self::Clas => ObjectKind::Clas,
             Self::Intf => ObjectKind::Intf,
-            Self::Prog => unreachable!("returned above"),
+            Self::Prog | Self::Tr => unreachable!("returned above"),
         };
         let segment = path_segment(kind, name)?;
 
@@ -252,7 +259,7 @@ impl CreateKind {
                     path_segment(kind, group)?
                 ))
             }
-            Self::Prog => unreachable!("returned above"),
+            Self::Prog | Self::Tr => unreachable!("returned above"),
         }
     }
 
@@ -261,7 +268,7 @@ impl CreateKind {
     /// both the encoded and the literal form.
     pub fn validation_uri(self, name: &str, text: &str, scope: &str) -> Result<String, String> {
         let (path, object_type, scope_key) = match self {
-            Self::Prog => return Err(self.not_created_here()),
+            Self::Prog | Self::Tr => return Err(self.not_created_here()),
             Self::Fugr => ("/sap/bc/adt/functions/validation", "FUGR/F", "packagename"),
             Self::Func => ("/sap/bc/adt/functions/validation", "FUGR/FF", "fugrname"),
             Self::Clas => (

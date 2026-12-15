@@ -104,6 +104,8 @@ pub fn creation_body(
     let name = escape(input.name.to_ascii_uppercase());
     let description = escape(&input.text);
     let (element, namespace, object_type) = match input.kind {
+        // Never built here: `create TR` posts the CTS document, not an object.
+        CreateKind::Tr => return Err("--text is required for TR".to_owned()),
         CreateKind::Fugr => (
             "group:abapFunctionGroup",
             r#"xmlns:group="http://www.sap.com/adt/functions/groups""#,

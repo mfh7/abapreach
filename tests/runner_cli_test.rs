@@ -365,7 +365,7 @@ fn an_unknown_type_lists_the_new_types() {
         ),
         (
             "create",
-            "PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT",
+            "PROG, FUGR, FUNC, CLAS, INTF, TR, DTEL, DOMA, TABL, TTYP, TRAN, TEXT",
         ),
     ] {
         let exit = exit_of(&[verb, "BOGUS", "x", "y"]);
@@ -376,6 +376,53 @@ fn an_unknown_type_lists_the_new_types() {
                 .contains(&format!("[possible values: {values}]")),
             "{verb}: {}",
             exit.stderr
+        );
+    }
+}
+
+/// `create TR` refuses every object argument through the real argv entry (`run`, no transport:
+/// `NoTransport` panics if one opens), and `--customizing` is refused on every non-TR kind.
+#[test]
+fn a_tr_grammar_refusal_stops_before_any_transport() {
+    assert_stop(
+        &["create", "TR", "ZNAME", "--text", "d"],
+        "a name does not apply to TR: SAP numbers the request",
+    );
+    assert_stop(
+        &["create", "TR", "--fugr", "ZFG", "--text", "d"],
+        "--fugr is only valid for FUNC",
+    );
+    assert_stop(
+        &["create", "TR", "--subc", "I", "--text", "d"],
+        "--subc only applies to PROG",
+    );
+    assert_stop(
+        &["create", "PROG", "ZPROG", "--customizing", "--text", "d"],
+        "--customizing only applies to TR",
+    );
+    assert_stop(
+        &[
+            "create",
+            "TEXT",
+            "zprog",
+            "--owner",
+            "PROG",
+            "--customizing",
+        ],
+        "--customizing only applies to TR",
+    );
+}
+
+/// A name is required for every built-in create kind but `TR`, and the requirement lives in the
+/// clap parser even without an extension, so the runner types and `TEXT` fail before the app.
+#[test]
+fn a_runner_or_text_create_without_a_name_is_refused_by_the_parser() {
+    for kind in ["DTEL", "TEXT"] {
+        assert_stop(
+            &["create", kind],
+            "error: the following required arguments were not provided:\n  <NAME>\n\n\
+             Usage: abapreach create --conn <CONN> <KIND> <NAME> [FILE]\n\n\
+             For more information, try '--help'.",
         );
     }
 }

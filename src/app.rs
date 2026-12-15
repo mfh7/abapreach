@@ -1,6 +1,7 @@
 use crate::backend::{BackendKind, Failure, OperationKind, Router, Selection, SelectionReason};
 use crate::cli::{
-    Backend, Command, DeleteKind, DeleteTarget, LineRange, ObjectKind, Owner, Subc, TypeArg,
+    Backend, Command, CreateKind, DeleteKind, DeleteTarget, LineRange, ObjectKind, Owner, Subc,
+    TypeArg,
 };
 use crate::config::{
     Config, ConfigPaths, Connection, LocalCredentialsPermission, local_credentials_permission,
@@ -24,6 +25,7 @@ use crate::operation::aunit::{self, Scope};
 use crate::operation::check;
 use crate::operation::create::{CreateInput, CreateProg};
 use crate::operation::create_ddic::{self, DdicCreate};
+use crate::operation::create_tr::{self, CreateTrCli};
 use crate::operation::delete::{self, Context};
 use crate::operation::delete_adt::{AdtDelete, NO_STATEFUL_SESSION};
 use crate::operation::delete_ddic::{DdicDelete, DdicEnv, RunnerBatch, batch_unsent_failure};
@@ -1539,6 +1541,7 @@ fn execute(
             file,
             text,
             package,
+            customizing,
             fugr,
             prog,
             subc,
@@ -1555,6 +1558,53 @@ fn execute(
             if owner.is_some() && !matches!(kind, TypeArg::Runner(Kind::Text)) {
                 return stop("--owner applies only to TEXT");
             }
+
+            if customizing && !matches!(kind, TypeArg::Standard(CreateKind::Tr)) {
+                return stop("--customizing only applies to TR");
+            }
+
+            // `create TR` has no object name: SAP numbers the request. The kind is a standard
+            // one, so it arrives here and not in the runner branch below. Every object argument
+            // is refused before the transport opens.
+            if matches!(kind, TypeArg::Standard(CreateKind::Tr)) {
+                if name.is_some() {
+                    return stop("a name does not apply to TR: SAP numbers the request");
+                }
+
+                if file.is_some() {
+                    return stop("FILE does not apply to TR");
+                }
+
+                if fugr.is_some() {
+                    return stop("--fugr is only valid for FUNC");
+                }
+
+                if subc.is_some() {
+                    return stop("--subc only applies to PROG");
+                }
+
+                let Some(text) = text.as_deref() else {
+                    return stop("--text is required for TR");
+                };
+
+                return create_tr::create_command(
+                    connection,
+                    backend.map(backend_kind),
+                    &CreateTrCli {
+                        customizing,
+                        text,
+                        package: package.as_deref(),
+                        tr: tr.as_deref(),
+                        simulate,
+                    },
+                    factories,
+                );
+            }
+
+            let name = match name {
+                Some(name) => name,
+                None => return stop("a name is required for this kind"),
+            };
 
             let kind = match kind {
                 TypeArg::Standard(kind) => kind,

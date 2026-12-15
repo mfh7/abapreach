@@ -1,4 +1,4 @@
 STOP: error: invalid value 'BOGUS' for '<KIND>'
-  [possible values: PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT]
+  [possible values: PROG, FUGR, FUNC, CLAS, INTF, TR, DTEL, DOMA, TABL, TTYP, TRAN, TEXT]
 
 For more information, try '--help'.

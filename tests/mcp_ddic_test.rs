@@ -1728,6 +1728,25 @@ fn text_create(extra: Value) -> Value {
     )
 }
 
+/// `TR` is part of the shared `CreateKind` enum, so the MCP create must refuse it itself until
+/// D-2 lands the MCP half: the refusal comes before any other check, the connection id included.
+#[test]
+fn the_mcp_create_refuses_tr_until_d_2() {
+    let mut lab = lab(TOKEN, present());
+
+    for name in ["abap_create_simulate", "abap_create"] {
+        for conn in ["DEV_100", "NOPE"] {
+            assert_error(
+                &lab.plain(
+                    name,
+                    json!({"conn": conn, "type": "TR", "name": "ztr", "text": "d"}),
+                ),
+                "create TR is CLI-only; the MCP tool does not take it yet",
+            );
+        }
+    }
+}
+
 #[test]
 fn a_text_create_takes_the_cli_refusals_before_any_connection() {
     let mut lab = lab(TOKEN, present());

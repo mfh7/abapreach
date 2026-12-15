@@ -206,6 +206,15 @@ pub fn today() -> String {
     format_date(i64::try_from(seconds / 86_400).unwrap_or(0))
 }
 
+/// Yesterday as `YYYYMMDD` (UTC): the one-day margin of a read-back.
+pub fn yesterday() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+
+    format_date(i64::try_from(seconds / 86_400).unwrap_or(0) - 1)
+}
+
 // ---- inputs -----------------------------------------------------------------------------------
 
 /// A SAP user name in upper case: 1 to 12 letters, digits or one of `_-.$#@&%!`.

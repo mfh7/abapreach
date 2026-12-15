@@ -112,7 +112,9 @@ pub enum Command {
     Create {
         #[arg(value_parser = create_type::<CreateKind>())]
         kind: TypeArg<CreateKind>,
-        name: String,
+        /// Every kind but `TR`: the name of the object; `TR` (a transport request) has none.
+        #[arg(required_if_eq_any = NAME_REQUIRED)]
+        name: Option<String>,
 
         /// A `PROG` create: the source a simulate deploy checks after `CREATE: ACTIVE`. DTEL, DOMA, TABL, TTYP and TEXT: the XML file; for TEXT the shape `read TEXT` writes.
         file: Option<PathBuf>,
@@ -123,6 +125,10 @@ pub enum Command {
 
         #[arg(long)]
         package: Option<String>,
+
+        /// A `TR` create only: a customizing request (W) instead of a workbench request (K).
+        #[arg(long)]
+        customizing: bool,
 
         #[arg(long)]
         fugr: Option<String>,
@@ -536,6 +542,22 @@ const TEXT_REQUIRED: [(&str, &str); 6] = [
     ("kind", "TRAN"),
 ];
 
+/// The `kind` values of `create` that need a `name`: every built-in kind but `TR`, which SAP
+/// numbers. The types of an extension join this list in `command`, which knows their tokens.
+const NAME_REQUIRED: [(&str, &str); 11] = [
+    ("kind", "PROG"),
+    ("kind", "FUGR"),
+    ("kind", "FUNC"),
+    ("kind", "CLAS"),
+    ("kind", "INTF"),
+    ("kind", "DTEL"),
+    ("kind", "DOMA"),
+    ("kind", "TABL"),
+    ("kind", "TTYP"),
+    ("kind", "TRAN"),
+    ("kind", "TEXT"),
+];
+
 /// The object kinds `delete` accepts: the standard ones, the DDIC and transaction types, and the
 /// types of the registered extension.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -774,6 +796,14 @@ pub fn command(registry: &Registry) -> clap::Command {
                 arg.required_if_eq_any(creates.iter().map(|kind| ("kind", kind.token())))
             })
         })
+        // Every kind but `TR` names an object: the types of an extension join the static
+        // `NAME_REQUIRED` list, which already holds every built-in kind.
+        .mut_subcommand("create", |sub| {
+            let named: Vec<(&str, &str)> =
+                creates.iter().map(|kind| ("kind", kind.token())).collect();
+
+            sub.mut_arg("name", |arg| arg.required_if_eq_any(named))
+        })
         .mut_subcommand("delete", |sub| {
             sub.mut_arg("targets", |arg| {
                 arg.value_parser(move |text: &str| DeleteTarget::parse_cli(text, &deletes))
@@ -860,6 +890,8 @@ pub enum CreateKind {
     Clas,
     #[value(name = "INTF")]
     Intf,
+    #[value(name = "TR")]
+    Tr,
 }
 
 /// `--subc` of a `PROG` create: a program (`1`, the default) or an include (`I`).

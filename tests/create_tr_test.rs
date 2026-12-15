@@ -3,13 +3,33 @@
 
 mod common;
 
+use abapreach::app::{Exit, Factories, RfcLibraryInfo};
+use abapreach::config::Connection;
 use abapreach::operation::create_tr::{
-    CreateInput, Outcome, RequestType, Verdict, create, create_request,
+    CreateInput, CreateTrCli, DateSource, Outcome, RequestType, Verdict, create,
+    create_command_with, create_request,
 };
+use abapreach::operation::deploy::CancelFlag;
 use abapreach::transport::{
-    Response, SadtTransport, TransportError,
+    Request, Response, SadtTransport, TransportError,
     rfc::{FakeRfcApi, RfcTransport},
 };
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+/// One transport shared behind `Rc<RefCell<...>>`, as the app tests do.
+struct Shared(Rc<RefCell<ScriptedTransport>>);
+
+impl SadtTransport for Shared {
+    fn request(&mut self, request: Request) -> Result<Response, TransportError> {
+        self.0.borrow_mut().request(request)
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        self.0.borrow_mut().close()
+    }
+}
 use common::{ScriptedTransport, preview};
 
 const USER: &str = "HR_ABAP";
@@ -52,9 +72,14 @@ fn e070(rows: &[(&str, &str, &str, &str, &str)]) -> Reply {
 }
 
 fn requests(numbers: &[&str]) -> Reply {
+    requests_of("K", numbers)
+}
+
+/// `requests` with the function of the asked type: a customizing request is `W`.
+fn requests_of(function: &str, numbers: &[&str]) -> Reply {
     let rows: Vec<_> = numbers
         .iter()
-        .map(|number| (*number, "", "K", "D", USER))
+        .map(|number| (*number, "", function, "D", USER))
         .collect();
 
     e070(&rows)
@@ -672,4 +697,185 @@ fn the_rfc_tunnel_does_not_create_a_request() {
             "{kind:?}"
         );
     }
+}
+
+/// A fixed date source: yesterday is always the day the fixtures were built for.
+struct FixedDate(&'static str);
+
+impl DateSource for FixedDate {
+    fn yesterday(&mut self) -> String {
+        self.0.to_owned()
+    }
+}
+
+/// The factories of a test: one ADT transport scripted with `replies`.
+struct OneTransport {
+    opened: VecDeque<Result<Box<dyn SadtTransport>, TransportError>>,
+}
+
+impl Factories for OneTransport {
+    fn adt(
+        &mut self,
+        _: &abapreach::config::Connection,
+    ) -> Result<Box<dyn SadtTransport>, TransportError> {
+        self.opened.pop_front().expect("one ADT connect")
+    }
+
+    fn rfc(
+        &mut self,
+        _: &abapreach::config::Connection,
+    ) -> Result<Box<dyn SadtTransport>, TransportError> {
+        panic!("create TR does not open RFC")
+    }
+
+    fn rfc_library(&mut self, _: &abapreach::config::Connection) -> Result<RfcLibraryInfo, String> {
+        panic!("create TR probes no RFC library")
+    }
+
+    fn rfc_ping(&mut self, _: &abapreach::config::Connection) -> Result<(), TransportError> {
+        panic!("create TR pings no RFC")
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        CancelFlag::new()
+    }
+}
+
+fn cli_command(
+    customizing: bool,
+    tr: Option<&str>,
+    package: Option<&str>,
+    simulate: bool,
+    replies: Vec<Reply>,
+) -> Exit {
+    let mut connection = Connection::test_insecure();
+
+    connection.user = USER.to_owned();
+
+    let opened: Result<Box<dyn SadtTransport>, TransportError> = Ok(Box::new(Shared(Rc::new(
+        RefCell::new(ScriptedTransport::replies(replies)),
+    ))));
+
+    let mut transport = OneTransport {
+        opened: VecDeque::from(vec![opened]),
+    };
+
+    create_command_with(
+        &connection,
+        None,
+        &CreateTrCli {
+            customizing,
+            text: TEXT,
+            package,
+            tr,
+            simulate,
+        },
+        &mut transport as &mut dyn Factories,
+        &mut FixedDate("20261213"),
+    )
+}
+
+#[test]
+fn the_simulate_prints_the_will_line_and_sends_nothing() {
+    let exit = cli_command(false, None, Some("ZABAPREACH"), true, vec![]);
+
+    assert_eq!(
+        exit,
+        Exit {
+            code: 0,
+            stdout: format!("WILL CREATE TR (workbench, owner HR_ABAP, text '{TEXT}')"),
+            stderr: String::new(),
+        }
+    );
+
+    let exit = cli_command(true, None, None, true, vec![]);
+
+    assert_eq!(
+        exit,
+        Exit {
+            code: 0,
+            stdout: format!("WILL CREATE TR (customizing, owner HR_ABAP, text '{TEXT}')"),
+            stderr: String::new(),
+        }
+    );
+}
+
+#[test]
+fn the_command_line_refuses_tr_package_and_customizing_before_any_request() {
+    for (customizing, tr, package) in [
+        (true, None, Some("ZABAPREACH")),
+        (false, Some("DEVK900001"), None),
+    ] {
+        let exit = cli_command(customizing, tr, package, false, vec![]);
+
+        assert_eq!(exit.code, 2, "{tr:?}");
+        assert!(exit.stdout.is_empty());
+    }
+
+    let refused = cli_command(true, None, Some("ZABAPREACH"), false, vec![]);
+
+    assert_eq!(
+        refused.stderr,
+        "STOP: --package applies to a workbench request"
+    );
+
+    let tr = cli_command(false, Some("DEVK900001"), None, false, vec![]);
+
+    assert_eq!(
+        tr.stderr,
+        "STOP: --tr does not apply to create TR: DEVK900001"
+    );
+}
+
+#[test]
+fn the_command_line_prints_the_verdict_and_the_reply_line() {
+    let exit = cli_command(
+        false,
+        None,
+        Some("ZABAPREACH"),
+        false,
+        vec![
+            requests(&[OLD]),
+            answer(200, ""),
+            requests(&[OLD, NEW]),
+            texts(&[(NEW, TEXT)]),
+        ],
+    );
+
+    assert_eq!(exit.code, 0);
+    assert_eq!(exit.stdout, "CREATE: TR S4DK900002 (workbench)");
+    assert_eq!(
+        exit.stderr,
+        "reply: HTTP 200, 0 bytes, number none, Location none"
+    );
+
+    let exit = cli_command(
+        true,
+        None,
+        None,
+        false,
+        vec![
+            requests_of("W", &[OLD]),
+            answer(200, ""),
+            requests_of("W", &[OLD, NEW]),
+            texts(&[(NEW, TEXT)]),
+        ],
+    );
+
+    assert_eq!(exit.code, 0);
+    assert_eq!(exit.stdout, "CREATE: TR S4DK900002 (customizing)");
+
+    let exit = cli_command(
+        false,
+        None,
+        None,
+        false,
+        vec![requests(&[OLD]), answer(200, ""), requests(&[OLD])],
+    );
+
+    assert_eq!(exit.code, 1);
+    assert!(
+        exit.stdout
+            .starts_with("CREATE: UNKNOWN: SAP did not refuse")
+    );
 }
