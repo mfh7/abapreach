@@ -154,7 +154,7 @@ run there. The warning-only and error responses of that activation (`clas-activa
 
 ## Create
 
-`create` makes an empty object (a skeleton) without source. The source comes afterwards with
+For source objects, `create` makes an empty object (a skeleton). The source comes afterwards with
 `deploy`, after a simulation. `create ... --simulate` writes nothing and prints
 `CREATE_SIM: SIMULATED_OK`, exit 0 (matrix: `create-simulate`).
 
@@ -216,11 +216,41 @@ single program that the include's `mainprograms` lists.
   include where-used run over ADT HTTP and over RFC SADT. A transportable include delete over RFC
   SADT has fixture coverage only; the 0.15.0 matrix has no live run of it.
 
+## Create a transport request
+
+`create TR` sends the create POST once. On a CSRF-token refusal, ABAPReach fetches a fresh token
+and resends the same request once, as with any ADT HTTP request. For any other lost or broken reply,
+ABAPReach checks SAP in the same process without resending the create POST.
+
+ABAPReach reads `E070` before the POST, then compares that list with `E070` after the POST. It
+checks `E07T` for the description of any new requests. A match must be a modifiable request,
+not a task. The owner, type and description must match the logon user, requested type and supplied
+text. `CREATE: TR <number>` requires exactly one match and no refusal from SAP. A refusal with no
+match gives `CREATE: REJECTED`; other uncertain results give `CREATE: UNKNOWN`.
+
+ABAPReach uses a request number in the reply only as a check. If SAP has not refused the create
+and the read-back finds exactly one match, any number in the reply must equal that match. If the
+`Location` header or body names a different number, the verdict is `CREATE: UNKNOWN` and names
+both numbers. A reply number never decides the verdict by itself.
+
+Keep the description to 60 characters. A longer description or an initial read of 1,000 `E070`
+rows stops the command before the POST. If the read-back after the POST reaches 1,000 `E070`
+rows or 200 `E07T` rows, the verdict is `CREATE: UNKNOWN`.
+
+ABAPReach does not lock or deduplicate creates. If two creates by the same user produce two new
+matching numbers in the window both calls check, both report `CREATE: UNKNOWN` and list both
+numbers. Run one `create TR` per user and system at a time.
+
+If the process is killed between the POST and the verdict, it prints nothing. Before rerunning,
+check transaction `SE09` for a request created by the logon user, or use `abapreach read-table E070`
+and filter `AS4USER` to that user. A new process takes a fresh `E070` baseline, so it cannot tell
+whether the previous run created a request.
+
 ## Lost create and delete replies
 
-A `create` or `delete` whose reply is lost is settled by one read from a new
-connection. It is never sent again, and no rollback is attempted.
-`create TEXT` and `delete TEXT` are the exceptions: ABAPReach does not read from a new connection.
+For object creates and deletes, a lost reply is settled by one read from a new connection.
+ABAPReach does not resend the write after losing the reply and does not attempt a rollback.
+`create TEXT` and `delete TEXT` are exceptions: ABAPReach does not read from a new connection.
 A create reports `PARTIAL: reconciliation incomplete; ...` and a delete reports `PARTIAL` with
 `W:` lines, both with exit 1. See [Create a text pool](getting-started.md#create-a-text-pool) and
 [Delete a text pool](getting-started.md#delete-a-text-pool). Other exit codes:
@@ -260,10 +290,10 @@ reconciliation result exits 1**, including `ACTIVE (reconciled)`, and tells
 you to check with `read` before retrying. ABAPReach never reconciles an uncertain `TEXT` deploy,
 create or delete; see [Text pool deploy](#text-pool-deploy).
 
-The same read-only rule applies to an uncertain create other than `create TEXT` (see
-[Create](#create) for `CREATE: PARTIAL` or `CREATE: REJECTED`). It also applies to an uncertain
-`--create-include` POST (see
-[Classes, local includes and interfaces](#classes-local-includes-and-interfaces)).
+For uncertain source object creates, see [Create](#create) for `CREATE: PARTIAL` and
+`CREATE: REJECTED`. For an uncertain `--create-include` POST, see
+[Classes, local includes and interfaces](#classes-local-includes-and-interfaces).
+`create TR` has its own [read-back and recovery rules](#create-a-transport-request).
 
 Do not automate a retry solely from the exit code. Re-read the object and
 inspect its active and inactive state in SAP. If an inactive version remains,
@@ -566,6 +596,8 @@ reads with the authorizations of the logon user.
 | :--- | :---: | :--- |
 | `ACTIVE`, `SIMULATED_OK`, `no changes` | 0 | done |
 | `CREATE: ACTIVE`, `CREATE_SIM: SIMULATED_OK` | 0 | created, or simulated without a write |
+| `CREATE: TR <number>`, `WILL CREATE TR` | 0 | request confirmed by read-back, or simulated without a POST |
+| `CREATE: UNKNOWN` | 1 | request outcome uncertain; check SAP before rerunning |
 | `INACTIVE`, `REJECTED`, `PARTIAL` | 1 | inspect the SAP state |
 | `CREATE: REJECTED`, `CREATE: PARTIAL` | 1 | inspect the SAP state; read before retrying |
 | `INCLUDE_MISSING: ...` | 1 | the class include does not exist; nothing written |

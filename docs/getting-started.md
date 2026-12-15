@@ -1301,6 +1301,32 @@ session may answer 404 for an object that exists, so with `--backend adt` (or wi
 way; `run CLAS` needs no stateful session and stays on ADT HTTP. The plan file of a run records the
 backend its simulate used, and the run keeps to it.
 
+## Create a transport request
+
+Use `create TR` to open a transport request for the SAP logon user over ADT HTTP. SAP assigns
+the request number. The command is available on the CLI only; the MCP create tool does not accept `TR`.
+
+```text
+abapreach create TR --text '<description>' --conn <id> [--customizing] [--package <pkg>] [--simulate]
+```
+
+Replace `<id>` with your connection ID and use a description of at most 60 characters. The default
+is a workbench request. Use `--customizing` for a customizing request, or `--package <pkg>` to name
+a package for a workbench request. Without `--package`, ABAPReach sends no `DEVCLASS` field and
+does not derive a transport target. SAP decides the target.
+
+Start with `--simulate`. It prints `WILL CREATE TR` with the request type, owner and description,
+and sends no POST. Remove `--simulate` to create the request. A confirmed create prints
+`CREATE: TR <number> (workbench)` or `CREATE: TR <number> (customizing)` and exits 0.
+
+The CLI stops with `STOP` and exit 2 if you pass `--tr`, combine `--package` with `--customizing`,
+or supply an object name, `--fugr`, `--subc` or a `FILE` argument to `create TR`. Using
+`--customizing` with any other create kind also gives `STOP` and exit 2.
+
+`CREATE: REJECTED` and `CREATE: UNKNOWN` both exit 1. If the result is unknown or the command stops
+after sending the POST without printing a verdict, check SAP before rerunning. See
+[Deploy safety](deploy-safety.md#create-a-transport-request) for the recovery steps.
+
 ## DDIC objects and transaction codes
 
 Data elements (`DTEL`), domains (`DOMA`), tables (`TABL`: transparent tables and structures), table
