@@ -787,6 +787,14 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         session: &mut dyn Session,
     ) -> Result<ToolResult, String> {
         let mut deadline = Deadline::start(self.limits.call);
+        let type_text = required(arguments, "type")?;
+        // `TR` is CLI-only until D-2 lands the MCP half; `CreateKind::Tr` is part of the shared
+        // enum, so this refusal keeps the MCP create from recognizing it through the back door.
+        // It runs before the connection and policy checks so that they do not mask it.
+        if type_text == "TR" {
+            return Err("create TR is CLI-only; the MCP tool does not take it yet".to_owned());
+        }
+
         let connection = self.writer(arguments)?;
 
         if let Some(kind) = runner::runner_type_of(arguments) {
@@ -797,7 +805,6 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         let empty = Registry::new();
         let registry = registry.unwrap_or(&empty);
         let extension_kinds = self.extension_kinds(Verbs::CREATE);
-        let type_text = required(arguments, "type")?;
         let kind = match extension_kinds
             .iter()
             .find(|kind| kind.token() == type_text)

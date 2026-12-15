@@ -5,11 +5,17 @@
 //! number is never taken from it: it is the single new request of the logon user that an
 //! `E070`/`E07T` read before and after the POST finds.
 
+use crate::app::{Exit, Factories, stop};
+use crate::backend::{BackendKind, Failure};
+use crate::config::Connection;
 use crate::operation::deploy::leaf_texts;
+use crate::operation::dumps;
 use crate::operation::read_table::{ReadTableError, fetch};
+use crate::operation::runner_route::{Routed, route};
 use crate::transport::{Request, Response, SadtTransport};
 use quick_xml::escape::escape;
 use std::collections::BTreeSet;
+use std::ops::DerefMut;
 
 /// The create collection of a workbench request (measured on 7.58).
 pub const PATH_WORKBENCH: &str = "/sap/bc/adt/cts/transports";
@@ -83,6 +89,17 @@ pub struct Outcome {
     pub verdict: Verdict,
     /// What the reply carried, for the evidence of the rc matrix.
     pub reply: String,
+    /// The kind of request that was asked, for the printed line.
+    pub kind: RequestType,
+}
+
+impl Outcome {
+    fn kind_label(&self) -> &'static str {
+        match self.kind {
+            RequestType::Workbench => "workbench",
+            RequestType::Customizing => "customizing",
+        }
+    }
 }
 
 fn name(value: &str, longest: usize) -> Option<String> {
@@ -422,6 +439,7 @@ pub fn create(transport: &mut dyn SadtTransport, input: &CreateInput) -> Result<
     let unknown = |reason: String, numbers: Vec<String>, reply: String| Outcome {
         verdict: Verdict::Unknown { reason, numbers },
         reply,
+        kind: input.kind,
     };
     let reply = match (&response, &lost) {
         (Some(response), _) => reply_line(response, reply_number(response).as_deref()),
@@ -485,5 +503,162 @@ pub fn create(transport: &mut dyn SadtTransport, input: &CreateInput) -> Result<
         },
     };
 
-    Ok(Outcome { verdict, reply })
+    Ok(Outcome {
+        verdict,
+        reply,
+        kind: input.kind,
+    })
+}
+
+/// What the command line passes to `create TR`.
+pub struct CreateTrCli<'a> {
+    /// A customizing request (W) instead of a workbench request (K).
+    pub customizing: bool,
+    pub text: &'a str,
+    pub package: Option<&'a str>,
+    pub tr: Option<&'a str>,
+    pub simulate: bool,
+}
+
+/// `create TR` from the command line: checks the arguments, then runs [`create`] on the backend
+/// the connection allows and prints the verdict.
+pub fn create_command(
+    connection: &Connection,
+    explicit: Option<BackendKind>,
+    cli: &CreateTrCli<'_>,
+    factories: &mut dyn Factories,
+) -> Exit {
+    create_command_with(connection, explicit, cli, factories, &mut SystemTimeSource)
+}
+
+/// [`create_command`] with a replaceable clock, so tests fix the date.
+pub fn create_command_with(
+    connection: &Connection,
+    explicit: Option<BackendKind>,
+    cli: &CreateTrCli<'_>,
+    factories: &mut dyn Factories,
+    clock: &mut dyn DateSource,
+) -> Exit {
+    if let Some(tr) = cli.tr {
+        return stop(format!("--tr does not apply to create TR: {tr}"));
+    }
+
+    if cli.customizing && cli.package.is_some() {
+        return stop("--package applies to a workbench request");
+    }
+
+    let kind = if cli.customizing {
+        RequestType::Customizing
+    } else {
+        RequestType::Workbench
+    };
+
+    let input = CreateInput {
+        kind,
+        text: cli.text.to_owned(),
+        package: cli.package.map(str::to_owned),
+        user: connection.user.to_ascii_uppercase(),
+        since: clock.yesterday(),
+    };
+
+    if let Err(message) = checked(&input) {
+        return stop(message);
+    }
+
+    if cli.simulate {
+        let owner = connection.user.to_ascii_uppercase();
+
+        return Exit {
+            code: 0,
+            stdout: format!(
+                "WILL CREATE TR ({}, owner {owner}, text '{}')",
+                if cli.customizing {
+                    "customizing"
+                } else {
+                    "workbench"
+                },
+                cli.text,
+            ),
+            stderr: String::new(),
+        };
+    }
+
+    route(
+        "create TR",
+        connection,
+        explicit,
+        factories,
+        |_, open, _| {
+            let mut transport = match open() {
+                Ok(transport) => transport,
+                Err(error) => {
+                    return routed(
+                        stop(error.to_string()),
+                        Some((Failure::PreSendConnectivity, error.to_string())),
+                    );
+                }
+            };
+
+            let transport = transport.deref_mut();
+
+            match create(transport, &input) {
+                Ok(outcome) => routed(printed(&outcome), None),
+                Err(message) => routed(
+                    Exit {
+                        code: 2,
+                        stdout: String::new(),
+                        stderr: format!("STOP: {message}"),
+                    },
+                    None,
+                ),
+            }
+        },
+    )
+}
+
+/// The exit of a finished create: the verdict on stdout, the reply evidence on stderr.
+fn printed(outcome: &Outcome) -> Exit {
+    let verdict = match &outcome.verdict {
+        Verdict::Created(number) => (0, format!("CREATE: TR {number} ({})", outcome.kind_label())),
+        Verdict::Rejected(reason) => (1, format!("CREATE: REJECTED: {reason}")),
+        Verdict::Unknown { reason, numbers } => {
+            let numbers = if numbers.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", numbers.join(", "))
+            };
+
+            (1, format!("CREATE: UNKNOWN: {reason}{numbers}"))
+        }
+    };
+
+    Exit {
+        code: verdict.0,
+        stdout: verdict.1,
+        stderr: outcome.reply.clone(),
+    }
+}
+
+/// One attempt's result as a `Routed`, carrying the fallback the caller names.
+fn routed(exit: Exit, fallback: Option<(Failure, String)>) -> Routed {
+    Routed {
+        code: exit.code,
+        stdout: exit.stdout,
+        stderr: vec![exit.stderr],
+        fallback,
+    }
+}
+
+/// The local date of yesterday, `YYYYMMDD`: the lower bound of the read-back.
+pub trait DateSource {
+    fn yesterday(&mut self) -> String;
+}
+
+/// The wall clock date source.
+pub struct SystemTimeSource;
+
+impl DateSource for SystemTimeSource {
+    fn yesterday(&mut self) -> String {
+        dumps::yesterday()
+    }
 }

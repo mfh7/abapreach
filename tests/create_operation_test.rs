@@ -150,12 +150,14 @@ fn name_of(kind: CreateKind) -> &'static str {
         CreateKind::Func => "YTEST_ABAPREACH_FM",
         CreateKind::Clas => "YTEST_ABAPREACH_CL",
         CreateKind::Intf => "YTEST_ABAPREACH_IF",
+        // A transport request has no object name.
+        CreateKind::Tr => "",
     }
 }
 
 fn object_uri(kind: CreateKind) -> &'static str {
     match kind {
-        CreateKind::Prog => "",
+        CreateKind::Prog | CreateKind::Tr => "",
         CreateKind::Fugr => GROUP_URI,
         CreateKind::Func => FM_URI,
         CreateKind::Clas => CLAS_URI,
@@ -165,7 +167,7 @@ fn object_uri(kind: CreateKind) -> &'static str {
 
 fn creation_uri(kind: CreateKind) -> &'static str {
     match kind {
-        CreateKind::Prog => "",
+        CreateKind::Prog | CreateKind::Tr => "",
         CreateKind::Fugr => "/sap/bc/adt/functions/groups",
         CreateKind::Func => "/sap/bc/adt/functions/groups/ytest_abapreach_fg/fmodules",
         CreateKind::Clas => "/sap/bc/adt/oo/classes",

@@ -667,7 +667,7 @@ fn cli_parses_the_m3_commands() {
             ..
         } => {
             assert_eq!(kind, CreateKind::Func);
-            assert_eq!(name, "ZFM");
+            assert_eq!(name.as_deref(), Some("ZFM"));
             assert_eq!(text.as_deref(), Some("A text"));
             assert_eq!(package, None);
             assert_eq!(fugr.as_deref(), Some("ZFG"));
@@ -1004,7 +1004,7 @@ fn create_prog_and_trans_parse_the_m5_grammar() {
             ..
         } => {
             assert_eq!(kind, CreateKind::Prog);
-            assert_eq!(name, "YTEST_ABAPREACH_P1");
+            assert_eq!(name.as_deref(), Some("YTEST_ABAPREACH_P1"));
             assert_eq!(file, Some(PathBuf::from("source.abap")));
             assert_eq!(subc, Some(Subc::Include));
         }
