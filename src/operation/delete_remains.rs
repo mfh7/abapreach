@@ -72,9 +72,11 @@ struct BatchRun {
     lines: Vec<Vec<String>>,
 }
 enum BatchState {
-    /// Neither the run nor the check ran to a result; every member row answers this text.
+    /// The cached rejection of the batch: the check before the run refused it, or the run was
+    /// refused before the snippet ran; every member row answers this text and its own lines.
     RejectedAll(String, Vec<Vec<String>>),
-    /// The run finished and the read after it decided every member row.
+    /// The evidence after the run attempt (ran, failed or lost): the read after it decided every
+    /// member row.
     AfterRun(BatchRun),
 }
 pub struct RemainsDelete<'a> {

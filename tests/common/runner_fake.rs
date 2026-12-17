@@ -96,6 +96,10 @@ pub struct Sap {
     pub directory_flagged: bool,
     /// Every read of an ADT program fails before it is sent, as when the route is down.
     pub programs_unreachable: bool,
+    /// The class-pool includes the `LIKE` previews of `REPOSRC` and `TRDIR` find.
+    pub includes: Vec<String>,
+    /// Replaces `includes` when a classrun POST arrives, as when the snippet removed some.
+    pub includes_after_post: Option<Vec<String>>,
 }
 
 /// Builds the output of a classrun POST from the class source it ran.
@@ -125,6 +129,8 @@ pub fn new_sap(stateful: bool, now: &Rc<Cell<Duration>>, evolution: Evolution) -
         reply_with: None,
         directory_flagged: false,
         programs_unreachable: false,
+        includes: Vec::new(),
+        includes_after_post: None,
     }))
 }
 
@@ -217,6 +223,10 @@ impl Sap {
                 self.posts += 1;
                 self.posted
                     .push(self.classes.get(&name).cloned().unwrap_or_default());
+
+                if let Some(after) = self.includes_after_post.take() {
+                    self.includes = after;
+                }
 
                 if let Some(hook) = self.on_post.as_mut() {
                     hook();
@@ -343,6 +353,21 @@ impl Sap {
                         ("TYPE", &[Some("IF_OO_ADT_INTRNL_CLASSRUN")]),
                     ]),
                 );
+            }
+            // The class-pool include list: every `LIKE '<pool>%'` preview answers the includes
+            // that start with the pool, one column named as the first selected field.
+            "REPOSRC" | "TRDIR" if body.contains(" LIKE '") => {
+                let pattern = quoted.first().copied().unwrap_or_default();
+                let prefix = pattern.split('%').next().unwrap_or_default();
+                let values: Vec<Option<&str>> = self
+                    .includes
+                    .iter()
+                    .filter(|name| name.starts_with(prefix))
+                    .map(|name| Some(name.as_str()))
+                    .collect();
+                let field = fields.first().copied().unwrap_or_default();
+
+                return Response::text(200, preview(&[(field, &values)]));
             }
             // The cleanup proof of the runner class: the directory row goes with the class.
             "TADIR" if body.contains(" WHERE OBJ_NAME IN ( ") => {

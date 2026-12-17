@@ -1,5 +1,6 @@
 //! The `delete` command with DDIC rows through the whole application: the router, the runner
 //! backend, the plan file, and the exit. A fake SAP answers the classrun POSTs. No SAP.
+//! The last three tests run a `--remains` batch through the same path.
 
 mod common;
 
@@ -753,5 +754,243 @@ fn a_mixed_batch_whose_runner_row_ran_is_never_replayed_over_rfc() {
         exit.stdout.contains("FAILED TRAN ZTRAN"),
         "the batch keeps its own report: {}",
         exit.stdout
+    );
+}
+
+// The `--remains` batch on the same fake: the command line, the router, the plan file, the
+// runner cycle and the read after the run.
+
+fn method_include(class: &str) -> String {
+    format!("{class:=<30}CM001")
+}
+
+/// A stateful fake whose `REPOSRC` and `TRDIR` previews answer the includes of `classes`, whose
+/// classrun POST leaves the includes of `kept`, and whose classrun reply prints `lines` and ends
+/// `RAN`.
+fn remains_sap(classes: &[&str], kept: &[&str], lines: &[String]) -> (Shared, Sessions) {
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    let sap = new_sap(true, &now, Box::new(|_| World::default()));
+    let includes: Vec<String> = classes.iter().map(|class| method_include(class)).collect();
+    let after: Vec<String> = kept.iter().map(|class| method_include(class)).collect();
+    let body: Vec<String> = lines
+        .iter()
+        .map(|line| format!("LINE:{}", hex(line)))
+        .collect();
+
+    {
+        let mut state = sap.borrow_mut();
+
+        state.includes = includes;
+        state.includes_after_post = Some(after);
+        state.reply_with = Some(Box::new(move |source: &str| {
+            output(&nonce_of(source), "RUN_SNIPPET", &body, "RAN")
+        }));
+    }
+
+    let sessions = Sessions {
+        sap: sap.clone(),
+        adt_ok: usize::MAX,
+        adt_calls: 0,
+        rfc_calls: 0,
+        cancel: CancelFlag::new(),
+        adt_error: None,
+    };
+
+    (sap, sessions)
+}
+
+/// The lines of one row section of a delete report: its header up to the next header or summary.
+fn row_output(stdout: &str, name: &str) -> String {
+    let header = format!(" {name} ==");
+    let mut lines = stdout
+        .lines()
+        .skip_while(|line| !(line.starts_with("== ") && line.ends_with(&header)));
+
+    lines.next();
+
+    lines
+        .take_while(|line| !line.starts_with("== ") && !line.starts_with("SUMMARY:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_remains_batch_runs_once_and_prints_the_run_lines_and_the_remains_of_each_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.display().to_string();
+    let (inc_a, inc_b) = (method_include("ZCL_A"), method_include("ZCL_B"));
+    let lines = vec![
+        format!("REMOVED {inc_a}"),
+        format!("NOT_REMOVED {inc_b}: RS_DELETE_PROGRAM sy-subrc 4 message SR 001"),
+    ];
+    let (sap, mut sessions) = remains_sap(&["ZCL_A", "ZCL_B"], &["ZCL_B"], &lines);
+    let simulated = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &[
+            "--simulate",
+            "CLAS:zcl_a",
+            "CLAS:zcl_b",
+            "--remains",
+            "--plan",
+            &plan_arg,
+        ],
+    );
+
+    assert_eq!(
+        simulated.code, 0,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+    assert!(
+        simulated.stdout.contains(&format!("WILL REMOVE {inc_a}")),
+        "{}",
+        simulated.stdout
+    );
+    assert_eq!(sap.borrow().posts, 0, "a simulate sends no POST");
+
+    let real = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &["CLAS:zcl_a", "CLAS:zcl_b", "--remains", "--plan", &plan_arg],
+    );
+
+    assert_eq!(real.code, 1, "{} {}", real.stdout, real.stderr);
+    assert_eq!(sap.borrow().posts, 1, "one classrun POST");
+    let row_a = row_output(&real.stdout, "ZCL_A");
+    let row_b = row_output(&real.stdout, "ZCL_B");
+
+    assert!(
+        row_a.contains(&format!("REMOVED {inc_a}")) && row_a.contains("DELETE: DELETED"),
+        "{row_a}"
+    );
+    assert!(!row_a.contains(&inc_b), "{row_a}");
+    assert!(
+        row_b.contains(&format!("NOT_REMOVED {inc_b}"))
+            && row_b.contains(&format!(
+                "CLAS ZCL_B is half-deleted: 1 class-pool includes ({inc_b})"
+            )),
+        "{row_b}"
+    );
+}
+
+#[test]
+fn a_remains_plan_with_a_changed_second_row_hash_runs_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.display().to_string();
+    let (sap, mut sessions) = remains_sap(&["ZCL_A", "ZCL_B"], &[], &[]);
+    let simulated = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &[
+            "--simulate",
+            "CLAS:zcl_a",
+            "CLAS:zcl_b",
+            "--remains",
+            "--plan",
+            &plan_arg,
+        ],
+    );
+
+    assert_eq!(
+        simulated.code, 0,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+
+    let text = fs::read_to_string(&plan).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let hash = parsed["objects"][0][2].as_str().unwrap().to_owned();
+    let at = text.rfind(&hash).expect("the batch hash in the plan");
+    let changed = format!(
+        "{}{}{}",
+        &text[..at],
+        "b".repeat(64),
+        &text[at + hash.len()..]
+    );
+
+    fs::write(&plan, changed).unwrap();
+
+    let real = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &["CLAS:zcl_a", "CLAS:zcl_b", "--remains", "--plan", &plan_arg],
+    );
+
+    assert_eq!(real.code, 1, "{} {}", real.stdout, real.stderr);
+    assert_eq!(sap.borrow().posts, 0, "a changed row hash runs nothing");
+    let row_a = row_output(&real.stdout, "ZCL_A");
+
+    assert!(
+        row_a.contains("Plan changed since simulate; simulate again"),
+        "{row_a}"
+    );
+}
+
+#[test]
+fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_delete() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.display().to_string();
+    let inc_a = method_include("ZCL_A");
+    let (sap, mut sessions) = remains_sap(&["ZCL_A"], &[], &[]);
+    let simulated = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &[
+            "--simulate",
+            "CLAS:zcl_a",
+            "PROG:zprog",
+            "--remains",
+            "--plan",
+            &plan_arg,
+        ],
+    );
+
+    assert_eq!(
+        simulated.code, 1,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+    let expected = "== PROG ZPROG ==\nERROR: cannot read PROG ZPROG: --remains removes only \
+                    the remains of a half-deleted CLAS; PROG ZPROG is not a CLAS row\nDELETE_SIM: \
+                    REJECTED\n";
+
+    assert!(simulated.stdout.contains(expected), "{}", simulated.stdout);
+    assert!(
+        simulated.stdout.contains(&format!("WILL REMOVE {inc_a}")),
+        "{}",
+        simulated.stdout
+    );
+    assert_eq!(sap.borrow().posts, 0);
+
+    let real = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &["CLAS:zcl_a", "PROG:zprog", "--remains", "--plan", &plan_arg],
+    );
+
+    assert_eq!(real.code, 2, "{} {}", real.stdout, real.stderr);
+    assert_eq!(
+        real.stderr.trim_end(),
+        "STOP: plan does not match the arguments (conn/objects/--tr); simulate again"
+    );
+    assert_eq!(real.stdout, "");
+    assert_eq!(sap.borrow().posts, 0);
+    assert!(
+        sap.borrow()
+            .log
+            .iter()
+            .all(|(_, line)| !line.contains("ZPROG")),
+        "no request names the non-CLAS row: {:?}",
+        sap.borrow().log
     );
 }

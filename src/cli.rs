@@ -323,6 +323,10 @@ pub enum Command {
         #[arg(long)]
         owner: Option<Owner>,
 
+        /// `CLAS` rows only: removes the remains of a half-deleted class
+        #[arg(long)]
+        remains: bool,
+
         #[arg(long)]
         conn: String,
     },
