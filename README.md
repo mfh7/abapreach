@@ -54,7 +54,10 @@ groups, function modules, classes and interfaces. Later releases added:
   (`versions`) and reads text pools (`read TEXT`).
 
 The 0.19.0 command line adds [`create TR`](docs/getting-started.md#create-a-transport-request)
-for SAP transport requests. See the [roadmap](docs/roadmap.md) for the rest of the release plan.
+for SAP transport requests and `delete CLAS:<NAME>... --remains` to
+[remove the class-pool includes](docs/deploy-safety.md#remove-the-remains-of-a-half-deleted-class)
+of a half-deleted class. See the [roadmap](docs/roadmap.md)
+for the rest of the release plan.
 
 ## Quick start
 
@@ -492,7 +495,7 @@ abapreach create PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT <NAME> [
     [--text '<text>'] [--package <PACKAGE>] [--subc 1|I] [--fugr <GROUP>] [--prog <REPORT>]
     [--tr <request>] [--simulate] [--owner PROG|CLAS|FUGR] [--backend adt|rfc] --conn <SID>_<client>
 abapreach create TR --text '<description>' --conn <id> [--customizing] [--package <pkg>] [--simulate]
-abapreach delete TYPE:NAME... [--simulate] [--tr <request>] [--owner PROG|CLAS|FUGR]
+abapreach delete TYPE:NAME... [--remains] [--simulate] [--tr <request>] [--owner PROG|CLAS|FUGR]
     --plan <FILE> --conn <SID>_<client>
 abapreach check <DIR> [--backend adt|rfc] --conn <SID>_<client>
 abapreach run CLAS|PROG|SNIPPET <NAME|FILE> [--simulate] [--plan <FILE>] [--param NAME=VALUE]...
