@@ -551,7 +551,10 @@ fn a_row_whose_plan_hash_differs_from_the_batch_is_rejected() {
     );
     has(
         &row_output(&seen.report.outcome.stdout, "ZCL_A"),
-        &[CHECKED_NOT_YET, "DELETE: REJECTED"],
+        &[
+            "Plan changed since simulate; simulate again",
+            "DELETE: REJECTED",
+        ],
     );
     has(
         &row_output(&seen.report.outcome.stdout, "ZCL_B"),
@@ -561,6 +564,7 @@ fn a_row_whose_plan_hash_differs_from_the_batch_is_rejected() {
         ],
     );
     assert_eq!(seen.batch.calls.len(), 2 * GATE_PREVIEWS);
+    assert_eq!(count(&seen.batch, "T000"), 0);
     assert_eq!(seen.opens.get(), 0);
 }
 
@@ -713,5 +717,119 @@ fn a_reused_backend_checks_the_next_batch_again() {
         assert_eq!(report.results[0].status, DeleteStatus::Rejected);
     }
     assert_eq!(batch.calls.len(), 2 * GATE_PREVIEWS);
+    assert_eq!(opens.get(), 0);
+}
+
+#[test]
+fn a_conflicting_third_row_hash_rejects_every_row_before_the_run() {
+    let connection = Connection::test_insecure();
+    let (_, hash) = planned_batch(&[
+        ("ZCL_A", &["CM001"]),
+        ("ZCL_B", &["CP"]),
+        ("ZCL_C", &["CM001"]),
+    ]);
+    let other = "0".repeat(64);
+    let plan = plan_of(
+        &connection,
+        &[("ZCL_A", &hash), ("ZCL_B", &hash), ("ZCL_C", &other)],
+    );
+    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    replies.extend(gate("ZCL_C", "D", &["CM001"], &[]));
+    let seen = check_batch(
+        &connection,
+        &plan,
+        &["CLAS:ZCL_A", "CLAS:ZCL_B", "CLAS:ZCL_C"],
+        replies,
+        true,
+    );
+    for (index, name) in ["ZCL_A", "ZCL_B", "ZCL_C"].iter().enumerate() {
+        let row = row_output(&seen.report.outcome.stdout, name);
+        has(
+            &row,
+            &[
+                "Plan changed since simulate; simulate again",
+                "DELETE: REJECTED",
+            ],
+        );
+        assert!(!row.contains(CHECKED_NOT_YET), "{row}");
+        assert_eq!(seen.report.results[index].status, DeleteStatus::Rejected);
+    }
+    assert_eq!(seen.batch.calls.len(), 3 * GATE_PREVIEWS);
+    assert_eq!(count(&seen.batch, "T000"), 0);
+    assert_eq!(seen.opens.get(), 0);
+}
+
+#[test]
+fn an_oversized_later_row_hash_rejects_every_row_before_the_run() {
+    let connection = Connection::test_insecure();
+    let (_, hash) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
+    let oversized = "a".repeat(10_000);
+    let plan = plan_of(&connection, &[("ZCL_A", &hash), ("ZCL_B", &oversized)]);
+    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let seen = check_batch(
+        &connection,
+        &plan,
+        &["CLAS:ZCL_A", "CLAS:ZCL_B"],
+        replies,
+        true,
+    );
+    for (index, name) in ["ZCL_A", "ZCL_B"].iter().enumerate() {
+        has(
+            &row_output(&seen.report.outcome.stdout, name),
+            &[
+                "Plan changed since simulate; simulate again",
+                "DELETE: REJECTED",
+            ],
+        );
+        assert_eq!(seen.report.results[index].status, DeleteStatus::Rejected);
+    }
+    assert_eq!(seen.batch.calls.len(), 2 * GATE_PREVIEWS);
+    assert_eq!(count(&seen.batch, "T000"), 0);
+    assert_eq!(seen.opens.get(), 0);
+}
+
+#[test]
+fn a_reused_backend_forgets_the_row_hashes_of_the_last_batch() {
+    let connection = Connection::test_insecure();
+    let (_, hash_both) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
+    let (_, hash_a) = planned_batch(&[("ZCL_A", &["CM001"])]);
+    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    replies.extend(gate("ZCL_A", "", &["CM001"], &[]));
+    let mut batch = ScriptedTransport::replies(replies);
+    let env = RemainsEnv::of(&connection, BackendKind::RfcSadt, CancelFlag::new());
+    let (opens, mut opener) = scripted_opener(vec![]);
+    let mut backend = RemainsDelete::new(&mut batch, env).with_open(&mut *opener);
+    let first = execute_with(
+        &mut backend,
+        &connection,
+        &["CLAS:ZCL_A", "CLAS:ZCL_B"],
+        &plan_of(
+            &connection,
+            &[("ZCL_A", &hash_both), ("ZCL_B", "other-hash")],
+        ),
+    );
+    let second = execute_with(
+        &mut backend,
+        &connection,
+        &["CLAS:ZCL_A"],
+        &plan_of(&connection, &[("ZCL_A", &hash_a)]),
+    );
+    drop(backend);
+    has(
+        &row_output(&first.outcome.stdout, "ZCL_A"),
+        &[
+            "Plan changed since simulate; simulate again",
+            "DELETE: REJECTED",
+        ],
+    );
+    has(
+        &row_output(&second.outcome.stdout, "ZCL_A"),
+        &[CHECKED_NOT_YET, "DELETE: REJECTED"],
+    );
+    assert_eq!(second.results[0].status, DeleteStatus::Rejected);
+    assert_eq!(batch.calls.len(), 3 * GATE_PREVIEWS);
     assert_eq!(opens.get(), 0);
 }
