@@ -11,6 +11,7 @@ use abapreach::operation::delete_remains::{
     SIMULATE_PREVIEWS, batch_snippet,
 };
 use abapreach::operation::deploy::CancelFlag;
+use abapreach::operation::run::{RunResult, Verdict};
 use abapreach::operation::run_snippet::{self, MAX_LINE};
 use abapreach::policy::{Policies, Terminal};
 use abapreach::transport::{Response, SadtTransport, TransportError};
@@ -598,38 +599,67 @@ fn a_stale_first_row_hash_rejects_every_row_of_the_batch() {
 }
 
 #[test]
-fn a_valid_batch_stops_after_the_check_and_runs_nothing() {
+fn a_valid_batch_runs_once_and_the_read_after_the_run_decides_each_row() {
     let connection = Connection::test_insecure();
     let (_, hash) = planned_batch(&[
         ("ZCL_A", &["CM001"]),
         ("ZCL_B", &["CP"]),
         ("ZCL_C", &["CM001"]),
     ]);
+    let (inc_a, inc_b, inc_c) = (
+        include("ZCL_A", "CM001"),
+        include("ZCL_B", "CP"),
+        include("ZCL_C", "CM001"),
+    );
     let plan = plan_of(
         &connection,
         &[("ZCL_A", &hash), ("ZCL_B", &hash), ("ZCL_C", &hash)],
     );
-    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
-    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut gate_replies = gate("ZCL_A", "", &["CM001"], &[]);
+    gate_replies.extend(gate("ZCL_B", "", &["CP"], &[]));
     // ZCL_C keeps its unflagged TADIR row and lists one include: the D-755 shape passes the check.
-    replies.extend(gate("ZCL_C", "D", &["CM001"], &[]));
-    let seen = check_batch(
+    gate_replies.extend(gate("ZCL_C", "D", &["CM001"], &[]));
+    let mut read = gate("ZCL_A", "", &[], &[]);
+    read.extend(gate("ZCL_B", "DF", &[], &[]));
+    read.extend(gate("ZCL_C", "D", &["CM001"], &[]));
+    let stdout = format!(
+        "REMOVED {inc_a}\nREMOVED {inc_b}\nNOT_REMOVED {inc_c}: RS_DELETE_PROGRAM sy-subrc 4 message SR 001"
+    );
+    let seen = run_batch(
         &connection,
         &plan,
         &["CLAS:ZCL_A", "CLAS:ZCL_B", "CLAS:ZCL_C"],
-        replies,
-        true,
+        gate_replies,
+        vec![read],
+        run_outcome(&stdout, "", 0, Some(Verdict::Ran)),
     );
-    for (index, name) in ["ZCL_A", "ZCL_B", "ZCL_C"].iter().enumerate() {
-        has(
-            &row_output(&seen.report.outcome.stdout, name),
-            &[CHECKED_NOT_YET, "DELETE: REJECTED"],
-        );
-        assert_eq!(seen.report.results[index].status, DeleteStatus::Rejected);
-    }
+    assert_eq!((seen.runs.get(), seen.opens.get()), (1, 1));
     assert_eq!(seen.batch.calls.len(), 3 * GATE_PREVIEWS);
     assert_eq!(count(&seen.batch, "T000"), 0);
-    assert_eq!(seen.opens.get(), 0);
+    assert_eq!(seen.report.results[0].status, DeleteStatus::Deleted);
+    assert_eq!(seen.report.results[1].status, DeleteStatus::Deleted);
+    assert_eq!(seen.report.results[2].status, DeleteStatus::HalfDeleted);
+    has(
+        &row_output(&seen.report.outcome.stdout, "ZCL_A"),
+        &["DELETE: DELETED"],
+    );
+    has(
+        &row_output(&seen.report.outcome.stdout, "ZCL_B"),
+        &["DELETE: DELETED"],
+    );
+    has(
+        &row_output(&seen.report.outcome.stdout, "ZCL_C"),
+        &["DELETE: HALF_DELETED"],
+    );
+    let expected = format!(
+        "CLAS ZCL_C is half-deleted: object directory entry (TADIR) and 1 class-pool includes \
+         ({inc_c}); ABAPReach cannot remove a half-deleted object yet; ask your SAP administrator \
+         to remove the remains"
+    );
+    assert_eq!(
+        seen.report.results[2].reason.as_deref(),
+        Some(expected.as_str())
+    );
 }
 
 #[test]
@@ -694,8 +724,14 @@ fn a_reused_backend_checks_the_next_batch_again() {
     replies.extend(gate("ZCL_B", "", &["CP"], &[]));
     let mut batch = ScriptedTransport::replies(replies);
     let env = RemainsEnv::of(&connection, BackendKind::RfcSadt, CancelFlag::new());
-    let (opens, mut opener) = scripted_opener(vec![]);
-    let mut backend = RemainsDelete::new(&mut batch, env).with_open(&mut *opener);
+    let (opens, mut opener) = scripted_opener(vec![
+        gate("ZCL_A", "", &[], &[]),
+        gate("ZCL_B", "", &[], &[]),
+    ]);
+    let mut run = |_: &str| run_outcome("", "", 0, Some(Verdict::Ran));
+    let mut backend = RemainsDelete::new(&mut batch, env)
+        .with_open(&mut *opener)
+        .with_run(&mut run);
     let first = execute_with(
         &mut backend,
         &connection,
@@ -712,12 +748,12 @@ fn a_reused_backend_checks_the_next_batch_again() {
     for (report, name) in [(&first, "ZCL_A"), (&second, "ZCL_B")] {
         has(
             &row_output(&report.outcome.stdout, name),
-            &[CHECKED_NOT_YET, "DELETE: REJECTED"],
+            &["DELETE: DELETED"],
         );
-        assert_eq!(report.results[0].status, DeleteStatus::Rejected);
+        assert_eq!(report.results[0].status, DeleteStatus::Deleted);
     }
     assert_eq!(batch.calls.len(), 2 * GATE_PREVIEWS);
-    assert_eq!(opens.get(), 0);
+    assert_eq!(opens.get(), 2);
 }
 
 #[test]
@@ -800,8 +836,11 @@ fn a_reused_backend_forgets_the_row_hashes_of_the_last_batch() {
     replies.extend(gate("ZCL_A", "", &["CM001"], &[]));
     let mut batch = ScriptedTransport::replies(replies);
     let env = RemainsEnv::of(&connection, BackendKind::RfcSadt, CancelFlag::new());
-    let (opens, mut opener) = scripted_opener(vec![]);
-    let mut backend = RemainsDelete::new(&mut batch, env).with_open(&mut *opener);
+    let (opens, mut opener) = scripted_opener(vec![gate("ZCL_A", "", &[], &[])]);
+    let mut run = |_: &str| run_outcome("", "", 0, Some(Verdict::Ran));
+    let mut backend = RemainsDelete::new(&mut batch, env)
+        .with_open(&mut *opener)
+        .with_run(&mut run);
     let first = execute_with(
         &mut backend,
         &connection,
@@ -827,9 +866,190 @@ fn a_reused_backend_forgets_the_row_hashes_of_the_last_batch() {
     );
     has(
         &row_output(&second.outcome.stdout, "ZCL_A"),
-        &[CHECKED_NOT_YET, "DELETE: REJECTED"],
+        &["DELETE: DELETED"],
     );
-    assert_eq!(second.results[0].status, DeleteStatus::Rejected);
+    assert_eq!(second.results[0].status, DeleteStatus::Deleted);
     assert_eq!(batch.calls.len(), 3 * GATE_PREVIEWS);
-    assert_eq!(opens.get(), 0);
+    assert_eq!(opens.get(), 1);
+}
+
+fn run_outcome(stdout: &str, stderr: &str, exit: i32, verdict: Option<Verdict>) -> RunResult {
+    RunResult {
+        outcome: Outcome {
+            status: None,
+            exit,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        },
+        failure: None,
+        fallback_allowed: false,
+        detail: None,
+        plan: None,
+        facts: None,
+        verdict,
+    }
+}
+
+struct Ran {
+    report: DeleteReport,
+    batch: ScriptedTransport,
+    runs: Rc<Cell<usize>>,
+    opens: Rc<Cell<usize>>,
+    texts: Rc<RefCell<VecDeque<String>>>,
+}
+
+fn run_batch(
+    connection: &Connection,
+    plan: &Plan,
+    texts: &[&str],
+    gate_replies: Vec<Reply>,
+    read_scripts: Vec<Vec<Reply>>,
+    result: RunResult,
+) -> Ran {
+    let mut batch = ScriptedTransport::replies(gate_replies);
+    let env = RemainsEnv::of(connection, BackendKind::RfcSadt, CancelFlag::new());
+    let (opens, mut opener) = scripted_opener(read_scripts);
+    let runs = Rc::new(Cell::new(0));
+    let seen = Rc::new(RefCell::new(VecDeque::new()));
+    let mut run = {
+        let runs = Rc::clone(&runs);
+        let seen = Rc::clone(&seen);
+        let result = result.clone();
+        move |text: &str| {
+            runs.set(runs.get() + 1);
+            seen.borrow_mut().push_back(text.to_owned());
+            result.clone()
+        }
+    };
+    let mut backend = RemainsDelete::new(&mut batch, env)
+        .with_open(&mut *opener)
+        .with_run(&mut run);
+    let report = execute_with(&mut backend, connection, texts, plan);
+    drop(backend);
+    Ran {
+        report,
+        batch,
+        runs,
+        opens,
+        texts: seen,
+    }
+}
+
+#[test]
+fn a_batch_runs_once_and_each_row_gets_its_own_lines() {
+    let connection = Connection::test_insecure();
+    let (planned, hash) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
+    let (inc_a, inc_b) = (include("ZCL_A", "CM001"), include("ZCL_B", "CP"));
+    let plan = plan_of(&connection, &[("ZCL_A", &hash), ("ZCL_B", &hash)]);
+    let mut gate_replies = gate("ZCL_A", "", &["CM001"], &[]);
+    gate_replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut read = gate("ZCL_A", "", &[], &[]);
+    read.extend(gate("ZCL_B", "", &[], &[]));
+    let stdout = format!("REMOVED {inc_a}\nREMOVED {inc_b}");
+    let seen = run_batch(
+        &connection,
+        &plan,
+        &["CLAS:ZCL_A", "CLAS:ZCL_B"],
+        gate_replies,
+        vec![read],
+        run_outcome(&stdout, "", 0, Some(Verdict::Ran)),
+    );
+    assert_eq!((seen.runs.get(), seen.opens.get()), (1, 1));
+    assert_eq!(
+        seen.texts.borrow().front().map(String::as_str),
+        Some(batch_snippet(&planned).as_str())
+    );
+    assert_eq!(seen.batch.calls.len(), 2 * GATE_PREVIEWS);
+    assert_eq!(seen.report.results[0].status, DeleteStatus::Deleted);
+    assert_eq!(seen.report.results[1].status, DeleteStatus::Deleted);
+    let row_a = row_output(&seen.report.outcome.stdout, "ZCL_A");
+    let row_b = row_output(&seen.report.outcome.stdout, "ZCL_B");
+    has(&row_a, &[&format!("REMOVED {inc_a}"), "DELETE: DELETED"]);
+    has(&row_b, &[&format!("REMOVED {inc_b}"), "DELETE: DELETED"]);
+    assert!(!row_a.contains(&inc_b), "{row_a}");
+    assert!(!row_b.contains(&inc_a), "{row_b}");
+}
+
+#[test]
+fn a_refused_run_rejects_every_row_and_reads_nothing_after() {
+    let connection = Connection::test_insecure();
+    let (_, hash) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
+    let plan = plan_of(&connection, &[("ZCL_A", &hash), ("ZCL_B", &hash)]);
+    let mut gate_replies = gate("ZCL_A", "", &["CM001"], &[]);
+    gate_replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let refused = "REJECTED: the classrun POST was refused: HTTP 403; the code did not run";
+    let seen = run_batch(
+        &connection,
+        &plan,
+        &["CLAS:ZCL_A", "CLAS:ZCL_B"],
+        gate_replies,
+        vec![],
+        run_outcome("", refused, 1, Some(Verdict::Refused)),
+    );
+    assert_eq!((seen.runs.get(), seen.opens.get()), (1, 0));
+    for name in ["ZCL_A", "ZCL_B"] {
+        has(
+            &row_output(&seen.report.outcome.stdout, name),
+            &[refused, "DELETE: REJECTED"],
+        );
+    }
+    assert_eq!(seen.report.results[0].status, DeleteStatus::Rejected);
+    assert_eq!(seen.report.results[1].status, DeleteStatus::Rejected);
+}
+
+#[test]
+fn a_lost_run_is_answered_from_the_read_after_the_run() {
+    let connection = Connection::test_insecure();
+    let (_, hash) = planned_batch(&[("ZCL_A", &["CM001"])]);
+    let inc = include("ZCL_A", "CM001");
+    let plan = plan_of(&connection, &[("ZCL_A", &hash)]);
+    let stdout = format!("REMOVED {inc}");
+    let seen = run_batch(
+        &connection,
+        &plan,
+        &["CLAS:ZCL_A"],
+        gate("ZCL_A", "", &["CM001"], &[]),
+        vec![gate("ZCL_A", "", &[], &[])],
+        run_outcome(&stdout, "", 1, Some(Verdict::Unknown)),
+    );
+    assert_eq!((seen.runs.get(), seen.opens.get()), (1, 1));
+    assert_eq!(seen.report.results[0].status, DeleteStatus::Deleted);
+    has(
+        &row_output(&seen.report.outcome.stdout, "ZCL_A"),
+        &[
+            "DELETE: DELETED",
+            "W: the snippet run ended RUN_UNKNOWN; the answer comes from the read after the run",
+        ],
+    );
+}
+
+#[test]
+fn a_read_after_the_run_that_cannot_tell_is_partial() {
+    let connection = Connection::test_insecure();
+    let (_, hash) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
+    let plan = plan_of(&connection, &[("ZCL_A", &hash), ("ZCL_B", &hash)]);
+    let mut gate_replies = gate("ZCL_A", "", &["CM001"], &[]);
+    gate_replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let seen = run_batch(
+        &connection,
+        &plan,
+        &["CLAS:ZCL_A", "CLAS:ZCL_B"],
+        gate_replies,
+        vec![],
+        run_outcome("", "", 1, Some(Verdict::Unknown)),
+    );
+    assert_eq!((seen.runs.get(), seen.opens.get()), (1, 1));
+    assert_eq!(seen.report.results[0].status, DeleteStatus::Partial);
+    assert_eq!(seen.report.results[1].status, DeleteStatus::Skipped);
+    let text = &seen.report.outcome.stdout;
+    has(
+        text,
+        &[
+            "DELETE: PARTIAL",
+            "status unknown: the read after the run failed for CLAS ZCL_A:",
+            "the run verdict was RUN_UNKNOWN; the batch members were CLAS ZCL_A, CLAS ZCL_B",
+            "SKIPPED CLAS ZCL_B",
+        ],
+    );
+    assert!(!text.contains("the snippet ran"), "{text}");
 }
