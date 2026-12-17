@@ -9,7 +9,7 @@ use crate::operation::delete::{
 };
 use crate::operation::delete_adt::Opener;
 use crate::operation::deploy::CancelFlag;
-use crate::operation::run::DEFAULT_TIMEOUT_SECS;
+use crate::operation::run::{DEFAULT_TIMEOUT_SECS, RunResult, Verdict};
 use crate::operation::run_plan::{RawArgs, RunArgs};
 use crate::operation::run_runner::{DEFAULT_MAX_OUTPUT, RunCall, RunSettings, unix_now};
 use crate::operation::runner_evidence::{
@@ -31,8 +31,6 @@ pub const GATE_PREVIEWS: usize = 4;
 pub const MAX_REMAINS_ROWS: usize = (SESSION_PREVIEWS - SIMULATE_PREVIEWS) / GATE_PREVIEWS;
 const HALF_DELETED_TADIR: &str = "object directory entry (TADIR)";
 const NOT_YET: &str = "--remains cannot delete yet";
-const CHECKED_NOT_YET: &str =
-    "--remains cannot delete yet: the check before the run passed; nothing ran";
 const NOT_CLAS: &str = "--remains removes only the remains of a half-deleted CLAS;";
 /// The length of a `sha256_hex` digest, the format of the batch hash.
 const HASH_LEN: usize = 64;
@@ -63,11 +61,21 @@ enum GateRow {
 }
 
 struct Gate(Vec<(String, GateRow)>, String, Vec<String>, Option<usize>);
+enum Answer {
+    Clean,
+    Remains(String),
+    CannotTell(String),
+}
+struct BatchRun {
+    hash: String,
+    answers: Vec<Answer>,
+    lines: Vec<Vec<String>>,
+}
 enum BatchState {
-    /// The check before the run rejected every member row with this text.
-    RejectedAll(String),
-    /// The check passed for this batch hash; every member row answers the stop.
-    Checked(String),
+    /// Neither the run nor the check ran to a result; every member row answers this text.
+    RejectedAll(String, Vec<Vec<String>>),
+    /// The run finished and the read after it decided every member row.
+    AfterRun(BatchRun),
 }
 pub struct RemainsDelete<'a> {
     transport: &'a mut dyn SadtTransport,
@@ -75,8 +83,10 @@ pub struct RemainsDelete<'a> {
     members: Vec<String>,
     gate: Option<Gate>,
     open: Option<&'a mut Opener<'a>>,
+    run: Option<&'a mut (dyn FnMut(&str) -> RunResult + 'a)>,
     batch: Option<BatchState>,
     row_hashes: Vec<Option<String>>,
+    pending_lines: Vec<String>,
 }
 
 impl<'a> RemainsDelete<'a> {
@@ -87,13 +97,20 @@ impl<'a> RemainsDelete<'a> {
             members: Vec::new(),
             gate: None,
             open: None,
+            run: None,
             batch: None,
             row_hashes: Vec::new(),
+            pending_lines: Vec::new(),
         }
     }
     /// The opener the run cycle and the read after the run use.
     pub fn with_open(mut self, open: &'a mut Opener<'a>) -> Self {
         self.open = Some(open);
+        self
+    }
+    /// Replaces only the run step with a fake from the snippet text to its result.
+    pub fn with_run(mut self, run: &'a mut (dyn FnMut(&str) -> RunResult + 'a)) -> Self {
+        self.run = Some(run);
         self
     }
     fn gate_once(&mut self) {
@@ -259,6 +276,7 @@ impl DeleteBackend for RemainsDelete<'_> {
         self.gate = None;
         self.batch = None;
         self.row_hashes.clear();
+        self.pending_lines.clear();
         self.members = rows
             .iter()
             .filter(|(kind, name)| {
@@ -320,6 +338,22 @@ impl DeleteBackend for RemainsDelete<'_> {
             }
         }
     }
+    fn half_deleted(&mut self, kind: DeleteKind, name: &str) -> Result<Option<String>, String> {
+        if kind != DeleteKind::Clas {
+            return Ok(None);
+        }
+        let Some(index) = self.members.iter().position(|member| member == name) else {
+            return Ok(None);
+        };
+        match self.batch.as_ref() {
+            Some(BatchState::AfterRun(run)) => match &run.answers[index] {
+                Answer::Clean => Ok(None),
+                Answer::Remains(remains) => Ok(Some(remains.clone())),
+                Answer::CannotTell(reason) => Err(reason.clone()),
+            },
+            _ => Ok(None),
+        }
+    }
     fn delete_planned(
         &mut self,
         kind: DeleteKind,
@@ -327,6 +361,8 @@ impl DeleteBackend for RemainsDelete<'_> {
         _tr: Option<&str>,
         plan_hash: &str,
     ) -> DeleteReply {
+        self.pending_lines.clear();
+
         if kind != DeleteKind::Clas {
             return DeleteReply::Rejected(format!("{NOT_CLAS} {kind} {name} is not a CLAS row"));
         }
@@ -335,34 +371,47 @@ impl DeleteBackend for RemainsDelete<'_> {
             return DeleteReply::Rejected(self_rejection(kind, name));
         }
 
-        if !self.members.iter().any(|member| member == name) {
+        let Some(index) = self.members.iter().position(|member| member == name) else {
             return DeleteReply::Rejected(format!(
                 "CLAS {name} is not a member of this --remains batch"
             ));
-        }
+        };
 
         if self.batch.is_none() {
             self.start_batch(plan_hash);
         }
 
-        let Some(state) = self.batch.as_ref() else {
-            return DeleteReply::Rejected("the --remains check did not run".to_owned());
-        };
-        match state {
-            BatchState::RejectedAll(text) => DeleteReply::Rejected(text.clone()),
-            BatchState::Checked(hash) if hash != plan_hash => {
-                DeleteReply::Rejected(PLAN_CHANGED.to_owned())
+        let state = self.batch.as_ref().expect("batch state after start_batch");
+        let (reply, lines) = match state {
+            BatchState::RejectedAll(text, lines) => {
+                (DeleteReply::Rejected(text.clone()), lines[index].clone())
             }
-            BatchState::Checked(_) => DeleteReply::Rejected(CHECKED_NOT_YET.to_owned()),
-        }
+            BatchState::AfterRun(run) if run.hash != plan_hash => {
+                (DeleteReply::Rejected(PLAN_CHANGED.to_owned()), Vec::new())
+            }
+            BatchState::AfterRun(run) => match &run.answers[index] {
+                Answer::Clean | Answer::Remains(_) => {
+                    (DeleteReply::Deleted, run.lines[index].clone())
+                }
+                Answer::CannotTell(reason) => (
+                    DeleteReply::Partial(reason.clone()),
+                    run.lines[index].clone(),
+                ),
+            },
+        };
+        self.pending_lines = lines;
+        reply
+    }
+    /// What the backend printed for the row it handled last (taken once): printed after the row
+    /// header and before the plan lines or the status.
+    fn take_lines(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_lines)
     }
 }
 
 impl RemainsDelete<'_> {
-    /// Runs once per batch on the first member row: the fresh gate, the plan-hash comparison and
-    /// the session-opener prerequisite decide the result; nothing after them is sent. The result
-    /// is cached because repeating the previews per member row would exceed the batch session
-    /// preview budget.
+    /// Runs once per batch: the fresh gate and hash check guard the single snippet run, and the
+    /// read after it answers every member row, so later rows send nothing.
     fn start_batch(&mut self, plan_hash: &str) {
         let members = self.members.clone();
         let mut planned = Vec::new();
@@ -374,7 +423,8 @@ impl RemainsDelete<'_> {
             }
             rows.push((member.clone(), answer));
         }
-        let rejected = |text: String| BatchState::RejectedAll(text);
+        let rejected =
+            |text: String| BatchState::RejectedAll(text, vec![Vec::new(); members.len()]);
         if let Some((member, reason)) = rows.iter().find_map(|(member, row)| match row {
             GateRow::Rejected(reason) => Some((member.clone(), reason.clone())),
             _ => None,
@@ -387,7 +437,8 @@ impl RemainsDelete<'_> {
         let all_planned = rows
             .iter()
             .all(|(_, row)| matches!(row, GateRow::Planned { .. }));
-        let hash = sha256_hex(&batch_snippet(&planned));
+        let snippet = batch_snippet(&planned);
+        let hash = sha256_hex(&snippet);
         let stored_mismatch = self
             .row_hashes
             .iter()
@@ -402,6 +453,214 @@ impl RemainsDelete<'_> {
             ));
             return;
         }
-        self.batch = Some(BatchState::Checked(hash));
+        let result = self.run_snippet(&snippet);
+        let mut lines = distribute_lines(&members, &planned, &result);
+        let verdict = match result.verdict {
+            None | Some(Verdict::Refused) => {
+                self.batch = Some(BatchState::RejectedAll(run_text(&result), lines));
+                return;
+            }
+            Some(verdict) => verdict,
+        };
+        if matches!(verdict, Verdict::Failed | Verdict::Unknown) {
+            let note = format!(
+                "W: the snippet run ended {}; the answer comes from the read after the run",
+                verdict.token()
+            );
+            for member_lines in &mut lines {
+                member_lines.push(note.clone());
+            }
+        }
+        let answers = self.read_after_run(&members, verdict);
+        self.batch = Some(BatchState::AfterRun(BatchRun {
+            hash,
+            answers,
+            lines,
+        }));
+    }
+    fn run_snippet(&mut self, text: &str) -> RunResult {
+        if let Some(run) = self.run.as_mut() {
+            return run(text);
+        }
+        let raw = RawArgs {
+            kind: RunKind::Snippet,
+            target: "SNIPPET",
+            params: &[],
+            variant: None,
+            alv: None,
+            alv_columns: None,
+            max_output: None,
+        };
+        let args = match RunArgs::parse(&raw, Some(text)) {
+            Ok(args) => args,
+            Err(reason) => return RunResult::stopped(reason),
+        };
+        let nonce = random_nonce();
+        let settings = RunSettings {
+            connection: &self.env.connection,
+            args: &args,
+            backend: self.env.backend,
+            timeout: self.env.timeout,
+            cancel: &self.env.cancel,
+            max_output: DEFAULT_MAX_OUTPUT,
+            nonce: &nonce,
+            now_unix: unix_now(),
+        };
+        let Some(open) = self.open.as_deref_mut() else {
+            return RunResult::stopped("the batch has no session opener");
+        };
+        RunCall::new(&settings).execute(&mut *self.transport, None, open)
+    }
+    fn read_after_run(&mut self, members: &[String], verdict: Verdict) -> Vec<Answer> {
+        let list = members
+            .iter()
+            .map(|member| format!("CLAS {member}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text_of = |member: &str, reason: &str| {
+            format!(
+                "the read after the run failed for CLAS {member}: {reason}; the run verdict was {}; \
+                 the batch members were {list}",
+                verdict.token()
+            )
+        };
+        let cannot = |reason: &str| -> Vec<Answer> {
+            members
+                .iter()
+                .map(|member| Answer::CannotTell(text_of(member, reason)))
+                .collect()
+        };
+        let Some(open) = self.open.as_deref_mut() else {
+            return cannot("no session opener");
+        };
+        let mut session = match open() {
+            Ok(session) => session,
+            Err(error) => return cannot(&format!("cannot open a new session: {error}")),
+        };
+        let mut answers = Vec::with_capacity(members.len());
+        let mut stopped: Option<String> = None;
+        for member in members {
+            let read = match &stopped {
+                Some(reason) => Err(reason.clone()),
+                None => read_member(&mut *session, member),
+            };
+            match read {
+                Ok(answer) => answers.push(answer),
+                Err(reason) => {
+                    answers.push(Answer::CannotTell(text_of(member, &reason)));
+                    stopped = Some(reason);
+                }
+            }
+        }
+        let _ = session.close();
+        answers
+    }
+}
+
+fn run_text(result: &RunResult) -> String {
+    let stderr = result.outcome.stderr.trim();
+    let stdout = result.outcome.stdout.trim();
+    if !stderr.is_empty() {
+        stderr.to_owned()
+    } else if stdout.is_empty() {
+        format!("the snippet run ended with exit {}", result.outcome.exit)
+    } else {
+        stdout.to_owned()
+    }
+}
+
+fn distribute_lines(
+    members: &[String],
+    planned: &[(String, Vec<String>)],
+    result: &RunResult,
+) -> Vec<Vec<String>> {
+    let mut lines: Vec<Vec<String>> = vec![Vec::new(); members.len()];
+    for line in result.outcome.stdout.lines() {
+        let named = line
+            .strip_prefix("REMOVED ")
+            .or_else(|| line.strip_prefix("NOT_REMOVED "))
+            .map(|rest| rest.split(':').next().unwrap_or(rest));
+        let index = named
+            .and_then(|name| {
+                planned
+                    .iter()
+                    .position(|(_, includes)| includes.iter().any(|include| include == name))
+            })
+            .unwrap_or(0);
+        lines[index].push(line.to_owned());
+    }
+    for line in result
+        .outcome
+        .stderr
+        .lines()
+        .filter(|line| !line.is_empty())
+    {
+        lines[0].push(line.to_owned());
+    }
+    lines
+}
+
+fn read_member(transport: &mut dyn SadtTransport, name: &str) -> Result<Answer, String> {
+    let tadir = directory_row(transport, "CLAS", name)?;
+    let class = class_row(transport, name)?;
+    let (sources, sources_incomplete) =
+        after_includes(runner_class_includes(transport, name), "REPOSRC", name)?;
+    let (subc, subc_incomplete) =
+        after_includes(runner_class_trdir_includes(transport, name), "TRDIR", name)?;
+    let names: Vec<String> = sources
+        .into_iter()
+        .chain(subc)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut parts = Vec::new();
+    if tadir {
+        parts.push("object directory entry (TADIR)".to_owned());
+    }
+    if class {
+        parts.push("class definition row (SEOCLASS)".to_owned());
+    }
+    if !names.is_empty() {
+        let count = if sources_incomplete || subc_incomplete {
+            format!("{} or more", names.len())
+        } else {
+            names.len().to_string()
+        };
+        parts.push(format!(
+            "{count} class-pool includes ({})",
+            include_list(&names)
+        ));
+    }
+    Ok(if parts.is_empty() {
+        Answer::Clean
+    } else {
+        Answer::Remains(parts.join(" and "))
+    })
+}
+
+fn after_includes(
+    read: Result<Includes, String>,
+    table: &str,
+    name: &str,
+) -> Result<(Vec<String>, bool), String> {
+    match read {
+        Ok(Includes::Found(names)) => Ok((names, false)),
+        Ok(Includes::Incomplete(names)) if names.is_empty() => Err(format!(
+            "{table} returned the row limit of {} for CLAS {name}; the include list would not be \
+             exact",
+            Includes::LIMIT
+        )),
+        Ok(Includes::Incomplete(names)) => Ok((names, true)),
+        Err(reason) => Err(reason),
+    }
+}
+
+/// Mirrors `include_list` of the ADT delete backend so both remains lines show the same names.
+fn include_list(names: &[String]) -> String {
+    let shown = names.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > 8 {
+        format!("{shown}, ...")
+    } else {
+        shown
     }
 }
