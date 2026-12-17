@@ -273,6 +273,13 @@ pub trait DeleteBackend {
         self.delete(kind, name, tr)
     }
 
+    /// The plan hash of every row for which [`Self::plans_in_run`] is true, as
+    /// `(kind, name, hash)`, given once after `begin` and before the first `delete_planned`, so a
+    /// backend that runs the whole batch at its first row can compare every row before anything
+    /// runs. The strings are borrowed from the plan; a backend keeps only what it needs, bounded
+    /// by its own batch.
+    fn preflight_hashes(&mut self, _rows: &[(DeleteKind, &str, &str)]) {}
+
     /// What the backend printed for the row it handled last (taken once): printed after the row
     /// header and before the plan lines or the status.
     fn take_lines(&mut self) -> Vec<String> {
@@ -1035,6 +1042,20 @@ pub fn execute_until(
 
     backend.begin(&rows, tr.as_deref())?;
     programs_before_includes(backend, &mut rows);
+
+    let mut hashes: Vec<(DeleteKind, &str, &str)> = Vec::new();
+    for (kind, name) in &rows {
+        if !backend.plans_in_run(*kind) {
+            continue;
+        }
+        let hash = plan
+            .objects
+            .iter()
+            .find(|(planned, planned_name, _)| planned == kind.token() && *planned_name == *name)
+            .map_or("", |(_, _, hash)| hash.as_str());
+        hashes.push((*kind, name.as_str(), hash));
+    }
+    backend.preflight_hashes(&hashes);
 
     let mixed = has_extension(&rows);
 

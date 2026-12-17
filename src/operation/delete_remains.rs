@@ -34,6 +34,8 @@ const NOT_YET: &str = "--remains cannot delete yet";
 const CHECKED_NOT_YET: &str =
     "--remains cannot delete yet: the check before the run passed; nothing ran";
 const NOT_CLAS: &str = "--remains removes only the remains of a half-deleted CLAS;";
+/// The length of a `sha256_hex` digest, the format of the batch hash.
+const HASH_LEN: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct RemainsEnv {
@@ -74,6 +76,7 @@ pub struct RemainsDelete<'a> {
     gate: Option<Gate>,
     open: Option<&'a mut Opener<'a>>,
     batch: Option<BatchState>,
+    row_hashes: Vec<Option<String>>,
 }
 
 impl<'a> RemainsDelete<'a> {
@@ -85,6 +88,7 @@ impl<'a> RemainsDelete<'a> {
             gate: None,
             open: None,
             batch: None,
+            row_hashes: Vec::new(),
         }
     }
     /// The opener the run cycle and the read after the run use.
@@ -254,6 +258,7 @@ impl DeleteBackend for RemainsDelete<'_> {
     fn begin(&mut self, rows: &[(DeleteKind, String)], _tr: Option<&str>) -> Result<(), String> {
         self.gate = None;
         self.batch = None;
+        self.row_hashes.clear();
         self.members = rows
             .iter()
             .filter(|(kind, name)| {
@@ -270,6 +275,17 @@ impl DeleteBackend for RemainsDelete<'_> {
     }
     fn plans_in_run(&self, kind: DeleteKind) -> bool {
         kind == DeleteKind::Clas
+    }
+    /// Keeps a bounded copy of the member hashes only: the plan file has no length limit on a
+    /// hash, so a string that is not a digest length becomes the invalid marker `None`.
+    fn preflight_hashes(&mut self, rows: &[(DeleteKind, &str, &str)]) {
+        for (_, name, hash) in rows {
+            if !self.members.iter().any(|member| member == *name) {
+                continue;
+            }
+            self.row_hashes
+                .push((hash.len() == HASH_LEN).then(|| (*hash).to_owned()));
+        }
     }
     fn plan_row(&mut self, kind: DeleteKind, name: &str, _tr: Option<&str>) -> RowPlan {
         if kind != DeleteKind::Clas {
@@ -372,7 +388,11 @@ impl RemainsDelete<'_> {
             .iter()
             .all(|(_, row)| matches!(row, GateRow::Planned { .. }));
         let hash = sha256_hex(&batch_snippet(&planned));
-        if !all_planned || hash != plan_hash {
+        let stored_mismatch = self
+            .row_hashes
+            .iter()
+            .any(|stored| stored.as_deref() != Some(hash.as_str()));
+        if !all_planned || hash != plan_hash || stored_mismatch {
             self.batch = Some(rejected(PLAN_CHANGED.to_owned()));
             return;
         }
