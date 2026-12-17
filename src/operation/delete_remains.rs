@@ -4,8 +4,10 @@ use crate::cli::{DeleteKind, RunKind};
 use crate::config::Connection;
 use crate::domain::Status;
 use crate::operation::delete::{
-    DeleteBackend, DeleteReply, ObjectFacts, Reconcile, RowPlan, in_scope, is_self, sha256_hex,
+    DeleteBackend, DeleteReply, ObjectFacts, PLAN_CHANGED, Reconcile, RowPlan, in_scope, is_self,
+    self_rejection, sha256_hex,
 };
+use crate::operation::delete_adt::Opener;
 use crate::operation::deploy::CancelFlag;
 use crate::operation::run::DEFAULT_TIMEOUT_SECS;
 use crate::operation::run_plan::{RawArgs, RunArgs};
@@ -29,6 +31,8 @@ pub const GATE_PREVIEWS: usize = 4;
 pub const MAX_REMAINS_ROWS: usize = (SESSION_PREVIEWS - SIMULATE_PREVIEWS) / GATE_PREVIEWS;
 const HALF_DELETED_TADIR: &str = "object directory entry (TADIR)";
 const NOT_YET: &str = "--remains cannot delete yet";
+const CHECKED_NOT_YET: &str =
+    "--remains cannot delete yet: the check before the run passed; nothing ran";
 const NOT_CLAS: &str = "--remains removes only the remains of a half-deleted CLAS;";
 
 #[derive(Clone, Debug)]
@@ -57,11 +61,19 @@ enum GateRow {
 }
 
 struct Gate(Vec<(String, GateRow)>, String, Vec<String>, Option<usize>);
+enum BatchState {
+    /// The check before the run rejected every member row with this text.
+    RejectedAll(String),
+    /// The check passed for this batch hash; every member row answers the stop.
+    Checked(String),
+}
 pub struct RemainsDelete<'a> {
     transport: &'a mut dyn SadtTransport,
     env: RemainsEnv,
     members: Vec<String>,
     gate: Option<Gate>,
+    open: Option<&'a mut Opener<'a>>,
+    batch: Option<BatchState>,
 }
 
 impl<'a> RemainsDelete<'a> {
@@ -71,7 +83,14 @@ impl<'a> RemainsDelete<'a> {
             env,
             members: Vec::new(),
             gate: None,
+            open: None,
+            batch: None,
         }
+    }
+    /// The opener the run cycle and the read after the run use.
+    pub fn with_open(mut self, open: &'a mut Opener<'a>) -> Self {
+        self.open = Some(open);
+        self
     }
     fn gate_once(&mut self) {
         if self.gate.is_some() {
@@ -234,6 +253,7 @@ impl DeleteBackend for RemainsDelete<'_> {
     }
     fn begin(&mut self, rows: &[(DeleteKind, String)], _tr: Option<&str>) -> Result<(), String> {
         self.gate = None;
+        self.batch = None;
         self.members = rows
             .iter()
             .filter(|(kind, name)| {
@@ -286,11 +306,82 @@ impl DeleteBackend for RemainsDelete<'_> {
     }
     fn delete_planned(
         &mut self,
-        _kind: DeleteKind,
-        _name: &str,
+        kind: DeleteKind,
+        name: &str,
         _tr: Option<&str>,
-        _plan_hash: &str,
+        plan_hash: &str,
     ) -> DeleteReply {
-        DeleteReply::Rejected(NOT_YET.to_owned())
+        if kind != DeleteKind::Clas {
+            return DeleteReply::Rejected(format!("{NOT_CLAS} {kind} {name} is not a CLAS row"));
+        }
+
+        if is_self(kind, name, None) {
+            return DeleteReply::Rejected(self_rejection(kind, name));
+        }
+
+        if !self.members.iter().any(|member| member == name) {
+            return DeleteReply::Rejected(format!(
+                "CLAS {name} is not a member of this --remains batch"
+            ));
+        }
+
+        if self.batch.is_none() {
+            self.start_batch(plan_hash);
+        }
+
+        let Some(state) = self.batch.as_ref() else {
+            return DeleteReply::Rejected("the --remains check did not run".to_owned());
+        };
+        match state {
+            BatchState::RejectedAll(text) => DeleteReply::Rejected(text.clone()),
+            BatchState::Checked(hash) if hash != plan_hash => {
+                DeleteReply::Rejected(PLAN_CHANGED.to_owned())
+            }
+            BatchState::Checked(_) => DeleteReply::Rejected(CHECKED_NOT_YET.to_owned()),
+        }
+    }
+}
+
+impl RemainsDelete<'_> {
+    /// Runs once per batch on the first member row: the fresh gate, the plan-hash comparison and
+    /// the session-opener prerequisite decide the result; nothing after them is sent. The result
+    /// is cached because repeating the previews per member row would exceed the batch session
+    /// preview budget.
+    fn start_batch(&mut self, plan_hash: &str) {
+        let members = self.members.clone();
+        let mut planned = Vec::new();
+        let mut rows = Vec::new();
+        for member in &members {
+            let answer = self.gate_member(member);
+            if let GateRow::Planned { includes } = &answer {
+                planned.push((member.clone(), includes.clone()));
+            }
+            rows.push((member.clone(), answer));
+        }
+        let rejected = |text: String| BatchState::RejectedAll(text);
+        if let Some((member, reason)) = rows.iter().find_map(|(member, row)| match row {
+            GateRow::Rejected(reason) => Some((member.clone(), reason.clone())),
+            _ => None,
+        }) {
+            let text =
+                format!("the check before the run failed for CLAS {member}: {reason}; nothing ran");
+            self.batch = Some(rejected(text));
+            return;
+        }
+        let all_planned = rows
+            .iter()
+            .all(|(_, row)| matches!(row, GateRow::Planned { .. }));
+        let hash = sha256_hex(&batch_snippet(&planned));
+        if !all_planned || hash != plan_hash {
+            self.batch = Some(rejected(PLAN_CHANGED.to_owned()));
+            return;
+        }
+        if self.open.is_none() {
+            self.batch = Some(rejected(
+                "--remains needs a session opener; nothing ran".to_owned(),
+            ));
+            return;
+        }
+        self.batch = Some(BatchState::Checked(hash));
     }
 }

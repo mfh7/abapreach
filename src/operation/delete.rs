@@ -18,7 +18,7 @@ use std::fmt;
 use std::path::Path;
 
 const NO_ACTIVE: &str = "NO_ACTIVE";
-const PLAN_CHANGED: &str = "Plan changed since simulate; simulate again";
+pub(crate) const PLAN_CHANGED: &str = "Plan changed since simulate; simulate again";
 const LOCK_MAY_REMAIN: &str = "W: a lock may remain on the object";
 const GUARDS_ACTIVE: &str = "guards active: Z/Y scope, self-guard, lock request agreement at execute, \
 request owner when the lock names it, foreign_inactive (policy {policy}), plan hash";
@@ -550,7 +550,7 @@ struct Ready {
     contents: Vec<String>,
 }
 
-fn self_rejection(kind: DeleteKind, name: &str) -> String {
+pub(crate) fn self_rejection(kind: DeleteKind, name: &str) -> String {
     format!("Self-guard: {kind} {name} belongs to this deploy tool; delete rejected")
 }
 
