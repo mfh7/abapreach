@@ -240,6 +240,26 @@ Both backends use the same check request, output format and exit codes. See
 Offline tests cover both backends. Live timing and any differences between ADT HTTP, RFC-GUI and
 RFC-SDK are for the release checks.
 
+### 19. Removing half-deleted class includes uses a temporary class (0.19.0)
+
+In a probe before the release, the 7.50, 7.40 and 758 systems all refused this ADT lock request
+with HTTP 403:
+
+```text
+POST /sap/bc/adt/programs/includes/<padded name>?_action=LOCK&accessMode=MODIFY
+```
+
+In the same probe, a snippet calling `RS_DELETE_PROGRAM` with `force_delete_used_includes = 'X'`
+removed a method include from a half-deleted test class on all three systems: 7.50 and 758 over
+ADT HTTP, and 7.40 over RFC SADT. Without that parameter, the 7.50 system returned `sy-subrc 1`
+and kept the include.
+
+The CLI uses data preview on the batch's backend to read the tables and one temporary class, as
+in `run SNIPPET`, to run the removal. This repository describes no reference command for this
+operation. Offline tests cover the CLI on a fake runner. The release plan calls for one live
+check per path (ADT HTTP, RFC-GUI and RFC-SDK). There are no results for those checks yet. See
+[the class remains rules](deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
+
 ## `create PROG` grammar (0.15.0)
 
 The 0.15.0 grammar covers the create and delete cases of the reference test suite

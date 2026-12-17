@@ -943,6 +943,18 @@ abapreach delete PROG:ZEXAMPLE --plan delete.plan --conn A4H_001
 Add `--tr TRKORR` when the object is transportable. Delete has a reconciliation and recovery
 path; see [Deploy safety: Delete](deploy-safety.md#delete).
 
+To remove leftover includes from a half-deleted class, simulate with `--remains` first. The
+simulate prints `WILL REMOVE <include>` for each include. The check after the delete run reports
+`DELETED`, `HALF_DELETED` or `PARTIAL` for the class. `--remains` takes only `CLAS` rows, up to 8
+per command, and leaves the `TADIR` entry in place. See
+[class remains cleanup](deploy-safety.md#remove-the-remains-of-a-half-deleted-class) for the
+checks and recovery steps.
+
+```text
+abapreach delete CLAS:ZCL_EXAMPLE --remains --simulate --plan remains.plan --conn A4H_001
+abapreach delete CLAS:ZCL_EXAMPLE --remains --plan remains.plan --conn A4H_001
+```
+
 To use ABAPReach from an AI assistant, see [MCP server](mcp.md).
 
 ## Run SQL with joins
