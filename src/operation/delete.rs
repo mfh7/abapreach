@@ -185,6 +185,9 @@ pub enum RowPlan {
     /// The reason, as the run reported it.
     Rejected(String),
     NotFound,
+    /// The object is gone and what remains of it, one line: the row prints the normal
+    /// `HALF_DELETED` answer and is not planned.
+    HalfDeleted(String),
     Ready {
         /// The hash of the live definition: the plan hash of the row, which the delete sends back.
         hash: String,
@@ -422,7 +425,7 @@ pub(crate) fn prepare(
 
 /// The `check_delete_self` baseline plus the spec's `YFM_UTILS_*` function modules. `group` is
 /// the function group of a FUNC, once known.
-fn is_self(kind: DeleteKind, name: &str, group: Option<&str>) -> bool {
+pub(crate) fn is_self(kind: DeleteKind, name: &str, group: Option<&str>) -> bool {
     let class = || {
         SELF_CLASS_PREFIXES
             .iter()
@@ -481,7 +484,7 @@ fn where_used_line(entry: &str) -> String {
     }
 }
 
-fn in_scope(name: &str) -> bool {
+pub(crate) fn in_scope(name: &str) -> bool {
     name.starts_with(['Z', 'Y'])
 }
 
@@ -665,6 +668,7 @@ fn evaluate(
         return match backend.plan_row(kind, name, tr) {
             RowPlan::Rejected(reason) => Eval::Rejected(reason),
             RowPlan::NotFound => Eval::NotFound,
+            RowPlan::HalfDeleted(remains) => Eval::HalfDeleted(remains),
             RowPlan::Ready { hash, tr, lines } => Eval::Ready(Ready {
                 lines,
                 hash,
