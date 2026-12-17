@@ -518,7 +518,7 @@ fn tool_arguments_follow_the_contract() {
     );
     assert_eq!(
         properties("abap_delete"),
-        set(&["conn", "objects", "tr", "plan_token"])
+        set(&["conn", "objects", "tr", "plan_token", "remains"])
     );
     assert_eq!(
         (rows["minimum"].clone(), rows["maximum"].clone()),

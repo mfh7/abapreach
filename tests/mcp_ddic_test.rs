@@ -2,7 +2,8 @@
 //! arguments, the plan token bindings, `mcp_write` (`off`, `confirm`, `token`) for writes and for
 //! reads, the confirmation from run 1 of a deploy, the always-asked delete, the single in-flight
 //! slot, the scrub, and the leftover classes in the data of the call. A fake client and the fake
-//! SAP of the runner tests answer; no SAP.
+//! SAP of the runner tests answer; no SAP. A `remains` delete runs its batch on the remains
+//! backend, is refused when the run policy is off, and is bound into its plan token.
 
 mod common;
 mod mcprig;
@@ -12,6 +13,7 @@ use abapreach::hash::{normalize, source_hash};
 use abapreach::mcp::{Server, ToolHandler, ToolResult, serve_with, tool_list_for};
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::McpTools;
+use abapreach::mcp_write::{Limits, Operation, Ticket, confirmation_summary};
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::runner_reconcile::Clock;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
@@ -22,6 +24,7 @@ use common::runner_fake::{
 use mcprig::{FakeSession, HOST, PASSWORD, Rig, rig, token_of};
 use serde_json::{Map, Value, json};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1194,6 +1197,401 @@ fn a_mixed_delete_whose_runner_row_ran_is_never_replayed_over_rfc() {
         "the batch keeps its own report: {}",
         result.text
     );
+}
+
+fn method_include(class: &str) -> String {
+    format!("{class:=<30}CM001")
+}
+
+/// A stateful fake whose class-pool include previews answer the includes of `classes`, whose
+/// classrun POST leaves the includes of `kept`, and whose classrun reply prints `lines` with the
+/// run mode `RUN_SNIPPET` and status `RAN`.
+fn remains_lab(policies: &str, classes: &[&str], kept: &[&str], lines: &[String]) -> Lab {
+    let lab = lab(policies, Box::new(|_| World::default()));
+    // The fake preview replies carry no context cookie, so the snippet path would read the
+    // ADT HTTP session as stateless while RFC is configured. The connection runs ADT only.
+    let path = lab.rig.env["ABAP_CONNECTIONS"].clone();
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+
+    for server in config["servers"].as_array_mut().unwrap() {
+        if let Some(server) = server.as_object_mut() {
+            server.remove("rfc");
+        }
+    }
+
+    std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
+
+    let includes: Vec<String> = classes.iter().map(|class| method_include(class)).collect();
+    let after: Vec<String> = kept.iter().map(|class| method_include(class)).collect();
+    let body: Vec<String> = lines.iter().map(|line| row(line)).collect();
+
+    {
+        let mut sap = lab.sessions.sap.borrow_mut();
+
+        sap.includes = includes;
+        sap.includes_after_post = Some(after);
+        sap.reply_with = Some(Box::new(move |source: &str| {
+            run_output(
+                &value(&payload_of(source), "NONCE"),
+                "RUN_SNIPPET",
+                &body,
+                "RAN",
+            )
+        }));
+    }
+
+    lab
+}
+
+#[test]
+fn a_remains_delete_over_mcp_is_asked_runs_once_and_answers_each_row() {
+    let inc_a = method_include("ZCL_A");
+    let inc_b = method_include("ZCL_B");
+    let mut lab = remains_lab(
+        TOKEN,
+        &["ZCL_A", "ZCL_B"],
+        &["ZCL_B"],
+        &[
+            format!("REMOVED {inc_a}"),
+            format!("NOT_REMOVED {inc_b}: RS_DELETE_PROGRAM sy-subrc 4 message SR 001"),
+        ],
+    );
+    let arguments = with(
+        delete(&["CLAS:zcl_a", "CLAS:zcl_b"]),
+        json!({"remains": true}),
+    );
+    let simulated = lab.plain("abap_delete_simulate", arguments.clone());
+
+    assert_ok(&simulated);
+    let token = token_of(&simulated);
+    let blind = lab.plain("abap_delete", with_token(arguments.clone(), &token));
+
+    assert_error(&blind, "abap_delete always needs a human confirmation");
+    assert_eq!(lab.posts(), 0);
+
+    let simulated = lab.plain("abap_delete_simulate", arguments.clone());
+
+    assert_ok(&simulated);
+    assert!(
+        simulated.text.contains(&format!("WILL REMOVE {inc_a}")),
+        "{}",
+        simulated.text
+    );
+    assert_eq!(lab.posts(), 0);
+
+    let token = token_of(&simulated);
+    let mut session = FakeSession::typing("DELETE 2");
+    let deleted = lab.call(&mut session, "abap_delete", with_token(arguments, &token));
+
+    assert_eq!(session.asked(), 1, "{:?}", session.forms);
+    let message = &session.forms[0].0.message;
+
+    for fragment in [
+        "DELETE (permanent)",
+        "CLAS:ZCL_A",
+        "a temporary class is created in $TMP",
+    ] {
+        assert!(message.contains(fragment), "{fragment} in {message}");
+    }
+
+    assert_eq!(lab.posts(), 1, "{}", deleted.text);
+    assert!(deleted.is_error, "{}", deleted.text);
+    let objects: Vec<(String, String)> = deleted.structured["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|object| {
+            (
+                object["name"].as_str().unwrap().to_owned(),
+                object["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        objects,
+        [
+            ("ZCL_A".to_owned(), "DELETED".to_owned()),
+            ("ZCL_B".to_owned(), "HALF_DELETED".to_owned())
+        ],
+        "{}",
+        deleted.text
+    );
+    assert!(
+        deleted.text.contains(&format!("REMOVED {inc_a}")),
+        "{}",
+        deleted.text
+    );
+    assert!(
+        deleted.text.contains(&format!(
+            "CLAS ZCL_B is half-deleted: 1 class-pool includes ({inc_b})"
+        )),
+        "{}",
+        deleted.text
+    );
+}
+
+#[test]
+fn a_delete_summary_names_the_temporary_class_for_remains_only() {
+    let connection = Connection::test_insecure();
+    let plain = Ticket::new(
+        Operation::Delete,
+        "DEV_100",
+        BTreeMap::from([("objects".to_owned(), "CLAS:ZCL_A".to_owned())]),
+    );
+    let remains = Ticket::new(
+        Operation::Delete,
+        "DEV_100",
+        BTreeMap::from([
+            ("objects".to_owned(), "CLAS:ZCL_A".to_owned()),
+            ("remains".to_owned(), "true".to_owned()),
+        ]),
+    );
+    let footprint = "a temporary class is created in $TMP";
+
+    assert!(!confirmation_summary(&connection, &plain).contains(footprint));
+    assert_eq!(
+        confirmation_summary(&connection, &remains)
+            .matches(footprint)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_remains_batch_whose_run_outlasts_the_deadline_skips_the_next_row_and_never_runs_twice() {
+    let inc_a = method_include("ZCL_A");
+    let inc_b = method_include("ZCL_B");
+    let mut lab = remains_lab(
+        TOKEN,
+        &["ZCL_A", "ZCL_B"],
+        &[],
+        &[format!("REMOVED {inc_a}"), format!("REMOVED {inc_b}")],
+    );
+    let arguments = with(
+        delete(&["CLAS:zcl_a", "CLAS:zcl_b"]),
+        json!({"remains": true}),
+    );
+    let simulated = lab.plain("abap_delete_simulate", arguments.clone());
+
+    assert_ok(&simulated);
+    let token = token_of(&simulated);
+
+    // The classrun POST is the one reply that outlasts the call deadline.
+    let inner = lab
+        .sessions
+        .sap
+        .borrow_mut()
+        .reply_with
+        .take()
+        .expect("scripted classrun reply");
+
+    lab.sessions.sap.borrow_mut().reply_with = Some(Box::new(move |source: &str| {
+        thread::sleep(Duration::from_millis(400));
+        inner(source)
+    }));
+
+    let mut session = FakeSession::typing("DELETE 2");
+    let call_arguments = with_token(arguments, &token);
+    let result = {
+        let mut tools = McpTools::new(
+            ReadTools::new(lab.rig.config(), lab.rig.env.clone(), &mut lab.sessions),
+            lab.rig.gate.clone(),
+        )
+        .with_limits(Limits {
+            call: Duration::from_millis(250),
+            ..Limits::default()
+        });
+
+        tools.call_in(
+            "abap_delete",
+            call_arguments.as_object().unwrap(),
+            &mut session,
+        )
+    };
+
+    assert_eq!(lab.posts(), 1, "{}", result.text);
+    assert!(
+        result.text.contains(
+            "W: stopped before CLAS ZCL_B: the time limit or a cancellation; the rest is SKIPPED"
+        ),
+        "{}",
+        result.text
+    );
+    let objects: Vec<(String, String)> = result.structured["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|object| {
+            (
+                object["name"].as_str().unwrap().to_owned(),
+                object["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        objects,
+        [
+            ("ZCL_A".to_owned(), "DELETED".to_owned()),
+            ("ZCL_B".to_owned(), "SKIPPED".to_owned())
+        ],
+        "{}",
+        result.text
+    );
+}
+
+#[test]
+fn a_plan_token_binds_remains_in_both_directions() {
+    let mut lab = remains_lab(TOKEN, &["ZCL_A"], &[], &[]);
+    let simulated = lab.plain(
+        "abap_delete_simulate",
+        with(delete(&["CLAS:zcl_a"]), json!({"remains": true})),
+    );
+
+    assert_ok(&simulated);
+    let token = token_of(&simulated);
+    let mut session = FakeSession::new(true);
+    let result = lab.call(
+        &mut session,
+        "abap_delete",
+        with_token(delete(&["CLAS:zcl_a"]), &token),
+    );
+
+    assert_error(
+        &result,
+        "plan_token does not match this call (arguments differ)",
+    );
+    assert_eq!(session.asked(), 0);
+    assert_eq!(lab.posts(), 0);
+
+    let mut lab = self::lab(TOKEN, present());
+    let simulated = lab.plain("abap_delete_simulate", delete(&["DTEL:zdtel"]));
+
+    assert_ok(&simulated);
+    let token = token_of(&simulated);
+    let posts = lab.posts();
+    let mut session = FakeSession::new(true);
+    let result = lab.call(
+        &mut session,
+        "abap_delete",
+        with_token(
+            with(delete(&["DTEL:zdtel"]), json!({"remains": true})),
+            &token,
+        ),
+    );
+
+    assert_error(
+        &result,
+        "plan_token does not match this call (arguments differ)",
+    );
+    assert_eq!(session.asked(), 0);
+    assert_eq!(lab.posts(), posts);
+}
+
+#[test]
+fn remains_with_run_off_is_refused_over_mcp_before_any_connection() {
+    let mut lab = self::lab(r#"{"mcp_write":"token","run":"off"}"#, present());
+    let arguments = with(delete(&["CLAS:zcl_a"]), json!({"remains": true}));
+    let mut session = FakeSession::new(true);
+    let simulated = lab.call(&mut session, "abap_delete_simulate", arguments.clone());
+
+    assert_eq!(simulated.text, "STOP: run is off for DEV_100 (policy run)");
+    assert_eq!(lab.opened(), (0, 0));
+    assert_eq!(session.asked(), 0);
+
+    let deleted = lab.call(
+        &mut session,
+        "abap_delete",
+        with_token(arguments, "deadbeef"),
+    );
+
+    assert_eq!(deleted.text, "STOP: run is off for DEV_100 (policy run)");
+    assert_eq!(lab.opened(), (0, 0));
+    assert_eq!(session.asked(), 0);
+
+    let simulated = lab.plain("abap_delete_simulate", delete(&["DTEL:zdtel"]));
+
+    assert_ok(&simulated);
+}
+
+#[test]
+fn a_remains_simulate_over_mcp_answers_rows_that_are_not_clas_and_issues_no_token() {
+    let mut lab = remains_lab(TOKEN, &["ZCL_A"], &[], &[]);
+    let result = lab.plain(
+        "abap_delete_simulate",
+        with(
+            delete(&["CLAS:zcl_a", "PROG:zprog", "DTEL:zdtel", "DTEL:zdtel2"]),
+            json!({"remains": true}),
+        ),
+    );
+
+    assert!(result.is_error, "{}", result.text);
+    assert!(
+        result.structured.get("plan_token").is_none(),
+        "{}",
+        result.structured
+    );
+    let objects = result.structured["objects"].as_array().unwrap();
+    let field = |name: &str, key: &str| {
+        objects
+            .iter()
+            .find(|object| object["name"] == name)
+            .unwrap()[key]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    assert_eq!(field("ZPROG", "status"), "REJECTED");
+    assert!(
+        field("ZPROG", "reason").contains(
+            "--remains removes only the remains of a half-deleted CLAS; PROG ZPROG is not a CLAS row"
+        ),
+        "{}",
+        result.text
+    );
+    for name in ["ZDTEL", "ZDTEL2"] {
+        assert_eq!(field(name, "status"), "REJECTED");
+        assert!(
+            field(name, "reason").contains(&format!("DTEL {name} is not a CLAS row")),
+            "{name}: {}",
+            result.text
+        );
+    }
+    assert_eq!(lab.classes(), 0);
+    assert_eq!(lab.posts(), 0);
+    let sap = lab.sessions.sap.borrow();
+    let log: Vec<&str> = sap.log.iter().map(|(_, line)| line.as_str()).collect();
+
+    assert!(
+        !log.iter()
+            .any(|line| line.contains("/sap/bc/adt/oo/classes")),
+        "{log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|line| line.contains("/sap/bc/adt/oo/classrun/")),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn a_remains_call_takes_at_most_eight_classes() {
+    let names: Vec<String> = (1..=9).map(|index| format!("CLAS:zcl_{index}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut lab = remains_lab(TOKEN, &[], &[], &[]);
+    let result = lab.plain(
+        "abap_delete_simulate",
+        with(delete(&names), json!({"remains": true})),
+    );
+
+    assert_error(
+        &result,
+        "STOP: --remains takes at most 8 classes per command; split the batch",
+    );
+    assert_eq!(lab.posts(), 0);
+    assert_eq!(lab.sessions.sap.borrow().previews, 0);
 }
 
 // ---- the secret guard of a DDIC deploy -------------------------------------------------------------

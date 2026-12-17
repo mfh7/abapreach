@@ -32,12 +32,13 @@ use crate::operation::create::{CreateInput, CreateProg};
 use crate::operation::delete::{self, Context, DeleteBackend, DeleteReport, Plan, sha256_hex};
 use crate::operation::delete_adt::{AdtDelete, NO_STATEFUL_SESSION};
 use crate::operation::delete_ddic::{DdicDelete, DdicEnv, RunnerBatch, batch_unsent_failure};
+use crate::operation::delete_remains::{RemainsDelete, RemainsEnv};
 use crate::operation::deploy::{
     CancelFlag, Change, DeployInput, DeployProg, DeployScope, DeploySource, NEW_INCLUDE_WARNING,
     known_lock_handles,
 };
 use crate::operation::runner_reconcile::Clock as WaitClock;
-use crate::policy::{Confirmer, McpWrite};
+use crate::policy::{Confirmer, McpWrite, RunPolicy};
 use crate::transport::rfc::FunctionApi;
 use crate::transport::{SadtTransport, TransportError};
 use clap::ValueEnum;
@@ -1036,6 +1037,14 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
     ) -> Result<ToolResult, String> {
         let mut deadline = Deadline::start(self.limits.call);
         let connection = self.writer(arguments)?;
+        let remains = flag(arguments, "remains")?;
+
+        // A remains batch runs a generated snippet, so a connection whose run policy is off
+        // refuses it like the run command, simulate included.
+        if remains && connection.policies.run == RunPolicy::Off {
+            return Err(format!("run is off for {} (policy run)", connection.id));
+        }
+
         let extension_kinds = self.extension_kinds(Verbs::DELETE);
         let targets = targets(arguments, &extension_kinds)?;
         let tr = optional(arguments, "tr")?;
@@ -1043,13 +1052,19 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         let empty = Registry::new();
         let registry = registry.unwrap_or(&empty);
         let mut batch_kinds: Vec<ExtensionKind> = Vec::new();
-        let runner_rows = runner::check_delete_rows(&targets, tr)?;
+        let runner_rows = if remains {
+            0
+        } else {
+            runner::check_delete_rows(&targets, tr)?
+        };
 
-        for target in &targets {
-            if let DeleteKind::Extension(kind) = target.kind
-                && !batch_kinds.contains(&kind)
-            {
-                batch_kinds.push(kind);
+        if !remains {
+            for target in &targets {
+                if let DeleteKind::Extension(kind) = target.kind
+                    && !batch_kinds.contains(&kind)
+                {
+                    batch_kinds.push(kind);
+                }
             }
         }
 
@@ -1073,7 +1088,11 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         let ticket = Ticket::new(
             Operation::Delete,
             connection.id.clone(),
-            bind([("objects", Some(objects.join("\n"))), ("tr", normalized_tr)]),
+            bind([
+                ("objects", Some(objects.join("\n"))),
+                ("tr", normalized_tr),
+                ("remains", remains.then(|| "true".to_owned())),
+            ]),
         );
         let stored = if execute {
             Some(self.authorize(&connection, arguments, &ticket, session, &mut deadline)?)
@@ -1107,6 +1126,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             plan: plan.as_ref(),
             deadline: &deadline,
             runner: runner_rows > 0,
+            remains,
             wait_clock: self.wait_clock.clone(),
             selected: None,
             report: None,
@@ -1420,6 +1440,8 @@ struct DeleteCall<'a> {
     deadline: &'a Deadline,
     /// The batch has a DDIC or transaction row: those rows run in their own temporary class.
     runner: bool,
+    /// The batch removes the remains of half-deleted classes on its own backend.
+    remains: bool,
     wait_clock: Option<WaitClockFactory>,
     selected: Option<BackendKind>,
     report: Option<DeleteReport>,
@@ -1501,6 +1523,10 @@ impl DeleteCall<'_> {
             .noted(note);
         }
 
+        if self.remains {
+            return self.attempt_remains(transport, selection, cancel, fresh);
+        }
+
         if self.runner {
             return self.attempt_runner(transport, selection, cancel, fresh);
         }
@@ -1542,6 +1568,31 @@ impl DeleteCall<'_> {
         let fallback = unsent.filter(|_| !sent && !cancel.is_set() && !self.deadline.passed());
 
         self.conclude(result, fallback, fresh_note, note)
+    }
+
+    /// A remains batch runs the whole plan on the remains backend. The stateful check is the only
+    /// point that may move the batch to RFC, so no fallback follows.
+    fn attempt_remains(
+        &mut self,
+        transport: &mut dyn SadtTransport,
+        selection: &Selection,
+        cancel: &CancelFlag,
+        fresh: &mut dyn FnMut() -> Opened,
+    ) -> Attempt {
+        let mut open = || fresh();
+        let result = {
+            let mut backend = RemainsDelete::new(
+                &mut *transport,
+                RemainsEnv::of(self.connection, selection.backend, cancel.clone()),
+            )
+            .with_open(&mut open);
+
+            self.run(&mut backend, cancel)
+                .map_err(|message| backend.begin_failure(&message))
+        };
+        let note = end_session(transport);
+
+        self.conclude(result, None, None, note)
     }
 
     /// A batch with a DDIC or transaction row: those rows run in their own temporary class and the
@@ -1692,18 +1743,23 @@ fn listing_of(report: &delete::DeleteReport) -> Vec<String> {
         .collect()
 }
 
-/// Whether the operation of a ticket runs a temporary class: its type, or a row of its batch, is
-/// a DDIC or transaction type or `TEXT`.
+/// Whether the operation of a ticket runs a temporary class: a remains delete, or a type or row
+/// of its batch that is a DDIC or transaction type or `TEXT`.
 fn uses_runner(ticket: &Ticket) -> bool {
     let rows = ticket.fields.get("objects").map_or("", String::as_str);
-
-    ticket
+    let remains = ticket
         .fields
-        .get("type")
-        .map(String::as_str)
-        .into_iter()
-        .chain(rows.lines().filter_map(|row| row.split(':').next()))
-        .any(crate::mcp::is_runner_type)
+        .get("remains")
+        .is_some_and(|value| value == "true");
+
+    remains
+        || ticket
+            .fields
+            .get("type")
+            .map(String::as_str)
+            .into_iter()
+            .chain(rows.lines().filter_map(|row| row.split(':').next()))
+            .any(crate::mcp::is_runner_type)
 }
 
 /// The lines of the run-1 preview of a DDIC deploy: the class, the size of the change, a bounded
