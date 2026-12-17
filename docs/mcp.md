@@ -172,17 +172,18 @@ Write tools (listed only when `mcp_write` is `token` or `confirm`):
   [rules for half-deleted classes](deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
   The default is `false`. Omitting `remains` keeps the existing behavior, including `HALF_DELETED`.
   A call with `remains: true` takes up to 8 eligible classes. A `CLAS` row counts only if its name
-  starts with `Z` or `Y` and it passes the check against deleting ABAPReach's own objects.
+  starts with `Z` or `Y` and it passes the self-guard, which protects ABAPReach's own objects.
   If more than 8 qualify, the server replies:
   `STOP: --remains takes at most 8 classes per command; split the batch`.
-  A non-`CLAS` row is `REJECTED`. If it passes both checks, the reason is
+  A non-`CLAS` row is `REJECTED`. If a non-`CLAS` row passes the self-guard and the `Z` or `Y` name
+  check, the reason is
   `--remains removes only the remains of a half-deleted CLAS; <KIND> <NAME> is not a CLAS row`.
   A simulation with a rejected row issues no `plan_token`.
   The token binds the value of `remains`: changing `false` to `true` or `true` to `false` gives
   `STOP: plan_token does not match this call (arguments differ)`.
   With `run: off`, both tools refuse `remains: true` before connecting to SAP or checking the token:
   `STOP: run is off for <conn> (policy run)`.
-  The delete runs one snippet for the whole batch in a single classrun POST. The confirmation
+  The delete runs one snippet for the whole batch in one run request. The confirmation
   states what happens to the temporary class, without giving its name:
   `footprint: a temporary class is created in $TMP and removed after the run`.
 
