@@ -2,16 +2,20 @@
 //! backend, the plan file, and the exit. A fake SAP answers the classrun POSTs. No SAP.
 //! The three C-1c tests run a `--remains` batch through the same path; the last two pin the run
 //! policy `off` on a delete batch, with and without `--remains`.
+//! A probe pins an unsent preview failure in `--remains`: rejected, no retry, no RFC fallback.
 
 mod common;
 
 use abapreach::config::Connection;
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::transport::TransportError;
+use abapreach::transport::{Request, Response, SadtTransport};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
 use common::runner_fake::{Opened, PostReply, Shared, World, http_session, new_sap, rfc_session};
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
@@ -972,6 +976,42 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
     );
     assert_eq!(sap.borrow().posts, 0);
 
+    // The same simulate without the non-CLAS row: the batch sends exactly the same requests.
+    let baseline_dir = tempfile::tempdir().unwrap();
+    let baseline_plan = baseline_dir.path().join("plan.json").display().to_string();
+    let (baseline_sap, mut baseline_sessions) = remains_sap(&["ZCL_A"], &[], &[]);
+    let baseline = run_delete(
+        &mut baseline_sessions,
+        baseline_dir.path(),
+        false,
+        &[
+            "--simulate",
+            "CLAS:zcl_a",
+            "--remains",
+            "--plan",
+            &baseline_plan,
+        ],
+    );
+
+    assert_eq!(baseline.code, 0, "{} {}", baseline.stdout, baseline.stderr);
+    assert_eq!(baseline_sap.borrow().posts, 0);
+    assert_eq!(
+        sap.borrow().log.len(),
+        baseline_sap.borrow().log.len(),
+        "the non-CLAS row adds no request"
+    );
+    assert_eq!(
+        sap.borrow().previewed,
+        baseline_sap.borrow().previewed,
+        "the non-CLAS row adds no preview"
+    );
+    assert_eq!(
+        sessions.adt_calls, baseline_sessions.adt_calls,
+        "the non-CLAS row opens no ADT session"
+    );
+
+    let logged = sap.borrow().log.len();
+    let previews = sap.borrow().previews;
     let real = run_delete(
         &mut sessions,
         directory.path(),
@@ -986,14 +1026,260 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
     );
     assert_eq!(real.stdout, "");
     assert_eq!(sap.borrow().posts, 0);
-    assert!(
-        sap.borrow()
-            .log
-            .iter()
-            .all(|(_, line)| !line.contains("ZPROG")),
-        "no request names the non-CLAS row: {:?}",
-        sap.borrow().log
+    assert_eq!(
+        sap.borrow().log.len(),
+        logged,
+        "the real delete adds no request"
     );
+    assert_eq!(
+        sap.borrow().previews,
+        previews,
+        "the real delete adds no preview"
+    );
+
+    // After both calls, no request, preview or classrun source names the non-CLAS row in any case.
+    for (_, line) in &sap.borrow().log {
+        assert!(
+            !line.to_ascii_uppercase().contains("ZPROG"),
+            "no request names the non-CLAS row: {line}"
+        );
+    }
+    for body in &sap.borrow().previewed {
+        assert!(
+            !body.to_ascii_uppercase().contains("ZPROG"),
+            "no preview names the non-CLAS row: {body}"
+        );
+    }
+    for source in &sap.borrow().posted {
+        assert!(
+            !source.to_ascii_uppercase().contains("ZPROG"),
+            "no classrun source names the non-CLAS row"
+        );
+    }
+}
+
+/// A transport whose data previews fail before they leave the process while `down` is set, as
+/// when the route is down; every other request reaches the fake.
+struct UnsentPreviews {
+    inner: Box<dyn SadtTransport>,
+    down: Rc<Cell<bool>>,
+    unsent: Rc<RefCell<Vec<String>>>,
+}
+
+impl UnsentPreviews {
+    fn refuse_preview(&mut self, request: &Request) -> Option<Result<Response, TransportError>> {
+        if !self.down.get() || !request.uri.starts_with("/sap/bc/adt/datapreview") {
+            return None;
+        }
+
+        self.unsent
+            .borrow_mut()
+            .push(String::from_utf8_lossy(&request.body).into_owned());
+
+        Some(Err(TransportError::PreSendConnectivity(
+            "route down (probe)".to_owned(),
+        )))
+    }
+}
+
+impl SadtTransport for UnsentPreviews {
+    fn request(&mut self, request: Request) -> Result<Response, TransportError> {
+        if let Some(refused) = self.refuse_preview(&request) {
+            return refused;
+        }
+
+        self.inner.request(request)
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        self.inner.close()
+    }
+
+    // The fake SAP is stateful (`new_sap(true, ...)`), but its preview replies lack the marker
+    // HttpTransport reads; the test transport states the capability directly.
+    fn stateful_supported(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    fn supports_request_timeout(&self) -> bool {
+        self.inner.supports_request_timeout()
+    }
+
+    fn request_within(
+        &mut self,
+        request: Request,
+        limit: Duration,
+    ) -> Result<Response, TransportError> {
+        if let Some(refused) = self.refuse_preview(&request) {
+            return refused;
+        }
+
+        self.inner.request_within(request, limit)
+    }
+}
+
+/// Factories that count the ADT and RFC opens and share the preview failure switch and bodies.
+struct UnsentSessions {
+    sap: Shared,
+    down: Rc<Cell<bool>>,
+    unsent: Rc<RefCell<Vec<String>>>,
+    adt_calls: usize,
+    rfc_calls: usize,
+    cancel: CancelFlag,
+}
+
+impl Factories for UnsentSessions {
+    fn adt(&mut self, _: &Connection) -> Opened {
+        self.adt_calls += 1;
+
+        Ok(Box::new(UnsentPreviews {
+            inner: http_session(&self.sap)?,
+            down: self.down.clone(),
+            unsent: self.unsent.clone(),
+        }))
+    }
+
+    fn rfc(&mut self, _: &Connection) -> Opened {
+        self.rfc_calls += 1;
+
+        rfc_session(&self.sap)
+    }
+
+    fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
+        panic!("a delete probes no library")
+    }
+
+    fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> {
+        panic!("a delete pings nothing")
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        self.cancel.clone()
+    }
+}
+
+/// `run_delete` on these factories, over a connection that carries ADT and RFC parameters.
+fn run_unsent(sessions: &mut UnsentSessions, directory: &Path, args: &[&str]) -> Exit {
+    let mut full = vec!["abapreach".to_owned(), "delete".to_owned()];
+
+    full.extend(args.iter().map(|argument| (*argument).to_owned()));
+    full.extend(["--conn".to_owned(), "DEV_100".to_owned()]);
+
+    run(full, env(directory, true), sessions)
+}
+
+/// The four gate previews that failed before leaving the process: each one once, the TADIR read
+/// first.
+fn assert_unsent_previews(unsent: &[String]) {
+    assert_eq!(unsent.len(), 4, "four gate previews: {unsent:?}");
+
+    let distinct: BTreeSet<&str> = unsent.iter().map(String::as_str).collect();
+
+    assert_eq!(distinct.len(), 4, "no preview is sent twice: {unsent:?}");
+    assert!(
+        unsent[0].contains(" FROM TADIR WHERE "),
+        "the TADIR read comes first: {}",
+        unsent[0]
+    );
+}
+
+#[test]
+fn a_remains_preview_that_never_left_the_process_rejects_the_row_and_never_falls_back_to_rfc() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.display().to_string();
+    let plan2 = directory.path().join("plan2.json");
+    let plan2_arg = plan2.display().to_string();
+    let (sap, _) = remains_sap(&["ZCL_A"], &[], &[]);
+    let down = Rc::new(Cell::new(false));
+    let unsent = Rc::new(RefCell::new(Vec::new()));
+    let mut sessions = UnsentSessions {
+        sap: sap.clone(),
+        down: down.clone(),
+        unsent: unsent.clone(),
+        adt_calls: 0,
+        rfc_calls: 0,
+        cancel: CancelFlag::new(),
+    };
+    let healthy = run_unsent(
+        &mut sessions,
+        directory.path(),
+        &["--simulate", "CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+    );
+
+    assert_eq!(healthy.code, 0, "{} {}", healthy.stdout, healthy.stderr);
+    assert!(plan.exists(), "a valid plan file exists");
+
+    down.set(true);
+
+    // The real delete runs the gate again; every preview fails before it is sent.
+    let adt_before = sessions.adt_calls;
+    let previews_before = sap.borrow().previews;
+
+    unsent.borrow_mut().clear();
+
+    let real = run_unsent(
+        &mut sessions,
+        directory.path(),
+        &["CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+    );
+
+    assert_eq!(real.code, 1, "{} {}", real.stdout, real.stderr);
+
+    let expected = "== CLAS ZCL_A ==\nERROR: the check before the run failed for CLAS ZCL_A: \
+                    TADIR pre-send connectivity failure: route down (probe); nothing ran\n\
+                    DELETE: REJECTED\n";
+
+    assert!(real.stdout.contains(expected), "{}", real.stdout);
+    assert_eq!(sessions.adt_calls, adt_before + 1, "one ADT session open");
+    assert_eq!(sessions.rfc_calls, 0, "no RFC fallback over RFC parameters");
+    assert_eq!(sap.borrow().posts, 0, "no classrun POST");
+    assert_eq!(
+        sap.borrow().previews,
+        previews_before,
+        "no preview reaches the fake"
+    );
+    assert!(!real.stderr.contains("NOTE:"), "{}", real.stderr);
+    assert_unsent_previews(&unsent.borrow());
+
+    // The simulate reads the gate from the start and rejects the same row.
+    let adt_before = sessions.adt_calls;
+    let previews_before = sap.borrow().previews;
+
+    unsent.borrow_mut().clear();
+
+    let simulated = run_unsent(
+        &mut sessions,
+        directory.path(),
+        &[
+            "--simulate",
+            "CLAS:zcl_a",
+            "--remains",
+            "--plan",
+            &plan2_arg,
+        ],
+    );
+
+    assert_eq!(
+        simulated.code, 1,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+
+    let expected = "== CLAS ZCL_A ==\nERROR: TADIR pre-send connectivity failure: route down \
+                    (probe)\nDELETE_SIM: REJECTED\n";
+
+    assert!(simulated.stdout.contains(expected), "{}", simulated.stdout);
+    assert_eq!(sessions.adt_calls, adt_before + 1, "one ADT session open");
+    assert_eq!(sessions.rfc_calls, 0, "no RFC fallback over RFC parameters");
+    assert_eq!(sap.borrow().posts, 0, "no classrun POST");
+    assert_eq!(
+        sap.borrow().previews,
+        previews_before,
+        "no preview reaches the fake"
+    );
+    assert!(!simulated.stderr.contains("NOTE:"), "{}", simulated.stderr);
+    assert_unsent_previews(&unsent.borrow());
 }
 
 // The run policy of the connection: a `--remains` batch is refused before the option rules and
