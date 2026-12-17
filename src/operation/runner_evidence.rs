@@ -16,7 +16,7 @@ use crate::transport::{SadtTransport, TransportError};
 use std::collections::BTreeMap;
 
 /// The only tables a preview of this module reads, in the order of [`Table`].
-pub const FIXED_TABLES: [&str; 11] = [
+pub const FIXED_TABLES: [&str; 12] = [
     "DD01L",
     "DD04L",
     "DD02L",
@@ -28,6 +28,7 @@ pub const FIXED_TABLES: [&str; 11] = [
     "TRNSPACE",
     "SEOSUBCODF",
     "REPOSRC",
+    "TRDIR",
 ];
 /// The most previews one operation sends, far below the 35 per connection of the RFC route.
 pub const PREVIEWS_MAX: usize = 6;
@@ -50,6 +51,7 @@ enum Table {
     Trnspace,
     Seosubcodf,
     Reposrc,
+    Trdir,
 }
 
 impl Table {
@@ -622,6 +624,46 @@ pub fn runner_class_includes(
     runner: &str,
 ) -> Result<Includes, String> {
     pool_includes(transport, runner, is_include_suffix)
+}
+
+/// The class-pool includes of `runner` that `TRDIR` still holds, from one preview, with the
+/// suffix rule and row limit of [`runner_class_includes`]; `TRDIR` names the program in `NAME`.
+pub fn runner_class_trdir_includes(
+    transport: &mut dyn SadtTransport,
+    runner: &str,
+) -> Result<Includes, String> {
+    let name = literal(runner)?;
+    let pool = pool_name(name);
+    let body = format!("SELECT NAME FROM TRDIR WHERE NAME LIKE '{pool}%'");
+    let data = fetch(transport, Table::Trdir.name(), &body, INCLUDE_ROWS)
+        .map_err(|error| describe(Table::Trdir, &error))?;
+    let no_program = || "TRDIR answered without a program name".to_owned();
+    let Some(column) = data.columns.iter().position(|got| got == "NAME") else {
+        return Err(no_program());
+    };
+    let mut names: Vec<String> = Vec::new();
+    for row in &data.rows {
+        let Some(value) = row.get(column) else {
+            return Err(no_program());
+        };
+        let name = value.trim().to_ascii_uppercase();
+        if name.is_empty() {
+            return Err(no_program());
+        }
+        let Some(rest) = name.strip_prefix(pool.as_str()) else {
+            continue;
+        };
+        if is_include_suffix(rest) {
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok(if data.rows.len() >= INCLUDE_ROWS as usize {
+        Includes::Incomplete(names)
+    } else {
+        Includes::Found(names)
+    })
 }
 
 /// The interface-pool includes of `name` that `REPOSRC` still holds, from one preview: the source

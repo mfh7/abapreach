@@ -1,0 +1,395 @@
+//! `delete CLAS <NAME> --remains`, the planning half: guards, gate, snippet, simulate and bound.
+mod common;
+use abapreach::backend::BackendKind;
+use abapreach::cli::DeleteTarget;
+use abapreach::config::Connection;
+use abapreach::domain::Outcome;
+use abapreach::operation::delete::{self, Context, DeleteReport};
+use abapreach::operation::delete_remains::{
+    GATE_PREVIEWS, MAX_REMAINS_ROWS, RemainsDelete, RemainsEnv, SESSION_PREVIEWS,
+    SIMULATE_PREVIEWS, batch_snippet,
+};
+use abapreach::operation::deploy::CancelFlag;
+use abapreach::operation::run_snippet::{self, MAX_LINE};
+use abapreach::policy::{Policies, Terminal};
+use abapreach::transport::{Response, TransportError};
+use common::{ScriptedTransport, preview};
+use sha2::{Digest, Sha256};
+type Reply = Result<Response, TransportError>;
+fn include(class: &str, suffix: &str) -> String {
+    format!("{class:=<30}{suffix}")
+}
+fn gate(name: &str, spec: &str, repo: &[&str], trdir: &[&str]) -> Vec<Reply> {
+    let none: &[Option<&str>] = &[];
+    let one = [Some(name)];
+    let (dir, flag, alive) = (spec.contains('D'), spec.contains('F'), spec.contains('A'));
+    // A flagged TADIR row is still a row: `directory_row` reads DELFLAG itself, so the fake
+    // answers the row with DELFLAG = 'X' and lets the production rule decide.
+    let (s, k, p): (&[_], &[_], &[_]) = if dir {
+        (&one, &[Some("CLAS")], &[Some("R3TR")])
+    } else {
+        (none, none, none)
+    };
+    let f: &[Option<&str>] = if dir && flag { &[Some("X")] } else { s };
+    let tadir = preview(&[("PGMID", p), ("OBJECT", k), ("OBJ_NAME", s), ("DELFLAG", f)]);
+    let seo = preview(&[("CLSNAME", if alive { &one } else { none })]);
+    let r: Vec<String> = repo.iter().map(|x| include(name, x)).collect();
+    let d: Vec<String> = trdir.iter().map(|x| include(name, x)).collect();
+    let rv: Vec<Option<&str>> = r.iter().map(|x| Some(x.as_str())).collect();
+    let dv: Vec<Option<&str>> = d.iter().map(|x| Some(x.as_str())).collect();
+    vec![
+        Ok(Response::text(200, tadir)),
+        Ok(Response::text(200, seo)),
+        Ok(Response::text(200, preview(&[("PROGNAME", &rv)]))),
+        Ok(Response::text(200, preview(&[("NAME", &dv)]))),
+    ]
+}
+fn sim() -> Vec<Reply> {
+    let t000 = preview(&[
+        ("CCCATEGORY", &[Some("C")]),
+        ("CCCORACTIV", &[Some("1")]),
+        ("CCNOCLIIND", &[None]),
+    ]);
+    let trn = preview(&[("EDITFLAG", &[Some("X")])]);
+    vec![
+        Ok(Response::text(200, t000.clone())),
+        Ok(Response::text(200, t000)),
+        Ok(Response::text(200, trn)),
+    ]
+}
+fn context_of<'a>(connection: &'a Connection, policies: &'a Policies) -> Context<'a> {
+    Context {
+        conn: &connection.id,
+        user: &connection.user,
+        policies,
+        confirmer: &Terminal,
+    }
+}
+fn simulate(backend: &mut RemainsDelete<'_>, texts: &[&str]) -> Result<DeleteReport, String> {
+    let connection = Connection::test_insecure();
+    let policies = Policies::default();
+    let targets: Vec<DeleteTarget> = texts.iter().map(|t| t.parse().expect("target")).collect();
+    delete::simulate(backend, &context_of(&connection, &policies), &targets, None)
+}
+fn plan_run(replies: Vec<Reply>, texts: &[&str]) -> (ScriptedTransport, DeleteReport) {
+    let mut transport = ScriptedTransport::replies(replies);
+    let connection = Connection::test_insecure();
+    let env = RemainsEnv::of(&connection, BackendKind::RfcSadt, CancelFlag::new());
+    let mut backend = RemainsDelete::new(&mut transport, env);
+    let report = simulate(&mut backend, texts).expect("simulate");
+    (transport, report)
+}
+fn row_output(stdout: &str, name: &str) -> String {
+    let header = format!(" {name} ==");
+    let mut lines = stdout
+        .lines()
+        .skip_while(|l| !(l.starts_with("== ") && l.ends_with(&header)));
+    lines.next();
+    lines
+        .take_while(|l| !l.starts_with("== "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+fn snippet_from(stdout: &str) -> String {
+    let mut lines = stdout.lines().skip_while(|l| *l != "SNIPPET:");
+    lines.next();
+    let code: Vec<&str> = lines
+        .take_while(|l| l.starts_with("  "))
+        .map(|l| &l[2..])
+        .collect();
+    code.join("\n") + "\n"
+}
+fn sha256(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+fn count(transport: &ScriptedTransport, needle: &str) -> usize {
+    transport
+        .calls
+        .iter()
+        .filter(|r| String::from_utf8_lossy(&r.body).contains(needle))
+        .count()
+}
+fn has(text: &str, needles: &[&str]) {
+    for needle in needles {
+        assert!(text.contains(needle), "missing {needle:?} in {text}");
+    }
+}
+#[test]
+fn names_that_fail_a_guard_are_never_sent() {
+    let mut replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    replies.extend(sim());
+    let (transport, report) = plan_run(
+        replies,
+        &["CLAS:YCL_UTILS_X", "CLAS:CL_STANDARD", "CLAS:ZCL_A"],
+    );
+    for call in &transport.calls {
+        let body = String::from_utf8_lossy(&call.body);
+        assert!(
+            !body.contains("YCL_UTILS_X") && !body.contains("CL_STANDARD"),
+            "{body}"
+        );
+    }
+    let text = &report.outcome.stdout;
+    has(
+        text,
+        &[
+            "Self-guard: CLAS YCL_UTILS_X belongs to this deploy tool; delete rejected",
+            "CLAS CL_STANDARD is outside the Z/Y scope",
+        ],
+    );
+    has(
+        &row_output(text, "ZCL_A"),
+        &[
+            "DELETE_SIM: SIMULATED_OK",
+            &format!("WILL REMOVE {}", include("ZCL_A", "CM001")),
+        ],
+    );
+    assert_eq!(report.plan.expect("plan").objects.len(), 1);
+    let (transport, report) = plan_run(vec![], &["CLAS:YCL_UTILS_X", "CLAS:CL_STANDARD"]);
+    assert!(transport.calls.is_empty());
+    assert_eq!(report.outcome.exit, 1);
+    assert_eq!(report.plan.expect("plan").objects.len(), 0);
+}
+#[test]
+fn a_class_that_still_exists_is_rejected() {
+    let (transport, report) = plan_run(
+        gate("ZCL_ALIVE", "DA", &["CM001"], &[]),
+        &["CLAS:ZCL_ALIVE"],
+    );
+    has(
+        &row_output(&report.outcome.stdout, "ZCL_ALIVE"),
+        &[
+            "ERROR: CLAS ZCL_ALIVE still exists; --remains removes only the remains of a half-deleted class; delete it without --remains",
+            "DELETE_SIM: REJECTED",
+        ],
+    );
+    assert_eq!(transport.calls.len(), GATE_PREVIEWS);
+    assert_eq!(count(&transport, "TRNSPACE"), 0);
+    assert_eq!(report.plan.expect("plan").objects.len(), 0);
+}
+#[test]
+fn an_include_read_at_its_row_cap_is_rejected() {
+    let many = ["CM001"; 100];
+    let (transport, report) = plan_run(gate("ZCL_CAP", "", &many, &[]), &["CLAS:ZCL_CAP"]);
+    has(
+        &row_output(&report.outcome.stdout, "ZCL_CAP"),
+        &[
+            "DELETE_SIM: REJECTED",
+            "row limit of 100",
+            "would not be exact",
+        ],
+    );
+    assert_eq!(transport.calls.len(), GATE_PREVIEWS);
+    assert_eq!(report.plan.expect("plan").objects.len(), 0);
+}
+#[test]
+fn a_tadir_row_with_includes_is_planned_and_without_includes_is_half_deleted() {
+    let mut replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "D", &[], &[]));
+    replies.extend(gate("ZCL_C", "", &[], &[]));
+    replies.extend(gate("ZCL_D", "DF", &[], &[]));
+    replies.extend(sim());
+    let (_, report) = plan_run(
+        replies,
+        &["CLAS:ZCL_A", "CLAS:ZCL_B", "CLAS:ZCL_C", "CLAS:ZCL_D"],
+    );
+    let out = &report.outcome.stdout;
+    has(
+        &row_output(out, "ZCL_A"),
+        &[
+            "DELETE_SIM: SIMULATED_OK",
+            &format!("WILL REMOVE {}", include("ZCL_A", "CM001")),
+        ],
+    );
+    has(
+        &row_output(out, "ZCL_B"),
+        &[
+            "DELETE_SIM: HALF_DELETED",
+            "CLAS ZCL_B is half-deleted: object directory entry (TADIR); ABAPReach cannot remove a half-deleted object yet; ask your SAP administrator to remove the remains",
+        ],
+    );
+    let c = row_output(out, "ZCL_C");
+    has(&c, &["DELETE_SIM: NOT_FOUND"]);
+    assert!(!c.contains("HALF_DELETED"));
+    has(&row_output(out, "ZCL_D"), &["DELETE_SIM: NOT_FOUND"]);
+    let plan = report.plan.expect("plan");
+    assert_eq!(
+        (plan.objects.len(), plan.objects[0].1.as_str()),
+        (1, "ZCL_A")
+    );
+}
+#[test]
+fn a_trdir_only_include_is_planned() {
+    let inc = include("ZCL_T", "CU");
+    let mut replies = gate("ZCL_T", "", &[], &["CU"]);
+    replies.extend(sim());
+    let (_, report) = plan_run(replies, &["CLAS:ZCL_T"]);
+    has(
+        &row_output(&report.outcome.stdout, "ZCL_T"),
+        &["DELETE_SIM: SIMULATED_OK", &format!("WILL REMOVE {inc}")],
+    );
+    assert!(snippet_from(&report.outcome.stdout).contains(&format!("= '{inc}'")));
+    assert_eq!(report.plan.expect("plan").objects.len(), 1);
+}
+#[test]
+fn the_snippet_text_forces_used_includes_and_passes_the_snippet_rules_for_two_includes() {
+    let (cm, cp) = (include("ZCL_TWO", "CM001"), include("ZCL_TWO", "CP"));
+    let mut replies = gate("ZCL_TWO", "", &["CM001", "CP"], &[]);
+    replies.extend(sim());
+    let (_, report) = plan_run(replies, &["CLAS:ZCL_TWO"]);
+    let text = snippet_from(&report.outcome.stdout);
+    assert_eq!(
+        text,
+        batch_snippet(&[("ZCL_TWO".to_owned(), vec![cm.clone(), cp.clone()])])
+    );
+    assert_eq!(
+        run_snippet::check(&text).expect("snippet rules").join("\n"),
+        text.trim_end_matches('\n')
+    );
+    for name in [&cm, &cp] {
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.contains("program") && l.ends_with(&format!("= '{name}'")))
+                .count(),
+            1
+        );
+    }
+    assert_eq!(text.matches("force_delete_used_includes = 'X'").count(), 2);
+    for banned in ["tadir_devclass", "corrnumber", "DATA"] {
+        assert!(!text.contains(banned));
+    }
+    assert!(text.lines().all(|l| l.chars().count() <= MAX_LINE));
+}
+#[test]
+fn the_generated_not_removed_line_embeds_the_expressions_in_single_braces() {
+    let inc = include("ZCL_BR", "CM001");
+    let text = batch_snippet(&[("ZCL_BR".to_owned(), vec![inc.clone()])]);
+    let line = text
+        .lines()
+        .find(|l| l.contains("NOT_REMOVED"))
+        .expect("failure line");
+    // ABAP string templates embed an expression in single braces; doubled braces would not compile.
+    assert_eq!(
+        line,
+        format!(
+            "print( COND string( WHEN sy-subrc = 0 THEN |REMOVED {inc}| ELSE |NOT_REMOVED {inc}: \
+             RS_DELETE_PROGRAM sy-subrc {{ sy-subrc }} message {{ sy-msgid }} {{ sy-msgno }}| ) )."
+        )
+    );
+    assert!(!text.contains("{{"), "doubled braces are not ABAP: {text}");
+}
+#[test]
+fn a_batch_runs_one_simulate_and_shares_one_hash() {
+    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    replies.extend(sim());
+    let (transport, report) = plan_run(replies, &["CLAS:ZCL_A", "CLAS:ZCL_B"]);
+    let snippet = batch_snippet(&[
+        ("ZCL_A".to_owned(), vec![include("ZCL_A", "CM001")]),
+        ("ZCL_B".to_owned(), vec![include("ZCL_B", "CP")]),
+    ]);
+    let hash = sha256(&snippet);
+    let plan = report.plan.expect("plan");
+    assert_eq!(count(&transport, "TRNSPACE"), 1);
+    assert_eq!(transport.calls.len(), 2 * GATE_PREVIEWS + SIMULATE_PREVIEWS);
+    assert_eq!(plan.objects.len(), 2);
+    assert!(
+        plan.objects
+            .iter()
+            .all(|(_, _, recorded)| recorded == &hash)
+    );
+    assert_eq!(plan.tr, None);
+    assert_eq!(report.outcome.stdout.matches("SNIPPET:").count(), 1);
+    assert!(row_output(&report.outcome.stdout, "ZCL_A").contains("SNIPPET:"));
+    assert!(!row_output(&report.outcome.stdout, "ZCL_B").contains("SNIPPET:"));
+}
+#[test]
+fn a_batch_over_the_bound_stops_before_any_request() {
+    let mut all = gate("ZCL_A", "", &["CM001"], &[]);
+    let mut texts = vec!["CLAS:ZCL_A".to_owned()];
+    for i in 1..=7 {
+        all.extend(gate(&format!("ZCL_FILL{i:02}"), "", &[], &[]));
+        texts.push(format!("CLAS:ZCL_FILL{i:02}"));
+    }
+    all.extend(sim());
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let (transport, report) = plan_run(all, &refs);
+    assert_eq!(
+        (
+            SESSION_PREVIEWS,
+            SIMULATE_PREVIEWS,
+            GATE_PREVIEWS,
+            MAX_REMAINS_ROWS
+        ),
+        (35, 3, 4, 8)
+    );
+    assert_eq!(
+        (transport.calls.len(), report.outcome.exit),
+        (SESSION_PREVIEWS, 1)
+    );
+    assert_eq!(report.plan.expect("plan").objects.len(), 1);
+    texts.push("CLAS:ZCL_FILL08".to_owned());
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let mut transport = ScriptedTransport::replies(vec![]);
+    let connection = Connection::test_insecure();
+    let env = RemainsEnv::of(&connection, BackendKind::RfcSadt, CancelFlag::new());
+    let mut backend = RemainsDelete::new(&mut transport, env);
+    let targets: Vec<DeleteTarget> = refs.iter().map(|t| t.parse().expect("target")).collect();
+    let policies = Policies::default();
+    let path = tempfile::tempdir()
+        .expect("temp dir")
+        .path()
+        .join("plan.json");
+    let outcome: Outcome = delete::run_until(
+        &mut backend,
+        &context_of(&connection, &policies),
+        &targets,
+        None,
+        true,
+        &path,
+        &mut || false,
+    );
+    assert!(transport.calls.is_empty());
+    assert_eq!(outcome.exit, 2);
+    assert_eq!(
+        outcome.stderr.trim(),
+        "STOP: --remains takes at most 8 classes per command; split the batch"
+    );
+}
+#[test]
+fn a_reused_backend_plans_and_simulates_the_next_batch() {
+    let (a, b) = (include("ZCL_A", "CM001"), include("ZCL_B", "CM001"));
+    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
+    replies.extend(sim());
+    replies.extend(gate("ZCL_B", "", &["CM001"], &[]));
+    replies.extend(sim());
+    let mut transport = ScriptedTransport::replies(replies);
+    let connection = Connection::test_insecure();
+    let env = RemainsEnv::of(&connection, BackendKind::RfcSadt, CancelFlag::new());
+    let mut backend = RemainsDelete::new(&mut transport, env);
+    let first = simulate(&mut backend, &["CLAS:ZCL_A"]).expect("first batch");
+    has(
+        &row_output(&first.outcome.stdout, "ZCL_A"),
+        &[&format!("WILL REMOVE {a}")],
+    );
+    assert_eq!(first.plan.expect("plan").objects.len(), 1);
+    let second = simulate(&mut backend, &["CLAS:ZCL_B"]).expect("second batch");
+    let row = row_output(&second.outcome.stdout, "ZCL_B");
+    has(
+        &row,
+        &[
+            "DELETE_SIM: SIMULATED_OK",
+            &format!("WILL REMOVE {b}"),
+            "SNIPPET:",
+        ],
+    );
+    assert_eq!(second.plan.expect("plan").objects.len(), 1);
+    assert_eq!(
+        transport.calls.len(),
+        2 * (GATE_PREVIEWS + SIMULATE_PREVIEWS)
+    );
+    assert_eq!(count(&transport, "TRNSPACE"), 2);
+}
