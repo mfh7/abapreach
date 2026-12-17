@@ -17,12 +17,17 @@ internal repository where that implementation was developed. See the
 ## [Unreleased]
 
 ### Added
+- The MCP tools `abap_delete_simulate` and `abap_delete` take the optional boolean `remains` to
+  remove class-pool includes of a half-deleted class, as `delete --remains` does (#38). The
+  `plan_token` binds `remains`. With `run: off`, the server refuses `remains: true` before it
+  connects to SAP. The confirmation states that the delete creates a temporary class in `$TMP`.
+  Calls without `remains` are unchanged. See [MCP tools](docs/mcp.md#tools).
 - `abapreach delete CLAS:<NAME>... --remains --plan <FILE> --conn <ID>` removes the class-pool
   includes of a half-deleted class (#38). Simulate first to see `WILL REMOVE <include>` for each
   include. One snippet calls `RS_DELETE_PROGRAM` for the listed includes in a batch of up to 8
   classes. After the run, one read per class determines `DELETED`, `HALF_DELETED` or `PARTIAL`.
   Only `CLAS` rows are accepted and the `TADIR` entry is left in place. Delete without `--remains`
-  is unchanged. The MCP write tool has no `remains` argument yet. See
+  is unchanged. See
   [the class remains rules](docs/deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
 - `abapreach create TR --text '<description>' --conn <id>` creates a workbench request over
   ADT HTTP (#23). Use `--customizing` for a customizing request or `--package` to name a workbench

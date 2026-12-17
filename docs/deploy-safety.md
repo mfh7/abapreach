@@ -442,8 +442,9 @@ gives a `STOP` with exit code 2 before the first object read.
   classes. Run one `--remains` batch per system at a time and avoid overlapping batches on the
   same classes.
 
-`--remains` leaves program and interface remains alone. The MCP write tool has no `remains`
-argument yet.
+`--remains` leaves program and interface remains alone. Over MCP, `abap_delete_simulate` and
+`abap_delete` take the boolean `remains` for the same removal. See [MCP tools](mcp.md#tools) for
+token binding, confirmation, the refusal under `run: off`, and the time limits.
 
 ## DDIC and TRAN
 
