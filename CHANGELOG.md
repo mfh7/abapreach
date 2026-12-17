@@ -16,6 +16,8 @@ internal repository where that implementation was developed. See the
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-17
+
 ### Added
 - The MCP tools `abap_delete_simulate` and `abap_delete` take the optional boolean `remains` to
   remove class-pool includes of a half-deleted class, as `delete --remains` does (#38). The
@@ -68,6 +70,19 @@ internal repository where that implementation was developed. See the
   If backend attempts produce no result, the exit is 2 with no `SUMMARY:` line. Use
   `--backend adt|rfc` to select one backend. The MCP server has no `check` tool.
   See [Check a directory](docs/getting-started.md#check-a-directory).
+- `abapreach read <KIND> <NAME> <OUT> --version <id> --conn <ID>` writes the selected version's
+  source instead of the active source. Use a five-digit ID from `versions`. The command reads
+  the version list over ADT HTTP or RFC, then sends one `GET` for the selected source. It refuses
+  an ID that is not in the list. The read does not write to SAP or take a lock. `--include` and
+  `--fugr` work as they do with `versions`.
+  `--version 99999` writes the inactive source and prints to stderr:
+  `W: version 99999 is the inactive version (not activated yet)`.
+  `versions` ends the inactive entry with ` inactive`. Before connecting to SAP, the command
+  checks the kind, options and output path. An existing `<OUT>` requires `--force`.
+  For an unsupported kind, the command stops with
+  `STOP: --version applies only to PROG, FUNC, CLAS and INTF`.
+  With `--lines` or `--main`, it stops with
+  `STOP: --version reads the whole source; it takes no --lines or --main`. (#30)
 
 ## [0.18.4] - 2026-12-12
 
