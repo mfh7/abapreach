@@ -318,6 +318,10 @@ pub(crate) fn run_registered(
         Ok(resolved) => resolved,
         Err(message) => return with_warning(stop(message), warning.as_deref()),
     };
+    // A `--remains` delete refused by the run policy opens no session, so the warning about an
+    // insecure connection must not join its STOP; every other command keeps the warning.
+    let refused_remains = connection.policies.run == RunPolicy::Off
+        && matches!(&cli.command, Command::Delete { remains: true, .. });
     let exit = with_warning(
         execute(
             cli.command,
@@ -333,6 +337,7 @@ pub(crate) fn run_registered(
     let stderr = exit.stderr;
 
     if let Some(warning) = tls_warning(&connection)
+        && !refused_remains
         && !stdout.lines().any(|line| line == warning)
     {
         stdout = if stdout.is_empty() {
@@ -972,6 +977,14 @@ fn execute(
     registry: &Registry,
     options: &ExtensionOptions,
 ) -> Exit {
+    // A `--remains` batch runs a generated snippet, so a connection with the run policy off
+    // refuses it like the run command, simulate included; the delete keeps its own plan file.
+    if let Command::Delete { remains: true, .. } = &command
+        && connection.policies.run == RunPolicy::Off
+    {
+        return stop(format!("run is off for {} (policy run)", connection.id));
+    }
+
     // The option rules of a delete batch come first: the extension path below dispatches a batch
     // before the rows of the temporary class are checked.
     if let Command::Delete { targets, owner, .. } = &command
