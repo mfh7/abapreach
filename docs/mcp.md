@@ -167,7 +167,24 @@ Write tools (listed only when `mcp_write` is `token` or `confirm`):
   program, the default, or `I` for an include) applies to `PROG`.
 - `abap_delete_simulate`, `abap_delete`: simulate and delete objects, as `delete`. `objects` take
   `TYPE:NAME` with `TYPE` `PROG`, `FUGR`, `FUNC`, `CLAS`, `INTF`, `DTEL`, `DOMA`, `TABL`, `TTYP` or
-  `TRAN`.
+  `TRAN`. Set the optional boolean `remains` to `true` to remove leftover class-pool includes,
+  as with `delete CLAS:<NAME>... --remains`. See the
+  [rules for half-deleted classes](deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
+  The default is `false`. Omitting `remains` keeps the existing behavior, including `HALF_DELETED`.
+  A call with `remains: true` takes up to 8 eligible classes. A `CLAS` row counts only if its name
+  starts with `Z` or `Y` and it passes the check against deleting ABAPReach's own objects.
+  If more than 8 qualify, the server replies:
+  `STOP: --remains takes at most 8 classes per command; split the batch`.
+  A non-`CLAS` row is `REJECTED`. If it passes both checks, the reason is
+  `--remains removes only the remains of a half-deleted CLAS; <KIND> <NAME> is not a CLAS row`.
+  A simulation with a rejected row issues no `plan_token`.
+  The token binds the value of `remains`: changing `false` to `true` or `true` to `false` gives
+  `STOP: plan_token does not match this call (arguments differ)`.
+  With `run: off`, both tools refuse `remains: true` before connecting to SAP or checking the token:
+  `STOP: run is off for <conn> (policy run)`.
+  The delete runs one snippet for the whole batch in a single classrun POST. The confirmation
+  states what happens to the temporary class, without giving its name:
+  `footprint: a temporary class is created in $TMP and removed after the run`.
 
 - `abap_activate_simulate`, `abap_activate`: check and activate own inactive Z/Y objects, as
   `activate --simulate` and `activate`. `objects` take `TYPE/SUBTYPE:NAME` as `abap_inactive` prints
@@ -175,6 +192,22 @@ Write tools (listed only when `mcp_write` is `token` or `confirm`):
   passed simulation returns a `plan_token`, `abap_activate` needs it with identical `objects`, and under
   `mcp_write: confirm` the human types the object name (`ACTIVATE <n>` for a batch). A productive client
   is refused.
+
+**`remains`: time limit and crash.** The server checks the 55 s call limit before sending anything
+and at row boundaries during a delete, never while a request is in flight. If time is up at the
+initial check, it sends nothing, marks no rows `SKIPPED`, and replies:
+`STOP: the time limit of 55 s passed before anything was sent; nothing was changed`.
+The first row runs the snippet for the whole batch. If the limit passes during that run, later rows
+are `SKIPPED` even though the snippet already acted on their includes. When the row checkpoint stops
+the delete, it reports:
+`W: stopped before <KIND> <NAME>: the time limit or a cancellation; the rest is SKIPPED`.
+The run POST has a 600 s timeout over ADT HTTP only. Over RFC SADT it has no timeout and waits for
+SAP. If the ADT HTTP POST times out after it was sent, the run verdict is `RUN_UNKNOWN`. The first
+row's status comes from the read after the run; later rows are `SKIPPED` and have no verdict.
+The server keeps `plan_token` values only in memory, so a restart loses them all. A crash after the
+run POST can leave partial changes and a temporary class in `$TMP`. The server does not replay the
+batch. After a crash or a run that leaves rows `SKIPPED`, inspect SAP, then simulate again before
+retrying.
 
 Run tools (listed only when a connection has `mcp_run: confirm` and `run` is not `off`; see
 [`mcp_run`](#mcp_run)):

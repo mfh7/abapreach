@@ -257,8 +257,10 @@ and kept the include.
 The CLI uses data preview on the batch's backend to read the tables and one temporary class, as
 in `run SNIPPET`, to run the removal. This repository describes no reference command for this
 operation. Offline tests cover the CLI on a fake runner. The release plan calls for one live
-check per path (ADT HTTP, RFC-GUI and RFC-SDK). There are no results for those checks yet. See
-[the class remains rules](deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
+check per path (ADT HTTP, RFC-GUI and RFC-SDK). There are no results for those checks yet.
+The `remains` argument in `abap_delete_simulate` and `abap_delete` uses the same removal backend
+and transport paths as the CLI, with live checks planned and no results yet.
+See [the class remains rules](deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
 
 ## `create PROG` grammar (0.15.0)
 
