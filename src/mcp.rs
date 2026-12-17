@@ -1091,7 +1091,13 @@ fn build_tools(
         create_properties[option.id] = property("string", option.mcp_description);
     }
 
-    let delete_properties = json!({"conn": conn, "objects": objects, "tr": tr});
+    let remains = property(
+        "boolean",
+        "CLAS rows only: removes the remains of a half-deleted class",
+    );
+    let delete_properties = json!({
+        "conn": conn, "objects": objects, "tr": tr, "remains": remains
+    });
     let with_token = |properties: &Value, token: &Value| {
         let mut properties = properties.clone();
 
@@ -1234,7 +1240,7 @@ fn build_tools(
             ),
             write_tool(
                 "abap_delete",
-                "Delete objects in SAP (WRITE, permanent; the user always confirms). Needs a plan_token from abap_delete_simulate with the same objects and tr.",
+                "Delete objects in SAP (WRITE, permanent; the user always confirms). Needs a plan_token from abap_delete_simulate with the same objects, tr and remains.",
                 with_token(&delete_properties, &token),
                 &["conn", "objects", "plan_token"],
             ),
