@@ -1,6 +1,7 @@
 //! The `delete` command with DDIC rows through the whole application: the router, the runner
 //! backend, the plan file, and the exit. A fake SAP answers the classrun POSTs. No SAP.
-//! The last three tests run a `--remains` batch through the same path.
+//! The three C-1c tests run a `--remains` batch through the same path; the last two pin the run
+//! policy `off` on a delete batch, with and without `--remains`.
 
 mod common;
 
@@ -993,4 +994,192 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
         "no request names the non-CLAS row: {:?}",
         sap.borrow().log
     );
+}
+
+// The run policy of the connection: a `--remains` batch is refused before the option rules and
+// before any connection, while a delete without `--remains` keeps its path.
+
+/// The same server as `env`, with the run policy off.
+fn run_delete_run_off(sessions: &mut Sessions, directory: &Path, args: &[&str]) -> Exit {
+    run_delete_run_off_with(sessions, directory, args, false)
+}
+
+/// As `run_delete_run_off`, with `insecure` adding the ADT flag whose warning a command on this
+/// connection prints.
+fn run_delete_run_off_with(
+    sessions: &mut Sessions,
+    directory: &Path,
+    args: &[&str],
+    insecure: bool,
+) -> Exit {
+    let environment = env(directory, false);
+    let path = directory.join("connections.json");
+    let adt = if insecure {
+        r#","adt":{"insecure":true}"#
+    } else {
+        ""
+    };
+
+    fs::write(
+        &path,
+        format!(
+            r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"runner_prefix":"YTEST_ABAPREACH_RUN_"{adt},"policies":{{"run":"off"}}}}]}}"#
+        ),
+    )
+    .unwrap();
+
+    let mut full = vec!["abapreach".to_owned(), "delete".to_owned()];
+
+    full.extend(args.iter().map(|argument| (*argument).to_owned()));
+    full.extend(["--conn".to_owned(), "DEV_100".to_owned()]);
+
+    run(full, environment, sessions)
+}
+
+#[test]
+fn remains_with_run_off_stops_the_simulate_and_the_delete_before_any_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.display().to_string();
+    let missing = directory.path().join("missing.json");
+    let missing_arg = missing.display().to_string();
+    let broken = directory.path().join("broken.json");
+    let broken_arg = broken.display().to_string();
+    let (sap, mut sessions) = remains_sap(&["ZCL_A"], &[], &[]);
+
+    fs::write(&broken, "{not json").unwrap();
+
+    let simulated = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &["--simulate", "CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+    );
+
+    assert_eq!(
+        simulated.code, 0,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+    assert!(plan.exists(), "a valid plan file exists");
+
+    let bytes = fs::read(&plan).unwrap();
+    let adt_calls = sessions.adt_calls;
+    let logged = sap.borrow().log.len();
+    let nine_rows: Vec<String> = (1..=9).map(|index| format!("CLAS:zcl_{index}")).collect();
+    let mut nine: Vec<&str> = nine_rows.iter().map(String::as_str).collect();
+
+    nine.extend(["--remains", "--plan", plan_arg.as_str()]);
+
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["--simulate", "CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+        vec!["CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+        vec![
+            "CLAS:zcl_a",
+            "--remains",
+            "--owner",
+            "CLAS",
+            "--plan",
+            &plan_arg,
+        ],
+        nine,
+        vec!["CLAS:zcl_a", "--remains", "--plan", &missing_arg],
+        vec!["CLAS:zcl_a", "--remains", "--plan", &broken_arg],
+    ];
+
+    for case in &cases {
+        for attempt in 1..=2 {
+            let exit = run_delete_run_off(&mut sessions, directory.path(), case);
+
+            assert_eq!(
+                exit.code, 2,
+                "{case:?} attempt {attempt}: {} {}",
+                exit.stdout, exit.stderr
+            );
+            assert_eq!(
+                exit.stderr.trim_end(),
+                "STOP: run is off for DEV_100 (policy run)",
+                "{case:?} attempt {attempt}"
+            );
+            assert_eq!(exit.stdout, "", "{case:?} attempt {attempt}");
+        }
+    }
+
+    for case in [
+        vec!["--simulate", "CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+        vec!["CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+    ] {
+        let insecure = run_delete_run_off_with(&mut sessions, directory.path(), &case, true);
+
+        assert_eq!(
+            insecure.code, 2,
+            "{case:?}: {} {}",
+            insecure.stdout, insecure.stderr
+        );
+        assert_eq!(
+            insecure.stderr.trim_end(),
+            "STOP: run is off for DEV_100 (policy run)",
+            "{case:?}"
+        );
+        assert_eq!(
+            insecure.stdout, "",
+            "{case:?}: the insecure connection warning stays off"
+        );
+    }
+
+    assert_eq!(sessions.adt_calls, adt_calls, "no ADT session opened");
+    assert_eq!(sessions.rfc_calls, 0, "no RFC session opened");
+    assert_eq!(sap.borrow().log.len(), logged, "no SAP request sent");
+    assert_eq!(sap.borrow().posts, 0, "no classrun POST");
+    assert_eq!(
+        fs::read(&plan).unwrap(),
+        bytes,
+        "the plan file is untouched"
+    );
+    assert!(!missing.exists(), "no plan file is written");
+}
+
+#[test]
+fn a_delete_without_remains_keeps_its_path_when_run_is_off() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.display().to_string();
+    let sap = sap_with(true);
+
+    answering_tran(&sap);
+
+    let mut sessions = Sessions {
+        sap: sap.clone(),
+        adt_ok: usize::MAX,
+        adt_calls: 0,
+        rfc_calls: 0,
+        cancel: CancelFlag::new(),
+        adt_error: None,
+    };
+    let simulated = run_delete_run_off(
+        &mut sessions,
+        directory.path(),
+        &["--simulate", "DTEL:zdtel", "--plan", &plan_arg],
+    );
+
+    assert_eq!(
+        simulated.code, 0,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+    assert!(
+        simulated.stdout.contains("DELETE_SIM: SIMULATED_OK"),
+        "{}",
+        simulated.stdout
+    );
+
+    let real = run_delete_run_off(
+        &mut sessions,
+        directory.path(),
+        &["DTEL:zdtel", "--plan", &plan_arg],
+    );
+
+    assert_eq!(real.code, 0, "{} {}", real.stdout, real.stderr);
+    assert!(real.stdout.contains("DELETE: DELETED"), "{}", real.stdout);
+    assert_eq!(sap.borrow().posts, 2, "one classrun POST per command");
 }
