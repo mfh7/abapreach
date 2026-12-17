@@ -29,6 +29,7 @@ use crate::operation::create_tr::{self, CreateTrCli};
 use crate::operation::delete::{self, Context};
 use crate::operation::delete_adt::{AdtDelete, NO_STATEFUL_SESSION};
 use crate::operation::delete_ddic::{DdicDelete, DdicEnv, RunnerBatch, batch_unsent_failure};
+use crate::operation::delete_remains::{self, RemainsEnv};
 use crate::operation::deploy::{CancelFlag, DeployInput, DeployProg, DeployScope, DeploySource};
 use crate::operation::deploy_ddic::{self, DdicDeploy};
 use crate::operation::dictionary::PreviewError;
@@ -977,6 +978,39 @@ fn execute(
         && let Err(message) = runner_cli::check_delete_owner(targets, *owner)
     {
         return stop(message);
+    }
+
+    // `--remains` is an explicit mode: the whole batch goes to the remains backend, which answers
+    // a row that is not CLAS itself; no other delete path may ignore the flag.
+    if let Command::Delete {
+        targets,
+        simulate,
+        tr,
+        plan,
+        remains: true,
+        ..
+    } = &command
+    {
+        return route(
+            OperationKind::Delete,
+            None,
+            false,
+            connection,
+            factories,
+            |transport, selection, cancel, fresh| {
+                delete_remains_attempt(
+                    transport,
+                    selection,
+                    cancel,
+                    fresh,
+                    connection,
+                    targets,
+                    tr.as_deref(),
+                    *simulate,
+                    plan,
+                )
+            },
+        );
     }
 
     // A batch with an extension type is refused by the extension before the first object, and
@@ -2182,6 +2216,73 @@ fn delete_runner_attempt(
         detail: None,
     }
     .noted(fresh_note)
+    .noted(note)
+}
+
+/// One attempt of a `--remains` delete batch: the whole batch runs on the remains backend, with
+/// the session opener the runner cycle and the read after the run use.
+#[allow(clippy::too_many_arguments)]
+fn delete_remains_attempt(
+    transport: &mut dyn SadtTransport,
+    selection: &Selection,
+    cancel: &CancelFlag,
+    fresh: &mut dyn FnMut() -> Opened,
+    connection: &Connection,
+    targets: &[DeleteTarget],
+    tr: Option<&str>,
+    simulate: bool,
+    plan: &Path,
+) -> Attempt {
+    // The gate and the runner cycle need a stateful session on ADT HTTP; a release without one
+    // runs the batch over RFC.
+    if transport.stateful_supported() == Some(false) {
+        let note = end_session(transport);
+
+        return Attempt {
+            fallback_allowed: true,
+            ..Attempt::failed(
+                NO_STATEFUL_SESSION.to_owned(),
+                Failure::CapabilityUnavailable,
+            )
+        }
+        .noted(note);
+    }
+
+    let context = Context {
+        conn: &connection.id,
+        user: &connection.user,
+        policies: &connection.policies,
+        confirmer: &Terminal,
+    };
+    let mut open = || fresh();
+    let mut outcome = {
+        let env = RemainsEnv::of(connection, selection.backend, cancel.clone());
+        let mut backend =
+            delete_remains::RemainsDelete::new(&mut *transport, env).with_open(&mut open);
+
+        delete::run_until(
+            &mut backend,
+            &context,
+            targets,
+            tr,
+            simulate,
+            plan,
+            &mut || cancel.is_set(),
+        )
+    };
+    if !simulate && cancel.is_set() {
+        outcome.exit = 130;
+    }
+
+    // The batch is over; a failed session end is only a note.
+    let note = end_session(transport);
+
+    Attempt {
+        outcome,
+        failure: None,
+        fallback_allowed: false,
+        detail: None,
+    }
     .noted(note)
 }
 
