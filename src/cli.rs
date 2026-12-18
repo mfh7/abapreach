@@ -57,6 +57,11 @@ pub enum Command {
         #[arg(long, value_parser = version_id)]
         version: Option<String>,
 
+        /// With `--version`: also prints a unified diff from that version to the active source;
+        /// OUT still gets the version
+        #[arg(long, requires = "version")]
+        diff: bool,
+
         #[arg(long)]
         backend: Option<Backend>,
 
