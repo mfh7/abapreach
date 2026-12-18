@@ -6,13 +6,18 @@
 mod common;
 
 use abapreach::backend::BackendKind;
+use abapreach::cli::RunKind;
 use abapreach::config::{Config, ConfigPaths, Connection};
 use abapreach::hash::{local_source_lines, source_hash};
 use abapreach::mcp::{Answer, Form, Session, ToolHandler, ToolResult};
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{McpTools, TokenGate};
 use abapreach::operation::deploy::{CancelFlag, InterruptAction};
+use abapreach::operation::run::Verdict;
+use abapreach::operation::run_plan::{RawArgs, RunArgs};
+use abapreach::operation::run_runner::{DEFAULT_MAX_OUTPUT, RunCall, RunSettings};
 use abapreach::operation::run_runner::{RUNNER_WAIT_TEXT, expiry, unix_now, utc_stamp};
+use abapreach::operation::runner_route::random_nonce;
 use abapreach::operation::runner_template::{OutType, generate_snippet};
 use abapreach::transport::rfc::{RfcPhase, classify_rfc_error};
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
@@ -546,6 +551,13 @@ fn a_report_simulates_then_runs_and_prints_its_grid_and_its_list() {
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.stdout, "Airline\tPrice\nLH\t12.50\na list line");
+    assert_eq!(ran.stderr.lines().last(), Some("RAN"), "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr.lines().filter(|line| *line == "RAN").count(),
+        1,
+        "{}",
+        ran.stderr
+    );
     assert!(
         ran.stderr.contains("RUNNER: YTEST_ABAPREACH_RUN_"),
         "{}",
@@ -943,6 +955,14 @@ fn every_reply_of_the_post_maps_to_its_token_exit_code_and_a_clean_system() {
         assert_eq!(rig.posts(), 1, "{label}");
         assert_eq!(rig.classes(), 0, "{label}");
         assert!(!exit.stderr.contains("RUNNER_LEFTOVER"), "{label}");
+
+        if label != "a report that ran" {
+            assert!(
+                !exit.stderr.lines().any(|line| line == "RAN"),
+                "{label}: {}",
+                exit.stderr
+            );
+        }
     }
 }
 
@@ -1000,6 +1020,11 @@ fn the_class_can_report_a_refusal_or_a_failure_and_its_lines_still_print() {
         assert!(exit.stderr.contains(case.token), "{}", exit.stderr);
         assert_eq!(exit.stdout, case.stdout);
         assert_eq!(rig.classes(), 0);
+        assert!(
+            !exit.stderr.lines().any(|line| line == "RAN"),
+            "{}",
+            exit.stderr
+        );
     }
 }
 
@@ -1181,6 +1206,7 @@ fn the_first_ctrl_c_waits_and_the_second_leaves_the_class_with_its_cleanup_comma
     // In this test the process does not end: the run is over, the leftover window is closed, and
     // the exit of an interrupted run is 130.
     assert_eq!(exit.code, 130, "{}", exit.stderr);
+    assert_eq!(exit.stderr.lines().last(), Some("RAN"), "{}", exit.stderr);
     assert!(rig.factory.cancel.run_leftover().is_none());
 }
 
@@ -1236,6 +1262,11 @@ fn a_snippet_shows_its_code_in_the_simulate_and_prints_through_its_own_method() 
         "{}",
         simulated.stdout
     );
+    assert!(
+        !simulated.stderr.contains("not captured"),
+        "{}",
+        simulated.stderr
+    );
     assert_eq!(rig.posts(), 0);
 
     rig.answer("RUN_SNIPPET", vec![list("x = 1"), list("done")], "RAN");
@@ -1244,6 +1275,7 @@ fn a_snippet_shows_its_code_in_the_simulate_and_prints_through_its_own_method() 
 
     assert_eq!(exit.code, 0, "{}", exit.stderr);
     assert_eq!(exit.stdout, "x = 1\ndone");
+    assert_eq!(exit.stderr.lines().last(), Some("RAN"), "{}", exit.stderr);
     assert_eq!(rig.posts(), 1);
     assert_eq!(rig.classes(), 0);
 
@@ -1477,11 +1509,22 @@ fn a_direct_policy_runs_without_a_plan_and_off_refuses() {
 
     assert_eq!(direct.code, 0, "{}", direct.stderr);
     assert_eq!(direct.stdout, "hello");
+    assert_eq!(
+        direct.stderr.lines().last(),
+        Some("RAN"),
+        "{}",
+        direct.stderr
+    );
 
     let off = rig.run(r#"{"run":"off"}"#, false, &["SNIPPET", &file]);
 
     assert_eq!(off.code, 2);
     assert!(off.stderr.contains("policy run"), "{}", off.stderr);
+    assert!(
+        !off.stderr.lines().any(|line| line == "RAN"),
+        "{}",
+        off.stderr
+    );
 
     // Standard names stay refused for a snippet: it has no name to allow.
     let flag = rig.run(
@@ -1491,6 +1534,238 @@ fn a_direct_policy_runs_without_a_plan_and_off_refuses() {
     );
 
     assert_eq!(flag.code, 2);
+}
+
+// The CLI end status and the WRITE warning
+
+#[test]
+fn a_snippet_that_wrote_only_through_write_ends_with_the_line_ran() {
+    let mut rig = rig();
+    let text = "COMMIT WORK AND WAIT.\nWRITE: / |RESULT: OK deleted 1 inserted 1|.\n";
+    let file = rig.snippet_file(text);
+    let plan = rig.plan();
+    let simulated = rig.run(
+        "",
+        false,
+        &["SNIPPET", &file, "--simulate", "--plan", &plan],
+    );
+
+    assert_eq!(simulated.code, 0, "{}", simulated.stderr);
+
+    rig.answer("RUN_SNIPPET", vec![], "RAN");
+
+    let ran = rig.run("", false, &["SNIPPET", &file, "--plan", &plan]);
+    let lines: Vec<&str> = ran.stderr.lines().collect();
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout, "");
+
+    for line in &lines[..lines.len().saturating_sub(1)] {
+        assert!(line.starts_with("RUNNER:"), "{}", ran.stderr);
+    }
+
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("RUNNER: preflight T000")),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(ran.stderr.lines().last(), Some("RAN"), "{}", ran.stderr);
+    assert_eq!(
+        lines.iter().filter(|line| **line == "RAN").count(),
+        1,
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(rig.posts(), 1);
+    assert_eq!(rig.classes(), 0);
+}
+
+#[test]
+fn a_simulate_of_a_snippet_with_write_warns_once_on_stderr() {
+    let mut rig = rig();
+    let text = "COMMIT WORK AND WAIT.\nWRITE: / |RESULT: OK deleted 1 inserted 1|.\n";
+    let file = rig.snippet_file(text);
+    let plan = rig.plan();
+    let simulated = rig.run(
+        "",
+        false,
+        &["SNIPPET", &file, "--simulate", "--plan", &plan],
+    );
+    let warning = "W: snippet line 2: WRITE output is not captured; use print( ) to return text";
+
+    assert_eq!(simulated.code, 0, "{}", simulated.stderr);
+    assert_eq!(
+        simulated
+            .stderr
+            .lines()
+            .filter(|line| line.starts_with("W: snippet line"))
+            .collect::<Vec<_>>(),
+        [warning],
+        "{}",
+        simulated.stderr
+    );
+    assert!(
+        simulated
+            .stdout
+            .starts_with("SIMULATED_OK run SNIPPET 2 lines\n"),
+        "{}",
+        simulated.stdout
+    );
+    assert!(
+        !simulated
+            .stdout
+            .lines()
+            .any(|line| line.starts_with("W: snippet line")),
+        "{}",
+        simulated.stdout
+    );
+    assert!(
+        simulated.stdout.ends_with(&format!("plan -> {plan}")),
+        "{}",
+        simulated.stdout
+    );
+    assert_eq!(rig.posts(), 0);
+
+    rig.answer("RUN_SNIPPET", vec![], "RAN");
+
+    let ran = rig.run("", false, &["SNIPPET", &file, "--plan", &plan]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(!ran.stderr.contains("not captured"), "{}", ran.stderr);
+
+    // Two WRITE statements still give one warning, naming the first.
+    let twice = rig.snippet_file("WRITE 'a'.\nWRITE 'b'.\n");
+    let second_plan = rig
+        .directory
+        .path()
+        .join("twice.json")
+        .display()
+        .to_string();
+    let second = rig.run(
+        "",
+        false,
+        &["SNIPPET", &twice, "--simulate", "--plan", &second_plan],
+    );
+    let warnings: Vec<&str> = second
+        .stderr
+        .lines()
+        .filter(|line| line.starts_with("W: snippet line"))
+        .collect();
+
+    assert_eq!(second.code, 0, "{}", second.stderr);
+    assert_eq!(
+        warnings,
+        ["W: snippet line 1: WRITE output is not captured; use print( ) to return text"]
+    );
+}
+
+#[test]
+fn a_simulate_warns_only_for_a_real_write_statement() {
+    for text in [
+        "* WRITE 'a'.\nprint( `a` ).\n",
+        "print( `WRITE a.` ). \" WRITE b.\n",
+        "print( |WRITE { 1 }| ).\n",
+        "DATA(lv_write) = 1.\n",
+    ] {
+        let mut rig = rig();
+        let file = rig.snippet_file(text);
+        let plan = rig.plan();
+        let simulated = rig.run(
+            "",
+            false,
+            &["SNIPPET", &file, "--simulate", "--plan", &plan],
+        );
+
+        assert_eq!(simulated.code, 0, "{text:?}: {}", simulated.stderr);
+        assert!(
+            !simulated.stderr.contains("W: snippet line"),
+            "{text:?}: {}",
+            simulated.stderr
+        );
+    }
+
+    for text in ["WRITE\nlv_value.\n", "write: / `a`.\n", "WRITE\n  `a`.\n"] {
+        let mut rig = rig();
+        let file = rig.snippet_file(text);
+        let plan = rig.plan();
+        let simulated = rig.run(
+            "",
+            false,
+            &["SNIPPET", &file, "--simulate", "--plan", &plan],
+        );
+        let warning =
+            "W: snippet line 1: WRITE output is not captured; use print( ) to return text";
+
+        assert_eq!(simulated.code, 0, "{text:?}: {}", simulated.stderr);
+        assert!(
+            simulated.stderr.lines().any(|line| line == warning),
+            "{text:?}: {}",
+            simulated.stderr
+        );
+    }
+}
+
+/// The CLI appends `RAN`; the shared result of `RunCall` must not carry it for the MCP tool or
+/// the delete remains batch.
+#[test]
+fn the_shared_result_of_a_ran_snippet_has_no_ran_line() {
+    let mut rig = rig();
+
+    rig.answer("RUN_SNIPPET", vec![list("x")], "RAN");
+
+    let environment = env(rig.directory.path(), "", false);
+    let connection = Config::load(ConfigPaths::from_env(&environment).unwrap(), &environment)
+        .unwrap()
+        .resolve("DEV_100", &environment)
+        .unwrap();
+    let args = RunArgs::parse(
+        &RawArgs {
+            kind: RunKind::Snippet,
+            target: "SNIPPET",
+            params: &[],
+            variant: None,
+            alv: None,
+            alv_columns: None,
+            max_output: None,
+        },
+        Some(SNIPPET),
+    )
+    .unwrap();
+    let cancel = rig.factory.cancel.clone();
+    let nonce = random_nonce();
+    let settings = RunSettings {
+        connection: &connection,
+        args: &args,
+        backend: BackendKind::AdtHttp,
+        timeout: 600,
+        cancel: &cancel,
+        max_output: DEFAULT_MAX_OUTPUT,
+        nonce: &nonce,
+        now_unix: unix_now(),
+    };
+    let mut transport = rig.factory.adt(&connection).unwrap();
+    let mut open = || rig.factory.adt(&connection);
+    let result = RunCall::new(&settings).execute(&mut *transport, None, &mut open);
+
+    assert_eq!(result.verdict, Some(Verdict::Ran));
+    assert_eq!(result.outcome.exit, 0, "{}", result.outcome.stderr);
+    assert_eq!(result.outcome.stdout, "x");
+    assert!(
+        result
+            .outcome
+            .stderr
+            .lines()
+            .any(|line| line.starts_with("RUNNER:")),
+        "{}",
+        result.outcome.stderr
+    );
+    assert!(
+        !result.outcome.stderr.lines().any(|line| line == "RAN"),
+        "{}",
+        result.outcome.stderr
+    );
 }
 
 // ---- the MCP tool ---------------------------------------------------------------------------------------
@@ -1574,6 +1849,21 @@ fn mcp_runs_a_report_after_the_human_saw_every_parameter_and_cuts_at_one_mib() {
         "{}",
         result.structured["notes"]
     );
+    assert_eq!(result.structured["outcome"], "RAN");
+    assert!(
+        !result.text.lines().any(|line| line == "RAN"),
+        "{}",
+        result.text
+    );
+    assert!(
+        !result.structured["notes"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .any(|line| line == "RAN"),
+        "{}",
+        result.structured["notes"]
+    );
 
     let form = format!("{:?}", human.forms[0]);
 
@@ -1638,6 +1928,21 @@ fn mcp_runs_a_snippet_only_with_its_opt_in_and_shows_all_of_it() {
     assert!(result.text.contains("hello"), "{}", result.text);
     assert!(!result.text.contains("RUNNER: "), "{}", result.text);
     assert_eq!(result.text, result.structured["output"].as_str().unwrap());
+    assert_eq!(result.structured["outcome"], "RAN");
+    assert!(
+        !result.text.lines().any(|line| line == "RAN"),
+        "{}",
+        result.text
+    );
+    assert!(
+        !result.structured["notes"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .any(|line| line == "RAN"),
+        "{}",
+        result.structured["notes"]
+    );
 
     let form = format!("{:?}", human.forms[0]);
 
