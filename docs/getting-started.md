@@ -504,6 +504,8 @@ refuses to overwrite an existing output file unless you add `--force`. Keep
 that hash for a later `--base` check. The hash is ABAPReach's normalized
 content hash; do not substitute a hash produced by an unrelated file utility.
 
+Use `read <KIND> <NAME> <OUT> --version <id>` to [read an old version](#read-an-old-version).
+
 The successful output has this shape (values below are illustrative):
 
 ```text
@@ -910,8 +912,73 @@ entry with a blank or missing id is skipped and counted in one stderr line, for 
   `rfc` block has no fallback: the command ends with the ADT `ERROR:` line,
   `NOTE: RFC SADT is not available for versions` and exit 1. `--backend adt` or `--backend rfc`
   pins one backend, and a pinned backend never falls back.
-- `versions` is a CLI command; the MCP server has no tool for it. It lists versions but does not
-  read the source of an old one; that is on the [roadmap](roadmap.md).
+- `versions` is a CLI command; the MCP server has no tool for it. Use `read --version` to
+  [read one of the listed versions](#read-an-old-version).
+
+## Read an old version
+
+`read <KIND> <NAME> <OUT> --version <id> --conn <ID>` writes the selected version from the
+`versions` list to `<OUT>` instead of the active source. For example, if the list for `ZDEMO`
+contains `00013`:
+
+```sh
+abapreach read PROG ZDEMO ./ZDEMO-00013.abap --version 00013 --conn A4H_001
+abapreach read PROG ZDEMO ./ZDEMO-00013.abap --version 00013 --diff --conn A4H_001 --force
+```
+
+The command reads the version list, then sends one `GET` for the selected source. It takes no lock
+and writes nothing to SAP. As with an active read, stdout shows `<n> lines -> <OUT>` followed by
+`hash <hash>`, here the hash of the version source. Use `--include` and `--fugr` as with `versions`.
+The same backend rules apply; see [List the versions of an object](#list-the-versions-of-an-object).
+
+`--version 99999` writes the inactive source and prints this warning on stderr, even with `--diff`:
+`W: version 99999 is the inactive version (not activated yet)`. The `versions` entry ends in
+` inactive`.
+
+- Copy the five-digit ID from `versions`. Other values get exit 2 with
+  `` a version is five digits as `versions` prints it, for example 00013 ``.
+- For types other than `PROG`, `FUNC`, `CLAS` and `INTF`, the command stops before connecting:
+  `STOP: --version applies only to PROG, FUNC, CLAS and INTF`.
+- `--lines` or `--main` stops before connecting:
+  `STOP: --version reads the whole source; it takes no --lines or --main`.
+- If `<OUT>` already exists, the command stops before connecting unless you use `--force`:
+  `STOP: <OUT> already exists; use --force to overwrite`.
+- If the version is not in the list, the command exits 1:
+  `ERROR: version <id> is not in the version list of <KIND> <NAME>`.
+  With `--include`, the label at the end is `<KIND> <NAME> <include>`.
+
+`--diff` requires `--version`. On its own it is a usage error (exit 2), before any connection or
+file write. With both options, stdout shows the two read lines, then a unified diff from the
+selected version to the active source, with headers `--- version <id>` and `+++ active` and
+three lines of context:
+
+```text
+--- version 00013
++++ active
+@@ -1,4 +1,4 @@
+-a
++A
+ b
+ c
+ d
+```
+
+If the sources match, the diff line is `DIFF: none`. The comparison ignores the same differences
+as the hash: a carriage return and trailing blanks at the end of a line, and empty lines at the
+end of the source. Either result exits 0 and writes the same version source to `<OUT>` as a read
+without `--diff`.
+
+If the active read fails, the command leaves `<OUT>` untouched and prints no diff. A `PROG`,
+`FUNC` or `INTF` source read that fails with an HTTP status error exits 1 with
+`ERROR: read <KIND> <NAME>: HTTP <status>`. If a `CLAS` source returns HTTP 500, ABAPReach reads the
+class structure. The command exits 1 and, if the structure returns 200, prints:
+`ERROR: read CLAS <NAME>: source unavailable (HTTP 500); the class exists but has no readable source yet (structure read: 200)`.
+With `--include`, that message has ` <include>` after the name. If the structure returns another
+status other than an authorization failure, the message is
+`ERROR: read CLAS <NAME>: object not found (source 500, structure <status>)`.
+
+The version and active reads use the same session over ADT HTTP or RFC SADT. `--diff` is a CLI
+option, and the MCP `abap_read_source` tool has no `version` argument.
 
 ## Read a table and delete objects
 
@@ -1225,6 +1292,15 @@ session, so it includes the TLS connect and the logon, and the line says
 `(includes logon)`. Over RFC it is the time of the function call alone. Exit 0 when the system
 answered; otherwise the usual connection failure.
 
+`ping` and `doctor` compare the configured `systemId` with the SID the system reports, ignoring
+case. On a mismatch, `ping` prints `ERROR: systemId <configured> but the system answers <real>` on
+stderr and exits 1. `abap_ping` returns that line as an error result. With no SID, `ping` prints
+`W: SID not checked: <reason>` on stderr without changing its exit code. The reason is
+`no system id in the reply` or the reason the reading failed, such as
+`no /system/information on this release`. `doctor` puts the same error or warning on stdout after
+its `instance` line. A mismatch makes `doctor` exit 1; a missing SID does not fail the check. If
+the reading fails, `doctor` prints `instance unknown (<reason>)` before the warning.
+
 The 7.40 system has no `/system/information` (HTTP 404). `ping` over ADT HTTP then prints
 `instance unknown (no /system/information on this release)` and still exits 0; use
 `--backend rfc` to see the instance. HTTP 406 gives `instance unknown (HTTP 406)`. The host address
@@ -1376,7 +1452,9 @@ ABAPReach looks for a program, a class and a function group of that name. If mor
 `deploy TEXT`, `create TEXT` and `delete TEXT`. For other types, the CLI gives
 `STOP: --owner applies only to TEXT`. If no such object exists, `read TEXT` gives `NOT_FOUND`.
 An existing object whose text pool is empty is not an error. The runner rules above apply to this
-read. The MCP server refuses `TEXT`. See [Deploy a text pool](#deploy-a-text-pool),
+read. The MCP tools `abap_read_source`, `abap_simulate`, `abap_deploy`, `abap_create_simulate` and
+`abap_create` take [`TEXT`](mcp.md#text-pool-text), while the MCP delete tools refuse it.
+See [Deploy a text pool](#deploy-a-text-pool),
 [Create a text pool](#create-a-text-pool) and [Delete a text pool](#delete-a-text-pool).
 
 Starting with ABAPReach 0.18.2, if runner creation over RFC fails with
@@ -1746,8 +1824,8 @@ connection, owner and logon language. A file with no rows means the pool is gone
 user may have removed it. If rows remain, run `--simulate` again and delete from the new plan.
 
 Each `TEXT` row runs once through the temporary class, under the runner rules above. In a batch,
-the pool runs before its owner and `--owner` applies to every `TEXT` row. The MCP write tool still
-refuses `TEXT`. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran) and
+the pool runs before its owner and `--owner` applies to every `TEXT` row. The MCP delete tools still
+refuse `TEXT`. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran) and
 [Deploy safety: Delete](deploy-safety.md#delete).
 
 `--simulate` writes directly to `--plan`, replacing a plan at that path. Use separate paths for
@@ -1873,6 +1951,14 @@ print( |count: { lv_count }| ).
 
 - The only output is `print( iv_text )`, which takes a string and prints one line. Do not use `out`:
   its type differs between releases. A classic `WRITE` is not captured.
+- If `run SNIPPET --simulate` passes and finds a `WRITE` statement, it prints one line on stderr:
+  `W: snippet line <n>: WRITE output is not captured; use print( ) to return text`.
+  `<n>` is the line in the snippet file where the first `WRITE` starts. The check ignores case
+  and recognizes colon syntax such as `write: / 'a'.`. It skips comments, text literals, string
+  templates, method calls like `lo_out->write( 'a' )` and names such as `WRITE_TEXT` or `lv_write`.
+  It checks the first word of each statement, so an assignment like `write = 1.` also warns.
+  The warning changes neither the snippet nor the simulation's stdout, exit code or plan, and it
+  does not block the run.
 - Every statement ends with a period; the snippet is the body of one method. Refused before
   anything is sent, statement by statement (colon chains and several statements on one line
   included): `METHOD`, `ENDMETHOD`, `METHODS`, `CLASS`, `ENDCLASS`, `INTERFACE`, `ENDINTERFACE`,
@@ -1924,7 +2010,7 @@ for every runner operation.
 
 | Result | Exit | Meaning |
 | :--- | :---: | :--- |
-| output printed (class: the reply as is; report and snippet: `RAN`) | 0 | the code ran to its end; ABAPReach does not roll back (as SA38) |
+| class reply as is; report/snippet: CLI stderr ends in `RAN` | 0 | ran to end; no rollback (SA38) |
 | `RUN_FAILED: exception <class>: <text>` | 1 | a catchable exception reached the runner (snippet); ABAPReach rolled back the work since the last `COMMIT WORK` |
 | `RUN_FAILED: runtime error; see ST22 (dumps)` | 1 | the server answered an ABAP runtime error (HTTP 500 with a dump page) or the call failed with a runtime failure (RFC); also a report that sends a screen (dump `DYNPRO_SEND_IN_BACKGROUND`) when the reply carries the English short text `Screen output without connection to user`; rolled back by the server to its last commit |
 | `RUN_UNKNOWN: the reply was lost; the code may have run` | 1 | any other HTTP 5xx (an ICM timeout can answer while the work process still runs), a timeout, a lost connection, or a reply without a status line; look at the effects in SAP before running again |
@@ -1934,7 +2020,10 @@ for every runner operation.
 
 No outcome of a report or snippet is reconciled afterwards (there is no object state to compare);
 the cleanup and its proof run after every outcome. A `W:` line on the stderr carries the cut note,
-messages of the runner and the runner name.
+messages of the runner and the runner name. When a report or snippet runs to its end, the CLI
+prints `RAN` as the last stderr line, after any `RUNNER:`, `W:` and `I:` lines. A class run
+keeps its reply and prints no `RAN`. No other outcome prints `RAN`. Stdout, exit codes and the
+MCP result are unchanged.
 
 Ctrl-C while the run is in flight: the first one prints `I: run in progress on the server; waiting
 for the reply (Ctrl-C again to leave)` for a class, and `I: run in progress on the server; waiting

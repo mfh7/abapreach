@@ -434,7 +434,7 @@ live test.
   </tr>
   <tr>
     <td align="left">Text pool deploy</td>
-    <td align="left">planned for 0.19.0</td>
+    <td align="left"><b>0.19.0</b> <code>deploy TEXT</code>, <code>create TEXT</code> and <code>delete TEXT</code> write, create and delete the text pool of a program, class or function group in the logon language. MCP read, deploy and create tools take <code>TEXT</code>; MCP delete tools do not. See <a href="docs/getting-started.md#deploy-a-text-pool">Deploy a text pool</a>.</td>
   </tr>
   <tr>
     <td align="left">Messages</td>
@@ -446,11 +446,11 @@ live test.
   </tr>
   <tr>
     <td align="left">Reading and comparing an old version</td>
-    <td align="left">planned for 0.19.0</td>
+    <td align="left"><b>0.19.0</b> <code>read --version</code> reads an old version, and <code>--diff</code> compares it with the active source (CLI only). See <a href="docs/getting-started.md#read-an-old-version">Read an old version</a>.</td>
   </tr>
   <tr>
     <td align="left">Syntax check of files</td>
-    <td align="left">planned for 0.19.0</td>
+    <td align="left"><b>0.19.0</b> <code>check &lt;dir&gt;</code> checks the syntax of abapGit <code>*.abap</code> files under a directory without saving anything (CLI only). See <a href="docs/getting-started.md#check-a-directory">Check a directory</a>.</td>
   </tr>
   <tr>
     <td align="left"><a href="docs/getting-started.md#create-a-transport-request">Create a transport request</a></td>

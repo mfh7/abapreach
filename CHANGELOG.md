@@ -42,7 +42,8 @@ internal repository where that implementation was developed. See the
   if the pool changed. Use `--tr` only on the write and `--owner PROG|CLAS|FUGR` if the name is
   ambiguous. An empty file is refused. `read-back hash <hash>` and `ACTIVE` require matching
   file and read-back hashes. A lost write reply gives `PARTIAL: reconciliation incomplete; ...`
-  and exits 1 without resending the write. The MCP server has no `TEXT` type (#27).
+  and exits 1 without resending the write. The MCP tools `abap_simulate` and `abap_deploy` take
+  `TEXT` and an optional `owner`; see [Text pool](docs/mcp.md#text-pool-text) (#27).
   See [Deploy a text pool](docs/getting-started.md#deploy-a-text-pool).
 - `abapreach create TEXT <NAME> <FILE> --conn <ID>` writes the first text pool in the logon language
   of a program, class or function group. If a pool exists, it prints `CREATE: REJECTED` and
@@ -83,6 +84,72 @@ internal repository where that implementation was developed. See the
   `STOP: --version applies only to PROG, FUNC, CLAS and INTF`.
   With `--lines` or `--main`, it stops with
   `STOP: --version reads the whole source; it takes no --lines or --main`. (#30)
+- The MCP tools `abap_read_source`, `abap_simulate`, `abap_deploy`, `abap_create_simulate` and
+  `abap_create` take type `TEXT` and an optional `owner` (`PROG`, `CLAS` or `FUGR`); both delete
+  tools refuse `TEXT`. These calls follow the CLI rules and use one temporary class per run;
+  a read returns the XML rows and their `hash` and counts as a write for the single in-flight slot
+  and `mcp_write` policy.
+  For deploy, only the write call takes `tr`; the `plan_token` binds the XML's SHA-256 and `owner`,
+  not `tr`. Under `confirm`, the deploy question shows the owner and request before writing.
+  Create requires `source`, refuses `text` and `package`, and takes the same `owner` in both calls
+  when one is needed; its `plan_token` binds the owner. See [Text pool](docs/mcp.md#text-pool-text).
+  (#27)
+- An optional server `id` in `connections.json` takes the place of `systemId` in the connection ID,
+  credential keys, SAProuter key and MCP policy key so two servers with the same SID can share
+  one file. `systemId` stays the SID. An invalid `id` stops the file from loading with a message
+  ending in `must be one or more of A-Z, 0-9, _ and -`. `"id": null` is the same as no `id`.
+  Each `id`, or `systemId` when no `id` is set, must be unique. A collision involving an `id` gives
+  `duplicate id or systemId <KEY> in servers[<n>] and servers[<m>]`. For a server `id` starting with
+  `-`, printed commands use `--conn=<id>` with the full connection ID after `=`. See
+  [Two systems with the same SID](docs/getting-started.md#two-systems-with-the-same-sid). (#29)
+- `ping` compares the configured `systemId` with the SID SAP reports, ignoring case, and writes
+  `ERROR: systemId <configured> but the system answers <real>` to stderr on a mismatch (exit 1);
+  `abap_ping` returns that line as an error result. `doctor` makes the same comparison and prints
+  the error on stdout after the `instance` line (exit 1). With no SID, both print
+  `W: SID not checked: <reason>` on the same streams without changing the exit code; the reason
+  is `no system id in the reply` or the reason the reading failed, in which case `doctor` shows
+  `instance unknown (<reason>)` before the warning.
+  See [Ping the system](docs/getting-started.md#ping-the-system). (#29)
+- `read --version <id> --diff` adds a unified diff from the selected version to the active source
+  after the usual two stdout lines, with headers `--- version <id>` and `+++ active` and three
+  lines of context. It prints `DIFF: none` if the sources match after the same normalization used
+  for the hash. Both results exit 0, and `--diff` does not change the version source written to
+  `<OUT>` or suppress the inactive version warning. If the active read fails, the command leaves
+  `<OUT>` untouched and prints no diff. `--diff` without `--version` is a usage error (exit 2)
+  before any connection or file write. See
+  [Read an old version](docs/getting-started.md#read-an-old-version). (#30)
+
+### Changed
+
+- `read`, `deploy`, `create` and `doctor` have one-line descriptions in `--help`. `deploy --help`
+  says that the SAP syntax check in `--simulate` covers existing `PROG`, `FUNC`, `CLAS` and `INTF`
+  objects, and that `TRAN` has no deploy. `versions --help` says the list is in the order SAP sends
+  it (newest first on every tested release). (#21)
+
+### Fixed
+
+- `run PROG` and `run SNIPPET` print `RAN` as the last stderr line when they run to their end.
+  Stdout, exit codes and the MCP result are unchanged. `run SNIPPET --simulate` warns once on
+  stderr after a successful check if it finds a `WRITE` statement, whose output is not captured:
+  `W: snippet line <n>: WRITE output is not captured; use print( ) to return text`.
+  The warning also appears when a statement starts with `write` for another reason, as in
+  `write = 1.`. See
+  [Run a snippet](docs/getting-started.md#run-a-snippet) and
+  [Results](docs/getting-started.md#results). (#43)
+- `deploy` and `deploy --simulate` print `REJECTED: lock failed: HTTP <code>: <SAP text>` and exit 1
+  when SAP refuses the lock over ADT HTTP or RFC SADT. ABAPReach closes the session without
+  writing source or unlocking. The line uses SAP's `localizedMessage`, with runs of whitespace
+  collapsed to single spaces, and prints it whole up to 200 characters. For longer text it cuts
+  before the last space in the first 200 characters, keeps the first 200 (trimmed) if character 200
+  or 201 is a space, or prints `(message cut)` if there is no such break. An empty, non-XML,
+  malformed or truncated body, or a missing or blank `localizedMessage`, gives the bare line
+  `REJECTED: lock failed: HTTP <code>`. The line names the owner only if SAP's text does; ABAPReach
+  does not look it up separately. See
+  [Recommended sequence](docs/deploy-safety.md#recommended-sequence). (#42)
+- `read CLAS /<NS>/<NAME>` reads the main source of a namespaced class over ADT HTTP and RFC, or a
+  local include with `--include`, where it previously stopped with
+  `a namespaced CLAS name has no verified source path yet`. `versions`, `read --version` and writes
+  still refuse namespaced class names. (#37)
 
 ## [0.18.4] - 2026-12-12
 

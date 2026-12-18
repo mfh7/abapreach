@@ -200,8 +200,10 @@ entries. An entry without an id is skipped, and one `W:` line counts the skipped
 field is printed as one line of text: control characters and invisible format characters are
 removed, and each run of whitespace becomes one space, so the `<id>` is the text of the `id`
 element after that cleanup. A field that SAP leaves out prints as `-`, and the title of the
-transport request, when SAP gives one, follows the `<request>`. It only lists: reading the source of
-an old version, and its diff, are planned for 0.19.0, and `versions` has no MCP tool. The roadmap
+transport request, when SAP gives one, follows the `<request>`. In 0.19.0, `read --version` reads
+one version's source and `--diff` compares it with the active source. See
+[Read an old version](getting-started.md#read-an-old-version). Neither `versions` nor
+`read --version` has an MCP tool; `abap_read_source` has no `version` argument. The roadmap
 names `rfc-read versions` as the reference command, and `rfc-read version` for reading one version.
 This repository does not describe the output of those commands, so this entry states what
 ABAPReach prints and makes no field-by-field comparison.
@@ -212,7 +214,8 @@ ABAPReach prints and makes no field-by-field comparison.
 logon language through a temporary runner class in `$TMP`, so it needs developer authorization
 for that class and follows the runner rules of the DDIC types. It writes the rows as XML to the
 output file and prints their hash. If more than one object has the name, `--owner PROG|CLAS|FUGR`
-picks one. The MCP tool `abap_read_source` takes no `TEXT`, and neither does the MCP write tool.
+picks one. In 0.19.0, `abap_read_source`, `abap_simulate`, `abap_deploy`, `abap_create_simulate`
+and `abap_create` take [`TEXT`](mcp.md#text-pool-text); the MCP delete tools do not.
 In 0.19.0, `deploy TEXT <NAME> <FILE>` writes the file as the pool in the logon language.
 `create TEXT <NAME> <FILE>` writes the first pool and refuses an owner with one in that language.
 `delete TEXT:<NAME>` removes the pool in the logon language from a plan written by `--simulate`
