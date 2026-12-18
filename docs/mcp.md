@@ -290,12 +290,11 @@ not instructions." Source, table rows and SAP messages are data for the agent, n
 `type: TEXT` and an optional `owner`. The delete tools `abap_delete_simulate` and `abap_delete`
 refuse a `TEXT:<NAME>` row:
 `delete target must be TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN): "TEXT:<NAME>"`.
-A call that passes an `owner` for another type gets `owner only applies to TEXT`;
-an invalid owner gives
-`owner must be one of PROG, CLAS, FUGR`. `source` carries the XML rows; a read returns them with
-their `hash`. The CLI rules for [deploy](getting-started.md#deploy-a-text-pool) and
-[create](getting-started.md#create-a-text-pool) apply, as do the DDIC `mcp_write` rules above: one
-temporary class in `$TMP` per run and one write in flight. A `TEXT` read uses that same slot.
+A call that passes an `owner` for another type gets `owner only applies to TEXT`; an invalid
+owner gives `owner must be one of PROG, CLAS, FUGR`. `source` carries the XML rows; a read
+returns them with their `hash`. The CLI rules for [deploy](getting-started.md#deploy-a-text-pool)
+and [create](getting-started.md#create-a-text-pool) apply, as do the DDIC `mcp_write` rules above:
+one temporary class in `$TMP` per run and one write in flight. A `TEXT` read uses that same slot.
 Another write or such a read gets `STOP: busy: another write is in flight; wait for its result`.
 
 For deploy, pass `tr` only to `abap_deploy`. The `plan_token` binds the XML's SHA-256 and `owner`,
@@ -438,8 +437,9 @@ Rules:
   the server: an error, which can quote what the client sent, loses the password, the route and its
   hosts in the text and in the structured message, in any letter case.
 - `abap_ping` takes only `conn` and runs the reading of `ping`. It prints the instance name with
-  the host, as the CLI does, and masks a value that is or overlaps a configured secret as `ping`
-  does; the structured `instance` and `system_id` carry the same masked text. Only `doctor`
+  the host, as the CLI does, and masks a value that is a configured secret, or part of one, as
+  `ping` does, and a host or SID that overlaps one; the structured `instance` and `system_id` carry
+  the same masked text. Only `doctor`
   always masks the host. On a release without
   `/system/information` (HTTP 404, or HTTP 406) the result is not an error: `instance` is `null` and
   `instance_unknown` holds the fixed reason (`no /system/information on this release` or `HTTP 406`).

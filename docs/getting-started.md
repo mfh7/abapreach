@@ -1321,13 +1321,14 @@ of an error. Over MCP, `abap_ping` prints the name with the host like `ping`; se
 ABAPReach hides a configured secret (the password or the SAProuter route) in the values that
 `ping`, `doctor` and `abap_ping` print. Three rules apply:
 
-- A secret inside a value is replaced in place by `***`, in the letter case of the secret:
+- A secret inside a value is replaced in place by `***` when the letter case matches exactly:
   a kernel text `a secret-pw b` prints `kernel a *** b`.
 - A value that is a secret, or a part of one, prints as `***`, letter case ignored: `release ***`.
-  The host and the SID of the instance name follow this rule on their own, so a SID that is part
-  of the password gives `instance appx_***_00` and `system id ***`. The instance number prints
-  unless it is itself a whole secret. `doctor` already masks the host; when the SID is masked
-  too, its line is `instance ***`.
+  The host and the SID of the instance name follow this rule on their own. They also print `***`
+  when they overlap an occurrence of a secret in the name. A SID that is part of the password
+  gives `instance appx_***_00` and `system id ***`. The instance number is not tested on its own,
+  but the scrub of rule 1 still runs on the whole line. `doctor` already masks the host; when the
+  SID is masked too, its line is `instance ***`.
 - A value is cut at 64 characters after the scrub, so a name longer than that loses its end,
   which can hold the SID and the number.
 
