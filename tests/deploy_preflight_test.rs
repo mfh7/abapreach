@@ -8,8 +8,10 @@ use abapreach::hash::source_hash;
 use abapreach::operation::deploy::{
     CancelFlag, DeployInput, DeployProg, DeploySource, encode_lock_handle,
 };
+use abapreach::transport::rfc::{FakeRfcApi, RfcEndpointResponse, RfcTransport};
 use abapreach::transport::{Response, TransportError};
 use replay::{Step, fx, no_inactive, replay};
+use std::collections::BTreeMap;
 
 const FIXTURE: &str = "dev-750-rfc.json";
 const V1_HASH: &str = "63886692bf652fa419147f746d6b7760d6c991606fa9603d8ade3caf08ac7c64";
@@ -417,4 +419,325 @@ fn lock_handle_is_percent_encoded() {
         encode_lock_handle("qdbcyR6xoaD+xAqwYue9KQ4XHbM="),
         "qdbcyR6xoaD%2BxAqwYue9KQ4XHbM%3D"
     );
+}
+
+fn sap_exception(message: &str, localized: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+         <exc:exception xmlns:exc=\"http://www.sap.com/abapxml/types/communicationframework\">\
+         <namespace id=\"com.sap.adt\"/><type id=\"ExceptionResourceNoAccess\"/>\
+         <message lang=\"EN\">{message}</message>\
+         <localizedMessage lang=\"EN\">{localized}</localizedMessage>\
+         <properties/></exc:exception>"
+    )
+}
+
+#[test]
+fn a_refused_lock_names_the_sap_text_over_adt_http() {
+    for (status, failure) in [(423, Failure::Conflict), (403, Failure::Validation)] {
+        let body = sap_exception(
+            "internal-id",
+            "User X\n  is currently   editing YTEST_ABAPREACH01",
+        );
+        let mut transport = replay(
+            FIXTURE,
+            vec![
+                fx(6),
+                no_inactive(),
+                Step::Any(Ok(Response::text(status, body))),
+            ],
+        );
+        let result = DeployProg::run_classified(&mut transport, v2(), None, &CancelFlag::new());
+
+        assert_eq!(
+            result.outcome.status,
+            Some(Status::Rejected),
+            "HTTP {status}"
+        );
+        assert_eq!(result.outcome.exit, 1, "HTTP {status}");
+        assert!(
+            result.outcome.stdout.ends_with(&format!(
+                "REJECTED: lock failed: HTTP {status}: User X is currently editing YTEST_ABAPREACH01"
+            )),
+            "HTTP {status}: {}",
+            result.outcome.stdout
+        );
+        assert!(
+            !result.outcome.stdout.contains("internal-id"),
+            "HTTP {status}: {}",
+            result.outcome.stdout
+        );
+        assert_eq!(result.failure, Some(failure), "HTTP {status}");
+        assert!(!result.fallback_allowed, "HTTP {status}");
+        assert_eq!(transport.calls.len(), 3, "HTTP {status}");
+        transport.assert_finished();
+    }
+
+    let cdata = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+                 <exc:exception xmlns:exc=\"http://www.sap.com/abapxml/types/communicationframework\">\
+                 <localizedMessage lang=\"EN\"><![CDATA[User X\n  is currently   editing YTEST_ABAPREACH01]]></localizedMessage>\
+                 </exc:exception>";
+    let mut transport = replay(
+        FIXTURE,
+        vec![
+            fx(6),
+            no_inactive(),
+            Step::Any(Ok(Response::text(403, cdata))),
+        ],
+    );
+    let result = DeployProg::run_classified(&mut transport, v2(), None, &CancelFlag::new());
+
+    assert_eq!(result.outcome.status, Some(Status::Rejected));
+    assert!(
+        result.outcome.stdout.ends_with(
+            "REJECTED: lock failed: HTTP 403: User X is currently editing YTEST_ABAPREACH01"
+        ),
+        "{}",
+        result.outcome.stdout
+    );
+
+    let nested = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+                  <exc:exception xmlns:exc=\"http://www.sap.com/abapxml/types/communicationframework\">\
+                  <localizedMessage lang=\"EN\">User X<message>nested-id</message></localizedMessage>\
+                  </exc:exception>";
+    let mut transport = replay(
+        FIXTURE,
+        vec![
+            fx(6),
+            no_inactive(),
+            Step::Any(Ok(Response::text(403, nested))),
+        ],
+    );
+    let result = DeployProg::run_classified(&mut transport, v2(), None, &CancelFlag::new());
+
+    assert!(
+        result
+            .outcome
+            .stdout
+            .ends_with("REJECTED: lock failed: HTTP 403: User X"),
+        "{}",
+        result.outcome.stdout
+    );
+    assert!(
+        !result.outcome.stdout.contains("nested-id"),
+        "{}",
+        result.outcome.stdout
+    );
+
+    let with_doctype = |doctype: &str| {
+        sap_exception("internal-id", "User X is editing").replacen("?>", &format!("?>{doctype}"), 1)
+    };
+    let prolog_doctype = with_doctype("<!DOCTYPE exc:exception>");
+    let mut transport = replay(
+        FIXTURE,
+        vec![
+            fx(6),
+            no_inactive(),
+            Step::Any(Ok(Response::text(403, prolog_doctype))),
+        ],
+    );
+    let result = DeployProg::run_classified(&mut transport, v2(), None, &CancelFlag::new());
+
+    assert!(
+        result
+            .outcome
+            .stdout
+            .ends_with("REJECTED: lock failed: HTTP 403: User X is editing"),
+        "{}",
+        result.outcome.stdout
+    );
+
+    for suffix in ["\n  ", "<!-- x -->"] {
+        let body = format!(
+            "{}{suffix}",
+            sap_exception("internal-id", "User X is editing")
+        );
+        let mut transport = replay(
+            FIXTURE,
+            vec![
+                fx(6),
+                no_inactive(),
+                Step::Any(Ok(Response::text(403, body))),
+            ],
+        );
+        let result = DeployProg::run_classified(&mut transport, v2(), None, &CancelFlag::new());
+
+        assert!(
+            result
+                .outcome
+                .stdout
+                .ends_with("REJECTED: lock failed: HTTP 403: User X is editing"),
+            "{suffix}: {}",
+            result.outcome.stdout
+        );
+    }
+}
+
+#[test]
+fn a_refused_lock_names_the_sap_text_over_rfc_sadt() {
+    let reply = |status: u16, body: String| RfcEndpointResponse {
+        status,
+        headers: BTreeMap::new(),
+        body: body.into_bytes(),
+    };
+    let mut transport = RfcTransport::new(FakeRfcApi::with_responses(vec![
+        reply(
+            200,
+            "REPORT ytest_abapreach01.\n\nWRITE / 'v1'.\n".to_owned(),
+        ),
+        reply(200, replay::NO_INACTIVE_FEED.to_owned()),
+        reply(
+            403,
+            sap_exception(
+                "internal-id",
+                "User X is currently editing YTEST_ABAPREACH01",
+            ),
+        ),
+    ]));
+
+    let result = DeployProg::run_classified(&mut transport, v2(), None, &CancelFlag::new());
+
+    assert!(
+        result.outcome.stdout.ends_with(
+            "REJECTED: lock failed: HTTP 403: User X is currently editing YTEST_ABAPREACH01"
+        ),
+        "{}",
+        result.outcome.stdout
+    );
+    assert_eq!(result.outcome.status, Some(Status::Rejected));
+    assert_eq!(result.outcome.exit, 1);
+    assert_eq!(result.failure, Some(Failure::Validation));
+    assert_eq!(transport.api().counts(), (1, 1, 3));
+}
+
+#[test]
+fn a_refused_lock_without_a_readable_sap_text_keeps_the_bare_line() {
+    let full = sap_exception("internal-id", "User X is editing");
+    let second_doctype = full.replacen(
+        "?>",
+        "?><!DOCTYPE exc:exception><!DOCTYPE exc:exception>",
+        1,
+    );
+    let bodies = [
+        String::from(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+             <exc:exception xmlns:exc=\"http://www.sap.com/abapxml/types/communicationframework\">\
+             <namespace id=\"com.sap.adt\"/><type id=\"ExceptionResourceNoAccess\"/>\
+             <message lang=\"EN\">internal-id</message><properties/></exc:exception>",
+        ),
+        sap_exception("internal-id", "   "),
+        String::from("<localizedMessage>User X is editing</wrongtag>"),
+        String::from("Service temporarily unavailable"),
+        full[..full.find("</localizedMessage>").unwrap()].to_owned(),
+        full[..full.find("</exc:exception>").unwrap()].to_owned(),
+        format!(
+            "{}{}",
+            sap_exception("internal-id", "User X is editing"),
+            "<other/>"
+        ),
+        format!(
+            "{}{}",
+            sap_exception("internal-id", "User X is editing"),
+            "garbage"
+        ),
+        format!(
+            "{}{}",
+            sap_exception("internal-id", "User X is editing"),
+            "<![CDATA[ ]]>"
+        ),
+        format!(
+            "{}{}",
+            sap_exception("internal-id", "User X is editing"),
+            "<?xml version=\"1.0\"?>"
+        ),
+        format!(
+            "{}{}",
+            sap_exception("internal-id", "User X is editing"),
+            "<!DOCTYPE other>"
+        ),
+        second_doctype,
+        format!(
+            "{}{}",
+            sap_exception("internal-id", "User X is editing"),
+            '\u{00A0}'
+        ),
+        format!(
+            "{}{}",
+            sap_exception("internal-id", "User X is editing"),
+            "<!-- invalid -- comment -->"
+        ),
+    ];
+
+    for body in bodies {
+        let mut transport = replay(
+            FIXTURE,
+            vec![
+                fx(6),
+                no_inactive(),
+                Step::Any(Ok(Response::text(403, body))),
+            ],
+        );
+        let result = DeployProg::run_classified(&mut transport, v2(), None, &CancelFlag::new());
+
+        assert!(
+            result
+                .outcome
+                .stdout
+                .ends_with("REJECTED: lock failed: HTTP 403"),
+            "{}",
+            result.outcome.stdout
+        );
+        assert!(
+            !result.outcome.stdout.contains(": HTTP 403:"),
+            "{}",
+            result.outcome.stdout
+        );
+    }
+}
+
+#[test]
+fn a_long_lock_text_is_cut_at_a_word_boundary() {
+    let words = |count: usize| {
+        let mut words = vec!["aaaa"; count];
+        *words.last_mut().unwrap() = "aaaaa";
+        words.join(" ")
+    };
+    let exact = words(40);
+    let long = words(52);
+    let unbroken = "b".repeat(260);
+    let cut_words = vec!["aaaa"; 40].join(" ");
+
+    assert_eq!(exact.chars().count(), 200);
+    assert_eq!(long.chars().count(), 260);
+    assert_eq!(cut_words.chars().count(), 199);
+    assert!(cut_words.ends_with("aaaa"));
+
+    for (localized, expected_end) in [
+        (exact.clone(), exact),
+        (long, cut_words),
+        (unbroken, "(message cut)".to_owned()),
+    ] {
+        let mut transport = replay(
+            FIXTURE,
+            vec![
+                fx(6),
+                no_inactive(),
+                Step::Any(Ok(Response::text(
+                    403,
+                    sap_exception("internal-id", &localized),
+                ))),
+            ],
+        );
+        let result = DeployProg::run_classified(&mut transport, v2(), None, &CancelFlag::new());
+
+        assert_eq!(result.outcome.status, Some(Status::Rejected));
+        assert!(
+            result
+                .outcome
+                .stdout
+                .ends_with(&format!("REJECTED: lock failed: HTTP 403: {expected_end}")),
+            "{}",
+            result.outcome.stdout
+        );
+    }
 }

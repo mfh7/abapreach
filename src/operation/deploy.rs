@@ -41,6 +41,7 @@ const NO_STATEFUL_SESSION: &str = "ADT HTTP stateful session unavailable (no sap
 pub(crate) const INACTIVE_OBJECTS_ACCEPT: &str =
     "application/vnd.sap.adt.inactivectsobjects.v1+xml, application/xml;q=0.8";
 const WHERE_USED_LIMIT: usize = 50;
+const MESSAGE_LIMIT: usize = 200;
 const RUNTIME_WARNING: &str = "W: callers' syntax check does not catch missing CALL FUNCTION parameters; they dump at runtime";
 const OBJECT_STRUCTURE: &str = "objectstructure?version=active&withShortDescriptions=true";
 
@@ -707,6 +708,22 @@ impl Finish {
         Self {
             failure: Some(Failure::from(&error)),
             ..Self::status(status, format!("{}: {what}: HTTP {code}", token(status)))
+        }
+    }
+
+    fn http_with_text(status: Status, what: &str, code: u16, text: Option<&str>) -> Self {
+        let error = TransportError::Http {
+            status: code,
+            message: String::new(),
+        };
+        let line = match text {
+            Some(text) => format!("{}: {what}: HTTP {code}: {text}", token(status)),
+            None => format!("{}: {what}: HTTP {code}", token(status)),
+        };
+
+        Self {
+            failure: Some(Failure::from(&error)),
+            ..Self::status(status, line)
         }
     }
 
@@ -1649,10 +1666,11 @@ impl Run<'_> {
         })?;
 
         if !(200..300).contains(&response.status) {
-            return Err(Finish::http(
+            return Err(Finish::http_with_text(
                 Status::Rejected,
                 "lock failed",
                 response.status,
+                sap_text(&response).as_deref(),
             ));
         }
 
@@ -2765,6 +2783,183 @@ pub(crate) fn leaf_texts(xml: &str) -> Result<BTreeMap<String, String>, String> 
     }
 
     Ok(texts)
+}
+
+/// The extraction reads CDATA that `leaf_texts` skips. A body cut before its closing tags still
+/// parses, so only a complete document counts.
+fn sap_text(response: &Response) -> Option<String> {
+    let body = String::from_utf8_lossy(&response.body);
+    let message = localized_message(&body).ok()?;
+
+    if !complete(&body) {
+        return None;
+    }
+
+    message
+        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|text| !text.is_empty())
+        .map(|text| cut(&text))
+}
+
+/// Text of the last `localizedMessage` element, including CDATA content.
+fn localized_message(xml: &str) -> Result<Option<String>, String> {
+    let mut reader = Reader::from_str(xml);
+    let mut message = None;
+    let mut content: Option<String> = None;
+    let mut depth = 0usize;
+    let mut message_depth = None;
+
+    loop {
+        match reader.read_event().map_err(|error| error.to_string())? {
+            Event::Start(element) => {
+                depth += 1;
+
+                if element.local_name().into_inner() == "localizedMessage" && content.is_none() {
+                    content = Some(String::new());
+                    message_depth = Some(depth);
+                }
+            }
+            Event::Empty(element) => {
+                if element.local_name().into_inner() == "localizedMessage" && content.is_none() {
+                    message = Some(String::new());
+                }
+            }
+            Event::Text(text) => {
+                if message_depth == Some(depth)
+                    && let Some(content) = content.as_mut()
+                {
+                    content.push_str(&text.xml_content(XmlVersion::Implicit1_0));
+                }
+            }
+            Event::CData(chunk) => {
+                if message_depth == Some(depth)
+                    && let Some(content) = content.as_mut()
+                {
+                    content.push_str(&chunk.into_inner());
+                }
+            }
+            Event::GeneralRef(reference) => {
+                let resolved = match reference.resolve_char_ref().map_err(|e| e.to_string())? {
+                    Some(character) => character.to_string(),
+                    None => resolve_predefined_entity(&reference)
+                        .ok_or_else(|| format!("unknown entity &{};", &*reference))?
+                        .to_owned(),
+                };
+
+                if message_depth == Some(depth)
+                    && let Some(content) = content.as_mut()
+                {
+                    content.push_str(&resolved);
+                }
+            }
+            Event::End(_) => {
+                if message_depth == Some(depth) {
+                    message = content.take();
+                    message_depth = None;
+                }
+
+                depth = depth.checked_sub(1).ok_or("unbalanced end tag")?;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(message)
+}
+
+/// Accepts one leading XML declaration, one prolog doctype, comments, processing instructions
+/// and whitespace around one root element. The names and text inside the root belong to the
+/// caller.
+fn complete(xml: &str) -> bool {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().check_comments = true;
+    let mut depth = 0usize;
+    let mut root_seen = false;
+    let mut seen_doctype = false;
+    let mut first = true;
+
+    loop {
+        let event = match reader.read_event() {
+            Ok(event) => event,
+            Err(_) => return false,
+        };
+
+        if matches!(&event, Event::Eof) {
+            return root_seen && depth == 0;
+        }
+
+        if matches!(&event, Event::Decl(_)) && !first {
+            return false;
+        }
+
+        first = false;
+
+        match event {
+            Event::Start(_) => {
+                if depth == 0 {
+                    if root_seen {
+                        return false;
+                    }
+
+                    root_seen = true;
+                }
+
+                depth += 1;
+            }
+            Event::Empty(_) => {
+                if depth == 0 {
+                    if root_seen {
+                        return false;
+                    }
+
+                    root_seen = true;
+                }
+            }
+            Event::End(_) => match depth.checked_sub(1) {
+                Some(remaining) => depth = remaining,
+                None => return false,
+            },
+            Event::Text(text) if depth == 0 => {
+                if !text
+                    .into_inner()
+                    .chars()
+                    .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+                {
+                    return false;
+                }
+            }
+            Event::CData(_) if depth == 0 => return false,
+            Event::GeneralRef(_) if depth == 0 => return false,
+            Event::DocType(_) => {
+                if seen_doctype || root_seen || depth != 0 {
+                    return false;
+                }
+
+                seen_doctype = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+const MESSAGE_CUT: &str = "(message cut)";
+
+/// At most `MESSAGE_LIMIT` characters, cut at a word boundary; a text without a boundary in its
+/// first characters becomes the marker.
+fn cut(message: &str) -> String {
+    if message.chars().count() <= MESSAGE_LIMIT {
+        return message.to_owned();
+    }
+
+    let head: String = message.chars().take(MESSAGE_LIMIT).collect();
+    let on_boundary = head.ends_with(' ') || message.chars().nth(MESSAGE_LIMIT) == Some(' ');
+
+    match head.rsplit_once(' ') {
+        Some((words, _)) if !on_boundary => words.to_owned(),
+        _ if on_boundary => head.trim_end().to_owned(),
+        _ => MESSAGE_CUT.to_owned(),
+    }
 }
 
 #[cfg(test)]
