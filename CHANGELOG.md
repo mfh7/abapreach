@@ -85,15 +85,15 @@ internal repository where that implementation was developed. See the
   With `--lines` or `--main`, it stops with
   `STOP: --version reads the whole source; it takes no --lines or --main`. (#30)
 - The MCP tools `abap_read_source`, `abap_simulate`, `abap_deploy`, `abap_create_simulate` and
-  `abap_create` take type `TEXT` and an optional `owner` (`PROG`, `CLAS` or `FUGR`); both delete
-  tools refuse `TEXT`. These calls follow the CLI rules and use one temporary class per run;
-  a read returns the XML rows and their `hash` and counts as a write for the single in-flight slot
-  and `mcp_write` policy.
-  For deploy, only the write call takes `tr`; the `plan_token` binds the XML's SHA-256 and `owner`,
-  not `tr`. Under `confirm`, the deploy question shows the owner and request before writing.
-  Create requires `source`, refuses `text` and `package`, and takes the same `owner` in both calls
-  when one is needed; its `plan_token` binds the owner. See [Text pool](docs/mcp.md#text-pool-text).
-  (#27)
+  `abap_create` take type `TEXT` and an optional `owner` (`PROG`, `CLAS` or `FUGR`). Both delete
+  tools refuse `TEXT`. These calls follow the CLI rules and use one temporary class per run.
+  A read returns the XML rows and their `hash`. It counts as a write for the single in-flight slot
+  and the `mcp_write` policy.
+  Deploy: only the write call takes `tr`. The `plan_token` binds the SHA-256 of the XML and the
+  `owner`, not `tr`. Under `confirm`, the question shows the owner and the request before the write.
+  Create: `source` is required, and `text` and `package` are refused. Both calls take the same
+  `owner` when one is needed, and the `plan_token` binds it.
+  See [Text pool](docs/mcp.md#text-pool-text). (#27)
 - An optional server `id` in `connections.json` takes the place of `systemId` in the connection ID,
   credential keys, SAProuter key and MCP policy key so two servers with the same SID can share
   one file. `systemId` stays the SID. An invalid `id` stops the file from loading with a message
@@ -125,6 +125,16 @@ internal repository where that implementation was developed. See the
   says that the SAP syntax check in `--simulate` covers existing `PROG`, `FUNC`, `CLAS` and `INTF`
   objects, and that `TRAN` has no deploy. `versions --help` says the list is in the order SAP sends
   it (newest first on every tested release). (#21)
+- The `HALF_DELETED` error of `delete` and the `RUNNER_LEFTOVER` hint of a half-deleted class
+  point to `delete CLAS:<NAME> --remains` where it can remove the remains, instead of telling you
+  to ask your SAP administrator. The error says
+  `delete CLAS:<NAME> --remains removes the class-pool includes` for a class with a complete list
+  of class-pool includes and no class definition row. The hint prints the two `--remains` commands
+  when the include list is complete. A class with only its directory entry, a class whose include
+  list reached the row limit or that still has a class definition row, a program and an interface
+  keep the old text. See
+  [the class remains rules](docs/deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
+  (#38)
 
 ### Fixed
 
@@ -149,7 +159,15 @@ internal repository where that implementation was developed. See the
 - `read CLAS /<NS>/<NAME>` reads the main source of a namespaced class over ADT HTTP and RFC, or a
   local include with `--include`, where it previously stopped with
   `a namespaced CLAS name has no verified source path yet`. `versions`, `read --version` and writes
-  still refuse namespaced class names. (#37)
+  still refuse namespaced class names. `check <dir>` still reports a namespaced class file as
+  `UNCHECKED`; see [Check a directory](docs/getting-started.md#check-a-directory). (#37)
+- `ping`, `doctor` and the MCP tool `abap_ping` print `***` for a whole value that is, or is part
+  of, a configured secret (the password or the SAProuter route; letter case ignored): the system
+  id, release, kernel, database, operating system, and the host and SID of the instance name,
+  each on its own, so no part of a secret stays beside a masked part. A SID that is part of the
+  password gives `instance appx_***_00` and `system id ***`. The instance number prints unless it
+  is itself a whole secret, and the SID check compares the SID as SAP reported it. See
+  [Ping the system](docs/getting-started.md#ping-the-system). (#29)
 
 ## [0.18.4] - 2026-12-12
 

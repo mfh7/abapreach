@@ -54,9 +54,12 @@ groups, function modules, classes and interfaces. Later releases added:
   (`versions`) and reads text pools (`read TEXT`).
 
 The 0.19.0 command line adds [`create TR`](docs/getting-started.md#create-a-transport-request)
-for SAP transport requests and `delete CLAS:<NAME>... --remains` to
+for SAP transport requests, `delete CLAS:<NAME>... --remains` to
 [remove the class-pool includes](docs/deploy-safety.md#remove-the-remains-of-a-half-deleted-class)
-of a half-deleted class. See the [roadmap](docs/roadmap.md)
+of a half-deleted class, `deploy`, `create` and `delete` of
+[`TEXT`](docs/getting-started.md#deploy-a-text-pool),
+[`read --version`](docs/getting-started.md#read-an-old-version) with `--diff`, and
+[`check <dir>`](docs/getting-started.md#check-a-directory). See the [roadmap](docs/roadmap.md)
 for the rest of the release plan.
 
 ## Quick start
@@ -470,7 +473,7 @@ live test.
   </tr>
   <tr>
     <td align="left">MCP server</td>
-    <td align="left"><b>0.14.0</b> (stdio; read tools, token and confirm write policies); <b>0.15.0</b> <code>subc</code> and <code>main</code> arguments; <b>0.16.0</b> DDIC and transaction code types; <b>0.17.0</b> <code>abap_inactive</code>, <code>abap_activate_simulate</code> and <code>abap_activate</code>, and <code>abap_run</code> and <code>abap_aunit</code> behind <code>mcp_run</code>; <b>0.18.0</b> read tools <code>abap_sql</code>, <code>abap_search</code>, <code>abap_where_used</code>, <code>abap_dumps</code>, <code>abap_dump</code> and <code>abap_ping</code>, deploy by <code>edits</code> and <code>base</code>, the whole-source hash of a partial read; <b>0.18.4</b> <code>runner_leftovers</code> in the data of a call that leaves temporary runner classes; see <a href="docs/mcp.md">MCP server</a></td>
+    <td align="left"><b>0.14.0</b> (stdio; read tools, token and confirm write policies); <b>0.15.0</b> <code>subc</code> and <code>main</code> arguments; <b>0.16.0</b> DDIC and transaction code types; <b>0.17.0</b> <code>abap_inactive</code>, <code>abap_activate_simulate</code> and <code>abap_activate</code>, and <code>abap_run</code> and <code>abap_aunit</code> behind <code>mcp_run</code>; <b>0.18.0</b> read tools <code>abap_sql</code>, <code>abap_search</code>, <code>abap_where_used</code>, <code>abap_dumps</code>, <code>abap_dump</code> and <code>abap_ping</code>, deploy by <code>edits</code> and <code>base</code>, the whole-source hash of a partial read; <b>0.18.4</b> <code>runner_leftovers</code> in the data of a call that leaves temporary runner classes; <b>0.19.0</b> <code>remains</code> on the delete tools, type <code>TEXT</code> in the read, simulate, deploy and create tools (not in the delete tools), and an error result of <code>abap_ping</code> for a system id that differs from the configured one; see <a href="docs/mcp.md">MCP server</a></td>
   </tr>
   <tr>
     <td align="left">Windows x64, Linux x64 and arm64 binaries</td>
@@ -486,7 +489,7 @@ list, with the path each feature uses, is in [docs/roadmap.md](docs/roadmap.md).
 ```text
 abapreach read PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT <NAME> <OUT_FILE> [--force]
     [--include CCIMP|CCDEF|CCMAC|CCAU] [--fugr <GROUP>] [--lines A-B] [--main <PROG>]
-    [--owner PROG|CLAS|FUGR] [--backend adt|rfc] --conn <SID>_<client>
+    [--owner PROG|CLAS|FUGR] [--version <id> [--diff]] [--backend adt|rfc] --conn <SID>_<client>
 abapreach deploy PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TEXT <NAME> <FILE> [--simulate]
     [--base <hash>] [--tr <request>] [--include CCIMP|CCDEF|CCMAC|CCAU] [--create-include]
     [--fugr <GROUP>] [--main <PROG>] [--owner PROG|CLAS|FUGR]
@@ -518,6 +521,9 @@ abapreach doctor --conn <SID>_<client>
 abapreach mcp
 ```
 
+In `--conn <SID>_<client>`, `<SID>` is the `id` of the server when the server has one; see
+[Two systems with the same SID](docs/getting-started.md#two-systems-with-the-same-sid).
+
 `read` refuses to overwrite an existing file unless `--force` is set; with `--lines`, the output
 must be `-` (stdout). `--base` and `--backend` both pin the backend, so a failed attempt never
 switches to the other one. `--include` and `--create-include` apply to `CLAS` only. `--main` applies to
@@ -535,6 +541,11 @@ see [Delete a text pool](docs/getting-started.md#delete-a-text-pool).
 [`check` (0.19.0)](docs/getting-started.md#check-a-directory) syntax-checks abapGit `*.abap` files
 below a directory without saving anything and exits 0 on a pass, 1 on a syntax error, or 2 on a
 refusal or unchecked files without a syntax error.
+
+`read --version <id>` (0.19.0) reads an old version of a `PROG`, `FUNC`, `CLAS` or `INTF`, and
+`--diff` compares it with the active source; see
+[Read an old version](docs/getting-started.md#read-an-old-version).
+
 `versions` (0.18.4) lists the version history of an object; see
 [Getting started](docs/getting-started.md#list-the-versions-of-an-object). `sql`, `search`,
 `where-used`, `dumps`, `dump` and `ping` (0.18.0) are read-only; see

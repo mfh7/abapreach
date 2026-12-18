@@ -272,6 +272,9 @@ A4H_001
  +------ SID: servers[].systemId, in upper case
 ```
 
+`<SID>` is the `id` of the server when it has one, and `systemId` otherwise; see
+[Two systems with the same SID](#two-systems-with-the-same-sid).
+
 `--conn` accepts the SID in either case; `systemId` in the file must be upper case. An entry
 that is not upper case, such as `dev` or `Dev`, stops the load at that entry. For example, the
 CLI exits with code 2 and prints:
@@ -973,8 +976,9 @@ If the active read fails, the command leaves `<OUT>` untouched and prints no dif
 `ERROR: read <KIND> <NAME>: HTTP <status>`. If a `CLAS` source returns HTTP 500, ABAPReach reads the
 class structure. The command exits 1 and, if the structure returns 200, prints:
 `ERROR: read CLAS <NAME>: source unavailable (HTTP 500); the class exists but has no readable source yet (structure read: 200)`.
-With `--include`, that message has ` <include>` after the name. If the structure returns another
-status other than an authorization failure, the message is
+With `--include`, that message has ` <include>` after the name.
+If the structure read returns HTTP 401, the message is `ERROR: authorization failed: HTTP 401`.
+For a status other than 200 and 401 the message is
 `ERROR: read CLAS <NAME>: object not found (source 500, structure <status>)`.
 
 The version and active reads use the same session over ADT HTTP or RFC SADT. `--diff` is a CLI
@@ -1306,13 +1310,28 @@ The 7.40 system has no `/system/information` (HTTP 404). `ping` over ADT HTTP th
 `--backend rfc` to see the instance. HTTP 406 gives `instance unknown (HTTP 406)`. The host address
 and the database server of the reply are never printed.
 
-`ping` prints the instance name in clear, exactly as SAP reports it (`<host>_<SID>_<NN>`, with the
-host). `doctor` prints the same reading from the one session that answered, with the host masked:
+`ping` prints the instance name with the host, as SAP reports it (`<host>_<SID>_<NN>`).
+`doctor` prints the same reading from the one session that answered, with the host masked:
 `instance ***_<SID>_<NN>`, or `instance ***` for a name that does not have that form. A failed
 reading shows `instance unknown (<reason>)` in both and does not change the verdict of `doctor`.
 The reason is one of a fixed set: `no /system/information on this release`, `HTTP 406`, `HTTP <status>`, `request failed`, `no answer`, `not authorized` or `unreadable reply`; it is never the text
-of an error. Over MCP, `abap_ping` prints the name in clear like `ping`; see
+of an error. Over MCP, `abap_ping` prints the name with the host like `ping`; see
 [MCP](mcp.md#new-read-tools-0180).
+
+ABAPReach hides a configured secret (the password or the SAProuter route) in the values that
+`ping`, `doctor` and `abap_ping` print. Three rules apply:
+
+- A secret inside a value is replaced in place by `***`, in the letter case of the secret:
+  a kernel text `a secret-pw b` prints `kernel a *** b`.
+- A value that is a secret, or a part of one, prints as `***`, letter case ignored: `release ***`.
+  The host and the SID of the instance name follow this rule on their own, so a SID that is part
+  of the password gives `instance appx_***_00` and `system id ***`. The instance number prints
+  unless it is itself a whole secret. `doctor` already masks the host; when the SID is masked
+  too, its line is `instance ***`.
+- A value is cut at 64 characters after the scrub, so a name longer than that loses its end,
+  which can hold the SID and the number.
+
+The SID check above is not affected: it compares the SID as SAP reported it, before any masking.
 
 ## Inactive objects, activation and ABAP Unit
 
@@ -2010,7 +2029,7 @@ for every runner operation.
 
 | Result | Exit | Meaning |
 | :--- | :---: | :--- |
-| class reply as is; report/snippet: CLI stderr ends in `RAN` | 0 | ran to end; no rollback (SA38) |
+| class reply as is; report and snippet: CLI stderr ends in `RAN` | 0 | ran to its end; no rollback, as in SA38 |
 | `RUN_FAILED: exception <class>: <text>` | 1 | a catchable exception reached the runner (snippet); ABAPReach rolled back the work since the last `COMMIT WORK` |
 | `RUN_FAILED: runtime error; see ST22 (dumps)` | 1 | the server answered an ABAP runtime error (HTTP 500 with a dump page) or the call failed with a runtime failure (RFC); also a report that sends a screen (dump `DYNPRO_SEND_IN_BACKGROUND`) when the reply carries the English short text `Screen output without connection to user`; rolled back by the server to its last commit |
 | `RUN_UNKNOWN: the reply was lost; the code may have run` | 1 | any other HTTP 5xx (an ICM timeout can answer while the work process still runs), a timeout, a lost connection, or a reply without a status line; look at the effects in SAP before running again |

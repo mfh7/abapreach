@@ -338,7 +338,15 @@ their transport request and where-used references; no object is changed.
   With a normal delete (without `--remains`), the checks are read-only. ABAPReach removes nothing
   for that row and continues with the batch. To remove a class's leftover includes, see
   [Remove the remains of a half-deleted class](#remove-the-remains-of-a-half-deleted-class).
-  The error is:
+  The error is, for a `CLAS` whose remains hold a complete list of class-pool includes and no
+  class definition row:
+
+  `ERROR: CLAS <NAME> is half-deleted: <remains>; delete CLAS:<NAME> --remains removes the class-pool includes`
+
+  For every other half-deleted row it is the text below. That covers a `CLAS` with only its `TADIR`
+  entry, a `CLAS` whose include list reached the row limit (`<n> or more class-pool includes`), a
+  `CLAS` with a class definition row (`class definition row (SEOCLASS)`), a `PROG` and an `INTF`;
+  `--remains` cannot remove the remains of these rows:
 
   `ERROR: <KIND> <NAME> is half-deleted: <remains>; ABAPReach cannot remove a half-deleted object yet; ask your SAP administrator to remove the remains`
 
@@ -476,13 +484,26 @@ source programs). The output depends on what the checks find:
 - **Directory entry only.** The text still prints both commands, but they do not remove a directory
   entry on its own. The hint says:
   `hint: only the object directory entry (TADIR) is left; remove it in SE03 (Change Object Directory Entries) or SE80`
-- **Half-deleted class.** The text prints no delete command and lists up to eight include names:
-  `hint: the class is half-deleted: its object directory entry (TADIR) and <count> class-pool includes remain<list>; ABAPReach cannot remove a half-deleted class yet; ask your SAP administrator to remove them`
-  This hint applies to a normal delete. `delete CLAS:<NAME> --remains` removes the listed includes
-  and leaves the `TADIR` entry, so the row still ends `HALF_DELETED`. See
+- **Half-deleted class, include list complete.** The text prints the two `--remains` commands and
+  a hint that lists up to eight include names:
+
+  ```text
+  abapreach delete --simulate CLAS:<NAME> --remains --plan <FILE> --conn <ID>
+  abapreach delete CLAS:<NAME> --remains --plan <FILE> --conn <ID>
+  ```
+
+  `hint: the class is half-deleted: its object directory entry (TADIR) and <count> class-pool includes remain<list>; the two commands remove the class-pool includes`
+
+  For a connection `id` that starts with `-`, the commands print `--conn=<id>` with the full
+  connection ID after the `=`. The commands remove the listed includes and leave the `TADIR`
+  entry, so the row still ends `HALF_DELETED`. See
   [class remains cleanup](#remove-the-remains-of-a-half-deleted-class).
   The warning is `W: runner cleanup proof: <n> class-pool includes remain without the class`.
-  At the row limit, the count in the hint is `<n> or more`, and the warning is
+- **Half-deleted class, row limit reached.** The count in the hint is `<n> or more`. The text
+  prints no delete command, because `delete CLAS:<NAME> --remains` refuses an include list that
+  reached the row limit. The hint is:
+  `hint: the class is half-deleted: its object directory entry (TADIR) and <n> or more class-pool includes remain<list>; ABAPReach cannot remove a half-deleted class yet; ask your SAP administrator to remove them`
+  The warning is
   `W: runner cleanup proof: class-pool includes remain without the class (row limit 100 reached, <n> names seen)`.
 - **Includes unknown.** If the include check cannot tell what remains, the text prints no delete
   command. The warning `W: runner cleanup proof failed: <reason>` gives the `REPOSRC` error.
@@ -702,7 +723,7 @@ reads with the authorizations of the logon user.
 | `ACTIVE (reconciled)` | 1 | file is active; verify with `read` |
 | `STOP: ...` | 2 | input, configuration, or guard |
 | interrupt (Ctrl-C, or SIGTERM or SIGHUP on Unix) | 130 | a deploy that holds the lock releases it first, and exits 1 if the release fails; an interrupt after the activation started reports the real result; SIGKILL is not caught; see [Cancellation and SIGKILL](#cancellation-and-sigkill) and [Trace files and interrupts](getting-started.md#trace-files-and-interrupts) |
-| `run CLAS` reply; `run PROG`/`run SNIPPET`: CLI stderr ends in `RAN` | 0 | code ran and answered |
+| `run CLAS` reply; `run PROG` and `run SNIPPET`: CLI stderr ends in `RAN` | 0 | code ran and answered |
 | `RUN_FAILED`, `RUN_UNKNOWN` | 1 | the code ended in a runtime error or an exception, or the reply was lost; see [Run](#run) |
 | `SNIPPET_ERROR: line <n>: ...` | 2 | the snippet does not compile; nothing ran |
 

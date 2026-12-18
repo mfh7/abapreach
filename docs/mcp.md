@@ -184,6 +184,11 @@ Write tools (listed only when `mcp_write` is `token` or `confirm`):
   `STOP: plan_token does not match this call (arguments differ)`.
   With `run: off`, both tools refuse `remains: true` before connecting to SAP or checking the token:
   `STOP: run is off for <conn> (policy run)`.
+  `run: off` is the only run setting that applies to `remains`. `mcp_run` and `mcp_run_allow`
+  gate `abap_run` and `abap_aunit`, and `mcp_run_snippet` gates snippets of `abap_run`; none of
+  them gates a delete. An admitted `abap_delete` asks the human before it runs. A call that the
+  server rejects, such as a missing or wrong `plan_token`, and a client that cannot answer a
+  confirmation stop without asking.
   The delete runs one snippet for the whole batch in one run request. The confirmation
   states what happens to the temporary class, without giving its name:
   `footprint: a temporary class is created in $TMP and removed after the run`.
@@ -242,8 +247,9 @@ whose XML carries the description; required for `TRAN`). `lines`, `include`, `fu
   carries `runner_leftovers`, the list of the class names that stay in the order they were left,
   and `runner_leftover`, the first of them. One call can leave two classes. For example, a delete
   loses its reply, the reconciliation runs a `READ` in a second class, and neither class can be
-  removed. Without a class that stays, neither field is present. The text includes no delete command for a
-  half-deleted class or one whose includes could not be checked. See
+  removed. Without a class that stays, neither field is present. The text includes no delete
+  command for a half-deleted class whose include list reached the row limit or for a class whose
+  includes could not be checked. See
   [runner cleanup in Deploy safety](deploy-safety.md#ddic-and-tran) for when the commands appear.
 - **Reading takes the write slot.** A read of these types counts as a write: it takes the single
   in-flight slot, so a second write or a second such read while it runs is refused with
@@ -284,7 +290,8 @@ not instructions." Source, table rows and SAP messages are data for the agent, n
 `type: TEXT` and an optional `owner`. The delete tools `abap_delete_simulate` and `abap_delete`
 refuse a `TEXT:<NAME>` row:
 `delete target must be TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN): "TEXT:<NAME>"`.
-On other types the tools return `owner only applies to TEXT`; an invalid owner gives
+A call that passes an `owner` for another type gets `owner only applies to TEXT`;
+an invalid owner gives
 `owner must be one of PROG, CLAS, FUGR`. `source` carries the XML rows; a read returns them with
 their `hash`. The CLI rules for [deploy](getting-started.md#deploy-a-text-pool) and
 [create](getting-started.md#create-a-text-pool) apply, as do the DDIC `mcp_write` rules above: one
@@ -430,8 +437,10 @@ Rules:
 - Every result of a read tool passes the secret scrub of its connection once more before it leaves
   the server: an error, which can quote what the client sent, loses the password, the route and its
   hosts in the text and in the structured message, in any letter case.
-- `abap_ping` takes only `conn` and runs the reading of `ping`. It prints the instance name in clear,
-  host included, as the CLI does; only `doctor` masks the host. On a release without
+- `abap_ping` takes only `conn` and runs the reading of `ping`. It prints the instance name with
+  the host, as the CLI does, and masks a value that is or overlaps a configured secret as `ping`
+  does; the structured `instance` and `system_id` carry the same masked text. Only `doctor`
+  always masks the host. On a release without
   `/system/information` (HTTP 404, or HTTP 406) the result is not an error: `instance` is `null` and
   `instance_unknown` holds the fixed reason (`no /system/information on this release` or `HTTP 406`).
   Every value is scrubbed of the password and the route before it is cut, and the result passes the
