@@ -1,11 +1,11 @@
 //! The `run` command: the argument rules, the policy gate, the plan binding, and the routing of
 //! one `run CLAS` to a backend. The rules run before any connection is opened.
 
-use crate::app::{Attempt, Exit, Factories, end_session, route, stop};
+use crate::app::{Attempt, Exit, Factories, append_note, end_session, route, stop};
 use crate::backend::{BackendKind, OperationKind};
 use crate::cli::{AlvColumns, AlvMode, Backend, RunKind};
 use crate::config::Connection;
-use crate::operation::run::{DEFAULT_TIMEOUT_SECS, NO_RFC_TIMEOUT};
+use crate::operation::run::{DEFAULT_TIMEOUT_SECS, NO_RFC_TIMEOUT, Verdict};
 use crate::operation::run_plan::{
     PlanFacts, RawArgs, RunArgs, RunPlan, cli_gate, plan_mismatch_text,
 };
@@ -161,16 +161,45 @@ pub fn execute(
                 }
             }
 
+            let ran = result.verdict == Some(Verdict::Ran);
+            let write_line = if command.simulate
+                && command.kind == RunKind::Snippet
+                && result.outcome.exit == 0
+                && let Some(snippet) = &args.snippet
+            {
+                crate::operation::run_snippet::first_write(&snippet.text)
+            } else {
+                None
+            };
+
             // A run that was sent has ended its read session already; this only reports a failure.
             let note = end_session(transport);
 
-            Attempt {
+            let mut attempt = Attempt {
                 outcome: result.outcome,
                 failure: result.failure,
                 fallback_allowed: result.fallback_allowed,
                 detail: result.detail,
             }
-            .noted(note)
+            .noted(note);
+
+            // The CLI prints the end status itself: the MCP result and the remains batch share
+            // the stderr of a run and must not gain this line.
+            if ran {
+                append_note(&mut attempt.outcome.stderr, Some("RAN".to_owned()));
+            }
+
+            if let Some(number) = write_line {
+                append_note(
+                    &mut attempt.outcome.stderr,
+                    Some(format!(
+                        "W: snippet line {number}: WRITE output is not captured; use print( ) to \
+                         return text"
+                    )),
+                );
+            }
+
+            attempt
         },
     )
 }

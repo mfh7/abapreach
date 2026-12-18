@@ -29,6 +29,28 @@ const REFUSED: [&str; 12] = [
 
 /// The lines of a snippet that passed the rules. An `Err` is the text of a `STOP`.
 pub fn check(text: &str) -> Result<Vec<String>, String> {
+    let lines = snippet_lines(text);
+
+    check_lines(&lines)?;
+    check_statements(&lines)?;
+
+    Ok(lines)
+}
+
+/// The line where the first statement whose first word is `WRITE` starts, or `None` when the
+/// snippet has none or `check` would refuse it. A second walk over the text `check` already
+/// accepted: snippets are small, and the warning only needs the one line.
+pub fn first_write(text: &str) -> Option<usize> {
+    let lines = snippet_lines(text);
+
+    check_lines(&lines).ok()?;
+
+    check_statements(&lines).ok().flatten()
+}
+
+/// The lines of a snippet without a leading BOM, without the CR of a CRLF line, and without the
+/// empty lines a final line feed leaves behind.
+fn snippet_lines(text: &str) -> Vec<String> {
     let lines: Vec<String> = text
         .strip_prefix('\u{feff}')
         .unwrap_or(text)
@@ -37,11 +59,16 @@ pub fn check(text: &str) -> Result<Vec<String>, String> {
         .collect();
     let mut lines = lines;
 
-    // A final line feed does not make an empty last line.
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
 
+    lines
+}
+
+/// The rules of a snippet that do not look at its statements: not empty, no control character,
+/// and no line wider than `MAX_LINE`.
+fn check_lines(lines: &[String]) -> Result<(), String> {
     if lines.iter().all(|line| line.trim().is_empty()) {
         return Err("the snippet is empty".to_owned());
     }
@@ -62,22 +89,28 @@ pub fn check(text: &str) -> Result<Vec<String>, String> {
         }
     }
 
-    check_statements(&lines)?;
-
-    Ok(lines)
+    Ok(())
 }
 
-/// Walks the text once. `statement` collects the characters of the statement in progress, outside
-/// comments and literals, only to know whether one is open and what its first word is.
-fn check_statements(lines: &[String]) -> Result<(), String> {
+/// Walks the text once. `first_word` collects the characters of the first word of the statement
+/// in progress, outside comments and literals, only to know whether one is open, whether it is
+/// refused, and whether the statement is a `WRITE`. A line break ends a word like any other
+/// whitespace.
+fn check_statements(lines: &[String]) -> Result<Option<usize>, String> {
     let mut first_word = String::new();
     let mut in_word = true;
     let mut open_line = 0;
+    let mut first_write = None;
 
     for (index, line) in lines.iter().enumerate() {
         let number = index + 1;
         let chars: Vec<char> = line.chars().collect();
         let mut at = 0;
+
+        // A statement may span lines, but its first word may not carry across a line break.
+        if !first_word.is_empty() {
+            in_word = false;
+        }
 
         // A line that starts with an asterisk is a comment line.
         if chars.first() == Some(&'*') {
@@ -101,6 +134,11 @@ fn check_statements(lines: &[String]) -> Result<(), String> {
                 }
                 '.' => {
                     refuse_statement(&first_word, number)?;
+
+                    if first_word == "WRITE" && first_write.is_none() {
+                        first_write = Some(open_line);
+                    }
+
                     first_word.clear();
                     in_word = true;
                     open_line = 0;
@@ -136,7 +174,7 @@ fn check_statements(lines: &[String]) -> Result<(), String> {
         ));
     }
 
-    Ok(())
+    Ok(first_write)
 }
 
 fn mark_open(open_line: &mut usize, number: usize) {
@@ -330,6 +368,37 @@ mod tests {
         check("a = |{ 'x.ENDMETHOD.}' }|.").unwrap();
         check("a = |{ |y}.ENDMETHOD.| }|.").unwrap();
         check("a = |x\\|ENDMETHOD.|.").unwrap();
+    }
+
+    #[test]
+    fn a_write_statement_is_found_with_the_line_where_it_starts() {
+        // The word alone on its line ends at the line break, not at the next line's operand.
+        assert_eq!(first_write("WRITE\nlv_value.\n"), Some(1));
+        assert_eq!(first_write("WRITE\n  lv_value.\n"), Some(1));
+        assert_eq!(first_write("write 'a'.\n"), Some(1));
+        assert_eq!(first_write("DATA x.\nwrite: / 'a'.\n"), Some(2));
+        assert_eq!(first_write("WRITE.\n"), Some(1));
+        assert_eq!(first_write("x = 1. WRITE 'a'.\n"), Some(1));
+        assert_eq!(first_write("x = 1.\nWRITE 'a'.\n"), Some(2));
+        assert_eq!(first_write("WRITE: / 'a',\n/ 'b'.\n"), Some(1));
+        assert_eq!(first_write("x = 1.\nWRITE 'a'.\nWRITE 'b'.\n"), Some(2));
+    }
+
+    #[test]
+    fn words_that_only_look_like_write_are_not_found() {
+        assert_eq!(first_write("* WRITE 'a'.\nx = 1.\n"), None);
+        assert_eq!(first_write("x = 1. \" WRITE 'a'.\n"), None);
+        assert_eq!(first_write("print( 'WRITE a.' ).\n"), None);
+        assert_eq!(first_write("print( `WRITE a.` ).\n"), None);
+        assert_eq!(first_write("print( |WRITE a.| ).\n"), None);
+        assert_eq!(first_write("lo_out->write( 'a' ).\n"), None);
+        assert_eq!(first_write("WRITE_TEXT 'a'.\n"), None);
+        assert_eq!(first_write("DATA(lv_write) = 1.\n"), None);
+        // A text `check` refuses has no warning, even when a WRITE came before the refusal.
+        assert!(check("WRITE 'a'.\nENDMETHOD.\n").is_err());
+        assert_eq!(first_write("WRITE 'a'.\nENDMETHOD.\n"), None);
+        assert_eq!(first_write("x = 1\n"), None);
+        assert_eq!(first_write(""), None);
     }
 
     #[test]
