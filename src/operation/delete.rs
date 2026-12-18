@@ -544,10 +544,25 @@ fn remains_of(
 }
 
 fn half_deleted_reason(kind: DeleteKind, name: &str, remains: &str) -> String {
-    format!(
-        "{kind} {name} is half-deleted: {remains}; ABAPReach cannot remove a half-deleted object \
-         yet; ask your SAP administrator to remove the remains"
-    )
+    // `--remains` removes only the class-pool includes of a class, and it refuses three shapes:
+    // a row-limit include read, a class that still has its definition row, and a directory entry
+    // alone, which it reports as half-deleted itself. So only a complete include read of a class
+    // may name the command; the other shapes must not promise a cleanup that is refused.
+    let removable = kind == DeleteKind::Clas
+        && remains.contains("class-pool includes")
+        && !remains.contains(" or more class-pool includes")
+        && !remains.contains("class definition row (SEOCLASS)");
+
+    if removable {
+        format!(
+            "{kind} {name} is half-deleted: {remains}; delete CLAS:{name} --remains removes the \
+             class-pool includes"
+        )
+    } else {
+        format!(
+            "{kind} {name} is half-deleted: {remains}; ABAPReach cannot remove a half-deleted object yet; ask your SAP administrator to remove the remains"
+        )
+    }
 }
 
 struct Ready {

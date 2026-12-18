@@ -999,7 +999,7 @@ fn a_class_that_is_gone_but_still_has_a_directory_row_is_a_leftover() {
 }
 
 #[test]
-fn a_half_deleted_runner_class_names_its_remaining_includes_and_prints_no_delete_command() {
+fn a_half_deleted_runner_class_names_its_remaining_includes_and_prints_the_remains_commands() {
     for backend in [BackendKind::AdtHttp, BackendKind::RfcSadt] {
         let sap = new_sap(backend == BackendKind::AdtHttp);
 
@@ -1044,15 +1044,21 @@ fn a_half_deleted_runner_class_names_its_remaining_includes_and_prints_no_delete
             text,
             format!(
                 "RUNNER_LEFTOVER: {name}\n\
+                 abapreach delete --simulate CLAS:{name} --remains --plan <FILE> --conn dev\n\
+                 abapreach delete CLAS:{name} --remains --plan <FILE> --conn dev\n\
                  hint: the class is half-deleted: its object directory entry (TADIR) and 7 \
                  class-pool includes remain ({pool}CCDEF, {pool}CCIMP, {pool}CCMAC, {pool}CI, \
-                 {pool}CO, {pool}CP, {pool}CU); ABAPReach cannot remove a half-deleted class \
-                 yet; ask your SAP administrator to remove them",
+                 {pool}CO, {pool}CP, {pool}CU); the two commands remove the class-pool includes",
                 pool = format!("{name:=<30}")
             ),
             "{backend:?}"
         );
-        assert!(!text.contains("abapreach delete"), "{backend:?}");
+        assert!(
+            text.contains(&format!(
+                "abapreach delete CLAS:{name} --remains --plan <FILE> --conn dev"
+            )),
+            "{backend:?}"
+        );
         assert!(
             sap.borrow().lines().contains(
                 &"POST /sap/bc/adt/datapreview/ddic?rowNumber=100&ddicEntityName=REPOSRC"
@@ -1110,10 +1116,12 @@ fn a_half_deleted_runner_class_with_more_than_eight_includes_lists_eight() {
             run.leftover_text(),
             Some(format!(
                 "RUNNER_LEFTOVER: {name}\n\
+                 abapreach delete --simulate CLAS:{name} --remains --plan <FILE> --conn dev\n\
+                 abapreach delete CLAS:{name} --remains --plan <FILE> --conn dev\n\
                  hint: the class is half-deleted: its object directory entry (TADIR) and 10 \
                  class-pool includes remain ({pool}CCDEF, {pool}CCIMP, {pool}CCMAC, {pool}CI, \
-                 {pool}CM001, {pool}CM002, {pool}CM003, {pool}CO, ...); ABAPReach cannot remove \
-                 a half-deleted class yet; ask your SAP administrator to remove them",
+                 {pool}CM001, {pool}CM002, {pool}CM003, {pool}CO, ...); the two commands remove \
+                 the class-pool includes",
                 pool = format!("{name:=<30}")
             )),
             "{backend:?}"

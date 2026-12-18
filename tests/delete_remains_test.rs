@@ -653,8 +653,7 @@ fn a_valid_batch_runs_once_and_the_read_after_the_run_decides_each_row() {
     );
     let expected = format!(
         "CLAS ZCL_C is half-deleted: object directory entry (TADIR) and 1 class-pool includes \
-         ({inc_c}); ABAPReach cannot remove a half-deleted object yet; ask your SAP administrator \
-         to remove the remains"
+         ({inc_c}); delete CLAS:ZCL_C --remains removes the class-pool includes"
     );
     assert_eq!(
         seen.report.results[2].reason.as_deref(),
