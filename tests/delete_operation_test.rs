@@ -1216,6 +1216,14 @@ fn absent_object_at_delete_time_is_not_found_without_a_delete_call() {
 
 const HALF_REMAINS: &str = "object directory entry (TADIR)";
 const HALF_INTERFACE_REMAINS: &str = "class definition row (SEOCLASS)";
+// The shape the producers print: the include name padded to 30 characters with `=`.
+const HALF_INCLUDES_REMAINS: &str = "object directory entry (TADIR) and 1 class-pool includes (ZCL_HALF======================CM001)";
+const HALF_INCOMPLETE_INCLUDES_REMAINS: &str = "object directory entry (TADIR) and 2 or more \
+     class-pool includes (ZCL_HALF======================CM001, \
+     ZCL_HALF======================CM002)";
+const HALF_CLASS_ROW_INCLUDES_REMAINS: &str = "class definition row (SEOCLASS) and 1 class-pool \
+     includes (ZCL_HALF======================CM001)";
+const HALF_PROGRAM_REMAINS: &str = "object directory entry (TADIR) and source rows (REPOSRC)";
 
 #[test]
 fn a_half_deleted_class_is_half_deleted_in_simulate_and_delete() {
@@ -1249,6 +1257,68 @@ fn a_half_deleted_class_is_half_deleted_in_simulate_and_delete() {
     assert_eq!(status_of(&report, "ZCL_OK"), DeleteStatus::Deleted);
     assert!(report.outcome.stdout.contains("DELETE: HALF_DELETED"));
     assert_eq!(report.outcome.exit, 1);
+}
+
+#[test]
+fn a_half_deleted_class_with_includes_points_to_delete_remains() {
+    let mut fake = Fake::default()
+        .absent("ZCL_HALF")
+        .half("ZCL_HALF", Ok(Some(HALF_INCLUDES_REMAINS.to_owned())));
+    let report = sim(&mut fake, &["CLAS:ZCL_HALF"], None);
+
+    assert_eq!(status_of(&report, "ZCL_HALF"), DeleteStatus::HalfDeleted);
+    assert!(report.outcome.stdout.contains(&format!(
+        "ERROR: CLAS ZCL_HALF is half-deleted: {HALF_INCLUDES_REMAINS}; delete CLAS:ZCL_HALF \
+         --remains removes the class-pool includes"
+    )));
+    assert!(!report.outcome.stdout.contains("ask your SAP administrator"));
+    assert_eq!(report.outcome.exit, 1);
+}
+
+#[test]
+fn a_half_deleted_program_keeps_the_administrator_text() {
+    let mut fake = Fake::default()
+        .absent("ZP")
+        .half("ZP", Ok(Some(HALF_PROGRAM_REMAINS.to_owned())));
+    let report = sim(&mut fake, &["PROG:ZP"], None);
+
+    assert_eq!(status_of(&report, "ZP"), DeleteStatus::HalfDeleted);
+    assert!(report.outcome.stdout.contains(&format!(
+        "ERROR: PROG ZP is half-deleted: {HALF_PROGRAM_REMAINS}; ABAPReach cannot remove a \
+         half-deleted object yet; ask your SAP administrator to remove the remains"
+    )));
+}
+
+#[test]
+fn a_half_deleted_class_with_an_incomplete_include_read_keeps_the_administrator_text() {
+    let mut fake = Fake::default().absent("ZCL_HALF").half(
+        "ZCL_HALF",
+        Ok(Some(HALF_INCOMPLETE_INCLUDES_REMAINS.to_owned())),
+    );
+    let report = sim(&mut fake, &["CLAS:ZCL_HALF"], None);
+
+    assert_eq!(status_of(&report, "ZCL_HALF"), DeleteStatus::HalfDeleted);
+    assert!(report.outcome.stdout.contains(&format!(
+        "ERROR: CLAS ZCL_HALF is half-deleted: {HALF_INCOMPLETE_INCLUDES_REMAINS}; ABAPReach \
+         cannot remove a half-deleted object yet; ask your SAP administrator to remove the remains"
+    )));
+    assert!(!report.outcome.stdout.contains("--remains"));
+}
+
+#[test]
+fn a_half_deleted_class_with_a_class_definition_row_keeps_the_administrator_text() {
+    let mut fake = Fake::default().absent("ZCL_HALF").half(
+        "ZCL_HALF",
+        Ok(Some(HALF_CLASS_ROW_INCLUDES_REMAINS.to_owned())),
+    );
+    let report = sim(&mut fake, &["CLAS:ZCL_HALF"], None);
+
+    assert_eq!(status_of(&report, "ZCL_HALF"), DeleteStatus::HalfDeleted);
+    assert!(report.outcome.stdout.contains(&format!(
+        "ERROR: CLAS ZCL_HALF is half-deleted: {HALF_CLASS_ROW_INCLUDES_REMAINS}; ABAPReach \
+         cannot remove a half-deleted object yet; ask your SAP administrator to remove the remains"
+    )));
+    assert!(!report.outcome.stdout.contains("--remains"));
 }
 
 #[test]

@@ -496,15 +496,19 @@ fn remains_text(name: &str, conn: &str, remains: &Remains) -> String {
     match remains {
         Remains::Class => leftover_lines(name, conn, false),
         Remains::DirectoryOnly => leftover_lines(name, conn, true),
-        Remains::HalfDeleted { names, complete } => half_deleted_lines(name, names, *complete),
+        Remains::HalfDeleted { names, complete } => {
+            half_deleted_lines(name, conn, names, *complete)
+        }
         Remains::DirectoryUnknownIncludes(reason) => unknown_includes_lines(name, reason),
         Remains::Retired => retired_lines(name),
     }
 }
 
-/// `RUNNER_LEFTOVER` and what a half-deleted class leaves: no command, because `abapreach delete`
-/// refuses a class whose `SEOCLASS` row is gone. At most [`INCLUDE_NAMES_SHOWN`] names are listed.
-fn half_deleted_lines(name: &str, names: &[String], complete: bool) -> String {
+/// `RUNNER_LEFTOVER` and what a half-deleted class leaves. A complete include read gets the two
+/// `--remains` commands, because that is what removes the class-pool includes; a row-limit read
+/// gets no command, because `--remains` refuses a list that is not exact. At most
+/// [`INCLUDE_NAMES_SHOWN`] names are listed.
+fn half_deleted_lines(name: &str, conn: &str, names: &[String], complete: bool) -> String {
     let count = if complete {
         names.len().to_string()
     } else {
@@ -522,12 +526,26 @@ fn half_deleted_lines(name: &str, names: &[String], complete: bool) -> String {
         format!(" ({shown})")
     };
 
-    format!(
-        "RUNNER_LEFTOVER: {name}\n\
-         hint: the class is half-deleted: its object directory entry (TADIR) and {count} \
-         class-pool includes remain{list}; ABAPReach cannot remove a half-deleted class yet; ask \
-         your SAP administrator to remove them"
-    )
+    let head = format!(
+        "hint: the class is half-deleted: its object directory entry (TADIR) and {count} \
+         class-pool includes remain{list}"
+    );
+
+    if complete {
+        format!(
+            "RUNNER_LEFTOVER: {name}\n\
+             abapreach delete --simulate CLAS:{name} --remains --plan <FILE> {conn}\n\
+             abapreach delete CLAS:{name} --remains --plan <FILE> {conn}\n\
+             {head}; the two commands remove the class-pool includes",
+            conn = conn_arg(conn)
+        )
+    } else {
+        format!(
+            "RUNNER_LEFTOVER: {name}\n\
+             {head}; ABAPReach cannot remove a half-deleted class yet; ask your SAP \
+             administrator to remove them"
+        )
+    }
 }
 
 /// `text` on one line: a SAP message can carry a newline, and a hint is two lines.
