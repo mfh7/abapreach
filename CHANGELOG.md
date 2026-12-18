@@ -164,9 +164,10 @@ internal repository where that implementation was developed. See the
 - `ping`, `doctor` and the MCP tool `abap_ping` print `***` for a whole value that is, or is part
   of, a configured secret (the password or the SAProuter route; letter case ignored): the system
   id, release, kernel, database, operating system, and the host and SID of the instance name,
-  each on its own, so no part of a secret stays beside a masked part. A SID that is part of the
-  password gives `instance appx_***_00` and `system id ***`. The instance number prints unless it
-  is itself a whole secret, and the SID check compares the SID as SAP reported it. See
+  each on its own. The host and the SID also print `***` when they overlap an occurrence of a
+  secret in the name. A SID that is part of the password gives `instance appx_***_00` and
+  `system id ***`. The instance number is not tested on its own, but the scrub of the whole line
+  still applies to it, and the SID check compares the SID as SAP reported it. See
   [Ping the system](docs/getting-started.md#ping-the-system). (#29)
 
 ## [0.18.4] - 2026-12-12
