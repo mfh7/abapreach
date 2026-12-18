@@ -306,8 +306,10 @@ the 0.16.0 contract settled. Operations and their footprint are in
 - **f. Leftover runner class.** When the temporary class cannot be removed, the result carries the
   token `RUNNER_LEFTOVER` and exits 1. The text prints both delete commands if the class still
   exists, if cleanup could not check the class or its directory entry, or if only the directory
-  entry remains. A half-deleted class or a class whose includes could not be checked gets a hint
-  without a command; see [runner cleanup in Deploy safety](deploy-safety.md#ddic-and-tran). A class
+  entry remains. A half-deleted class gets the two `--remains` commands and
+  a hint when the include list is complete; a half-deleted class whose include list reached the
+  row limit and a class whose includes could not be checked get a hint without a command; see
+  [runner cleanup in Deploy safety](deploy-safety.md#ddic-and-tran). A class
   shared by one CLI command prints its report as soon as the command closes the class. The `I:`
   line that named the class was printed before the create request. The `W:` notes and the `STOP:`
   line of the command are held until the result is printed, so the report comes before them.

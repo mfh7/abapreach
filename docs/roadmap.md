@@ -264,7 +264,7 @@ reading an old version, and deploy, create or delete of `TEXT`. The behavior and
 | Package export and drift | `export`, `drift` | standard? |
 | Own locks (SM12), unlock | `locks`, `unlock` | standard? |
 | ATC | `atc` | ADT |
-| `check <dir>`: syntax-check the ABAP files under a directory, also for objects that do not exist yet (#21, in 0.19.0) | new | ADT? |
+| `check <dir>`: syntax-check the ABAP files under a directory; an object that does not exist yet is `UNCHECKED` (#21, in 0.19.0) | new | ADT? |
 
 ### SAP_BASIS 758 follow-ups
 
