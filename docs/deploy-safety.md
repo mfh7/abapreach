@@ -29,6 +29,15 @@ stop, a rejected check, a failed PUT, and Ctrl-C. If the release fails or its
 result is unknown, the run stops before activation, names the lock that may
 remain, and exits 1.
 
+If SAP refuses the lock on ADT HTTP or RFC SADT, `deploy` and `deploy --simulate` exit 1 with
+`REJECTED: lock failed: HTTP <code>: <SAP text>`. ABAPReach closes the session without writing
+or unlocking. It collapses whitespace in SAP's `localizedMessage` to single spaces. It prints
+the whole text up to 200 characters; for longer text, it cuts before the last space in the first
+200. If character 200 or 201 is a space, it keeps the first 200 (trimmed). With no space at or
+before that boundary it prints `(message cut)`. An empty, non-XML, malformed or truncated body,
+or a missing or blank `localizedMessage`, gives `REJECTED: lock failed: HTTP <code>`. The line
+names the owner only if SAP's text does; ABAPReach does not look it up separately.
+
 ## Inactive versions owned by another user
 
 The `foreign_inactive` policy controls whether deploy may overwrite another
@@ -693,7 +702,7 @@ reads with the authorizations of the logon user.
 | `ACTIVE (reconciled)` | 1 | file is active; verify with `read` |
 | `STOP: ...` | 2 | input, configuration, or guard |
 | interrupt (Ctrl-C, or SIGTERM or SIGHUP on Unix) | 130 | a deploy that holds the lock releases it first, and exits 1 if the release fails; an interrupt after the activation started reports the real result; SIGKILL is not caught; see [Cancellation and SIGKILL](#cancellation-and-sigkill) and [Trace files and interrupts](getting-started.md#trace-files-and-interrupts) |
-| reply of `run CLAS`, `RAN` of `run PROG` and `run SNIPPET` | 0 | the code ran and answered |
+| `run CLAS` reply; `run PROG`/`run SNIPPET`: CLI stderr ends in `RAN` | 0 | code ran and answered |
 | `RUN_FAILED`, `RUN_UNKNOWN` | 1 | the code ended in a runtime error or an exception, or the reply was lost; see [Run](#run) |
 | `SNIPPET_ERROR: line <n>: ...` | 2 | the snippet does not compile; nothing ran |
 
