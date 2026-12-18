@@ -11,9 +11,10 @@ use crate::cli::{IncludeKind, ObjectKind};
 use crate::domain::Outcome;
 use crate::hash::normalize;
 use crate::operation::deploy::VERSIONS_ACCEPT;
-use crate::operation::read::{ReadError, emit_lines, resolve_group};
+use crate::operation::read::{ReadError, ReadProg, ReadTarget, emit_lines, resolve_group};
 use crate::operation::text::squeeze;
 use crate::transport::{Request, SadtTransport, TransportError};
+use similar::TextDiff;
 use std::path::Path;
 
 /// The warning of `read --version 99999`: the marker goes to stderr, never into the file.
@@ -28,6 +29,7 @@ pub struct VersionRead<'a> {
     pub include: Option<IncludeKind>,
     pub version: &'a str,
     pub out: &'a Path,
+    pub diff: bool,
 }
 
 fn feed(
@@ -133,7 +135,8 @@ pub fn list(
 }
 
 /// The source of one version: the feed gives the entry, `GET <entry content>` the source, which
-/// is written like an active read. Version 99999 adds [`INACTIVE_WARNING`] on stderr.
+/// is written like an active read. With `diff` the active source is read before OUT is written, so
+/// a failed active read leaves OUT untouched. Version 99999 adds [`INACTIVE_WARNING`] on stderr.
 pub fn read(
     transport: &mut dyn SadtTransport,
     request: &VersionRead<'_>,
@@ -145,6 +148,7 @@ pub fn read(
         include,
         version,
         out,
+        diff,
     } = *request;
     let label = format!(
         "{} {name}{}",
@@ -195,13 +199,55 @@ pub fn read(
         ))
     })?;
     let lines = normalize(source.split('\n').map(str::to_owned).collect());
+    let active = if diff {
+        Some(ReadProg::fetch_lines(
+            transport,
+            ReadTarget::new(kind, name).group(group).include(include),
+        )?)
+    } else {
+        None
+    };
     let mut outcome = emit_lines(&lines, None, out, None)?;
+
+    if let Some(active) = active {
+        outcome.stdout.push('\n');
+        outcome
+            .stdout
+            .push_str(&diff_text(version, &lines, &active));
+    }
 
     if version == INACTIVE_VERSION_ID {
         outcome.stderr = INACTIVE_WARNING.to_owned();
     }
 
     Ok(outcome)
+}
+
+/// `DIFF: none` compares the normalized lines, so a CRLF or trailing-blank difference is equal.
+/// Only line feeds at the end go: a blank context line is one space and must stay.
+fn diff_text(version: &str, version_lines: &[String], active_lines: &[String]) -> String {
+    if version_lines == active_lines {
+        return "DIFF: none".to_owned();
+    }
+
+    let header = format!("version {version}");
+    let diff = TextDiff::from_lines(join(version_lines), join(active_lines))
+        .unified_diff()
+        .context_radius(3)
+        .header(&header, "active")
+        .to_string();
+
+    diff.trim_end_matches('\n').to_owned()
+}
+
+fn join(lines: &[String]) -> String {
+    let mut text = lines.join("\n");
+
+    if !text.is_empty() {
+        text.push('\n');
+    }
+
+    text
 }
 
 /// The source URI of an entry when it has the one shape every probed release sends:

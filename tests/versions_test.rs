@@ -508,3 +508,331 @@ fn a_refused_read_version_opens_no_connection() {
         assert_eq!(run.opened, (0, 0), "{stderr}");
     }
 }
+
+#[test]
+fn read_version_diff_prints_a_unified_diff_from_the_version_to_the_active_source() {
+    let cases = [
+        (
+            vec!["PROG", "RSPARAM"],
+            "00000",
+            feed("prog-standard.xml"),
+            "/sap/bc/adt/programs/programs/rsparam/source/main/versions/20240506070809/\
+             00000/content",
+            "a\nb\nc\nd\ne\nf\ng\nh\ni\n",
+            "A\nb\nc\nd\ne\nf\ng\nh\ni\n",
+            "--- version 00000\n+++ active\n@@ -1,4 +1,4 @@\n-a\n+A\n b\n c\n d",
+            "/sap/bc/adt/programs/programs/rsparam/source/main/versions",
+            "/sap/bc/adt/programs/programs/rsparam/source/main?version=active",
+        ),
+        (
+            vec!["PROG", "RSPARAM"],
+            "00000",
+            feed("prog-standard.xml"),
+            "/sap/bc/adt/programs/programs/rsparam/source/main/versions/20240506070809/\
+             00000/content",
+            "a\nb\nc\n\nd\n",
+            "A\nb\nc\n\nd\n",
+            "--- version 00000\n+++ active\n@@ -1,4 +1,4 @@\n-a\n+A\n b\n c\n ",
+            "/sap/bc/adt/programs/programs/rsparam/source/main/versions",
+            "/sap/bc/adt/programs/programs/rsparam/source/main?version=active",
+        ),
+        (
+            vec!["CLAS", "YCL_UTILS_SOURCE_DEPLOY"],
+            "00070",
+            feed("clas-hd1.xml"),
+            "/sap/bc/adt/oo/classes/ycl_utils_source_deploy/includes/main/versions/\
+             20261030090000/00070/content",
+            "x\ny\n",
+            "x\nz\n",
+            "--- version 00070\n+++ active\n@@ -1,2 +1,2 @@\n x\n-y\n+z",
+            "/sap/bc/adt/oo/classes/ycl_utils_source_deploy/includes/main/versions",
+            "/sap/bc/adt/oo/classes/ycl_utils_source_deploy/source/main?version=active",
+        ),
+    ];
+
+    for (object, version, feed, content, source, active, expected, feed_uri, active_uri) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let out = directory.path().join("old.abap");
+        let out_arg = out.display().to_string();
+        let mut rest = object.clone();
+
+        rest.extend([
+            out_arg.as_str(),
+            "--version",
+            version,
+            "--diff",
+            "--backend",
+            "adt",
+        ]);
+
+        let replies = vec![
+            Ok(feed),
+            Ok(Response::text(200, source)),
+            Ok(Response::text(200, active)),
+        ];
+        let run = command("read", &rest, replies, vec![]);
+
+        assert_eq!(run.exit.code, 0, "{}", run.exit.stderr);
+        assert_eq!(run.exit.stderr, "");
+        assert_eq!(fs::read_to_string(&out).unwrap(), source);
+        let report = format!("{} lines -> {}", source.lines().count(), out.display());
+        let mut parts = run.exit.stdout.splitn(3, '\n');
+
+        assert_eq!(parts.next(), Some(report.as_str()), "{:?}", run.exit.stdout);
+        let hash_line = parts.next().unwrap_or_default();
+
+        assert!(hash_line.starts_with("hash "), "{:?}", run.exit.stdout);
+        assert_eq!(parts.next(), Some(expected), "{:?}", run.exit.stdout);
+        assert_eq!(run.calls.len(), 3);
+        assert_eq!(run.calls[0].method, "GET");
+        assert_eq!(run.calls[0].uri, feed_uri);
+        assert_eq!(run.calls[1].method, "GET");
+        assert_eq!(run.calls[1].uri, content);
+        assert_eq!(run.calls[2].method, "GET");
+        assert_eq!(run.calls[2].uri, active_uri);
+        assert_eq!(
+            run.calls[2].headers.get("Accept").map(String::as_str),
+            Some("text/plain")
+        );
+    }
+}
+
+#[test]
+fn read_version_diff_of_equal_sources_prints_diff_none() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("old.abap");
+    let out_arg = out.display().to_string();
+    let replies = vec![
+        Ok(feed("prog-standard.xml")),
+        Ok(Response::text(200, "REPORT rsparam.\r\nWRITE 'v0'.  \r\n")),
+        Ok(Response::text(200, "REPORT rsparam.\nWRITE 'v0'.\n")),
+    ];
+    let run = command(
+        "read",
+        &[
+            "PROG",
+            "RSPARAM",
+            &out_arg,
+            "--version",
+            "00000",
+            "--diff",
+            "--backend",
+            "adt",
+        ],
+        replies,
+        vec![],
+    );
+
+    assert_eq!(run.exit.code, 0, "{}", run.exit.stderr);
+    assert_eq!(run.exit.stderr, "");
+    let lines: Vec<&str> = run.exit.stdout.lines().collect();
+
+    assert_eq!(lines.len(), 3, "{}", run.exit.stdout);
+    assert_eq!(lines[0], format!("2 lines -> {}", out.display()));
+    assert!(lines[1].starts_with("hash "), "{}", run.exit.stdout);
+    assert_eq!(lines[2], "DIFF: none");
+    assert!(!run.exit.stdout.contains("---"));
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "REPORT rsparam.\nWRITE 'v0'.\n"
+    );
+}
+
+#[test]
+fn read_version_diff_of_the_inactive_version_keeps_the_warning() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("inactive.abap");
+    let out_arg = out.display().to_string();
+    let replies = vec![
+        Ok(Response::text(200, INACTIVE_FEED)),
+        Ok(Response::text(200, "REPORT rsparam.\n")),
+        Ok(Response::text(200, "REPORT rsparam.\nWRITE 'v1'.\n")),
+    ];
+    let run = command(
+        "read",
+        &[
+            "PROG",
+            "RSPARAM",
+            &out_arg,
+            "--version",
+            "99999",
+            "--diff",
+            "--backend",
+            "adt",
+        ],
+        replies,
+        vec![],
+    );
+
+    assert_eq!(run.exit.code, 0, "{}", run.exit.stderr);
+    assert_eq!(
+        run.exit.stderr,
+        "W: version 99999 is the inactive version (not activated yet)"
+    );
+    assert!(
+        run.exit.stdout.contains("--- version 99999\n+++ active"),
+        "{}",
+        run.exit.stdout
+    );
+    assert!(
+        run.exit.stdout.contains("+WRITE 'v1'."),
+        "{}",
+        run.exit.stdout
+    );
+    assert_eq!(fs::read_to_string(&out).unwrap(), "REPORT rsparam.\n");
+}
+
+#[test]
+fn read_version_diff_over_rfc_reads_both_sources_on_the_rfc_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("old.abap");
+    let out_arg = out.display().to_string();
+    let rfc = vec![
+        Ok(feed("prog-standard.xml")),
+        Ok(Response::text(200, "REPORT rsparam.\nWRITE 'v0'.\n")),
+        Ok(Response::text(200, "REPORT rsparam.\nWRITE 'v1'.\n")),
+    ];
+    let run = command(
+        "read",
+        &[
+            "PROG",
+            "RSPARAM",
+            &out_arg,
+            "--version",
+            "00000",
+            "--diff",
+            "--backend",
+            "rfc",
+        ],
+        vec![],
+        rfc,
+    );
+
+    assert_eq!(run.exit.code, 0, "{}", run.exit.stderr);
+    assert!(
+        run.exit.stdout.contains("--- version 00000"),
+        "{}",
+        run.exit.stdout
+    );
+    assert!(
+        run.exit.stdout.contains("-WRITE 'v0'."),
+        "{}",
+        run.exit.stdout
+    );
+    assert!(
+        run.exit.stdout.contains("+WRITE 'v1'."),
+        "{}",
+        run.exit.stdout
+    );
+    assert_eq!(run.opened, (0, 1));
+    assert!(run.calls.is_empty());
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "REPORT rsparam.\nWRITE 'v0'.\n"
+    );
+}
+
+#[test]
+fn read_version_diff_whose_active_read_fails_writes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("old.abap");
+    let out_arg = out.display().to_string();
+    let replies = vec![
+        Ok(feed("prog-standard.xml")),
+        Ok(Response::text(200, "REPORT rsparam.\n")),
+        Ok(Response::text(500, "")),
+    ];
+    let run = command(
+        "read",
+        &[
+            "PROG",
+            "RSPARAM",
+            &out_arg,
+            "--version",
+            "00000",
+            "--diff",
+            "--backend",
+            "adt",
+        ],
+        replies,
+        vec![],
+    );
+
+    assert_eq!(run.exit.code, 1);
+    assert_eq!(run.exit.stderr, "ERROR: read PROG RSPARAM: HTTP 500");
+    assert_eq!(run.exit.stdout, "");
+    assert!(!out.exists());
+    assert_eq!(run.calls.len(), 3);
+}
+
+#[test]
+fn read_diff_without_version_is_refused_before_any_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("o.abap");
+    let out_arg = out.display().to_string();
+    let run = command("read", &["PROG", "Z", &out_arg, "--diff"], vec![], vec![]);
+
+    assert_eq!(run.exit.code, 2);
+    assert!(
+        run.exit.stderr.contains("--version <VERSION>"),
+        "{}",
+        run.exit.stderr
+    );
+    assert_eq!(run.opened, (0, 0));
+    assert!(!out.exists());
+}
+
+#[test]
+fn read_version_without_diff_prints_only_the_two_report_lines_and_never_reads_the_active_source() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("old.abap");
+    let out_arg = out.display().to_string();
+    let source = "REPORT rsparam.\r\nWRITE 'v0'.  \r\n";
+    let feed_reply = feed("prog-standard.xml");
+    let plain = command(
+        "read",
+        &["PROG", "RSPARAM", &out_arg, "--version", "00000"],
+        vec![Ok(feed_reply), Ok(Response::text(200, source))],
+        vec![],
+    );
+
+    assert_eq!(plain.exit.code, 0, "{}", plain.exit.stderr);
+    let lines: Vec<&str> = plain.exit.stdout.lines().collect();
+
+    assert_eq!(lines.len(), 2, "{}", plain.exit.stdout);
+    assert_eq!(lines[0], format!("2 lines -> {}", out.display()));
+    assert_eq!(
+        lines[1],
+        "hash 01fb41e40ac0f37d457421363513350411457baf770e93102e19845edaa2d441"
+    );
+    assert!(!plain.exit.stdout.contains("---"));
+    assert!(!plain.exit.stdout.contains("DIFF"));
+    assert_eq!(plain.calls.len(), 2);
+    let plain_out = fs::read_to_string(&out).unwrap();
+
+    fs::remove_file(&out).unwrap();
+
+    let plain_stdout = plain.exit.stdout.clone();
+    let with_diff = command(
+        "read",
+        &["PROG", "RSPARAM", &out_arg, "--version", "00000", "--diff"],
+        vec![
+            Ok(feed("prog-standard.xml")),
+            Ok(Response::text(200, source)),
+            Ok(Response::text(200, "REPORT rsparam.\nWRITE 'v0'.\n")),
+        ],
+        vec![],
+    );
+
+    assert_eq!(with_diff.exit.code, 0, "{}", with_diff.exit.stderr);
+    assert!(
+        with_diff
+            .exit
+            .stdout
+            .starts_with(&format!("{plain_stdout}\n")),
+        "{:?}",
+        with_diff.exit.stdout
+    );
+    assert_eq!(with_diff.exit.stdout.lines().nth(1), lines.get(1).copied());
+    assert_eq!(fs::read_to_string(&out).unwrap(), plain_out);
+}

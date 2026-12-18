@@ -15,6 +15,7 @@ Options:
       --main <MAIN>        The main program of a `PROG` include, as `INCLUDE <NAME>.` names it
       --owner <OWNER>      A `TEXT` read only: the owner of the pool when several objects share the name [possible values: PROG, CLAS, FUGR]
       --version <VERSION>  PROG, FUNC, CLAS and INTF: reads this version from the `versions` list (five digits) instead of the active source; 99999 is the inactive version
+      --diff               With `--version`: also prints a unified diff from that version to the active source; OUT still gets the version
       --backend <BACKEND>  [possible values: adt, rfc]
       --conn <CONN>        
   -h, --help               Print help

@@ -1422,6 +1422,7 @@ fn execute(
             main,
             owner,
             version,
+            diff,
             backend,
             ..
         } => {
@@ -1508,6 +1509,7 @@ fn execute(
                     include,
                     version,
                     out: &out,
+                    diff,
                 };
 
                 return read_version(
