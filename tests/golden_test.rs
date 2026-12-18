@@ -369,6 +369,40 @@ fn the_mcp_tool_list_is_the_golden_schema_of_the_m6_contract() {
     );
 }
 
+#[test]
+fn the_mcp_delete_descriptions_state_the_remains_footprint_and_the_run_off_refusal() {
+    let tools = tools_list(true);
+    let tools = tools.as_array().unwrap();
+    let description = |name: &str| {
+        tools.iter().find(|tool| tool["name"] == name).unwrap()["description"]
+            .as_str()
+            .unwrap()
+    };
+
+    let shared = ["With remains true", "run policy is off"];
+
+    for name in ["abap_delete_simulate", "abap_delete"] {
+        for needle in shared {
+            assert!(description(name).contains(needle), "{name}: {needle}");
+        }
+    }
+
+    let simulate = description("abap_delete_simulate");
+
+    for needle in [
+        "For DTEL, DOMA, TABL, TTYP and TRAN rows it creates and deletes a temporary class in $TMP per row",
+        "creates nothing",
+    ] {
+        assert!(simulate.contains(needle), "abap_delete_simulate: {needle}");
+    }
+
+    let delete = description("abap_delete");
+
+    for needle in ["temporary class in $TMP", "runs it and removes it"] {
+        assert!(delete.contains(needle), "abap_delete: {needle}");
+    }
+}
+
 // ---- the MCP type errors ------------------------------------------------------------------------
 
 struct NoFactories;

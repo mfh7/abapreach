@@ -1234,13 +1234,13 @@ fn build_tools(
             ),
             write_tool(
                 "abap_delete_simulate",
-                "Plan the deletion of objects. For DTEL, DOMA, TABL, TTYP and TRAN rows it creates and deletes a temporary class in $TMP per row (nothing is deleted); at most one such row per call. Issues a plan_token only if every object is SIMULATED_OK.",
+                "Plan the deletion of objects. For DTEL, DOMA, TABL, TTYP and TRAN rows it creates and deletes a temporary class in $TMP per row (nothing is deleted); at most one such row per call. With remains true (CLAS rows, at most 8) it only reads and plans the removal of leftover class-pool includes, and creates nothing; a connection whose run policy is off refuses it. Issues a plan_token only if every object is SIMULATED_OK.",
                 delete_properties.clone(),
                 &["conn", "objects"],
             ),
             write_tool(
                 "abap_delete",
-                "Delete objects in SAP (WRITE, permanent; the user always confirms). Needs a plan_token from abap_delete_simulate with the same objects, tr and remains.",
+                "Delete objects in SAP (WRITE, permanent; the user always confirms). With remains true it creates one temporary class in $TMP for the whole batch, runs it and removes it; a connection whose run policy is off refuses it. Needs a plan_token from abap_delete_simulate with the same objects, tr and remains.",
                 with_token(&delete_properties, &token),
                 &["conn", "objects", "plan_token"],
             ),
