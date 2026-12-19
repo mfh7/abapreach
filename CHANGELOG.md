@@ -31,9 +31,10 @@ internal repository where that implementation was developed. See the
   Only `CLAS` rows are accepted and the `TADIR` entry is left in place. Delete without `--remains`
   is unchanged. See
   [the class remains rules](docs/deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
-- `abapreach create TR --text '<description>' --conn <id>` creates a workbench request over
-  ADT HTTP (#23). Use `--customizing` for a customizing request or `--package` to name a workbench
-  package. `--simulate` prints `WILL CREATE TR` without sending a POST. The CLI confirms the new
+- `abapreach create TR --text '<description>' --conn <id> (--package <pkg> | --customizing)` creates a
+  transport request over ADT HTTP (#23). Use `--customizing` for a customizing request. For a
+  workbench request, pass `--package`. Without it, the CLI prints `STOP` and exits 2.
+  `--simulate` prints `WILL CREATE TR` without sending a POST. The CLI confirms the new
   request by reading it back from SAP. The MCP create tool does not accept `TR`. See
   [Create a transport request](docs/getting-started.md#create-a-transport-request).
 - `abapreach deploy TEXT <NAME> <FILE> --conn <ID>` replaces the whole logon-language text pool

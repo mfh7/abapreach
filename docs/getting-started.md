@@ -1415,13 +1415,12 @@ Use `create TR` to open a transport request for the SAP logon user over ADT HTTP
 the request number. The command is available on the CLI only; the MCP create tool does not accept `TR`.
 
 ```text
-abapreach create TR --text '<description>' --conn <id> [--customizing] [--package <pkg>] [--simulate]
+abapreach create TR --text '<description>' --conn <id> (--package <pkg> | --customizing) [--simulate]
 ```
 
-Replace `<id>` with your connection ID and use a description of at most 60 characters. The default
-is a workbench request. Use `--customizing` for a customizing request, or `--package <pkg>` to name
-a package for a workbench request. Without `--package`, ABAPReach sends no `DEVCLASS` field and
-does not derive a transport target. SAP decides the target.
+Replace `<id>` with your connection ID and use a description of at most 60 characters. Pass
+exactly one of `--package <pkg>` or `--customizing`. A workbench request needs `--package <pkg>`
+to name its package. A customizing request uses `--customizing` and takes no package.
 
 Start with `--simulate`. It prints `WILL CREATE TR` with the request type, owner and description,
 and sends no POST. Remove `--simulate` to create the request. A confirmed create prints
@@ -1429,7 +1428,9 @@ and sends no POST. Remove `--simulate` to create the request. A confirmed create
 
 The CLI stops with `STOP` and exit 2 if you pass `--tr`, combine `--package` with `--customizing`,
 or supply an object name, `--fugr`, `--subc` or a `FILE` argument to `create TR`. Using
-`--customizing` with any other create kind also gives `STOP` and exit 2.
+`--customizing` with any other create kind also gives `STOP` and exit 2. If you pass neither
+`--package` nor `--customizing`, the CLI stops with `STOP: a workbench request needs --package <package>`
+and exits 2. The CLI checks for the missing option before sending any request, even with `--simulate`.
 
 `CREATE: REJECTED` and `CREATE: UNKNOWN` both exit 1. If the result is unknown or the command stops
 after sending the POST without printing a verdict, check SAP before rerunning. See
