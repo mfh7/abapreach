@@ -497,7 +497,7 @@ abapreach deploy PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TEXT <NAME> <FILE> [--s
 abapreach create PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT <NAME> [FILE]
     [--text '<text>'] [--package <PACKAGE>] [--subc 1|I] [--fugr <GROUP>] [--prog <REPORT>]
     [--tr <request>] [--simulate] [--owner PROG|CLAS|FUGR] [--backend adt|rfc] --conn <SID>_<client>
-abapreach create TR --text '<description>' --conn <id> [--customizing] [--package <pkg>] [--simulate]
+abapreach create TR --text '<description>' --conn <id> (--package <pkg> | --customizing) [--simulate]
 abapreach delete TYPE:NAME... [--remains] [--simulate] [--tr <request>] [--owner PROG|CLAS|FUGR]
     --plan <FILE> --conn <SID>_<client>
 abapreach check <DIR> [--backend adt|rfc] --conn <SID>_<client>
