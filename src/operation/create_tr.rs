@@ -140,6 +140,9 @@ fn checked(input: &CreateInput) -> Result<(String, Option<String>), String> {
         (Some(package), _) => Some(
             name(package, PACKAGE_MAX).ok_or_else(|| format!("invalid --package: {package}"))?,
         ),
+        (None, RequestType::Workbench) => {
+            return Err("a workbench request needs --package <package>".to_owned());
+        }
         (None, _) => None,
     };
 

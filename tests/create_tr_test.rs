@@ -180,11 +180,27 @@ fn an_empty_reply_and_one_new_request_with_the_text_is_created() {
 }
 
 #[test]
-fn the_workbench_post_carries_the_package_only_when_given() {
+fn a_workbench_request_without_a_package_sends_nothing() {
+    let no_package = input(RequestType::Workbench, None);
+
+    assert_eq!(
+        create_request(&no_package).unwrap_err(),
+        "a workbench request needs --package <package>"
+    );
+
+    let mut transport = ScriptedTransport::replies(Vec::new());
+
+    assert_eq!(
+        create(&mut transport, &no_package).unwrap_err(),
+        "a workbench request needs --package <package>"
+    );
+    assert!(transport.calls.is_empty());
+}
+
+#[test]
+fn the_workbench_post_carries_the_package() {
     let with = create_request(&input(RequestType::Workbench, Some("zabapreach")))
         .expect("a workbench request");
-    let without =
-        create_request(&input(RequestType::Workbench, None)).expect("a workbench request");
     let body = |request: &abapreach::transport::Request| {
         String::from_utf8_lossy(&request.body).into_owned()
     };
@@ -200,13 +216,6 @@ fn the_workbench_post_carries_the_package_only_when_given() {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
          <asx:abap xmlns:asx=\"http://www.sap.com/abapxml\" version=\"1.0\"><asx:values><DATA>\
          <DEVCLASS>ZABAPREACH</DEVCLASS><REQUEST_TEXT>ABAPReach D-1 probe</REQUEST_TEXT>\
-         <REF></REF><OPERATION>I</OPERATION></DATA></asx:values></asx:abap>"
-    );
-    assert_eq!(
-        body(&without),
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-         <asx:abap xmlns:asx=\"http://www.sap.com/abapxml\" version=\"1.0\"><asx:values><DATA>\
-         <REQUEST_TEXT>ABAPReach D-1 probe</REQUEST_TEXT>\
          <REF></REF><OPERATION>I</OPERATION></DATA></asx:values></asx:abap>"
     );
 }
@@ -241,15 +250,15 @@ fn the_customizing_post_is_the_organizer_document_and_refuses_a_package() {
 fn an_input_that_fails_a_check_sends_nothing() {
     let long = "x".repeat(61);
     let cases = [
-        ("", USER, "20261213", None),
-        (long.as_str(), USER, "20261213", None),
-        ("a\nb", USER, "20261213", None),
-        (TEXT, "BAD USER", "20261213", None),
-        (TEXT, USER, "2026-12-13", None),
+        ("", USER, "20261213", Some("ZABAPREACH")),
+        (long.as_str(), USER, "20261213", Some("ZABAPREACH")),
+        ("a\nb", USER, "20261213", Some("ZABAPREACH")),
+        (TEXT, "BAD USER", "20261213", Some("ZABAPREACH")),
+        (TEXT, USER, "2026-12-13", Some("ZABAPREACH")),
         (TEXT, USER, "20261213", Some("Z'P")),
-        ("a\u{FFFE}", USER, "20261213", None),
-        ("a\u{FFFF}", USER, "20261213", None),
-        (TEXT, "HR\u{FFFE}", "20261213", None),
+        ("a\u{FFFE}", USER, "20261213", Some("ZABAPREACH")),
+        ("a\u{FFFF}", USER, "20261213", Some("ZABAPREACH")),
+        (TEXT, "HR\u{FFFE}", "20261213", Some("ZABAPREACH")),
         (TEXT, USER, "20261213", Some("Z\u{FFFF}")),
     ];
 
@@ -264,7 +273,7 @@ fn an_input_that_fails_a_check_sends_nothing() {
         assert!(transport.calls.is_empty());
     }
 
-    let mut neighbour = input(RequestType::Workbench, None);
+    let mut neighbour = input(RequestType::Workbench, Some("ZABAPREACH"));
 
     neighbour.text = "a\u{FFFD}b".to_owned();
     assert!(create_request(&neighbour).is_ok());
@@ -685,8 +694,11 @@ fn a_blank_or_malformed_request_number_is_a_stop_before_and_unknown_after() {
 
 #[test]
 fn the_rfc_tunnel_does_not_create_a_request() {
-    for kind in [RequestType::Workbench, RequestType::Customizing] {
-        let request = create_request(&input(kind, None)).expect("a request");
+    for (kind, package) in [
+        (RequestType::Workbench, Some("ZABAPREACH")),
+        (RequestType::Customizing, None),
+    ] {
+        let request = create_request(&input(kind, package)).expect("a request");
         let mut transport = RfcTransport::new(FakeRfcApi::ok());
 
         assert!(
@@ -773,6 +785,23 @@ fn cli_command(
         &mut transport as &mut dyn Factories,
         &mut FixedDate("20261213"),
     )
+}
+
+#[test]
+fn the_command_line_stops_a_workbench_request_without_a_package() {
+    for simulate in [false, true] {
+        let exit = cli_command(false, None, None, simulate, vec![]);
+
+        assert_eq!(
+            exit,
+            Exit {
+                code: 2,
+                stdout: String::new(),
+                stderr: "STOP: a workbench request needs --package <package>".to_owned(),
+            },
+            "simulate {simulate}"
+        );
+    }
 }
 
 #[test]
@@ -868,7 +897,7 @@ fn the_command_line_prints_the_verdict_and_the_reply_line() {
     let exit = cli_command(
         false,
         None,
-        None,
+        Some("ZABAPREACH"),
         false,
         vec![requests(&[OLD]), answer(200, ""), requests(&[OLD])],
     );
