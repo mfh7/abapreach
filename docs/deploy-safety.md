@@ -463,6 +463,15 @@ gives a `STOP` with exit code 2 before the first object read.
 `abap_delete` take the boolean `remains` for the same removal. See [MCP tools](mcp.md#tools) for
 token binding, confirmation, the refusal under `run: off`, and the time limits.
 
+`delete CLAS:<NAME> --remains` lists a class-pool include that exists only as inactive source
+(a `REPOSRC` row with no `TRDIR` row) as `WILL REMOVE <include>`. `RS_DELETE_PROGRAM` returns
+`sy-subrc 2`, so the run prints
+`NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 message E4 035` and the include stays.
+The read after the run still finds the include, so the row ends `HALF_DELETED` with the same
+error that names `--remains`. In a live check on the 7.50 system, a lock failure left a test runner class
+half-deleted. The first run removed 8 of 9 includes, leaving the `CS` include and the `TADIR`
+entry. The second run gave the same error and left both in place. A fix is planned for 0.19.1.
+
 ## DDIC and TRAN
 
 This section covers the data elements (`DTEL`), domains (`DOMA`), tables (`TABL`: transparent tables
@@ -513,9 +522,11 @@ source programs). The output depends on what the checks find:
 **One class for a command (0.18.4).** The CLI shares one temporary class where one command makes
 several runs: a `deploy` uses one class for both runs, and a `delete` or `delete --simulate` batch
 with two or more DDIC or `TRAN` rows uses one class for all of its runs. The first run creates the
-class, each later run rewrites and activates it under the same name, and the end of the command
-removes it and proves it gone. The exception is a retired class (see "Uncertain run"), which the
-command never removes. `read`, `create`, `simulate`, a delete of one DDIC or `TRAN` row and
+class, each later run rewrites and activates it under the same name, unless a retry replaced the
+class (see the [runner retries in Behavior differences](behavior-differences.md#sap-740-runner-creation)),
+and the end of the command removes it and proves it gone. If a retry replaces the class, the
+command removes the replacement class at its end. The exception is a retired class (see
+"Uncertain run"), which the command never removes. `read`, `create`, `simulate`, a delete of one DDIC or `TRAN` row and
 every MCP call keep a class for each run. What a shared class prints:
 
 - **Name before create.** The command prints this line on stderr before the create request, so a
