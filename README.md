@@ -240,91 +240,20 @@ See [Deploy safety: DDIC and TRAN](docs/deploy-safety.md#ddic-and-tran).
 ## Platforms
 
 Release 0.18.4 targets macOS arm64, Windows x64, Linux x64 and Linux arm64. The RFC
-library lookup per OS, the release file checks, the Linux glibc baseline, the credential
-file permission rules and the test matrix are in
+library lookup per OS, the release file checks, the Linux glibc baseline and the
+credential file permission rules are in
 [Getting started: Platforms and release binaries](docs/getting-started.md#platforms-and-release-binaries).
-A cell is one test scenario on one access path. A lane is one test process for one access path on one host.
-The 0.16.0 release matrix ran on `v0.16.0-rc.6`, the release binaries; its final runs have no FAIL
-cell, and every UNSUPPORTED cell has its reason listed. The interactive group (prompts and Ctrl-C),
-including the interrupt-while-locked cells, is from the 0.13.0 matrix and was not rerun. See
-[Tested environment](docs/getting-started.md#tested-environment).
 
-The 0.17.0 release checks ran on `v0.17.0-rc.1` to `v0.17.0-rc.4`; the release binaries are the rc.4
-binaries. The full matrix runs once per release on each system, and a later release candidate reruns
-only the cells its change touches. The full matrix passed with no FAIL cell on the 7.50 system (macOS
-arm64, all three paths: 711 PASS) and on the 7.40 system (macOS arm64, all three paths: 491 PASS). On
-the 758 system it ran on rc.1 (macOS arm64: ADT HTTP and RFC SAP GUI library) and on rc.2 (Linux x64:
-RFC SDK, 171 PASS, 0 FAIL). The 11 FAIL cells of the rc.1 runs are explained (7 harness faults, 4 Ctrl-C
-timing cells; the details are in the linked section) and the rerun on rc.2 has no FAIL cell. The 0.17
-features (`run`, `activate`, `aunit`, `inactive`) also ran as live cases on all three
-systems (the Replay set on the rc.3 binary, the Extra set on the rc.4 binary), in `$TMP` with `YTEST_ABAPREACH*` objects only: 66 and 70 PASS (0 FAIL) on the 7.50 system,
-53 and 64 PASS (0 FAIL) on the 7.40 system, 61 and 70 PASS on the 758 system (its one Replay FAIL is an outdated script expectation, not a product defect). Every test
-object was deleted and proved absent from a fresh session. Windows x64 and Linux arm64 had no live run in
-0.17.0 (as in 0.16.1); CI builds and checks their release files. Some paths have no live test and are
-covered offline only (for example the MCP policy matrix). See
-[Behavior differences: 0.17.0 release checks](docs/behavior-differences.md#0170-release-checks-0170-rc1-to-rc4).
-
-0.17.1 is the test and fault-build follow-up of 0.17.0. Its checks ran on `v0.17.1-rc.1`, and the
-release binaries are the rc.1 binaries. The ordinary build behaves as in 0.17.0. CI is green on all
-four runners (macOS arm64, Linux x64, Linux arm64, Windows x64). The one new live cell, Ctrl-C twice
-during `run`, passed on the 7.50 system (all three paths) and on the 758 system (RFC SDK). The smoke
-set ran on the 7.50 system on all four platforms (no FAIL cell); this is the first live Windows x64
-and Linux arm64 run since 0.16.1, and smoke only, not the full matrix. The 7.40 system was not run
-for 0.17.1. See
-[Behavior differences: 0.17.1 release checks](docs/behavior-differences.md#0171-release-checks-0171-rc1).
-
-The 0.18.0 release checks ran on `v0.18.0-rc.2` and `v0.18.0-rc.3`; the release binaries are the rc.3
-binaries, and a cell that rc.3 does not change keeps its rc.2 result. The full matrix ran on the 7.50 and
-7.40 systems on macOS arm64, Linux x64, Linux arm64, Windows x64 native and Windows x64 emulated on arm64,
-and on the 758 system on macOS arm64 and Linux x64, on all three paths: 6237 PASS, 2055 UNSUPPORTED and
-5 FAIL in 8297 cells (290 scenarios). Each UNSUPPORTED cell has its reason listed (for example, no RFC SAP GUI
-library on Linux arm64). No product defect is open. The 5 FAIL cells are one rc.2 runner cell that failed with
-several lanes of one SAP user running in parallel (`m6-dtel-inactive`, 7.40 system, RFC SDK, macOS arm64; the
-same cell passed in a serial rerun on Linux arm64), three cleanup and sweep cells of one run on the 7.50
-system, and one dump cell that was rerun without its list cell. 11 other cells that failed in the parallel
-runs passed on serial reruns. The cells of the new features (group m8) ran on rc.3: 571 PASS, 76 UNSUPPORTED
-and 1 FAIL (the dump cell). See
-[Behavior differences: 0.18.0 release checks](docs/behavior-differences.md#0180-release-checks-0180-rc2-and-rc3).
-
-For 0.18.1, the full matrix ran on rc.1: 1046 `PASS`, 92 `UNSUPPORTED`, 3 `FAIL` on the 7.50 system;
-925 `PASS`, 196 `UNSUPPORTED`, 22 `FAIL` on the 758 system; and 623 `PASS`, 522 `UNSUPPORTED`,
-1 `FAIL` on the 7.40 system. The scoped checks on the 7.40 system recorded 570 `PASS`, 86 `UNSUPPORTED`,
-27 `FAIL`, 1 `PENDING` on rc.2 and 466 `PASS`, 212 `UNSUPPORTED`, 7 `FAIL` on rc.3. On the 7.40
-system, a [runner creation error](docs/behavior-differences.md#sap-740-runner-creation) stopped one
-transaction-code read on rc.2 and two of six RFC runs of two DDIC cells on rc.3. Every failed rc.3 cell
-passed when rerun one lane at a time (20 `PASS`, 0 `FAIL`, including setup and cleanup).
-Starting with 0.18.2, ABAPReach retries runner creation once for that RFC error after confirming
-that the first class is gone.
-See [Behavior differences: 0.18.1 release checks](docs/behavior-differences.md#0181-release-checks-rc1-to-rc3).
-
-For 0.18.2, the full matrix ran on rc.1 on the 7.40 system only. In `PASS` / `UNSUPPORTED` / `FAIL`
-order, the counts were 71 / 217 / 0 for Linux arm64 `adt`, 241 / 44 / 0 for Linux arm64 `rfc-sdk`,
-240 / 44 / 1 for macOS arm64 `rfc-gui`, and 241 / 44 / 0 for macOS arm64 `rfc-sdk`. The only `FAIL`
-was `m6-dtel-read` on macOS arm64 `rfc-gui`: it failed once under parallel load (`read --force`
-exited 1) and passed in a serial rerun; the harness kept no error output, so the cause is unknown.
-No RFC code 3 error occurred in any lane, so the 0.18.2 runner creation retry did not run live;
-its evidence is the offline tests. See
-[Behavior differences: 0.18.2 release checks](docs/behavior-differences.md#0182-release-checks-rc1).
-
-For 0.18.3, the `v0.18.3-rc.2` matrix recorded, in `PASS` / `UNSUPPORTED` / `FAIL` / `PENDING` order,
-1032 / 92 / 17 / 0 on the 7.50 system, 794 / 349 / 0 / 0 on the 7.40 system, and 695 / 152 / 0 / 11 on
-the 758 system. Every `FAIL` and `PENDING` cell passed in a serial rerun.
-See [Behavior differences: 0.18.3 release checks](docs/behavior-differences.md#0183-release-checks-rc2-and-rc3).
-
-For 0.18.4, the full matrix ran on `v0.18.4-rc.1` on the 7.50, 7.40 and 758 systems, on all three
-paths: 1989 `PASS`, 0 `FAIL` and 527 `UNSUPPORTED` in 2516 cells. Every `FAIL` of a first run came
-from the setup of a test host or from one Windows Update restart, and each passed on rerun or
-became `UNSUPPORTED`. The `UNSUPPORTED` parity cells on the 7.40 and 758 systems need a deploy
-function module of the test tooling that is not installed there; that is a limit of the test
-setup, not of the product. The release binaries are the `v0.18.4-rc.2` binaries (commit `b5b6110`).
-Apart from documents, rc.2 differs from rc.1 only in the release-check script
-(`.github/scripts/check-doc-only.sh`), one comment of the release workflow
-(`.github/workflows/release.yml`) and one test file
-(`tests/release_workflow_test.rs`). rc.2 has no change in `src`, `Cargo.toml` or `Cargo.lock`. The
-GitHub CI of rc.2 passed on macOS arm64, Linux x64, Linux arm64 and Windows x64 (the
-[release run](https://github.com/mfh7/abapreach/actions/runs/48955099651)). The live SAP matrix ran
-on rc.1 and was not rerun on rc.2. The table of results is in
-[Behavior differences: 0.18.4 release checks](docs/behavior-differences.md#0184-release-checks-rc1).
+ABAPReach is tested live against real SAP systems (SAP_BASIS 7.40, 7.50 and 758) on all
+three access paths: ADT HTTP, RFC with the SAP GUI library, and RFC with the SAP
+NetWeaver RFC SDK. A cell is one test scenario on one access path. The latest full
+matrix (0.18.4) recorded 1989 `PASS`, 0 `FAIL` and 527 `UNSUPPORTED` in 2516 cells;
+every `UNSUPPORTED` cell has its reason listed, and every first-run `FAIL` came from the
+setup of a test host or from one Windows Update restart, and each passed on rerun or
+became `UNSUPPORTED`. Results by platform and system are in
+[Getting started: Tested environment](docs/getting-started.md#tested-environment). The
+full release-by-release check history, from 0.16.0 to 0.18.4, is in
+[Behavior differences](docs/behavior-differences.md#0161-release-checks-0161-rc2-0161-rc4).
 
 An explicit `ABAPREACH_RFC_LIBRARY` that cannot be loaded stops the command with an
 error. ABAPReach does not fall back to another library in that case.
