@@ -1,7 +1,29 @@
 <p align="center">
-  <img src="docs/assets/abapreach-readme.png"
-       alt="ABAPReach - Let AI reach your ABAP code. One prompt, real SAP context: code, configuration, data and test runs, with human oversight."
-       width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/abapreach-readme-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/abapreach-readme-light.png">
+    <img src="docs/assets/abapreach-readme-light.png"
+         alt="ABAPReach - Let AI reach your ABAP code. One prompt, real SAP context: code, configuration, data and test runs, with human oversight."
+         width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/version-0.18.4-blue" alt="version 0.18.4">
+  <img src="https://img.shields.io/badge/macOS_arm64-SAP_GUI_for_Java_8.10-2ea44f" alt="macOS arm64 SAP GUI for Java 8.10">
+  <img src="https://img.shields.io/badge/Windows_x64-tested-2ea44f" alt="Windows x64 tested">
+  <img src="https://img.shields.io/badge/Linux_x64_%7C_arm64-tested-2ea44f" alt="Linux x64 and arm64 tested">
+  <img src="https://img.shields.io/badge/RFC_library-SAP_GUI_7.53_%7C_7.54_%7C_NW_RFC_SDK_7.50-0a6ed1" alt="RFC library SAP GUI 7.53, 7.54, NW RFC SDK 7.50">
+  <img src="https://img.shields.io/badge/SAP__BASIS-7.40_%7C_7.50_%7C_758-0a6ed1" alt="SAP_BASIS 7.40, 7.50, 758">
+  <img src="https://img.shields.io/badge/backends-ADT_HTTP_%7C_RFC-0a6ed1" alt="backends ADT HTTP and RFC">
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="docs/mcp.md">MCP server</a> ·
+  <a href="docs/deploy-safety.md">Deploy safety</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 **AI-assisted SAP exploration, with guardrails.** ABAPReach gives developers and AI
@@ -14,12 +36,6 @@ command-line tool, or as an MCP server from your AI assistant.
 functional consultants, analysts, business users and people learning SAP can explore
 with evidence from the system itself, while changes stay behind authorization,
 simulation and human confirmation.
-
-[Quick start](#quick-start) · [MCP server](docs/mcp.md) ·
-[Deploy safety](docs/deploy-safety.md) · [Documentation](#documentation) ·
-[Contributing](CONTRIBUTING.md)
-
-![version](https://img.shields.io/badge/version-0.18.4-blue) ![macOS arm64](https://img.shields.io/badge/macOS_arm64-SAP_GUI_for_Java_8.10-2ea44f) ![Windows](https://img.shields.io/badge/Windows_x64-tested-2ea44f) ![Linux](https://img.shields.io/badge/Linux_x64_%7C_arm64-tested-2ea44f) ![RFC library](https://img.shields.io/badge/RFC_library-SAP_GUI_7.53_%7C_7.54_%7C_NW_RFC_SDK_7.50-0a6ed1) ![SAP_BASIS](https://img.shields.io/badge/SAP__BASIS-7.40_%7C_7.50_%7C_758-0a6ed1) ![backends](https://img.shields.io/badge/backends-ADT_HTTP_%7C_RFC-0a6ed1)
 
 ```text
 $ abapreach deploy PROG ZDEMO ZDEMO.abap --base 63886692bf65... --conn A4H_001
