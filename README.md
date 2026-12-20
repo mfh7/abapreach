@@ -78,15 +78,16 @@ ACTIVE
 What it covers today:
 
 - **Source and DDIC objects.** Read, simulate, deploy, create and delete programs,
-  program includes, function groups (create and delete only), function modules, classes with their local includes, interfaces, data elements,
-  domains, tables and table types; create and delete transaction codes; read text
-  pools and version history.
+  program includes, function groups (create and delete only), function modules, classes
+  with their local includes, interfaces, data elements, domains, tables and table types;
+  create and delete transaction codes; read text pools and version history.
 - **Run and test.** List inactive objects, activate your own inactive `Z` and `Y`
   objects, run ABAP Unit, and run a class, a report or a code snippet.
 - **Explore with evidence.** Read table data, run read-only SQL with joins, search
   objects, list where an object is used, show short dumps, and ping the system.
 - **AI assistants.** The MCP server exposes the operations as tools, except `versions`,
-  `read TEXT` and `doctor`, with writes off by default and human confirmation where it matters.
+  `read TEXT` and `doctor`, with writes off by default and human confirmation where it
+  matters.
 
 Every other feature of the earlier internal tool is scheduled for 1.0.0. Message
 classes, the text pool deploy and the read of an old version come first, in 0.19.0;
@@ -143,13 +144,16 @@ see the [roadmap](#roadmap).
 HTTP from working; read the probe lines to see which backend is usable.
 
 For an AI assistant, run the same binary as an MCP server: `abapreach mcp`
-(set `ABAP_CONNECTIONS` if the connection file is not at the default path). Client setup for Claude Code,
-OpenCode, pi and Codex, and the write policies, are in [MCP server](docs/mcp.md).
+(set `ABAP_CONNECTIONS` if the connection file is not at the default path). Client setup
+for Claude Code, OpenCode, pi and Codex, and the write policies, are in
+[MCP server](docs/mcp.md).
 
 ## ADT HTTP or RFC
 
-Both backends run the same ADT operations, so a command gives the same result on either one.
-They differ in what they need and where they reach. Every feature has a path on both backends; where they differ is in the footnotes.
+Both backends run the same ADT operations, so a command gives the same result on either
+one, except where a footnote below says otherwise. They differ in what they need and
+where they reach. Every feature has a path on both backends; where they differ is in
+the footnotes.
 
 | Feature | ADT HTTP | RFC | Backend selection |
 | :--- | :---: | :---: | :--- |
@@ -158,20 +162,20 @@ They differ in what they need and where they reach. Every feature has a path on 
 | Deploy and simulate source | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
 | Deploy and simulate DDIC (`TRAN` has no deploy) ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
 | Create (including `FUGR`; DDIC and `TRAN` via runner ¹) | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
-| Delete ¹ | ✓ ² | ✓ | automatic, no pin |
+| Delete (DDIC and `TRAN` via runner ¹) | ✓ ² | ✓ | automatic, no pin |
 | `inactive`, `activate` | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
 | ABAP Unit (`aunit`) | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
-| `run CLAS` | ✓ | ✓ | `--backend adt\|rfc` pins it |
-| `run PROG`, `run SNIPPET` ⁴ ⁶ | ✓ ² ³ | ✓ | `--backend adt\|rfc` pins it |
+| `run CLAS` ⁵ | ✓ | ✓ | `--backend adt\|rfc` pins it |
+| `run PROG`, `run SNIPPET` ⁴ ⁵ | ✓ ² ³ | ✓ | `--backend adt\|rfc` pins it |
 | `read-table`, `sql`, `search`, `where-used` | ✓ | ✓ | automatic, no pin |
-| `dumps` ⁵, `dump`, `ping` | ✓ | ✓ | `--backend adt\|rfc` pins it |
+| `dumps`, `dump` ⁶, `ping` | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `doctor` | probes it | probes it | every configured path |
 | MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read TEXT`, `doctor` |
 
-¹ DDIC, `TRAN` and `TEXT` operations, including `read`, use a runner: a temporary helper class
-ABAPReach creates in SAP in `$TMP` to run one step, then removes. Nothing is installed
-on the SAP system, but the user needs developer authorization for that class, and the
-system must allow repository changes. `TEXT` is read-only. See
+¹ DDIC, `TRAN` and `TEXT` operations, including `read`, use a runner: a temporary helper
+class ABAPReach creates in SAP in `$TMP` to run one step, then removes. Nothing is
+installed on the SAP system, but the user needs developer authorization for that class,
+and the system must allow repository changes. `TEXT` is read-only. See
 [Deploy safety: DDIC and TRAN](docs/deploy-safety.md#ddic-and-tran).
 
 ² The runner needs a stateful ADT session. On the tested 7.50 and 758 systems ADT HTTP
@@ -179,19 +183,21 @@ works; a 7.40 system that keeps no stateful session cannot run the runner over A
 so those operations use RFC there.
 
 ³ Over ADT HTTP these commands need a stateful session; a write needs it for its lock.
-Some 7.40 systems do not keep one; ABAPReach detects this before anything is written and runs on RFC instead,
-unless the backend is pinned with `--backend adt` or `--base`, which stops before
-locking. The deploy guards work the same on both lanes: the `--tr` check against the
-lock, the `--base` recheck after the lock, the `foreign_inactive` guard, and read-back
-after a timeout.
+Some 7.40 systems do not keep one; ABAPReach detects this before anything is written and
+runs on RFC instead, unless the backend is pinned (`--backend adt`, or `--base` for a
+deploy); a pinned command stops before anything is written. The deploy guards work the
+same on both lanes: the `--tr` check against the lock, the `--base` recheck after the
+lock, the `foreign_inactive` guard, and read-back after a timeout.
 
 ⁴ `run PROG` and `run SNIPPET` use a temporary runner class, so they work on development
 systems only. `run CLAS` needs no stateful session.
 
-⁵ On 7.50 the data preview refuses SNAP: without a pin, dumps and dump move to RFC; with
---backend adt they stop with exit 2.
+⁵ `--timeout` bounds `run` (every kind) over ADT HTTP only; over RFC it stops with exit 2
+before a connection opens.
 
-⁶ --timeout bounds a run over ADT HTTP only; over RFC it stops with STOP.
+⁶ On 7.50 the data preview refuses `SNAP`. Without a pin and with an RFC backend
+configured, `dumps` and `dump` move to RFC (English logon needed). With `--backend adt`,
+or with no RFC backend, they stop with exit 2.
 
 <table>
   <tr>
@@ -239,10 +245,11 @@ credential file permission rules are in
 ABAPReach is tested live against real SAP systems (SAP_BASIS 7.40, 7.50 and 758) on all
 three access paths: ADT HTTP, RFC with the SAP GUI library, and RFC with the SAP
 NetWeaver RFC SDK. A cell is one test scenario on one access path. The latest full
-matrix (0.18.4, run on rc.1; rc.2 has no code change) recorded 1989 `PASS`, 0 `FAIL` and 527 `UNSUPPORTED` in 2516 cells;
-every `UNSUPPORTED` cell has its reason listed, and every first-run `FAIL` came from the
-setup of a test host or from one Windows Update restart, and each passed on rerun or
-became `UNSUPPORTED`. Results by platform and system are in
+matrix (0.18.4, run on rc.1; rc.2 has no product code change) recorded 1989 `PASS`,
+0 `FAIL` and 527 `UNSUPPORTED` in 2516 cells; every `UNSUPPORTED` cell has its reason
+listed, and every first-run `FAIL` came from the setup of a test host or from one
+Windows Update restart, and each passed on rerun or became `UNSUPPORTED`. Results by
+platform and system are in
 [Getting started: Tested environment](docs/getting-started.md#tested-environment). The
 full release-by-release check history, from 0.16.1 to 0.18.4, is in
 [Behavior differences](docs/behavior-differences.md#0161-release-checks-0161-rc2-0161-rc4).
@@ -252,7 +259,8 @@ error. ABAPReach does not fall back to another library in that case.
 
 ## Safety
 
-Every write goes through these guards on both backends; the last two rows also cover `run` and MCP.
+Writes go through these guards on both backends. The plan row also covers `run` and
+`aunit`; the secret guard applies to MCP deploys.
 
 <table>
   <tr>
@@ -307,10 +315,11 @@ uncertain is handled the same way: a read-only check, no second POST, and no aut
 
 Scripts can rely on four exit codes. Any result that needs a human look exits 1, including a
 write that turned out active only after a read-back. <code>doctor</code> has its own meaning:
-0 only when all its probes pass, 1 otherwise. An interrupt (Ctrl-C, or SIGTERM or SIGHUP on Unix) exits 130; when a
-deploy holds the lock, it exits 130 only after the lock is released (exit 1 if the release fails). An interrupt that
-arrives after the lock was released and the activation has started does not stop the
-activation: the command reports the real result (for example `ACTIVE`, exit code 0).
+0 only when all its probes pass, 1 otherwise. An interrupt (Ctrl-C, or SIGTERM or SIGHUP
+on Unix) exits 130; when a deploy holds the lock, it exits 130 only after the lock is
+released (exit 1 if the release fails). An interrupt that arrives after the lock was
+released and the activation has started does not stop the activation: the command
+reports the real result (for example `ACTIVE`, exit code 0).
 
 <table>
   <tr>
@@ -360,12 +369,13 @@ behaves the same, and passes a live test.
 Shipped through 0.18.4: programs, function modules, classes and interfaces (read,
 deploy, create, delete); program includes; `doctor`; the MCP server; `read-table`;
 DDIC objects and transaction codes; inactive objects, activation, ABAP Unit and `run`;
-read-only SQL, object search, where-used, short dumps and ping; version history and text pool read;
-release binaries for macOS arm64, Windows x64, Linux x64 and Linux arm64.
+read-only SQL, object search, where-used, short dumps and ping; version history and
+text pool read; release binaries for macOS arm64, Windows x64, Linux x64 and Linux arm64.
 
 Planned for 0.19.0: message classes, text pool deploy, and reading an old version
-with its diff. Later, on the way to 1.0.0, among others: CDS and enhancements, restore, ATC and a
-transport gate, export, drift and locks, check (#21) and creating a transport request (#23).
+with its diff. Later, on the way to 1.0.0 (among others): CDS and enhancements; restore;
+ATC and a transport gate; export, drift and locks; `check` (#21); creating a transport
+request (#23).
 
 The full milestone list, with the path each feature uses, is in
 [docs/roadmap.md](docs/roadmap.md); what changed in each release is in the
