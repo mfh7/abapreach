@@ -143,53 +143,45 @@ HTTP from working; read the probe lines to see which backend is usable.
 ## ADT HTTP or RFC
 
 Both backends run the same ADT operations, so a command gives the same result on either one.
-They differ in what they need and where they reach.
+They differ in what they need and where they reach. Every feature works on both lanes;
+the differences are the session a write needs and whether the backend can be pinned.
 
-<table>
-  <tr>
-    <th width="260" align="left">Operation</th>
-    <th width="230" align="center"><div align="center">ADT HTTP</div></th>
-    <th width="230" align="center"><div align="center">RFC</div></th>
-  </tr>
-  <tr>
-    <td align="left"><code>read PROG</code></td>
-    <td align="center">✓</td>
-    <td align="center">✓</td>
-  </tr>
-  <tr>
-    <td align="left"><code>deploy PROG --simulate</code></td>
-    <td align="center">✓</td>
-    <td align="center">✓</td>
-  </tr>
-  <tr>
-    <td align="left"><code>deploy PROG</code></td>
-    <td align="center">✓ ¹</td>
-    <td align="center">✓</td>
-  </tr>
-  <tr>
-    <td align="left"><code>--tr</code> check against the lock</td>
-    <td align="center">✓</td>
-    <td align="center">✓</td>
-  </tr>
-  <tr>
-    <td align="left"><code>--base</code> recheck after the lock</td>
-    <td align="center">✓</td>
-    <td align="center">✓</td>
-  </tr>
-  <tr>
-    <td align="left"><code>foreign_inactive</code> guard</td>
-    <td align="center">✓</td>
-    <td align="center">✓</td>
-  </tr>
-  <tr>
-    <td align="left">Read-back after a timeout</td>
-    <td align="center">✓</td>
-    <td align="center">✓</td>
-  </tr>
-</table>
+| Feature | ADT HTTP | RFC | Backend selection |
+| :--- | :---: | :---: | :--- |
+| Read source (`PROG`, `FUNC`, `CLAS`, `INTF`), `versions` | ✓ | ✓ | `--backend adt\|rfc` pins it |
+| Read DDIC and `TRAN`, read `TEXT` ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
+| Deploy and simulate source | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
+| Deploy and simulate DDIC (`TRAN` has no deploy) ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
+| Create (including `FUGR`; DDIC and `TRAN` via runner ¹) | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
+| Delete | ✓ | ✓ | automatic, no pin |
+| `inactive`, `activate` | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
+| ABAP Unit (`aunit`) | ✓ | ✓ | `--backend adt\|rfc` pins it |
+| `run CLAS` | ✓ | ✓ | `--backend adt\|rfc` pins it |
+| `run PROG`, `run SNIPPET` ⁴ | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
+| `read-table`, `sql`, `search`, `where-used` | ✓ | ✓ | automatic, no pin |
+| `dumps`, `dump`, `ping` | ✓ | ✓ | `--backend adt\|rfc` pins it |
+| `doctor` | probes it | probes it | every configured path |
+| MCP server (`abapreach mcp`) | ✓ | ✓ | same tools and guards |
 
-¹ Needs a stateful ADT session. Some 7.40 systems do not keep one; ABAPReach detects this
-before it locks and deploys over RFC instead.
+¹ DDIC and `TRAN` operations, including `read`, use a runner: a temporary helper class
+ABAPReach creates in SAP in `$TMP` to run one step, then removes. Nothing is installed
+on the SAP system, but the user needs developer authorization for that class, and the
+system must allow repository changes. `TEXT` is read-only. See
+[Deploy safety: DDIC and TRAN](docs/deploy-safety.md#ddic-and-tran).
+
+² The runner needs a stateful ADT session. On the tested 7.50 and 758 systems ADT HTTP
+works; a 7.40 system that keeps no stateful session cannot run the runner over ADT HTTP,
+so those operations use RFC there.
+
+³ A write over ADT HTTP needs a stateful session for its lock. Some 7.40 systems do not
+keep one; ABAPReach detects this before anything is written and runs on RFC instead,
+unless the backend is pinned with `--backend adt` or `--base`, which stops before
+locking. The deploy guards work the same on both lanes: the `--tr` check against the
+lock, the `--base` recheck after the lock, the `foreign_inactive` guard, and read-back
+after a timeout.
+
+⁴ `run PROG` and `run SNIPPET` use a temporary runner class, so they work on development
+systems only. `run CLAS` needs no stateful session.
 
 <table>
   <tr>
@@ -221,21 +213,11 @@ before it locks and deploys over RFC instead.
 
 RFC sends the ADT requests through `SADT_REST_RFC_ENDPOINT` and keeps lock, write and
 activation on one connection. The RFC library is loaded at run time and is not included
-in ABAPReach; installing and licensing it is up to you. Where supported, `--backend adt|rfc`
-pins the backend. `read-table`, `sql`, `search`, `where-used` and `delete` do not currently accept
-this option: when both paths are configured, they start on ADT HTTP and move to RFC only if the
-read or delete request has not been sent. `doctor` probes every configured path.
-A connection without `host` and `port` runs on RFC only. `FUNC`, `CLAS` and `INTF`
-use the same two paths; the result of each path is in
+in ABAPReach; installing and licensing it is up to you. A pinned backend never falls
+back. Commands without a pin start on ADT HTTP and move to RFC only before a request is
+sent, and never after an authorization error. A connection without `host` and `port`
+runs on RFC only. The result of each path in the live test matrix is in
 [Getting started: Tested environment](docs/getting-started.md#tested-environment).
-The DDIC types and `TRAN` use a runner, a temporary helper class ABAPReach creates in SAP in `$TMP`
-to run one step, then removes. They work over ADT HTTP on the 7.50 system and on the S/4HANA system
-with SAP_BASIS 758, and over RFC on all three systems; the 7.40 system keeps no stateful ADT HTTP
-session. On the 758 system the `v0.18.4-rc.1` matrix has 219 `PASS` test cells over ADT HTTP and 235
-over each RFC path, with 0 `FAIL` (see
-[Getting started: Results of the 0.18.4 release checks](docs/getting-started.md#results-of-the-0184-release-checks)).
-Nothing is installed on the SAP system, but the user needs developer authorization for that class.
-See [Deploy safety: DDIC and TRAN](docs/deploy-safety.md#ddic-and-tran).
 
 ## Platforms
 
