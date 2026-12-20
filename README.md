@@ -283,6 +283,14 @@ Every write goes through the same guards, on both backends.
     <td align="left">No fallback after sending</td>
     <td align="left">the same write on two backends</td>
   </tr>
+  <tr>
+    <td align="left">Plan and confirmation</td>
+    <td align="left">an unreviewed delete, run or MCP write: <code>delete</code> needs a plan file, <code>run</code> and <code>aunit</code> follow the run policy, MCP writes are off by default</td>
+  </tr>
+  <tr>
+    <td align="left">Secret guard (MCP deploy)</td>
+    <td align="left">deploying over a live source that holds a configured secret</td>
+  </tr>
 </table>
 
 `--base` is checked again after the lock, in the same session. `foreign_inactive` is `reject`
@@ -294,7 +302,8 @@ uncertain is handled the same way: a read-only check, no second POST, and no aut
 ### Exit codes
 
 Scripts can rely on four exit codes. Any result that needs a human look exits 1, including a
-write that turned out active only after a read-back. An interrupt (Ctrl-C) exits 130; when a
+write that turned out active only after a read-back. <code>doctor</code> has its own meaning:
+0 only when all its probes pass, 1 otherwise. An interrupt (Ctrl-C) exits 130; when a
 deploy holds the lock, it exits 130 only after the lock is released. An interrupt that
 arrives after the lock was released and the activation has started does not stop the
 activation: the command reports the real result (for example `ACTIVE`, exit code 0).
@@ -305,11 +314,19 @@ activation: the command reports the real result (for example `ACTIVE`, exit code
     <th width="488" align="center"><div align="center">Exit</div></th>
   </tr>
   <tr>
-    <td align="left"><code>ACTIVE</code>, <code>SIMULATED_OK</code>, <code>no changes</code></td>
+    <td align="left"><code>ACTIVE</code>, <code>SIMULATED_OK</code>, <code>no changes</code>, <code>CREATE: ACTIVE</code>, <code>CREATE_SIM: SIMULATED_OK</code></td>
     <td align="center">0</td>
   </tr>
   <tr>
-    <td align="left"><code>INACTIVE</code>, <code>REJECTED</code>, <code>PARTIAL</code>, <code>ACTIVE (reconciled)</code></td>
+    <td align="left">reply of <code>run CLAS</code>, <code>RAN</code> of <code>run PROG</code> and <code>run SNIPPET</code></td>
+    <td align="center">0</td>
+  </tr>
+  <tr>
+    <td align="left"><code>INACTIVE</code>, <code>REJECTED</code>, <code>PARTIAL</code>, <code>ACTIVE (reconciled)</code>, <code>CREATE: REJECTED</code>, <code>CREATE: PARTIAL</code>, <code>DELETED (reconciled)</code></td>
+    <td align="center">1</td>
+  </tr>
+  <tr>
+    <td align="left"><code>RUN_FAILED</code>, <code>RUN_UNKNOWN</code> (runtime error, exception, or lost reply)</td>
     <td align="center">1</td>
   </tr>
   <tr>
@@ -321,7 +338,7 @@ activation: the command reports the real result (for example `ACTIVE`, exit code
     <td align="center">1</td>
   </tr>
   <tr>
-    <td align="left"><code>STOP: ...</code></td>
+    <td align="left"><code>STOP: ...</code>, <code>SNIPPET_ERROR: ...</code> (the snippet does not compile; nothing ran)</td>
     <td align="center">2</td>
   </tr>
   <tr>
