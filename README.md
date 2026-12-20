@@ -75,27 +75,29 @@ ACTIVE
 - **Same commands on both backends.** ADT HTTP is tried first. ABAPReach moves to RFC only
   when nothing has been sent yet, and never after an authorization error.
 
-ABAPReach reads and deploys existing programs (`PROG`), function modules (`FUNC`), classes with
-their local includes (`CLAS`) and interfaces (`INTF`). It creates function groups, function
-modules, classes, interfaces, programs and program includes, and it deletes programs, function
-groups, function modules, classes and interfaces. Later releases added:
+What it covers today:
 
-- 0.16.0: data elements (`DTEL`), domains (`DOMA`), tables (`TABL`) and table types (`TTYP`), which
-  it reads, simulates, deploys, creates and deletes, and transaction codes (`TRAN`), which it
-  reads, creates and deletes (a transaction code has no deploy).
-- 0.17.0: it lists inactive objects, activates your own inactive `Z` and `Y` objects, runs ABAP
-  Unit, and runs a class, a report or a code snippet (`inactive`, `activate`, `aunit`, `run`).
-- 0.18.0: it runs read-only SQL with joins, searches objects, lists where an object is used, shows
-  short dumps and pings the system (`sql`, `search`, `where-used`, `dumps`, `dump`, `ping`).
-- 0.18.4: it lists the version history of a program, function module, class or interface
-  (`versions`) and reads text pools (`read TEXT`).
+- **Source and DDIC objects.** Read, simulate, deploy, create and delete programs,
+  function modules, classes with their local includes, interfaces, data elements,
+  domains, tables and table types; create and delete transaction codes; read text
+  pools and version history.
+- **Run and test.** List inactive objects, activate your own inactive `Z` and `Y`
+  objects, run ABAP Unit, and run a class, a report or a code snippet.
+- **Explore with evidence.** Read table data, run read-only SQL with joins, search
+  objects, list where an object is used, show short dumps, and ping the system.
+- **AI assistants.** The MCP server exposes the same operations as tools, with writes
+  off by default and human confirmation where it matters.
 
-Every other feature of the earlier internal tool is scheduled for 1.0.0. Message classes, the text
-pool deploy and the read of an old version come first, in 0.19.0; see the [roadmap](#roadmap).
+Every other feature of the earlier internal tool is scheduled for 1.0.0. Message
+classes, the text pool deploy and the read of an old version come first, in 0.19.0;
+see the [roadmap](#roadmap).
 
 ## Quick start
 
-1. Build from this checkout with a Rust toolchain that supports edition 2024:
+1. Download the archive for your platform from the
+   [latest release](https://github.com/mfh7/abapreach/releases/latest), check it
+   against its SHA256 value, and put the `abapreach` binary on your `PATH`. Or build
+   from this checkout with a Rust toolchain that supports edition 2024:
 
    ```sh
    cargo build --release
@@ -139,6 +141,10 @@ pool deploy and the read of an old version come first, in 0.19.0; see the [roadm
 
 `doctor` probes both backends and exits 1 if either fails. An RFC failure does not stop ADT
 HTTP from working; read the probe lines to see which backend is usable.
+
+For an AI assistant, run the same binary as an MCP server: `abapreach mcp`, with
+`ABAP_CONNECTIONS` pointing at your connection file. Client setup for Claude Code,
+OpenCode, pi and Codex, and the write policies, are in [MCP server](docs/mcp.md).
 
 ## ADT HTTP or RFC
 
@@ -326,87 +332,23 @@ activation: the command reports the real result (for example `ACTIVE`, exit code
 
 ## Roadmap
 
-ABAPReach is a Rust CLI. It replaces an earlier internal tool that was used in daily SAP development.
-1.0.0 ships when every feature of that tool runs in the Rust binary, behaves the same, and passes a
-live test.
+ABAPReach is a Rust CLI. It replaces an earlier internal tool that was used in daily
+SAP development. 1.0.0 ships when every feature of that tool runs in the Rust binary,
+behaves the same, and passes a live test.
 
-<table>
-  <tr>
-    <th width="260" align="left">Area</th>
-    <th width="488" align="left">Status</th>
-  </tr>
-  <tr>
-    <td align="left">Programs: read, deploy, <code>doctor</code></td>
-    <td align="left"><b>0.11.0</b></td>
-  </tr>
-  <tr>
-    <td align="left">Function modules, classes, interfaces</td>
-    <td align="left"><b>0.13.0</b> (read and deploy)</td>
-  </tr>
-  <tr>
-    <td align="left">Program includes: read, deploy, delete</td>
-    <td align="left"><b>0.15.0</b></td>
-  </tr>
-  <tr>
-    <td align="left">Create objects</td>
-    <td align="left"><b>0.13.0</b> for function groups, function modules, classes and interfaces; <b>0.14.0</b> delete; <b>0.15.0</b> programs and includes; <b>0.16.0</b> DDIC and transaction codes</td>
-  </tr>
-  <tr>
-    <td align="left">DDIC (data elements, domains, tables, table types), transaction codes</td>
-    <td align="left"><b>0.16.0</b> read, simulate, deploy, create and delete (transaction codes: no deploy), classrun on the 7.50 and 7.40 systems</td>
-  </tr>
-  <tr>
-    <td align="left">Transport requests, classrun and MCP connections</td>
-    <td align="left"><b>0.16.1</b> <code>--tr</code> adds an object that no open request holds; the classrun runner works on newer releases (the <code>OUT</code> type comes from <code>SEOSUBCODF</code>, with <code>IF_OO_ADT_CLASSRUN_OUT</code>) and the classrun POST starts from a new session; the runner cleanup proof checks <code>TADIR</code> and <code>doctor</code> lists orphans; <code>read</code> creates the output parent directory; the MCP server re-reads connections on every call (policies stay frozen); RFC SADT requests get a default <code>Accept</code> (<code>*/*</code>) and source PUTs send <code>Accept: text/plain</code></td>
-  </tr>
-  <tr>
-    <td align="left">Inactive objects, activation, ABAP Unit, run</td>
-    <td align="left"><b>0.17.0</b> <code>inactive</code>, <code>activate</code>, <code>aunit</code>, <code>run CLAS</code>, <code>run PROG</code> and <code>run SNIPPET</code>, and MCP tools for each</td>
-  </tr>
-  <tr>
-    <td align="left">Read-only SQL with joins, object search, where-used, short dumps (ST22), ping and the application server instance</td>
-    <td align="left"><b>0.18.0</b> <code>sql</code>, <code>search</code>, <code>where-used</code>, <code>dumps</code>, <code>dump</code>, <code>ping</code>, the <code>instance</code> line of <code>doctor</code>, and MCP read tools for each</td>
-  </tr>
-  <tr>
-    <td align="left">Version list, text pool read</td>
-    <td align="left"><b>0.18.4</b> <code>versions</code> lists the version history of a program, function module, class or interface; <code>read TEXT</code> reads the text pool of a program, class or function group</td>
-  </tr>
-  <tr>
-    <td align="left">Messages, text pool deploy</td>
-    <td align="left">planned for 0.19.0</td>
-  </tr>
-  <tr>
-    <td align="left">CDS, enhancements</td>
-    <td align="left">planned</td>
-  </tr>
-  <tr>
-    <td align="left">Reading and comparing an old version</td>
-    <td align="left">planned for 0.19.0</td>
-  </tr>
-  <tr>
-    <td align="left">Restore</td>
-    <td align="left">planned</td>
-  </tr>
-  <tr>
-    <td align="left">ATC, transport gate</td>
-    <td align="left">planned</td>
-  </tr>
-  <tr>
-    <td align="left">Export, drift, locks</td>
-    <td align="left">planned</td>
-  </tr>
-  <tr>
-    <td align="left">MCP server</td>
-    <td align="left"><b>0.14.0</b> (stdio; read tools, token and confirm write policies); <b>0.15.0</b> <code>subc</code> and <code>main</code> arguments; <b>0.16.0</b> DDIC and transaction code types; <b>0.17.0</b> <code>abap_inactive</code>, <code>abap_activate_simulate</code> and <code>abap_activate</code>, and <code>abap_run</code> and <code>abap_aunit</code> behind <code>mcp_run</code>; <b>0.18.0</b> read tools <code>abap_sql</code>, <code>abap_search</code>, <code>abap_where_used</code>, <code>abap_dumps</code>, <code>abap_dump</code> and <code>abap_ping</code>, deploy by <code>edits</code> and <code>base</code>, the whole-source hash of a partial read; <b>0.18.4</b> <code>runner_leftovers</code> in the data of a call that leaves temporary runner classes; see <a href="docs/mcp.md">MCP server</a></td>
-  </tr>
-  <tr>
-    <td align="left">Windows x64, Linux x64 and arm64 binaries</td>
-    <td align="left"><b>0.12.0</b></td>
-  </tr>
-</table>
+Shipped through 0.18.4: programs, function modules, classes and interfaces (read,
+deploy, create, delete); program includes; the MCP server; DDIC objects and
+transaction codes; inactive objects, activation, ABAP Unit and `run`; read-only SQL,
+object search, where-used, short dumps and ping; version history and text pool read;
+release binaries for macOS arm64, Windows x64, Linux x64 and Linux arm64.
 
-Every planned row is part of 1.0.0; the rows marked 0.19.0 come first. The full list, with the path
-each feature uses, is in [docs/roadmap.md](docs/roadmap.md).
+Planned for 0.19.0: message classes, text pool deploy, and reading an old version
+with its diff. Later, on the way to 1.0.0: CDS and enhancements, restore, ATC and a
+transport gate, export, drift and locks.
+
+The full milestone list, with the path each feature uses, is in
+[docs/roadmap.md](docs/roadmap.md); what changed in each release is in the
+[Changelog](CHANGELOG.md).
 
 ## Command reference
 
@@ -470,6 +412,8 @@ The grammar and the limits are in [Getting started](docs/getting-started.md#prog
 - [Changelog](CHANGELOG.md).
 - [Contributing](CONTRIBUTING.md): branches, commits and checks before a pull request.
   Issues, discussions and pull requests are welcome.
+- [Security](SECURITY.md): report a vulnerability privately; only the latest release
+  receives security fixes.
 
 ## Development
 
@@ -479,6 +423,8 @@ cargo test
 
 The `test-support` feature is turned on for tests by the dev-dependency, so no flag is needed.
 Mutation testing of the pure logic modules uses `cargo mutants`.
+Branch names, commit format and the checks before a pull request are in
+[Contributing](CONTRIBUTING.md).
 
 ## License
 
