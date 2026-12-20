@@ -310,8 +310,8 @@ activation: the command reports the real result (for example `ACTIVE`, exit code
 
 <table>
   <tr>
-    <th width="260" align="left">Outcome</th>
-    <th width="488" align="center"><div align="center">Exit</div></th>
+    <th width="668" align="left">Outcome</th>
+    <th width="80" align="center"><div align="center">Exit</div></th>
   </tr>
   <tr>
     <td align="left"><code>ACTIVE</code>, <code>SIMULATED_OK</code>, <code>no changes</code>, <code>CREATE: ACTIVE</code>, <code>CREATE_SIM: SIMULATED_OK</code></td>
