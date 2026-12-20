@@ -2020,7 +2020,8 @@ fn a_foreign_class_missing_in_an_activation_message_is_a_template_defect_and_not
 }
 
 #[test]
-fn an_own_method_that_is_not_declared_in_an_activation_message_is_retried_on_the_same_session() {
+fn an_own_method_that_is_not_declared_in_an_activation_message_is_retried_under_a_fresh_class_name()
+{
     PAUSES.with(|pauses| pauses.set(0));
 
     let sap = new_sap(true);
@@ -2035,19 +2036,192 @@ fn an_own_method_that_is_not_declared_in_an_activation_message_is_retried_on_the
     let run = http_row(&sap, &CancelFlag::new());
 
     assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
-    assert_eq!(sap.borrow().on_session(1, Step::Activate), 2);
-    assert_eq!(sap.borrow().on_session(2, Step::Activate), 0);
-    assert_eq!(sap.borrow().on_session(1, Step::GetSource), 1);
+
+    let state = sap.borrow();
+    let creates = state.creates.clone();
+    let creates_sessions = create_sessions(&sap);
+    let old = creates[0].to_ascii_lowercase();
+    let proof_sessions = {
+        let before = before_second_create(&sap);
+        let at = before
+            .iter()
+            .position(|(_, line)| {
+                line.starts_with(&format!("DELETE /sap/bc/adt/oo/classes/{old}?"))
+            })
+            .expect("the old class delete");
+        let delete_session = before[at].0;
+        let proof = before[at + 1..]
+            .iter()
+            .find(|(_, line)| line == &format!("GET /sap/bc/adt/oo/classes/{old}"))
+            .expect("the class proof");
+        let preview = before[at + 1..]
+            .iter()
+            .find(|(_, line)| line.starts_with("POST /sap/bc/adt/datapreview/ddic"))
+            .expect("the directory proof preview");
+
+        assert_ne!(proof.0, delete_session, "the proof is on a new session");
+        assert_ne!(
+            preview.0, delete_session,
+            "the directory proof is on a new session"
+        );
+
+        (delete_session, proof.0, preview.0)
+    };
+
+    assert_eq!(creates.len(), 2, "the fresh class is created once more");
+    assert_ne!(creates[0], creates[1], "the second name is a fresh one");
+    assert_eq!(run.name.as_deref(), Some(creates[1].as_str()));
+    assert_eq!(creates_sessions.len(), 2);
+    assert_ne!(creates_sessions[0], creates_sessions[1]);
+    assert!(
+        creates_sessions[1] != proof_sessions.0
+            && creates_sessions[1] != proof_sessions.1
+            && creates_sessions[1] != proof_sessions.2,
+        "the second create runs on yet another session"
+    );
+
+    let post = state
+        .log
+        .iter()
+        .find(|(_, line)| line.starts_with("POST /sap/bc/adt/oo/classrun/"))
+        .expect("the classrun POST");
+
+    assert!(
+        post.1
+            .ends_with(&format!("POST /sap/bc/adt/oo/classrun/{}", creates[1])),
+        "{}",
+        post.1
+    );
+    assert_eq!(state.count(Step::Activate), 2);
+    assert_eq!(state.count(Step::Delete), 2);
+    drop(state);
     assert_eq!(pauses(), 1);
     assert_eq!(
-        run.notes
-            .iter()
-            .filter(|note| note.starts_with("W: runner activate retry 1 of 3"))
-            .count(),
+        count_notes(&run, "W: runner activate retry 1 of 3: "),
         1,
         "{:?}",
         run.notes
     );
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn an_own_method_that_is_not_declared_three_times_in_a_row_ends_rejected_after_three_retries_and_leaves_no_class()
+ {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(true);
+
+    for nth in [1, 2, 3, 4] {
+        fault(
+            &sap,
+            Step::Activate,
+            nth,
+            Fault::Status(200, MESSAGES_OWN_METHOD_NOT_DECLARED),
+        );
+    }
+
+    let run = http_row(&sap, &CancelFlag::new());
+
+    assert!(
+        rejected(&run).starts_with("runner activate failed after 3 retries: E row 2205: Method"),
+        "{:?}",
+        run.end
+    );
+
+    let state = sap.borrow();
+    let names: Vec<String> = state
+        .creates
+        .iter()
+        .map(|name| name.to_ascii_uppercase())
+        .collect();
+    let mut distinct = names.clone();
+
+    distinct.sort();
+    distinct.dedup();
+
+    assert_eq!(names.len(), 4, "one create per attempt: {names:?}");
+    assert_eq!(
+        distinct.len(),
+        4,
+        "every attempt has its own name: {names:?}"
+    );
+    assert_eq!(state.count(Step::Activate), 4);
+    assert_eq!(state.count(Step::Delete), 4);
+    assert_eq!(state.count(Step::Post), 0);
+    drop(state);
+    assert_eq!(pauses(), 3);
+    assert_clean(&sap, &run);
+}
+
+#[test]
+fn an_own_method_retry_whose_class_cannot_be_removed_is_rejected_and_creates_no_new_class() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(true);
+
+    sap.borrow_mut().delete_is_ignored = true;
+    fault(
+        &sap,
+        Step::Activate,
+        1,
+        Fault::Status(200, MESSAGES_OWN_METHOD_NOT_DECLARED),
+    );
+
+    let run = http_row(&sap, &CancelFlag::new());
+    let creates = sap.borrow().creates.clone();
+    let text = rejected(&run);
+
+    assert_eq!(creates.len(), 1, "no fresh class is created: {creates:?}");
+    assert!(
+        text.starts_with("runner activate failed at retry 1 of 3: "),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "; the runner class {} could not be proven gone: ",
+            creates[0]
+        )),
+        "{text}"
+    );
+    assert_eq!(sap.borrow().count(Step::Create), 1);
+    assert_eq!(sap.borrow().count(Step::Activate), 1, "no second attempt");
+    assert_eq!(
+        sap.borrow().count(Step::Delete),
+        2,
+        "one cleanup: its delete and its one retry on a new session; no end cleanup"
+    );
+    assert_eq!(run.leftover.as_deref(), Some(creates[0].as_str()));
+    assert!(sap.borrow().classes.contains_key(&creates[0]));
+}
+
+#[test]
+fn a_foreign_class_that_does_not_exist_is_retried_under_the_same_class_name() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(true);
+
+    fault(
+        &sap,
+        Step::Activate,
+        1,
+        Fault::Status(
+            500,
+            "<exc:exception xmlns:exc=\"x\"><message>Class ZOTHER does not exist</message></exc:exception>",
+        ),
+    );
+
+    let run = http_row(&sap, &CancelFlag::new());
+
+    assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(sap.borrow().creates.len(), 1, "the class keeps its name");
+    assert_eq!(sap.borrow().count(Step::Activate), 2);
+    assert_eq!(
+        sap.borrow().count(Step::Delete),
+        1,
+        "the end-of-cycle cleanup only"
+    );
+    assert_eq!(pauses(), 1);
     assert_clean(&sap, &run);
 }
 
@@ -2358,8 +2532,10 @@ fn an_own_method_that_is_not_declared_in_an_rfc_activation_failure_is_retried_on
     let state = sap.borrow();
 
     assert!(matches!(&run.end, RunnerEnd::Posted(_)), "{:?}", run.end);
+    assert_eq!(state.count(Step::Activate), 2);
     assert_eq!(state.on_session(1, Step::Activate), 1);
-    assert_eq!(state.on_session(2, Step::Activate), 1);
+    assert_eq!(state.on_session(2, Step::Activate), 0);
+    assert_eq!(state.creates.len(), 2);
     drop(state);
     assert_eq!(pauses(), 1);
     assert_clean(&sap, &run);
@@ -5294,6 +5470,85 @@ fn a_scope_names_each_class_it_creates_once_and_before_the_create() {
         assert_eq!(*existing, 0, "the class did not exist yet");
         assert!(line.starts_with("I: ") && line.contains(name), "{line}");
     }
+}
+
+#[test]
+fn a_shared_batch_class_that_is_replaced_in_a_retry_is_kept_and_closed_under_the_new_name() {
+    PAUSES.with(|pauses| pauses.set(0));
+
+    let sap = new_sap(true);
+    let cancel = CancelFlag::new();
+    let mut scope = ClassScope::announcing(note_announcement);
+
+    WATCHED.with(|watched| *watched.borrow_mut() = Some(sap.clone()));
+    ANNOUNCED.with(|seen| seen.borrow_mut().clear());
+
+    let first = scoped_row(&mut scope, &sap, &cancel);
+
+    assert!(first.retained, "{:?}", first.end);
+
+    let old = first.name.clone().expect("a runner name");
+
+    fault(
+        &sap,
+        Step::Activate,
+        2,
+        Fault::Status(200, MESSAGES_OWN_METHOD_NOT_DECLARED),
+    );
+
+    let second = scoped_row(&mut scope, &sap, &cancel);
+    let fresh = second.name.clone().expect("a runner name");
+
+    assert!(
+        matches!(&second.end, RunnerEnd::Posted(_)),
+        "{:?}",
+        second.end
+    );
+    assert!(second.retained);
+    assert_ne!(fresh, old);
+    assert_eq!(
+        sap.borrow().creates.len(),
+        2,
+        "the warm call created the new class"
+    );
+    assert_eq!(sap.borrow().classes.len(), 1);
+    assert!(sap.borrow().classes.contains_key(&fresh));
+
+    // A later call of the batch adopts the new class and creates nothing.
+    let third = scoped_row(&mut scope, &sap, &cancel);
+
+    assert!(
+        matches!(&third.end, RunnerEnd::Posted(_)),
+        "{:?}",
+        third.end
+    );
+    assert!(third.retained);
+    assert_eq!(third.name.as_deref(), Some(fresh.as_str()));
+    assert_eq!(sap.borrow().creates.len(), 2);
+    assert_eq!(sap.borrow().classes.len(), 1);
+
+    let closed = close_scope(&mut scope, &sap, &cancel);
+
+    assert!(closed.leftover.is_none(), "{:?}", closed.leftover);
+    assert!(sap.borrow().classes.is_empty(), "the new class is removed");
+    assert_eq!(
+        sap.borrow().count(Step::Delete),
+        2,
+        "the old class in the retry and the new class at close"
+    );
+
+    let lines = ANNOUNCED.with(|seen| seen.borrow().clone());
+
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[1].1.starts_with("I: ") && lines[1].1.contains(&fresh),
+        "{:?}",
+        lines[1]
+    );
+    assert_eq!(
+        lines[1].0, 0,
+        "the new class was announced before its create, while SAP held no class"
+    );
 }
 
 #[test]
