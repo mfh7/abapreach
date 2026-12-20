@@ -1,9 +1,23 @@
-# ABAPReach
+<p align="center">
+  <img src="docs/assets/abapreach-readme.png"
+       alt="ABAPReach - Let AI reach your ABAP code. One prompt, real SAP context: code, configuration, data and test runs, with human oversight."
+       width="100%">
+</p>
 
-*Let AI reach your ABAP code.*
+**AI-assisted SAP exploration, with guardrails.** ABAPReach gives developers and AI
+assistants a controlled way to work with a real SAP system: read ABAP source and related
+objects, inspect configuration and data, test-run programs, and deploy changes - over
+ADT HTTP or RFC, including systems you can only reach through SAProuter. Use it as a
+command-line tool, or as an MCP server from your AI assistant.
 
-**Read and deploy ABAP source from the command line, over ADT HTTP or RFC, including
-systems you can only reach through SAProuter.**
+**Development. Troubleshooting. Analysis. Learning.** Not only for ABAP developers:
+functional consultants, analysts, business users and people learning SAP can explore
+with evidence from the system itself, while changes stay behind authorization,
+simulation and human confirmation.
+
+[Quick start](#quick-start) · [MCP server](docs/mcp.md) ·
+[Deploy safety](docs/deploy-safety.md) · [Documentation](#documentation) ·
+[Contributing](CONTRIBUTING.md)
 
 ![version](https://img.shields.io/badge/version-0.18.4-blue) ![macOS arm64](https://img.shields.io/badge/macOS_arm64-SAP_GUI_for_Java_8.10-2ea44f) ![Windows](https://img.shields.io/badge/Windows_x64-tested-2ea44f) ![Linux](https://img.shields.io/badge/Linux_x64_%7C_arm64-tested-2ea44f) ![RFC library](https://img.shields.io/badge/RFC_library-SAP_GUI_7.53_%7C_7.54_%7C_NW_RFC_SDK_7.50-0a6ed1) ![SAP_BASIS](https://img.shields.io/badge/SAP__BASIS-7.40_%7C_7.50_%7C_758-0a6ed1) ![backends](https://img.shields.io/badge/backends-ADT_HTTP_%7C_RFC-0a6ed1)
 
@@ -26,6 +40,13 @@ ACTIVE
 
 ## Why ABAPReach
 
+- **Real context instead of copy-paste.** Through the MCP server, an AI assistant can
+  follow program logic, read the configuration and data behind it, find data that fits a
+  test scenario, and test-run the program - instead of guessing from a pasted fragment.
+  The workflow is **Reach, Explore, Analyze, Change**: test, change when needed, and
+  verify, with human oversight throughout. MCP writes are off by default; enabling them
+  requires a plan token or human confirmation, and deletes always need human
+  confirmation. See [MCP server](docs/mcp.md).
 - **It works where ADT tools stop.** Many landscapes expose a system only through RFC and
   SAProuter. ABAPReach sends the same ADT requests through `SADT_REST_RFC_ENDPOINT` and keeps
   lock, write and activation on one RFC connection, so a deploy activates over RFC too.
@@ -520,6 +541,8 @@ The grammar and the limits are in [Getting started](docs/getting-started.md#prog
   earlier internal tool, and the access path comparison for the DDIC types.
 - [Roadmap](docs/roadmap.md): every feature on the way to 1.0.0.
 - [Changelog](CHANGELOG.md).
+- [Contributing](CONTRIBUTING.md): branches, commits and checks before a pull request.
+  Issues, discussions and pull requests are welcome.
 
 ## Development
 
