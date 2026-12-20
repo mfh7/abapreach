@@ -2292,6 +2292,32 @@ live SAP matrix ran on rc.1 and was not rerun on rc.2.
 
 See [Behavior differences: 0.18.4 release checks](behavior-differences.md#0184-release-checks-rc1).
 
+### Results of the 0.19.0 release checks
+
+The checks ran selected test groups on `v0.19.0-rc.4` (commit `f07133b`), in two halves per
+access path. Each half ran as one lane. The counts are per cell, meaning one test scenario on
+one path. For the 7.40 system, entries are `PASS` / `UNSUPPORTED` / `FAIL`. The 758 and 7.50
+runs did not record `UNSUPPORTED`, so their entries give `PASS` and `FAIL` only.
+
+| System | Host OS | Path | Results |
+| :--- | :--- | :--- | :--- |
+| SAP 7.40 system | macOS arm64 | `adt` | Half 1: 10 / 57 / 0; half 2: 10 / 57 / 0 |
+| SAP 7.40 system | macOS arm64 | `rfc-gui` | Half 1: 59 / 8 / 1; half 2: 59 / 7 / 1 |
+| SAP 7.40 system | macOS arm64 | `rfc-sdk` | Half 1: 60 / 8 / 0; half 2: 59 / 7 / 1 |
+| SAP 758 system | Linux x64 | All three paths | 356 `PASS`, 4 `FAIL` across six lanes |
+| SAP 7.50 system | Windows x64 native | `adt` | Half 1: 65 / 1; half 2: 48 / 17 |
+| SAP 7.50 system | Windows x64 native | `rfc-gui` | Half 1: 66 / 1; half 2: 46 / 20 |
+| SAP 7.50 system | Windows x64 native | `rfc-sdk` | Half 1: 66 / 1; half 2: 49 / 17 |
+
+- Most second-half `FAIL` cells on the 7.50 system did not run after an earlier cell ended the
+  lane. The failed cells that did run passed when rerun one at a time, except `m8-dump-show`
+  on the 7.40 and 758 systems, where the test found no short dump to read.
+- The matrix left one half-deleted runner class on the 7.50 system after a lock failure. The
+  7.40 and 758 systems had no leftovers.
+
+See [Behavior differences: 0.19.0 release checks](behavior-differences.md#0190-release-checks-rc4)
+for the serial reruns and the runner activation stress check.
+
 ### Unsupported cells
 
 An UNSUPPORTED cell has one of these reasons:

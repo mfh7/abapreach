@@ -260,9 +260,22 @@ and kept the include.
 The CLI uses data preview on the batch's backend to read the tables and one temporary class, as
 in `run SNIPPET`, to run the removal. This repository describes no reference command for this
 operation. Offline tests cover the CLI on a fake runner. The release plan calls for one live
-check per path (ADT HTTP, RFC-GUI and RFC-SDK). There are no results for those checks yet.
+check per path (ADT HTTP, RFC-GUI and RFC-SDK). Live checks used a seeded half-deleted class to
+simulate and run `delete --remains` on all three paths on the 7.50 and 758 systems, and on
+`rfc-gui` and `rfc-sdk` on the 7.40 system, where the runner does not run over ADT HTTP. Each
+real run ended `DELETED`, and the table scan found nothing left.
 The `remains` argument in `abap_delete_simulate` and `abap_delete` uses the same removal backend
-and transport paths as the CLI, with live checks planned and no results yet.
+and transport paths as the CLI. One live check on the 7.50 system over ADT HTTP used an MCP
+client to simulate the deletion and run it through the confirmation form. The real run printed
+`REMOVED` and ended `DELETED`.
+
+An include that exists only as inactive source (`REPOSRC` has a row and `TRDIR` does not) is an
+exception. After a lock failure leaves a runner half-deleted, the plan lists its `CS` include as
+`WILL REMOVE <include>`, but the run prints
+`NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 message E4 035`. The read after the run
+still finds the include, so the row ends `HALF_DELETED` with the same error that names
+`--remains`. A second run gives the same result. A fix is planned for 0.19.1.
+
 See [the class remains rules](deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
 
 ## `create PROG` grammar (0.15.0)
@@ -660,6 +673,55 @@ and 14 UNSUPPORTED. All of them ran on rc.3. The per-difference results are unde
   library loader (7).
 - The 758 system ran on macOS arm64 and Linux x64 only; Linux arm64 and Windows x64 had no run on it.
 
+### 0.19.0 release checks (rc.4)
+
+The matrix ran on `v0.19.0-rc.4` (commit `f07133b`) on three SAP systems over ADT HTTP (`adt`),
+RFC through the SAP GUI library (`rfc-gui`), and RFC through the NW RFC SDK (`rfc-sdk`). The checks
+ran selected test groups in two halves per path, with each half running as one lane. A cell is one
+test scenario on one access path. The [release CI run 50624450338](https://github.com/mfh7/abapreach/actions/runs/50624450338)
+passed for the same tag.
+
+For the 7.40 system, the order is `PASS` / `UNSUPPORTED` / `FAIL`. The 758 and 7.50 runs did not
+record `UNSUPPORTED`; their counts are `PASS` and `FAIL` only.
+
+| System | Host OS | Path | Results |
+| :--- | :--- | :--- | :--- |
+| 7.40 | macOS arm64 | `adt` | Half 1: 10 / 57 / 0; half 2: 10 / 57 / 0 |
+| 7.40 | macOS arm64 | `rfc-gui` | Half 1: 59 / 8 / 1; half 2: 59 / 7 / 1 |
+| 7.40 | macOS arm64 | `rfc-sdk` | Half 1: 60 / 8 / 0; half 2: 59 / 7 / 1 |
+| 758 | Linux x64 | All three paths | 356 `PASS`, 4 `FAIL` across six lanes |
+| 7.50 | Windows x64 native | `adt` | Half 1: 65 / 1; half 2: 48 / 17 |
+| 7.50 | Windows x64 native | `rfc-gui` | Half 1: 66 / 1; half 2: 46 / 20 |
+| 7.50 | Windows x64 native | `rfc-sdk` | Half 1: 66 / 1; half 2: 49 / 17 |
+
+Most second-half `FAIL` cells on the 7.50 system did not run because an earlier cell ended the
+lane. Of the failed cells that did run, all passed on serial rerun except `m8-dump-show`. That
+cell found no short dump to read on the 7.40 system (`rfc-gui` and `rfc-sdk`) or on the 758
+system (4 cells, with the same result on the serial rerun). These are limits of the test setup.
+
+- On the 7.40 system, the serial rerun of `rfc-gui` half 1 recorded 5 `PASS`. The reruns of
+  `rfc-gui` half 2 and `rfc-sdk` half 2 each recorded 4 `PASS` and 1 `FAIL`.
+  `m8-edit-clas-ccimp` failed only in parallel and passed serially, as on rc.2.
+- On the 7.50 system, `m6-runner-leftover` passed serially on all three paths, as did
+  `delete-plan-stale` on `rfc-gui`, `m6-delete-users-first` on `rfc-sdk`, and `m6-mcp-ddic-cycle`
+  on `adt`. These failures came from the test harness or timing under six parallel lanes.
+  `m6-runner-leftover` failed the same way on rc.3, before the fresh-name retry. The `rfc-gui`
+  test helper also had one `RfcInvoke rc=3` error.
+- The leftover check found nothing on the 7.40 and 758 systems. On the 7.50 system, only a
+  half-deleted runner class remained after a lock failure. Its `CS` include is the
+  [known limit of `--remains`](deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
+
+The runner activation stress check on the 7.50 system ran six `adt` lanes at once. Each lane
+repeated `create DOMA` followed by `delete DOMA` in `$TMP`. The check ran twice for 15 minutes
+each. Across 69 deletes, 0 ended `failed after 3 retries` and 0 ended `runner lock failed`.
+One run printed `Method "ACTION_ALLOWED" is not declared or inherited in class "<runner class>"`
+once and succeeded on `retry 1 of 3`. Under the same load on rc.3, 4 of 39 deletes failed: 3
+with that method message after 3 retries and 1 with `runner lock failed: HTTP 404`.
+
+A network interruption in the first rc.4 stress run caused 6 creates to fail at once with a
+connection error. The scan after the stress runs found one runner class left by the
+interruption. After `delete` removed it, a second scan found none.
+
 ### 0.18.4 release checks (rc.1)
 
 The full matrix ran on `v0.18.4-rc.1` (commit `8c5aa92`), on three systems and all three access
@@ -834,9 +896,9 @@ From 0.18.3, that same retry also covers an activation message that says the run
 does not contain `IF_OO_ADT_CLASSRUN`. One retry may not be enough under heavy parallel load.
 
 From 0.18.4, a run whose creation needed no retry retries such a write or activation failure up to
-three times, under the same class name. The three retries are one budget for the source check
-(`source check (inactive)`) and the activation (`activate`) together. The pause before a retry
-grows: 1 to 3 seconds, then 2 to 4, then 3 to 5. Each retry prints
+three times, under the same class name, with the one exception below. The three retries are one
+budget for the source check (`source check (inactive)`) and the activation (`activate`) together.
+The pause before a retry grows: 1 to 3 seconds, then 2 to 4, then 3 to 5. Each retry prints
 `W: runner <stage> retry <n> of 3: <reason>`. If the third retry fails too, the operation is
 rejected with `runner <stage> failed after 3 retries: <reason>`. If a retry needs a new session and
 none can be opened, the reason is
@@ -844,6 +906,22 @@ none can be opened, the reason is
 The one retry of runner creation is unchanged. A run whose creation used that retry has no retry
 left for a write or activation failure: the operation is rejected at once with
 `runner <stage> failed after one retry: <reason>`, as described above.
+
+From 0.19.0, if a failed `source check (inactive)` or activation returns
+`Method "<X>" is not declared or inherited in class "<name>"` for the runner's own class,
+ABAPReach removes the old class and verifies that it is gone. It then opens a new session,
+creates a runner class under a new name, writes its source and activates it. The match ignores
+letter case. A message naming a different class does not trigger replacement, and all other
+retried failures keep the same class name. The retry uses the same budget of 3, the same pause
+and the same `W: runner <stage> retry <n> of 3: <reason>` line. If ABAPReach cannot verify that
+the old class is gone, the row ends with
+`runner <stage> failed at retry <n> of 3: <reason>; the runner class <OLD> could not be proven gone: <detail>`.
+ABAPReach reports the old class as `RUNNER_LEFTOVER` without trying cleanup a second time. If
+it cannot open the new session, the row ends with
+`runner <stage> failed at retry <n> of 3: <reason>; a new session could not be opened: <error>`.
+A command that shares a class across runs prints
+`I: creating the temporary runner class <NAME> for this command ...` again with the new name
+and uses that class for its later runs.
 
 ##### What happened in 0.18.1
 

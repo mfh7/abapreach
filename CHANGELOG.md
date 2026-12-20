@@ -170,6 +170,12 @@ internal repository where that implementation was developed. See the
   `system id ***`. The instance number is not tested on its own, but the scrub of the whole line
   still applies to it, and the SID check compares the SID as SAP reported it. See
   [Ping the system](docs/getting-started.md#ping-the-system). (#29)
+- When SAP answers a runner activation with `Method "<X>" is not declared or inherited` and
+  names the runner's own class, ABAPReach removes that class and verifies that it is gone before
+  retrying under a fresh class name. This avoids spending all 3 retries on the same broken
+  class. The error occurred on the 7.50 system with six lanes running in parallel. In the rc.4
+  stress check, 0 of 69 deletes ended `failed after 3 retries`. See
+  [0.19.0 release checks](docs/behavior-differences.md#0190-release-checks-rc4).
 
 ## [0.18.4] - 2026-12-12
 
