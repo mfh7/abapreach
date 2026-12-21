@@ -976,7 +976,7 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
     );
     assert_eq!(sap.borrow().posts, 0);
 
-    // The same simulate without the row of another kind: the batch sends the same requests.
+    // The same simulate without the non-CLAS row: the batch sends exactly the same requests.
     let baseline_dir = tempfile::tempdir().unwrap();
     let baseline_plan = baseline_dir.path().join("plan.json").display().to_string();
     let (baseline_sap, mut baseline_sessions) = remains_sap(&["ZCL_A"], &[], &[]);
@@ -998,16 +998,16 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
     assert_eq!(
         sap.borrow().log.len(),
         baseline_sap.borrow().log.len(),
-        "the INTF row adds no request"
+        "the non-CLAS row adds no request"
     );
     assert_eq!(
         sap.borrow().previewed,
         baseline_sap.borrow().previewed,
-        "the INTF row adds no preview"
+        "the non-CLAS row adds no preview"
     );
     assert_eq!(
         sessions.adt_calls, baseline_sessions.adt_calls,
-        "the INTF row opens no ADT session"
+        "the non-CLAS row opens no ADT session"
     );
 
     let logged = sap.borrow().log.len();
@@ -1037,23 +1037,23 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
         "the real delete adds no preview"
     );
 
-    // After both calls, no request, preview or classrun source names the INTF row in any case.
+    // After both calls, no request, preview or classrun source names the non-CLAS row in any case.
     for (_, line) in &sap.borrow().log {
         assert!(
             !line.to_ascii_uppercase().contains("ZIF_X"),
-            "no request names the INTF row: {line}"
+            "no request names the non-CLAS row: {line}"
         );
     }
     for body in &sap.borrow().previewed {
         assert!(
             !body.to_ascii_uppercase().contains("ZIF_X"),
-            "no preview names the INTF row: {body}"
+            "no preview names the non-CLAS row: {body}"
         );
     }
     for source in &sap.borrow().posted {
         assert!(
             !source.to_ascii_uppercase().contains("ZIF_X"),
-            "no classrun source names the INTF row"
+            "no classrun source names the non-CLAS row"
         );
     }
 }
