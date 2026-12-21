@@ -1,14 +1,14 @@
 //! `delete CLAS <NAME> --remains`, the planning half: guards, gate, snippet, simulate and bound.
 mod common;
 use abapreach::backend::BackendKind;
-use abapreach::cli::DeleteTarget;
+use abapreach::cli::{DeleteKind, DeleteTarget};
 use abapreach::config::Connection;
 use abapreach::domain::Outcome;
 use abapreach::operation::delete::{self, Context, DeleteReport, DeleteStatus, Plan};
 use abapreach::operation::delete_adt::Opener;
 use abapreach::operation::delete_remains::{
-    GATE_PREVIEWS, MAX_REMAINS_ROWS, RemainsDelete, RemainsEnv, SESSION_PREVIEWS,
-    SIMULATE_PREVIEWS, batch_snippet,
+    GATE_PREVIEWS, MAX_REMAINS_ROWS, PROG_GATE_PREVIEWS, PlannedRow, RemainsDelete, RemainsEnv,
+    SESSION_PREVIEWS, SIMULATE_PREVIEWS, batch_snippet,
 };
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::run::{RunResult, Verdict};
@@ -49,6 +49,34 @@ fn gate(name: &str, spec: &str, repo: &[&str], trdir: &[&str]) -> Vec<Reply> {
         Ok(Response::text(200, preview(&[("NAME", &dv)]))),
     ]
 }
+/// The three PROG gate previews in gate order: TADIR, REPOSRC states, TRDIR. The read after
+/// the run of a PROG row is the first two of `prog_gate(name, tadir, states, false)`.
+fn prog_gate(name: &str, tadir: bool, states: &[&str], trdir: bool) -> Vec<Reply> {
+    let none: &[Option<&str>] = &[];
+    let one = [Some(name)];
+    let blank = [Some("")];
+    let (pgmid, object, obj_name, delflag): (&[_], &[_], &[_], &[_]) = if tadir {
+        (&[Some("R3TR")], &[Some("PROG")], &one, &blank)
+    } else {
+        (none, none, none, none)
+    };
+    let directory = preview(&[
+        ("PGMID", pgmid),
+        ("OBJECT", object),
+        ("OBJ_NAME", obj_name),
+        ("DELFLAG", delflag),
+    ]);
+    let programs: Vec<Option<&str>> = states.iter().map(|_| Some(name)).collect();
+    let values: Vec<Option<&str>> = states.iter().map(|state| Some(*state)).collect();
+    let sources = preview(&[("PROGNAME", &programs), ("R3STATE", &values)]);
+    let names: Vec<Option<&str>> = if trdir { vec![Some(name)] } else { Vec::new() };
+    vec![
+        Ok(Response::text(200, directory)),
+        Ok(Response::text(200, sources)),
+        Ok(Response::text(200, preview(&[("NAME", &names)]))),
+    ]
+}
+
 fn sim() -> Vec<Reply> {
     let t000 = preview(&[
         ("CCCATEGORY", &[Some("C")]),
@@ -248,7 +276,12 @@ fn the_snippet_text_forces_used_includes_and_passes_the_snippet_rules_for_two_in
     let text = snippet_from(&report.outcome.stdout);
     assert_eq!(
         text,
-        batch_snippet(&[("ZCL_TWO".to_owned(), vec![cm.clone(), cp.clone()])])
+        batch_snippet(&[(
+            DeleteKind::Clas,
+            "ZCL_TWO".to_owned(),
+            vec![cm.clone(), cp.clone()],
+            true
+        )])
     );
     assert_eq!(
         run_snippet::check(&text).expect("snippet rules").join("\n"),
@@ -271,7 +304,12 @@ fn the_snippet_text_forces_used_includes_and_passes_the_snippet_rules_for_two_in
 #[test]
 fn the_generated_not_removed_line_embeds_the_expressions_in_single_braces() {
     let inc = include("ZCL_BR", "CM001");
-    let text = batch_snippet(&[("ZCL_BR".to_owned(), vec![inc.clone()])]);
+    let text = batch_snippet(&[(
+        DeleteKind::Clas,
+        "ZCL_BR".to_owned(),
+        vec![inc.clone()],
+        true,
+    )]);
     let line = text
         .lines()
         .find(|l| l.contains("NOT_REMOVED"))
@@ -293,8 +331,18 @@ fn a_batch_runs_one_simulate_and_shares_one_hash() {
     replies.extend(sim());
     let (transport, report) = plan_run(replies, &["CLAS:ZCL_A", "CLAS:ZCL_B"]);
     let snippet = batch_snippet(&[
-        ("ZCL_A".to_owned(), vec![include("ZCL_A", "CM001")]),
-        ("ZCL_B".to_owned(), vec![include("ZCL_B", "CP")]),
+        (
+            DeleteKind::Clas,
+            "ZCL_A".to_owned(),
+            vec![include("ZCL_A", "CM001")],
+            true,
+        ),
+        (
+            DeleteKind::Clas,
+            "ZCL_B".to_owned(),
+            vec![include("ZCL_B", "CP")],
+            true,
+        ),
     ]);
     let hash = sha256(&snippet);
     let plan = report.plan.expect("plan");
@@ -361,7 +409,7 @@ fn a_batch_over_the_bound_stops_before_any_request() {
     assert_eq!(outcome.exit, 2);
     assert_eq!(
         outcome.stderr.trim(),
-        "STOP: --remains takes at most 8 classes per command; split the batch"
+        "STOP: --remains takes at most 8 rows per command; split the batch"
     );
 }
 #[test]
@@ -417,16 +465,18 @@ fn scripted_opener<'a>(scripts: Vec<Vec<Reply>>) -> (Rc<Cell<usize>>, Box<Opener
     (calls, opener)
 }
 
-fn planned_batch(rows: &[(&str, &[&str])]) -> (Vec<(String, Vec<String>)>, String) {
-    let planned: Vec<(String, Vec<String>)> = rows
+fn planned_batch(rows: &[(&str, &[&str])]) -> (Vec<PlannedRow>, String) {
+    let planned: Vec<PlannedRow> = rows
         .iter()
         .map(|(name, suffixes)| {
             (
+                DeleteKind::Clas,
                 (*name).to_owned(),
                 suffixes
                     .iter()
                     .map(|suffix| include(name, suffix))
                     .collect(),
+                true,
             )
         })
         .collect();
@@ -1073,8 +1123,18 @@ fn the_snippet_runs_delete_report_state_i_for_each_include_after_its_rs_delete_p
         include("ZCL_TWO", "CM001"),
     );
     let planned = vec![
-        ("ZCL_ONE".to_owned(), vec![cm.clone(), cp.clone()]),
-        ("ZCL_TWO".to_owned(), vec![other.clone()]),
+        (
+            DeleteKind::Clas,
+            "ZCL_ONE".to_owned(),
+            vec![cm.clone(), cp.clone()],
+            true,
+        ),
+        (
+            DeleteKind::Clas,
+            "ZCL_TWO".to_owned(),
+            vec![other.clone()],
+            true,
+        ),
     ];
     let text = batch_snippet(&planned);
     assert_eq!(
@@ -1143,8 +1203,18 @@ fn the_snippet_runs_delete_report_state_i_for_each_include_after_its_rs_delete_p
 fn the_snippet_deletes_the_tadir_row_only_for_a_tmp_class_row() {
     let (inc_a, inc_b) = (include("ZCL_TMP", "CM001"), include("ZCL_OTHER", "CP"));
     let planned = vec![
-        ("ZCL_TMP".to_owned(), vec![inc_a.clone()]),
-        ("ZCL_OTHER".to_owned(), vec![inc_b.clone()]),
+        (
+            DeleteKind::Clas,
+            "ZCL_TMP".to_owned(),
+            vec![inc_a.clone()],
+            true,
+        ),
+        (
+            DeleteKind::Clas,
+            "ZCL_OTHER".to_owned(),
+            vec![inc_b.clone()],
+            true,
+        ),
     ];
     let text = batch_snippet(&planned);
     assert_eq!(
@@ -1228,8 +1298,18 @@ fn the_snippet_deletes_the_tadir_row_only_for_a_tmp_class_row() {
 fn an_unknown_or_transportable_package_gets_no_tadir_delete_and_stays_half_deleted() {
     let (inc_a, inc_b) = (include("ZCL_ONE", "CM001"), include("ZCL_TWO", "CP"));
     let planned = vec![
-        ("ZCL_ONE".to_owned(), vec![inc_a.clone()]),
-        ("ZCL_TWO".to_owned(), vec![inc_b.clone()]),
+        (
+            DeleteKind::Clas,
+            "ZCL_ONE".to_owned(),
+            vec![inc_a.clone()],
+            true,
+        ),
+        (
+            DeleteKind::Clas,
+            "ZCL_TWO".to_owned(),
+            vec![inc_b.clone()],
+            true,
+        ),
     ];
     let text = batch_snippet(&planned);
     let lines: Vec<&str> = text.lines().collect();
@@ -1362,8 +1442,8 @@ fn the_simulate_of_a_remains_plan_shows_the_new_snippet_and_the_same_plan_lines(
     );
     assert_eq!(transport.calls.len(), 2 * GATE_PREVIEWS + SIMULATE_PREVIEWS);
     let snippet = batch_snippet(&[
-        ("ZCL_A".to_owned(), vec![inc_a]),
-        ("ZCL_B".to_owned(), vec![inc_b]),
+        (DeleteKind::Clas, "ZCL_A".to_owned(), vec![inc_a], true),
+        (DeleteKind::Clas, "ZCL_B".to_owned(), vec![inc_b], true),
     ]);
     assert_eq!(snippet_from(out), snippet);
     let hash = sha256(&snippet);
@@ -1389,8 +1469,10 @@ fn a_plan_made_before_a_partial_run_answers_plan_changed_and_a_new_simulate_plan
     assert_eq!(
         old_hash,
         sha256(&batch_snippet(&[(
+            DeleteKind::Clas,
             "ZCL_P".to_owned(),
-            vec![inc_cm.clone(), inc_cp.clone()]
+            vec![inc_cm.clone(), inc_cp.clone()],
+            true
         )]))
     );
     // The first run removed CM001 and left CP: the batch gate now plans one include.
@@ -1423,10 +1505,372 @@ fn a_plan_made_before_a_partial_run_answers_plan_changed_and_a_new_simulate_plan
     let snippet = snippet_from(out);
     assert_eq!(
         snippet,
-        batch_snippet(&[("ZCL_P".to_owned(), vec![inc_cp])])
+        batch_snippet(&[(DeleteKind::Clas, "ZCL_P".to_owned(), vec![inc_cp], true)])
     );
     let new_hash = sha256(&snippet);
     assert_ne!(new_hash, old_hash);
     let plan = report.plan.expect("plan");
     assert_eq!(plan.objects[0].2, new_hash);
+}
+
+fn prog_plan_row(name: &str, list: &[&str], tadir: bool) -> PlannedRow {
+    (
+        DeleteKind::Prog,
+        name.to_owned(),
+        list.iter().map(|entry| (*entry).to_owned()).collect(),
+        tadir,
+    )
+}
+
+fn prog_tadir_block(name: &str) -> String {
+    tadir_block(name)
+        .replace("object = 'CLAS'", "object = 'PROG'")
+        .replace(
+            "wi_tadir_object       = 'CLAS'",
+            "wi_tadir_object       = 'PROG'",
+        )
+}
+
+#[test]
+fn the_prog_gate_decides_each_shape_by_trdir_reposrc_state_and_tadir() {
+    let mut replies = prog_gate("ZP_TRDIR", false, &[], true);
+    replies.extend(prog_gate("ZP_STATE", true, &["A"], false));
+    replies.extend(prog_gate("ZP_BOTH", true, &["I"], false));
+    replies.extend(prog_gate("ZP_SOURCE", false, &["I"], false));
+    replies.extend(prog_gate("ZP_TADIR", true, &[], false));
+    replies.extend(prog_gate("ZP_NONE", false, &[], false));
+    replies.extend(sim());
+    let (_, report) = plan_run(
+        replies,
+        &[
+            "PROG:ZP_TRDIR",
+            "PROG:ZP_STATE",
+            "PROG:ZP_BOTH",
+            "PROG:ZP_SOURCE",
+            "PROG:ZP_TADIR",
+            "PROG:ZP_NONE",
+        ],
+    );
+    let out = &report.outcome.stdout;
+    has(
+        &row_output(out, "ZP_TRDIR"),
+        &[
+            "DELETE_SIM: REJECTED",
+            "PROG ZP_TRDIR still exists; --remains removes only the remains of a half-deleted program; delete it without --remains",
+        ],
+    );
+    has(
+        &row_output(out, "ZP_STATE"),
+        &[
+            "DELETE_SIM: REJECTED",
+            "PROG ZP_STATE has a source row that is not inactive-only (REPOSRC R3STATE A) and no TRDIR row; --remains does not know this shape",
+        ],
+    );
+    let both = row_output(out, "ZP_BOTH");
+    has(
+        &both,
+        &[
+            "DELETE_SIM: SIMULATED_OK",
+            "WILL REMOVE ZP_BOTH",
+            "WILL REMOVE TADIR entry of ZP_BOTH if its package is $TMP",
+        ],
+    );
+    let source = row_output(out, "ZP_SOURCE");
+    has(
+        &source,
+        &["DELETE_SIM: SIMULATED_OK", "WILL REMOVE ZP_SOURCE"],
+    );
+    assert!(
+        !source.contains("WILL REMOVE TADIR entry of ZP_SOURCE"),
+        "{source}"
+    );
+    let tadir = row_output(out, "ZP_TADIR");
+    has(
+        &tadir,
+        &[
+            "DELETE_SIM: SIMULATED_OK",
+            "WILL REMOVE TADIR entry of ZP_TADIR if its package is $TMP",
+        ],
+    );
+    assert!(
+        !tadir.lines().any(|line| line == "WILL REMOVE ZP_TADIR"),
+        "{tadir}"
+    );
+    has(&row_output(out, "ZP_NONE"), &["DELETE_SIM: NOT_FOUND"]);
+    let snippet = batch_snippet(&[
+        prog_plan_row("ZP_BOTH", &["ZP_BOTH"], true),
+        prog_plan_row("ZP_SOURCE", &["ZP_SOURCE"], false),
+        prog_plan_row("ZP_TADIR", &[], true),
+    ]);
+    assert_eq!(snippet_from(out), snippet);
+    let hash = sha256(&snippet);
+    let plan = report.plan.expect("plan");
+    assert_eq!(plan.objects.len(), 3);
+    assert!(
+        plan.objects
+            .iter()
+            .all(|(kind, _, recorded)| kind == "PROG" && recorded == &hash)
+    );
+}
+
+#[test]
+fn a_prog_evidence_read_that_cannot_tell_rejects_the_row() {
+    let column_missing = preview(&[("PROGNAME", &[Some("ZP_COL")])]);
+    let at_cap = preview(&[
+        (
+            "PROGNAME",
+            &[Some("ZP_CAP"), Some("ZP_CAP"), Some("ZP_CAP")],
+        ),
+        ("R3STATE", &[Some("I"), Some("A"), Some("I")]),
+    ]);
+    let other = preview(&[("PROGNAME", &[Some("ZP_OTHER")]), ("R3STATE", &[Some("I")])]);
+    let mut replies = prog_gate("ZP_COL", false, &[], false);
+    replies[1] = Ok(Response::text(200, column_missing));
+    let mut second = prog_gate("ZP_CAP", false, &[], false);
+    second[1] = Ok(Response::text(200, at_cap));
+    replies.extend(second);
+    let mut third = prog_gate("ZP_DIFF", false, &[], false);
+    third[1] = Ok(Response::text(200, other));
+    replies.extend(third);
+    let (transport, report) = plan_run(replies, &["PROG:ZP_COL", "PROG:ZP_CAP", "PROG:ZP_DIFF"]);
+    let out = &report.outcome.stdout;
+    let col_row = row_output(out, "ZP_COL");
+    has(&col_row, &["DELETE_SIM: REJECTED", "ERROR: REPOSRC"]);
+    has(
+        &row_output(out, "ZP_CAP"),
+        &[
+            "DELETE_SIM: REJECTED",
+            "REPOSRC returned the row limit of 3",
+        ],
+    );
+    has(
+        &row_output(out, "ZP_DIFF"),
+        &[
+            "DELETE_SIM: REJECTED",
+            "REPOSRC returned a different program",
+        ],
+    );
+    assert_eq!(transport.calls.len(), 3 * PROG_GATE_PREVIEWS);
+    assert_eq!(count(&transport, "TRNSPACE"), 0);
+    assert_eq!(report.plan.expect("plan").objects.len(), 0);
+}
+
+#[test]
+fn the_prog_snippet_runs_delete_report_state_i_and_the_guarded_prog_tadir_step() {
+    let planned = vec![
+        prog_plan_row("ZP_A", &["ZP_A"], true),
+        prog_plan_row("ZP_B", &[], true),
+        prog_plan_row("ZP_C", &["ZP_C"], false),
+    ];
+    let text = batch_snippet(&planned);
+    assert_eq!(
+        run_snippet::check(&text).expect("snippet rules").join("\n"),
+        text.trim_end_matches('\n')
+    );
+    assert!(text.lines().all(|l| l.chars().count() <= MAX_LINE));
+    assert!(!text.contains("RS_DELETE_PROGRAM"), "{text}");
+    let block = text
+        .split("CLEAR lv_left.")
+        .skip(1)
+        .map(|rest| format!("CLEAR lv_left.{rest}"))
+        .collect::<Vec<_>>();
+    assert_eq!(block.len(), 3);
+    let a = &block[0];
+    let report = a.find("DELETE REPORT 'ZP_A' STATE 'I'.").expect("report");
+    let branch = a
+        .find("IF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.")
+        .expect("failure branch");
+    let guard = a
+        .find("IF lv_left = abap_false AND sy-subrc = 0 AND lv_devclass = '$TMP'.")
+        .expect("guard");
+    assert!(report < branch && branch < guard, "{a}");
+    assert!(a.contains(&prog_tadir_block("ZP_A")), "{a}");
+    assert!(!block[1].contains("DELETE REPORT"), "{}", block[1]);
+    assert!(block[1].contains(&prog_tadir_block("ZP_B")), "{}", block[1]);
+    assert!(
+        block[2].contains("DELETE REPORT 'ZP_C' STATE 'I'."),
+        "{}",
+        block[2]
+    );
+    assert!(!block[2].contains("obj_name = 'ZP_C'"), "{}", block[2]);
+    assert_eq!(text.matches("object = 'PROG'").count(), 2, "{text}");
+    assert_eq!(text.matches("wi_tadir_object       = 'PROG'").count(), 2);
+    assert_eq!(text.matches("AND delflag <> 'X'.").count(), 2);
+    let class_planned = vec![
+        (
+            DeleteKind::Clas,
+            "ZCL_T".to_owned(),
+            vec![include("ZCL_T", "CM001")],
+            true,
+        ),
+        (
+            DeleteKind::Clas,
+            "ZCL_F".to_owned(),
+            vec![include("ZCL_F", "CP")],
+            false,
+        ),
+    ];
+    assert_eq!(
+        batch_snippet(&class_planned),
+        batch_snippet(&{
+            let mut rows = class_planned.clone();
+            rows[1].3 = true;
+            rows
+        })
+    );
+    assert!(batch_snippet(&class_planned).contains(&tadir_block("ZCL_F")));
+}
+
+#[test]
+fn a_simulate_of_one_prog_row_sends_six_previews() {
+    let mut replies = prog_gate("ZP_ONE", false, &["I"], false);
+    replies.extend(sim());
+    let (transport, report) = plan_run(replies, &["PROG:ZP_ONE"]);
+    assert_eq!(
+        transport.calls.len(),
+        PROG_GATE_PREVIEWS + SIMULATE_PREVIEWS
+    );
+    assert_eq!(transport.calls.len(), 6);
+    let out = &report.outcome.stdout;
+    let snippet = snippet_from(out);
+    assert_eq!(
+        snippet,
+        batch_snippet(&[prog_plan_row("ZP_ONE", &["ZP_ONE"], false)])
+    );
+    let hash = sha256(&snippet);
+    let plan = report.plan.expect("plan");
+    assert_eq!(plan.objects.len(), 1);
+    assert_eq!(plan.objects[0].2, hash);
+}
+
+#[test]
+fn a_prog_only_batch_runs_once_and_each_row_gets_its_own_lines() {
+    let connection = Connection::test_insecure();
+    let mut replies = prog_gate("ZP_A", false, &["I"], false);
+    replies.extend(prog_gate("ZP_B", true, &[], false));
+    replies.extend(sim());
+    let (_, simulated) = plan_run(replies, &["PROG:ZP_A", "PROG:ZP_B"]);
+    let plan = simulated.plan.expect("plan");
+    let snippet = batch_snippet(&[
+        prog_plan_row("ZP_A", &["ZP_A"], false),
+        prog_plan_row("ZP_B", &[], true),
+    ]);
+    assert!(
+        plan.objects
+            .iter()
+            .all(|(_, _, hash)| hash == &sha256(&snippet))
+    );
+    let mut gate_replies = prog_gate("ZP_A", false, &["I"], false);
+    gate_replies.extend(prog_gate("ZP_B", true, &[], false));
+    let read_a: Vec<Reply> = prog_gate("ZP_A", false, &[], false)
+        .into_iter()
+        .take(2)
+        .collect();
+    let read_b: Vec<Reply> = prog_gate("ZP_B", true, &[], false)
+        .into_iter()
+        .take(2)
+        .collect();
+    let mut read = read_a;
+    read.extend(read_b);
+    let stdout = "REMOVED ZP_A: inactive version\nNOT_REMOVED ZP_B: TR_TADIR_INTERFACE sy-subrc 1";
+    let seen = run_batch(
+        &connection,
+        &plan,
+        &["PROG:ZP_A", "PROG:ZP_B"],
+        gate_replies,
+        vec![read],
+        run_outcome(stdout, "", 0, Some(Verdict::Ran)),
+    );
+    assert_eq!((seen.runs.get(), seen.opens.get()), (1, 1));
+    assert_eq!(
+        seen.texts.borrow().front().map(String::as_str),
+        Some(snippet.as_str())
+    );
+    assert_eq!(seen.batch.calls.len(), 2 * PROG_GATE_PREVIEWS);
+    assert_eq!(seen.report.results[0].status, DeleteStatus::Deleted);
+    assert_eq!(seen.report.results[1].status, DeleteStatus::HalfDeleted);
+    let row_a = row_output(&seen.report.outcome.stdout, "ZP_A");
+    let row_b = row_output(&seen.report.outcome.stdout, "ZP_B");
+    has(
+        &row_a,
+        &["REMOVED ZP_A: inactive version", "DELETE: DELETED"],
+    );
+    has(
+        &row_b,
+        &[
+            "NOT_REMOVED ZP_B: TR_TADIR_INTERFACE sy-subrc 1",
+            "DELETE: HALF_DELETED",
+        ],
+    );
+    assert!(
+        !row_a.contains("ZP_B"),
+        "the line of ZP_B goes to its own row: {row_a}"
+    );
+    assert!(
+        !row_b.contains("ZP_A"),
+        "the line of ZP_A goes to its own row: {row_b}"
+    );
+    let expected = "PROG ZP_B is half-deleted: object directory entry (TADIR); delete PROG:ZP_B \
+                    --remains can remove them if its source is inactive-only and its package is \
+                    $TMP";
+    assert_eq!(seen.report.results[1].reason.as_deref(), Some(expected));
+}
+
+#[test]
+fn a_batch_that_mixes_clas_and_prog_rows_is_refused_before_any_request() {
+    let mut transport = ScriptedTransport::replies(vec![]);
+    let connection = Connection::test_insecure();
+    let env = RemainsEnv::of(&connection, BackendKind::RfcSadt, CancelFlag::new());
+    let mut backend = RemainsDelete::new(&mut transport, env);
+    let targets: Vec<DeleteTarget> = ["CLAS:ZCL_A", "PROG:ZP_A"]
+        .iter()
+        .map(|t| t.parse().expect("target"))
+        .collect();
+    let policies = Policies::default();
+    let path = tempfile::tempdir()
+        .expect("temp dir")
+        .path()
+        .join("plan.json");
+    let outcome: Outcome = delete::run_until(
+        &mut backend,
+        &context_of(&connection, &policies),
+        &targets,
+        None,
+        true,
+        &path,
+        &mut || false,
+    );
+    assert!(transport.calls.is_empty());
+    assert_eq!(outcome.exit, 2);
+    assert_eq!(
+        outcome.stderr.trim(),
+        "STOP: --remains takes rows of one kind per command (CLAS or PROG); split the batch"
+    );
+}
+
+#[test]
+fn a_tadir_row_that_appears_after_the_simulate_changes_the_hash_and_the_run_answers_plan_changed() {
+    let connection = Connection::test_insecure();
+    let mut replies = prog_gate("ZP", false, &["I"], false);
+    replies.extend(sim());
+    let (_, report) = plan_run(replies, &["PROG:ZP"]);
+    let plan = report.plan.expect("plan");
+    let seen = check_batch(
+        &connection,
+        &plan,
+        &["PROG:ZP"],
+        prog_gate("ZP", true, &["I"], false),
+        true,
+    );
+    has(
+        &row_output(&seen.report.outcome.stdout, "ZP"),
+        &[
+            "Plan changed since simulate; simulate again",
+            "DELETE: REJECTED",
+        ],
+    );
+    assert_eq!(seen.report.results[0].status, DeleteStatus::Rejected);
+    assert_eq!(seen.batch.calls.len(), PROG_GATE_PREVIEWS);
+    assert_eq!(count(&seen.batch, "T000"), 0);
+    assert_eq!(seen.opens.get(), 0);
 }

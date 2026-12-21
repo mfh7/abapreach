@@ -1093,7 +1093,7 @@ fn build_tools(
 
     let remains = property(
         "boolean",
-        "CLAS rows only: removes the remains of a half-deleted class",
+        "CLAS and PROG rows only, one kind per command: removes the remains of a half-deleted class or program",
     );
     let delete_properties = json!({
         "conn": conn, "objects": objects, "tr": tr, "remains": remains
@@ -1234,7 +1234,7 @@ fn build_tools(
             ),
             write_tool(
                 "abap_delete_simulate",
-                "Plan the deletion of objects. For DTEL, DOMA, TABL, TTYP and TRAN rows it creates and deletes a temporary class in $TMP per row (nothing is deleted); at most one such row per call. With remains true (CLAS rows, at most 8) it only reads and plans the removal of leftover class-pool includes, and creates nothing; a connection whose run policy is off refuses it. Issues a plan_token only if every object is SIMULATED_OK.",
+                "Plan the deletion of objects. For DTEL, DOMA, TABL, TTYP and TRAN rows it creates and deletes a temporary class in $TMP per row (nothing is deleted); at most one such row per call. With remains true (CLAS and PROG rows, one kind per call, at most 8) it only reads and plans the removal of leftover class-pool includes and program remains, and creates nothing; a connection whose run policy is off refuses it. Issues a plan_token only if every object is SIMULATED_OK.",
                 delete_properties.clone(),
                 &["conn", "objects"],
             ),

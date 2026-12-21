@@ -558,6 +558,11 @@ fn half_deleted_reason(kind: DeleteKind, name: &str, remains: &str) -> String {
             "{kind} {name} is half-deleted: {remains}; delete CLAS:{name} --remains removes the \
              class-pool includes"
         )
+    } else if kind == DeleteKind::Prog {
+        format!(
+            "{kind} {name} is half-deleted: {remains}; delete PROG:{name} --remains can remove them \
+             if its source is inactive-only and its package is $TMP"
+        )
     } else {
         format!(
             "{kind} {name} is half-deleted: {remains}; ABAPReach cannot remove a half-deleted object yet; ask your SAP administrator to remove the remains"

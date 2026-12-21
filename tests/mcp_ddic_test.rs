@@ -1521,7 +1521,7 @@ fn a_remains_simulate_over_mcp_answers_rows_that_are_not_clas_and_issues_no_toke
     let result = lab.plain(
         "abap_delete_simulate",
         with(
-            delete(&["CLAS:zcl_a", "PROG:zprog", "DTEL:zdtel", "DTEL:zdtel2"]),
+            delete(&["CLAS:zcl_a", "INTF:zif_x", "DTEL:zdtel", "DTEL:zdtel2"]),
             json!({"remains": true}),
         ),
     );
@@ -1543,10 +1543,10 @@ fn a_remains_simulate_over_mcp_answers_rows_that_are_not_clas_and_issues_no_toke
             .to_owned()
     };
 
-    assert_eq!(field("ZPROG", "status"), "REJECTED");
+    assert_eq!(field("ZIF_X", "status"), "REJECTED");
     assert!(
-        field("ZPROG", "reason").contains(
-            "--remains removes only the remains of a half-deleted CLAS; PROG ZPROG is not a CLAS row"
+        field("ZIF_X", "reason").contains(
+            "--remains removes only the remains of a half-deleted CLAS or PROG; INTF ZIF_X is not a CLAS or PROG row"
         ),
         "{}",
         result.text
@@ -1554,7 +1554,7 @@ fn a_remains_simulate_over_mcp_answers_rows_that_are_not_clas_and_issues_no_toke
     for name in ["ZDTEL", "ZDTEL2"] {
         assert_eq!(field(name, "status"), "REJECTED");
         assert!(
-            field(name, "reason").contains(&format!("DTEL {name} is not a CLAS row")),
+            field(name, "reason").contains(&format!("DTEL {name} is not a CLAS or PROG row")),
             "{name}: {}",
             result.text
         );
@@ -1588,7 +1588,7 @@ fn a_remains_call_takes_at_most_eight_classes() {
 
     assert_error(
         &result,
-        "STOP: --remains takes at most 8 classes per command; split the batch",
+        "STOP: --remains takes at most 8 rows per command; split the batch",
     );
     assert_eq!(lab.posts(), 0);
     assert_eq!(lab.sessions.sap.borrow().previews, 0);

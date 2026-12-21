@@ -328,7 +328,8 @@ pub enum Command {
         #[arg(long)]
         owner: Option<Owner>,
 
-        /// `CLAS` rows only: removes the remains of a half-deleted class
+        /// `CLAS` and `PROG` rows only, one kind per command: removes the remains of a
+        /// half-deleted class or program
         #[arg(long)]
         remains: bool,
 

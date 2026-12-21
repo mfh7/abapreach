@@ -952,7 +952,7 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
         &[
             "--simulate",
             "CLAS:zcl_a",
-            "PROG:zprog",
+            "INTF:zif_x",
             "--remains",
             "--plan",
             &plan_arg,
@@ -964,9 +964,9 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
         "{} {}",
         simulated.stdout, simulated.stderr
     );
-    let expected = "== PROG ZPROG ==\nERROR: cannot read PROG ZPROG: --remains removes only \
-                    the remains of a half-deleted CLAS; PROG ZPROG is not a CLAS row\nDELETE_SIM: \
-                    REJECTED\n";
+    let expected = "== INTF ZIF_X ==\nERROR: cannot read INTF ZIF_X: --remains removes only \
+                    the remains of a half-deleted CLAS or PROG; INTF ZIF_X is not a CLAS or PROG \
+                    row\nDELETE_SIM: REJECTED\n";
 
     assert!(simulated.stdout.contains(expected), "{}", simulated.stdout);
     assert!(
@@ -976,7 +976,7 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
     );
     assert_eq!(sap.borrow().posts, 0);
 
-    // The same simulate without the non-CLAS row: the batch sends exactly the same requests.
+    // The same simulate without the row of another kind: the batch sends the same requests.
     let baseline_dir = tempfile::tempdir().unwrap();
     let baseline_plan = baseline_dir.path().join("plan.json").display().to_string();
     let (baseline_sap, mut baseline_sessions) = remains_sap(&["ZCL_A"], &[], &[]);
@@ -998,16 +998,16 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
     assert_eq!(
         sap.borrow().log.len(),
         baseline_sap.borrow().log.len(),
-        "the non-CLAS row adds no request"
+        "the INTF row adds no request"
     );
     assert_eq!(
         sap.borrow().previewed,
         baseline_sap.borrow().previewed,
-        "the non-CLAS row adds no preview"
+        "the INTF row adds no preview"
     );
     assert_eq!(
         sessions.adt_calls, baseline_sessions.adt_calls,
-        "the non-CLAS row opens no ADT session"
+        "the INTF row opens no ADT session"
     );
 
     let logged = sap.borrow().log.len();
@@ -1016,7 +1016,7 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
         &mut sessions,
         directory.path(),
         false,
-        &["CLAS:zcl_a", "PROG:zprog", "--remains", "--plan", &plan_arg],
+        &["CLAS:zcl_a", "INTF:zif_x", "--remains", "--plan", &plan_arg],
     );
 
     assert_eq!(real.code, 2, "{} {}", real.stdout, real.stderr);
@@ -1037,23 +1037,23 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
         "the real delete adds no preview"
     );
 
-    // After both calls, no request, preview or classrun source names the non-CLAS row in any case.
+    // After both calls, no request, preview or classrun source names the INTF row in any case.
     for (_, line) in &sap.borrow().log {
         assert!(
-            !line.to_ascii_uppercase().contains("ZPROG"),
-            "no request names the non-CLAS row: {line}"
+            !line.to_ascii_uppercase().contains("ZIF_X"),
+            "no request names the INTF row: {line}"
         );
     }
     for body in &sap.borrow().previewed {
         assert!(
-            !body.to_ascii_uppercase().contains("ZPROG"),
-            "no preview names the non-CLAS row: {body}"
+            !body.to_ascii_uppercase().contains("ZIF_X"),
+            "no preview names the INTF row: {body}"
         );
     }
     for source in &sap.borrow().posted {
         assert!(
-            !source.to_ascii_uppercase().contains("ZPROG"),
-            "no classrun source names the non-CLAS row"
+            !source.to_ascii_uppercase().contains("ZIF_X"),
+            "no classrun source names the INTF row"
         );
     }
 }
