@@ -10,6 +10,6 @@ Options:
       --tr <TR>        
       --plan <PLAN>    
       --owner <OWNER>  `TEXT` rows only: the owner of each pool when several objects share a name [possible values: PROG, CLAS, FUGR]
-      --remains        `CLAS` rows only: removes the remains of a half-deleted class
+      --remains        `CLAS` and `PROG` rows only, one kind per command: removes the remains of a half-deleted class or program
       --conn <CONN>    
   -h, --help           Print help
