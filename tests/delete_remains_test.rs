@@ -263,7 +263,7 @@ fn the_snippet_text_forces_used_includes_and_passes_the_snippet_rules_for_two_in
         );
     }
     assert_eq!(text.matches("force_delete_used_includes = 'X'").count(), 2);
-    for banned in ["tadir_devclass", "corrnumber", "DATA"] {
+    for banned in ["tadir_devclass", "corrnumber"] {
         assert!(!text.contains(banned));
     }
     assert!(text.lines().all(|l| l.chars().count() <= MAX_LINE));
@@ -1051,4 +1051,382 @@ fn a_read_after_the_run_that_cannot_tell_is_partial() {
         ],
     );
     assert!(!text.contains("the snippet ran"), "{text}");
+}
+
+fn include_block(inc: &str) -> String {
+    format!(
+        "CALL FUNCTION 'RS_DELETE_PROGRAM'\n  EXPORTING\n    program                    = '{inc}'\n    suppress_popup             = 'X'\n    force_delete_used_includes = 'X'\n  EXCEPTIONS\n    enqueue_lock               = 1\n    object_not_found           = 2\n    permission_failure         = 3\n    reject_deletion            = 4\n    OTHERS                     = 5.\nlv_rc = sy-subrc.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {inc}| ELSE |NOT_REMOVED {inc}: RS_DELETE_PROGRAM sy-subrc {{ sy-subrc }} message {{ sy-msgid }} {{ sy-msgno }}| ) ).\nCOMMIT WORK.\nIF lv_rc = 2.\nDELETE REPORT '{inc}' STATE 'I'.\nlv_rc = sy-subrc.\nprint( COND string( WHEN lv_rc = 0 THEN |REMOVED {inc}: inactive version| ELSE |NOT_REMOVED {inc}: DELETE REPORT STATE I sy-subrc {{ lv_rc }}| ) ).\nIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.\nCOMMIT WORK.\nELSEIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF."
+    )
+}
+
+fn tadir_block(name: &str) -> String {
+    format!(
+        "CLEAR lv_devclass.\nSELECT SINGLE devclass FROM tadir INTO lv_devclass WHERE pgmid = 'R3TR' AND object = 'CLAS' AND obj_name = '{name}' AND delflag <> 'X'.\nIF lv_left = abap_false AND sy-subrc = 0 AND lv_devclass = '$TMP'.\nCALL FUNCTION 'TR_TADIR_INTERFACE'\n  EXPORTING\n    wi_delete_tadir_entry = 'X'\n    wi_tadir_pgmid        = 'R3TR'\n    wi_tadir_object       = 'CLAS'\n    wi_tadir_obj_name     = '{name}'\n    wi_test_modus         = ' '\n  EXCEPTIONS\n    OTHERS                = 1.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {name}: TADIR entry| ELSE |NOT_REMOVED {name}: TR_TADIR_INTERFACE sy-subrc {{ sy-subrc }}| ) ).\nCOMMIT WORK.\nENDIF."
+    )
+}
+
+#[test]
+fn the_snippet_runs_delete_report_state_i_for_each_include_after_its_rs_delete_program_call() {
+    let (cm, cp, other) = (
+        include("ZCL_ONE", "CM001"),
+        include("ZCL_ONE", "CP"),
+        include("ZCL_TWO", "CM001"),
+    );
+    let planned = vec![
+        ("ZCL_ONE".to_owned(), vec![cm.clone(), cp.clone()]),
+        ("ZCL_TWO".to_owned(), vec![other.clone()]),
+    ];
+    let text = batch_snippet(&planned);
+    assert_eq!(
+        run_snippet::check(&text).expect("snippet rules").join("\n"),
+        text.trim_end_matches('\n')
+    );
+    let expected = format!(
+        "DATA lv_rc TYPE sy-subrc.\nDATA lv_devclass TYPE tadir-devclass.\nDATA lv_left TYPE abap_bool.\nCLEAR lv_left.\n{}\n{}\n{}\nCLEAR lv_left.\n{}\n{}\n",
+        include_block(&cm),
+        include_block(&cp),
+        tadir_block("ZCL_ONE"),
+        include_block(&other),
+        tadir_block("ZCL_TWO"),
+    );
+    assert_eq!(text, expected);
+    for inc in [&cm, &cp, &other] {
+        let block = include_block(inc);
+        assert_eq!(text.matches(&block).count(), 1, "{inc}");
+        assert_eq!(block.matches("COMMIT WORK.").count(), 2);
+        assert_eq!(
+            block
+                .matches(&format!("DELETE REPORT '{inc}' STATE 'I'."))
+                .count(),
+            1
+        );
+        assert!(block.ends_with("ENDIF."), "{block}");
+        assert!(block.contains("IF lv_rc = 2."), "{block}");
+    }
+    // A fake run where the inactive-only include fails RS_DELETE_PROGRAM and the fallback
+    // removes it: both lines reach the row of that include.
+    let connection = Connection::test_insecure();
+    let hash = sha256(&text);
+    let plan = plan_of(&connection, &[("ZCL_ONE", &hash), ("ZCL_TWO", &hash)]);
+    let mut gate_replies = gate("ZCL_ONE", "", &["CM001", "CP"], &[]);
+    gate_replies.extend(gate("ZCL_TWO", "", &["CM001"], &[]));
+    let mut read = gate("ZCL_ONE", "", &[], &[]);
+    read.extend(gate("ZCL_TWO", "", &[], &[]));
+    let stdout = format!(
+        "NOT_REMOVED {cm}: RS_DELETE_PROGRAM sy-subrc 2 message E4 035\nREMOVED {cm}: inactive version\nREMOVED {cp}\nREMOVED {other}"
+    );
+    let seen = run_batch(
+        &connection,
+        &plan,
+        &["CLAS:ZCL_ONE", "CLAS:ZCL_TWO"],
+        gate_replies,
+        vec![read],
+        run_outcome(&stdout, "", 0, Some(Verdict::Ran)),
+    );
+    assert_eq!(seen.runs.get(), 1);
+    let row_one = row_output(&seen.report.outcome.stdout, "ZCL_ONE");
+    has(
+        &row_one,
+        &[
+            &format!("NOT_REMOVED {cm}: RS_DELETE_PROGRAM sy-subrc 2 message E4 035"),
+            &format!("REMOVED {cm}: inactive version"),
+        ],
+    );
+    assert!(!row_one.contains(&other), "{row_one}");
+    has(
+        &row_output(&seen.report.outcome.stdout, "ZCL_TWO"),
+        &[&format!("REMOVED {other}")],
+    );
+}
+
+#[test]
+fn the_snippet_deletes_the_tadir_row_only_for_a_tmp_class_row() {
+    let (inc_a, inc_b) = (include("ZCL_TMP", "CM001"), include("ZCL_OTHER", "CP"));
+    let planned = vec![
+        ("ZCL_TMP".to_owned(), vec![inc_a.clone()]),
+        ("ZCL_OTHER".to_owned(), vec![inc_b.clone()]),
+    ];
+    let text = batch_snippet(&planned);
+    assert_eq!(
+        text.matches("CALL FUNCTION 'TR_TADIR_INTERFACE'").count(),
+        2
+    );
+    assert_eq!(
+        text.matches("IF lv_left = abap_false AND sy-subrc = 0 AND lv_devclass = '$TMP'.")
+            .count(),
+        2
+    );
+    for name in ["ZCL_TMP", "ZCL_OTHER"] {
+        let block = tadir_block(name);
+        assert_eq!(text.matches(&block).count(), 1, "{name}");
+        let obj_name = format!("wi_tadir_obj_name     = '{name}'");
+        for param in [
+            "wi_delete_tadir_entry = 'X'",
+            "wi_tadir_pgmid        = 'R3TR'",
+            "wi_tadir_object       = 'CLAS'",
+            obj_name.as_str(),
+            "wi_test_modus         = ' '",
+            "OTHERS                = 1.",
+            "AND delflag <> 'X'.",
+        ] {
+            assert!(block.contains(param), "missing {param:?} in {block}");
+        }
+        let lines: Vec<&str> = block.lines().collect();
+        let guard = lines
+            .iter()
+            .position(|l| {
+                l.starts_with("IF lv_left = abap_false AND sy-subrc = 0 AND lv_devclass = '$TMP'.")
+            })
+            .expect("guard");
+        let call = lines
+            .iter()
+            .position(|l| *l == "CALL FUNCTION 'TR_TADIR_INTERFACE'")
+            .expect("call");
+        let end = lines.iter().rposition(|l| *l == "ENDIF.").expect("endif");
+        assert!(guard < call && call < end, "{block}");
+    }
+    assert!(!text.contains("tadir_devclass"));
+    assert!(!text.contains("corrnumber"));
+    assert_eq!(text.matches("'$TMP'").count(), 2);
+    // Fake run: only the `$TMP` class prints its TADIR line; the other row keeps its TADIR row
+    // and the read after the run answers it HALF_DELETED.
+    let connection = Connection::test_insecure();
+    let hash = sha256(&text);
+    let plan = plan_of(&connection, &[("ZCL_TMP", &hash), ("ZCL_OTHER", &hash)]);
+    let mut gate_replies = gate("ZCL_TMP", "D", &["CM001"], &[]);
+    gate_replies.extend(gate("ZCL_OTHER", "D", &["CP"], &[]));
+    let mut read = gate("ZCL_TMP", "", &[], &[]);
+    read.extend(gate("ZCL_OTHER", "D", &[], &[]));
+    let stdout = format!("REMOVED {inc_a}\nREMOVED ZCL_TMP: TADIR entry\nREMOVED {inc_b}");
+    let seen = run_batch(
+        &connection,
+        &plan,
+        &["CLAS:ZCL_TMP", "CLAS:ZCL_OTHER"],
+        gate_replies,
+        vec![read],
+        run_outcome(&stdout, "", 0, Some(Verdict::Ran)),
+    );
+    assert_eq!(seen.report.results[0].status, DeleteStatus::Deleted);
+    assert_eq!(seen.report.results[1].status, DeleteStatus::HalfDeleted);
+    has(
+        &row_output(&seen.report.outcome.stdout, "ZCL_TMP"),
+        &["REMOVED ZCL_TMP: TADIR entry", "DELETE: DELETED"],
+    );
+    let row_other = row_output(&seen.report.outcome.stdout, "ZCL_OTHER");
+    assert!(!row_other.contains("TADIR entry"), "{row_other}");
+    assert!(
+        seen.report.results[1]
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("object directory entry (TADIR)")),
+        "{:?}",
+        seen.report.results[1].reason
+    );
+}
+
+#[test]
+fn an_unknown_or_transportable_package_gets_no_tadir_delete_and_stays_half_deleted() {
+    let (inc_a, inc_b) = (include("ZCL_ONE", "CM001"), include("ZCL_TWO", "CP"));
+    let planned = vec![
+        ("ZCL_ONE".to_owned(), vec![inc_a.clone()]),
+        ("ZCL_TWO".to_owned(), vec![inc_b.clone()]),
+    ];
+    let text = batch_snippet(&planned);
+    let lines: Vec<&str> = text.lines().collect();
+    let clear_positions: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| **l == "CLEAR lv_devclass.")
+        .map(|(i, _)| i)
+        .collect();
+    let select_positions: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with("SELECT SINGLE devclass FROM tadir"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(clear_positions.len(), 2);
+    assert_eq!(select_positions.len(), 2);
+    for (clear, select) in clear_positions.iter().zip(select_positions.iter()) {
+        assert!(clear < select, "{text}");
+    }
+    for name in ["ZCL_ONE", "ZCL_TWO"] {
+        assert_eq!(text.matches(&tadir_block(name)).count(), 1, "{name}");
+    }
+    for line in &lines {
+        if line.starts_with("IF lv_left") {
+            assert!(line.contains("lv_left = abap_false AND"), "{line}");
+            assert!(line.contains("sy-subrc = 0 AND"), "{line}");
+        }
+    }
+    // The first class keeps its include: `NOT_REMOVED <inc>` comes before the lv_left flag set.
+    let block_a = include_block(&inc_a);
+    let not_removed = block_a
+        .find(&format!("NOT_REMOVED {inc_a}: RS_DELETE_PROGRAM"))
+        .expect("print line");
+    let flag = block_a.rfind("lv_left = abap_true.").expect("lv_left flag");
+    assert!(not_removed < flag, "{block_a}");
+    // Fake run without any TADIR line; the read after it still sees the TADIR row.
+    let connection = Connection::test_insecure();
+    let hash = sha256(&text);
+    let plan = plan_of(&connection, &[("ZCL_ONE", &hash), ("ZCL_TWO", &hash)]);
+    let mut gate_replies = gate("ZCL_ONE", "D", &["CM001"], &[]);
+    gate_replies.extend(gate("ZCL_TWO", "D", &["CP"], &[]));
+    let mut read = gate("ZCL_ONE", "D", &[], &[]);
+    read.extend(gate("ZCL_TWO", "", &[], &[]));
+    let stdout = format!("REMOVED {inc_a}\nREMOVED {inc_b}");
+    let seen = run_batch(
+        &connection,
+        &plan,
+        &["CLAS:ZCL_ONE", "CLAS:ZCL_TWO"],
+        gate_replies,
+        vec![read],
+        run_outcome(&stdout, "", 0, Some(Verdict::Ran)),
+    );
+    assert_eq!(seen.report.results[0].status, DeleteStatus::HalfDeleted);
+    assert_eq!(seen.report.results[1].status, DeleteStatus::Deleted);
+    let reason = seen.report.results[0].reason.clone().expect("reason");
+    assert!(
+        reason.contains("CLAS ZCL_ONE is half-deleted: object directory entry (TADIR)"),
+        "{reason}"
+    );
+    has(
+        &row_output(&seen.report.outcome.stdout, "ZCL_ONE"),
+        &["DELETE: HALF_DELETED", "object directory entry (TADIR)"],
+    );
+}
+
+#[test]
+fn the_new_run_lines_go_to_the_row_of_their_include_or_class() {
+    let connection = Connection::test_insecure();
+    let (planned, hash) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
+    let (inc_a, inc_b) = (include("ZCL_A", "CM001"), include("ZCL_B", "CP"));
+    let plan = plan_of(&connection, &[("ZCL_A", &hash), ("ZCL_B", &hash)]);
+    let mut gate_replies = gate("ZCL_A", "", &["CM001"], &[]);
+    gate_replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut read = gate("ZCL_A", "", &[], &[]);
+    read.extend(gate("ZCL_B", "", &[], &[]));
+    let stdout = format!(
+        "REMOVED {inc_a}\nREMOVED {inc_a}: inactive version\nNOT_REMOVED {inc_b}: DELETE REPORT STATE I sy-subrc 4\nREMOVED ZCL_A: TADIR entry\nNOT_REMOVED ZCL_B: TR_TADIR_INTERFACE sy-subrc 1\nREMOVED ZCL_UNKNOWN: stray"
+    );
+    let seen = run_batch(
+        &connection,
+        &plan,
+        &["CLAS:ZCL_A", "CLAS:ZCL_B"],
+        gate_replies,
+        vec![read],
+        run_outcome(&stdout, "", 0, Some(Verdict::Ran)),
+    );
+    assert_eq!(
+        seen.texts.borrow().front().map(String::as_str),
+        Some(batch_snippet(&planned).as_str())
+    );
+    let row_a = row_output(&seen.report.outcome.stdout, "ZCL_A");
+    let row_b = row_output(&seen.report.outcome.stdout, "ZCL_B");
+    has(
+        &row_a,
+        &[
+            &format!("REMOVED {inc_a}: inactive version"),
+            "REMOVED ZCL_A: TADIR entry",
+            "REMOVED ZCL_UNKNOWN: stray",
+            "DELETE: DELETED",
+        ],
+    );
+    has(
+        &row_b,
+        &[
+            &format!("NOT_REMOVED {inc_b}: DELETE REPORT STATE I sy-subrc 4"),
+            "NOT_REMOVED ZCL_B: TR_TADIR_INTERFACE sy-subrc 1",
+            "DELETE: DELETED",
+        ],
+    );
+    assert!(!row_a.contains(&inc_b), "{row_a}");
+    assert!(!row_b.contains("ZCL_A"), "{row_b}");
+}
+
+#[test]
+fn the_simulate_of_a_remains_plan_shows_the_new_snippet_and_the_same_plan_lines() {
+    let (inc_a, inc_b) = (include("ZCL_A", "CM001"), include("ZCL_B", "CP"));
+    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    replies.extend(sim());
+    let (transport, report) = plan_run(replies, &["CLAS:ZCL_A", "CLAS:ZCL_B"]);
+    let out = &report.outcome.stdout;
+    has(
+        &row_output(out, "ZCL_A"),
+        &["DELETE_SIM: SIMULATED_OK", &format!("WILL REMOVE {inc_a}")],
+    );
+    has(
+        &row_output(out, "ZCL_B"),
+        &["DELETE_SIM: SIMULATED_OK", &format!("WILL REMOVE {inc_b}")],
+    );
+    assert_eq!(transport.calls.len(), 2 * GATE_PREVIEWS + SIMULATE_PREVIEWS);
+    let snippet = batch_snippet(&[
+        ("ZCL_A".to_owned(), vec![inc_a]),
+        ("ZCL_B".to_owned(), vec![inc_b]),
+    ]);
+    assert_eq!(snippet_from(out), snippet);
+    let hash = sha256(&snippet);
+    let plan = report.plan.expect("plan");
+    assert_eq!(plan.objects.len(), 2);
+    assert!(
+        plan.objects
+            .iter()
+            .all(|(_, _, recorded)| recorded == &hash)
+    );
+}
+
+#[test]
+fn a_plan_made_before_a_partial_run_answers_plan_changed_and_a_new_simulate_plans_only_the_remaining_includes()
+ {
+    let connection = Connection::test_insecure();
+    let (inc_cm, inc_cp) = (include("ZCL_P", "CM001"), include("ZCL_P", "CP"));
+    let mut replies = gate("ZCL_P", "", &["CM001", "CP"], &[]);
+    replies.extend(sim());
+    let (_, first) = plan_run(replies, &["CLAS:ZCL_P"]);
+    let plan = first.plan.expect("plan");
+    let old_hash = plan.objects[0].2.clone();
+    assert_eq!(
+        old_hash,
+        sha256(&batch_snippet(&[(
+            "ZCL_P".to_owned(),
+            vec![inc_cm.clone(), inc_cp.clone()]
+        )]))
+    );
+    // The first run removed CM001 and left CP: the batch gate now plans one include.
+    let seen = run_batch(
+        &connection,
+        &plan,
+        &["CLAS:ZCL_P"],
+        gate("ZCL_P", "", &["CP"], &[]),
+        vec![],
+        run_outcome("", "", 0, Some(Verdict::Ran)),
+    );
+    assert_eq!((seen.runs.get(), seen.opens.get()), (0, 0));
+    has(
+        &row_output(&seen.report.outcome.stdout, "ZCL_P"),
+        &[
+            "Plan changed since simulate; simulate again",
+            "DELETE: REJECTED",
+        ],
+    );
+    assert_eq!(seen.report.results[0].status, DeleteStatus::Rejected);
+    let mut replies = gate("ZCL_P", "", &["CP"], &[]);
+    replies.extend(sim());
+    let (_, report) = plan_run(replies, &["CLAS:ZCL_P"]);
+    let out = &report.outcome.stdout;
+    has(
+        &row_output(out, "ZCL_P"),
+        &["DELETE_SIM: SIMULATED_OK", &format!("WILL REMOVE {inc_cp}")],
+    );
+    assert!(!out.contains(&inc_cm), "{out}");
+    let snippet = snippet_from(out);
+    assert_eq!(
+        snippet,
+        batch_snippet(&[("ZCL_P".to_owned(), vec![inc_cp])])
+    );
+    let new_hash = sha256(&snippet);
+    assert_ne!(new_hash, old_hash);
+    let plan = report.plan.expect("plan");
+    assert_eq!(plan.objects[0].2, new_hash);
 }
