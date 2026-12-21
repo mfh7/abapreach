@@ -251,15 +251,23 @@ fn includes_of(
 }
 
 /// The snippet text of one batch: every name is a safe ABAP literal that passed the prefix and
-/// suffix check; no variable and no `tadir_devclass`/`corrnumber`, which would ask for a request.
+/// suffix check; no `tadir_devclass`/`corrnumber`, which would ask for a request. The package of
+/// each class is read at run time, so the gate needs no extra preview.
 pub fn batch_snippet(planned: &[(String, Vec<String>)]) -> String {
-    const CALL: &str = "CALL FUNCTION 'RS_DELETE_PROGRAM'\n  EXPORTING\n    program                    = '{include}'\n    suppress_popup             = 'X'\n    force_delete_used_includes = 'X'\n  EXCEPTIONS\n    enqueue_lock               = 1\n    object_not_found           = 2\n    permission_failure         = 3\n    reject_deletion            = 4\n    OTHERS                     = 5.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {include}| ELSE |NOT_REMOVED {include}: RS_DELETE_PROGRAM sy-subrc { sy-subrc } message { sy-msgid } { sy-msgno }| ) ).\nCOMMIT WORK.";
-    let mut lines: Vec<String> = Vec::new();
-    for (_, includes) in planned {
+    const CALL: &str = "CALL FUNCTION 'RS_DELETE_PROGRAM'\n  EXPORTING\n    program                    = '{include}'\n    suppress_popup             = 'X'\n    force_delete_used_includes = 'X'\n  EXCEPTIONS\n    enqueue_lock               = 1\n    object_not_found           = 2\n    permission_failure         = 3\n    reject_deletion            = 4\n    OTHERS                     = 5.\nlv_rc = sy-subrc.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {include}| ELSE |NOT_REMOVED {include}: RS_DELETE_PROGRAM sy-subrc { sy-subrc } message { sy-msgid } { sy-msgno }| ) ).\nCOMMIT WORK.\nIF lv_rc = 2.\nDELETE REPORT '{include}' STATE 'I'.\nlv_rc = sy-subrc.\nprint( COND string( WHEN lv_rc = 0 THEN |REMOVED {include}: inactive version| ELSE |NOT_REMOVED {include}: DELETE REPORT STATE I sy-subrc { lv_rc }| ) ).\nIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.\nCOMMIT WORK.\nELSEIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.";
+    const TADIR: &str = "CLEAR lv_devclass.\nSELECT SINGLE devclass FROM tadir INTO lv_devclass WHERE pgmid = 'R3TR' AND object = 'CLAS' AND obj_name = '{name}' AND delflag <> 'X'.\nIF lv_left = abap_false AND sy-subrc = 0 AND lv_devclass = '$TMP'.\nCALL FUNCTION 'TR_TADIR_INTERFACE'\n  EXPORTING\n    wi_delete_tadir_entry = 'X'\n    wi_tadir_pgmid        = 'R3TR'\n    wi_tadir_object       = 'CLAS'\n    wi_tadir_obj_name     = '{name}'\n    wi_test_modus         = ' '\n  EXCEPTIONS\n    OTHERS                = 1.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {name}: TADIR entry| ELSE |NOT_REMOVED {name}: TR_TADIR_INTERFACE sy-subrc { sy-subrc }| ) ).\nCOMMIT WORK.\nENDIF.";
+    let mut lines: Vec<String> = vec![
+        "DATA lv_rc TYPE sy-subrc.".to_owned(),
+        "DATA lv_devclass TYPE tadir-devclass.".to_owned(),
+        "DATA lv_left TYPE abap_bool.".to_owned(),
+    ];
+    for (name, includes) in planned {
+        lines.push("CLEAR lv_left.".to_owned());
         let includes: BTreeSet<&String> = includes.iter().collect();
         for include in includes {
             lines.push(CALL.replace("{include}", include));
         }
+        lines.push(TADIR.replace("{name}", name));
     }
     lines.join("\n") + "\n"
 }
@@ -587,6 +595,7 @@ fn distribute_lines(
                 planned
                     .iter()
                     .position(|(_, includes)| includes.iter().any(|include| include == name))
+                    .or_else(|| members.iter().position(|member| member == name))
             })
             .unwrap_or(0);
         lines[index].push(line.to_owned());
