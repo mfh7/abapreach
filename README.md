@@ -183,7 +183,7 @@ runs over ADT HTTP only.
 | `read-table`, `sql`, `search`, `where-used` | ✓ | ✓ | automatic, no pin |
 | `dumps`, `dump` ⁶, `ping` | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `doctor` | probes it | probes it | every configured path |
-| MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `delete TEXT`, `doctor` |
+| MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read --version`, `check`, `create TR`, `delete TEXT`, `doctor` |
 
 ¹ DDIC, `TRAN` and `TEXT` operations, including `read`, use a runner: a temporary helper
 class ABAPReach creates in SAP in `$TMP` to run one step, then removes. Nothing is
@@ -260,9 +260,14 @@ three access paths: ADT HTTP, RFC with the SAP GUI library, and RFC with the SAP
 NetWeaver RFC SDK. A cell is one test scenario on one access path. The latest full
 matrix (0.18.4, run on rc.1; rc.2 has no product code change) recorded 1989 `PASS`,
 0 `FAIL` and 527 `UNSUPPORTED` in 2516 cells. Every `UNSUPPORTED` cell has its reason
-listed. And every first-run `FAIL` came from the setup of a test host or from one
-Windows Update restart, and each passed on rerun or became `UNSUPPORTED`. Results by
-platform and system are in
+listed. Every first-run `FAIL` came from the setup of a test host or from one
+Windows Update restart, and each passed on rerun or became `UNSUPPORTED`.
+The 0.19.0 release checks ran selected test groups on `v0.19.0-rc.4` (commit
+`f07133b`) on the three systems, not the full matrix; the latest full matrix stays
+0.18.4. Their results are in [Getting started: Results of the 0.19.0
+release checks](docs/getting-started.md#results-of-the-0190-release-checks) and [Behavior
+differences: 0.19.0 release checks](docs/behavior-differences.md#0190-release-checks-rc4).
+Results by platform and system are in
 [Getting started: Tested environment](docs/getting-started.md#tested-environment). The
 full release-by-release check history, from 0.16.1 to 0.19.0, is in
 [Behavior differences](docs/behavior-differences.md#0161-release-checks-0161-rc2-0161-rc4).
