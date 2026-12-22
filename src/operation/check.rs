@@ -9,14 +9,16 @@ use crate::backend::Failure;
 use crate::cli::{IncludeKind, ObjectKind};
 use crate::domain::Outcome;
 use crate::hash::{local_source_lines, validate_name_within};
-use crate::object::check_deploy_source;
+use crate::object::{check_deploy_source, context_uri};
 use crate::operation::deploy::checkrun_xml_artifacts;
 use crate::operation::func_source::adt_spelling;
-use crate::operation::include::statements;
+use crate::operation::include::{
+    CheckContext, Located, ProgTarget, ResolveError, check_context, locate, statements,
+};
 use crate::operation::ping::{NOT_AUTHORIZED, UNREADABLE_REPLY, reason_of};
 use crate::operation::quality::QualityError;
 use crate::operation::read::resolve_group;
-use crate::transport::{Request, SadtTransport};
+use crate::transport::{Request, SadtTransport, TransportError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -609,6 +611,37 @@ const MAX_MESSAGES: usize = 100;
 const NOT_SENT: &str = "not checked: the connection failed";
 /// Reported on the current file when a group search stops the run.
 const GROUP_SEARCH_FAILED: &str = "the check failed: the function group search failed";
+/// Reported on the current file when an include lookup stops the run.
+const INCLUDE_LOOKUP_FAILED: &str = "the check failed: the include lookup failed";
+
+/// How a failed include lookup ends: returned for the route, unchecked with the run going on, or
+/// a stop of the run for this object and every later one.
+enum LookupFailure {
+    Route(TransportError),
+    Unchecked(String),
+    Failed(String),
+}
+
+fn lookup_failure(error: ResolveError, answered: bool) -> LookupFailure {
+    match error {
+        ResolveError::Transport(error) => {
+            let failure = Failure::from(&error);
+            let unsent = matches!(error, TransportError::PreSendConnectivity(_));
+
+            if !answered && (unsent || failure == Failure::Authorization) {
+                LookupFailure::Route(error)
+            } else if failure == Failure::Authorization {
+                LookupFailure::Failed(format!("the check failed: {NOT_AUTHORIZED}"))
+            } else {
+                LookupFailure::Failed(INCLUDE_LOOKUP_FAILED.to_owned())
+            }
+        }
+        ResolveError::Status { what, status } => {
+            LookupFailure::Unchecked(format!("{what}: HTTP {status}"))
+        }
+        ResolveError::Stop(message) => LookupFailure::Unchecked(message),
+    }
+}
 
 type Checked = Vec<(String, FileResult)>;
 
@@ -648,6 +681,7 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
             continue;
         }
 
+        let mut include_main: Option<String> = None;
         let group = if object.kind == ObjectKind::Func {
             if failed {
                 checked.extend(unchecked(object, NOT_SENT));
@@ -702,14 +736,75 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
                 }
             }
         } else {
+            if object.kind == ObjectKind::Prog && !is_program_source(object) {
+                if failed {
+                    checked.extend(unchecked(object, NOT_SENT));
+                    continue;
+                }
+
+                let context = locate(transport, &object.name).and_then(|located| match located {
+                    Located::Found(target) if target.is_include() => {
+                        check_context(transport, &object.name).map(Some)
+                    }
+                    _ => Ok(None),
+                });
+
+                match context {
+                    Ok(Some(CheckContext::Main(main))) => {
+                        answered = true;
+                        include_main = Some(main);
+                    }
+                    Ok(Some(CheckContext::NoReference)) => {
+                        answered = true;
+                        checked.extend(unchecked(object, "the include has no main program"));
+                        continue;
+                    }
+                    Ok(Some(CheckContext::NoUsableReference)) => {
+                        answered = true;
+                        checked.extend(unchecked(object, "the include has no usable main program"));
+                        continue;
+                    }
+                    Ok(Some(CheckContext::Unreadable)) => {
+                        answered = true;
+                        checked.extend(unchecked(object, UNREADABLE_REPLY));
+                        continue;
+                    }
+                    Ok(None) => {
+                        answered = true;
+                    }
+                    Err(error) => match lookup_failure(error, answered) {
+                        LookupFailure::Route(error) => {
+                            return Err(QualityError::from_transport(&error));
+                        }
+                        LookupFailure::Unchecked(reason) => {
+                            answered = true;
+                            checked.extend(unchecked(object, &reason));
+                            continue;
+                        }
+                        LookupFailure::Failed(reason) => {
+                            failed = true;
+                            checked.extend(unchecked(object, &reason));
+                            continue;
+                        }
+                    },
+                }
+            }
+
             None
         };
 
-        let (uri, sources) = match uris(object, group.as_deref()) {
-            Ok(uris) => uris,
-            Err(reason) => {
-                checked.extend(unchecked(object, &reason));
-                continue;
+        let (uri, sources) = if let Some(main) = include_main.as_deref() {
+            (
+                context_uri(&object.name, main),
+                vec![ProgTarget::include(&object.name).source_uri()],
+            )
+        } else {
+            match uris(object, group.as_deref()) {
+                Ok(uris) => uris,
+                Err(reason) => {
+                    checked.extend(unchecked(object, &reason));
+                    continue;
+                }
             }
         };
 
@@ -721,7 +816,13 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
         match transport.request(checkrun_request(object, &uri, &sources)) {
             Ok(response) => {
                 answered = true;
-                checked.extend(results(object, &sources, response.status, &response.body));
+                checked.extend(results(
+                    object,
+                    &sources,
+                    include_main.is_some(),
+                    response.status,
+                    &response.body,
+                ));
             }
             Err(error) if !answered && !error.was_sent() => {
                 return Err(QualityError::from_transport(&error));
@@ -737,6 +838,15 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
     }
 
     Ok(finish(plan, checked))
+}
+
+/// Whether the source declares a program (`REPORT` or `PROGRAM`), which keeps today's program
+/// path, rather than an include the server must locate.
+fn is_program_source(object: &CheckObject) -> bool {
+    object
+        .files
+        .first()
+        .is_some_and(|file| matches!(detect_object(&file.lines), Ok((ObjectKind::Prog, _))))
 }
 
 /// A namespaced function module has no verified path; the refusal text is the object contract's.
@@ -802,8 +912,15 @@ fn checkrun_request(object: &CheckObject, uri: &str, sources: &[String]) -> Requ
     request
 }
 
-/// Maps one answered checkrun to the results of its files.
-fn results(object: &CheckObject, sources: &[String], status: u16, body: &[u8]) -> Checked {
+/// Maps one answered checkrun to the results of its files; an include only shows its own
+/// messages and the errors of other objects, each named after the object before `/source/main`.
+fn results(
+    object: &CheckObject,
+    sources: &[String],
+    include: bool,
+    status: u16,
+    body: &[u8],
+) -> Checked {
     if status != 200 {
         return unchecked(object, &format!("the check answered HTTP {status}"));
     }
@@ -844,16 +961,37 @@ fn results(object: &CheckObject, sources: &[String], status: u16, body: &[u8]) -
     let mut errors = vec![false; object.files.len()];
 
     for (location, message) in reply.messages {
-        let location = location.to_ascii_lowercase();
-        let index = sources
-            .iter()
-            .position(|source| location.starts_with(&source.to_ascii_lowercase()))
-            .unwrap_or(fallback);
+        let path = location.split(['?', '#']).next().unwrap_or_default();
+        let foreign = if include && !is_own_include_path(path, &object.name) {
+            include_object_of(path)
+        } else {
+            None
+        };
+
+        if foreign.is_some() && !message.is_error() {
+            continue;
+        }
+
+        let index = if include {
+            fallback
+        } else {
+            let location = location.to_ascii_lowercase();
+
+            sources
+                .iter()
+                .position(|source| location.starts_with(&source.to_ascii_lowercase()))
+                .unwrap_or(fallback)
+        };
 
         errors[index] |= message.is_error();
 
+        let rendered = match foreign {
+            Some(object) => format!("E {object} row {}: {}", message.row, message.text),
+            None => message.render(),
+        };
+
         if lines[index].len() < MAX_MESSAGES {
-            lines[index].push(one_line(&message.render()));
+            lines[index].push(one_line(&rendered));
         } else {
             dropped[index] += 1;
         }
@@ -878,6 +1016,36 @@ fn results(object: &CheckObject, sources: &[String], status: u16, body: &[u8]) -
             (file.path.clone(), FileResult { verdict, lines })
         })
         .collect()
+}
+
+/// Whether `path` ends in `/includes/<include>/source/main`, in the program form or the
+/// function group form, any case.
+fn is_own_include_path(path: &str, include: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let name = include.to_ascii_lowercase();
+    let encoded = name.replace('/', "%2f");
+
+    path.ends_with(&format!("/includes/{name}/source/main"))
+        || path.ends_with(&format!("/includes/{encoded}/source/main"))
+}
+
+/// The path segment before `/source/main`, upper case and `%2f` read as `/`; `None` when the
+/// path holds no `/source/main`.
+fn include_object_of(path: &str) -> Option<String> {
+    let lower = path.to_ascii_lowercase();
+    let (start, _) = lower.match_indices("/source/main").find(|(start, _)| {
+        let end = start + "/source/main".len();
+
+        lower[end..].is_empty() || lower[end..].starts_with('/')
+    })?;
+    let segment = path.get(..start)?.rsplit('/').next().unwrap_or_default();
+
+    Some(
+        segment
+            .replace("%2f", "/")
+            .replace("%2F", "/")
+            .to_ascii_uppercase(),
+    )
 }
 
 /// Returns the settled and the checked files in display path order, the `SUMMARY:` line and the

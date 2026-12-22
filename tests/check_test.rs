@@ -79,6 +79,25 @@ fn search(group: &str, module: &str) -> String {
     )
 }
 
+fn references(inner: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core">{inner}</adtcore:objectReferences>"#
+    )
+}
+
+fn program_ref(name: &str) -> String {
+    format!(
+        r#"<adtcore:objectReference adtcore:type="PROG/P" adtcore:name="{name}" adtcore:uri="/sap/bc/adt/programs/programs/{}"/>"#,
+        name.to_ascii_lowercase()
+    )
+}
+
+fn main_programs(names: &[&str]) -> String {
+    let inner: String = names.iter().map(|name| program_ref(name)).collect();
+
+    references(&inner)
+}
+
 #[test]
 fn abapgit_file_names_map_to_their_object() {
     assert_eq!(
@@ -563,6 +582,231 @@ fn a_failed_function_group_search_is_routed_when_unsent_and_stops_the_run_otherw
         .join("\n")
     );
     assert_eq!(outcome.exit, 2);
+}
+
+#[test]
+fn an_include_program_is_checked_under_its_first_program_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_programs = references(&format!(
+        "{}{}{}",
+        r#"<adtcore:objectReference adtcore:type="FUGR/F" adtcore:name="ZFG" adtcore:uri="/sap/bc/adt/functions/groups/zfg"/>"#,
+        program_ref("ZB"),
+        program_ref("ZA"),
+    ));
+
+    write(dir.path(), "src/zinc.prog.abap", "DATA a TYPE i.\n");
+    write(dir.path(), "src/zr_a.prog.abap", "REPORT zr_a.\n");
+
+    let replies = || {
+        vec![
+            Ok(Response::empty(404)),
+            Ok(Response::empty(200)),
+            reply(main_programs.clone()),
+            reply(report("processed", "", "")),
+            reply(report("processed", "", "")),
+        ]
+    };
+    let mut sessions = Sessions::default();
+
+    sessions
+        .adt
+        .push_back(ScriptedTransport::replies(replies()));
+    let (code, stdout, stderr) = check_command(dir.path(), &[], &mut sessions);
+
+    assert_eq!(
+        (
+            code,
+            stdout.as_str(),
+            stderr.as_str(),
+            sessions.opened.as_slice()
+        ),
+        (
+            0,
+            "OK zinc.prog.abap\nOK zr_a.prog.abap\nSUMMARY: 2 files, 0 with errors, 0 unchecked",
+            "",
+            ["adt"].as_slice()
+        )
+    );
+
+    let plan = check::plan(&dir.path().join("src")).unwrap();
+    let mut transport = ScriptedTransport::replies(replies());
+    let outcome = check::run(&mut transport, &plan).unwrap();
+
+    transport.assert_finished();
+    assert_eq!(outcome.exit, 0);
+    assert_eq!(transport.calls.len(), 5);
+    assert_eq!(transport.calls[0].uri, "/sap/bc/adt/programs/programs/zinc");
+    assert_eq!(transport.calls[1].uri, "/sap/bc/adt/programs/includes/zinc");
+    assert_eq!(
+        transport.calls[2].uri,
+        "/sap/bc/adt/programs/includes/zinc/mainprograms"
+    );
+    let body = String::from_utf8(transport.calls[3].body.clone()).unwrap();
+
+    assert!(
+        body.contains(
+            r#"adtcore:uri="/sap/bc/adt/programs/includes/zinc?context=%2Fsap%2Fbc%2Fadt%2Fprograms%2Fprograms%2Fza""#
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains(r#"chkrun:uri="/sap/bc/adt/programs/includes/zinc/source/main""#),
+        "{body}"
+    );
+    assert_eq!(
+        transport.calls[4].uri,
+        "/sap/bc/adt/checkruns?reporters=abapCheckRun"
+    );
+}
+
+#[test]
+fn an_include_shows_its_own_messages_and_only_errors_of_other_objects() {
+    let messages = concat!(
+        r#"<chkrun:checkMessage chkrun:uri="/sap/bc/adt/programs/includes/zinc/source/main#start=2,0" chkrun:type="W" chkrun:shortText="own"/>"#,
+        r#"<chkrun:checkMessage chkrun:uri="/sap/bc/adt/functions/groups/zfg/includes/ZINC/source/main?context=x#start=5,0" chkrun:type="W" chkrun:shortText="own group"/>"#,
+        r#"<chkrun:checkMessage chkrun:uri="/sap/bc/adt/programs/programs/zr_other/source/main#start=3,0" chkrun:type="W" chkrun:shortText="other warning"/>"#,
+        r#"<chkrun:checkMessage chkrun:uri="/sap/bc/adt/programs/programs/zr_other/source/main#start=4,0" chkrun:type="I" chkrun:shortText="other info"/>"#,
+        r#"<chkrun:checkMessage chkrun:uri="/sap/bc/adt/programs/programs/mv45atop/source/main/#start=3,0" chkrun:type="E" chkrun:shortText="bad"/>"#,
+    );
+    let (outcome, _) = run_dir(
+        &[("zinc.prog.abap", "DATA a TYPE i.\n")],
+        vec![
+            Ok(Response::empty(404)),
+            Ok(Response::empty(200)),
+            reply(main_programs(&["ZMAIN"])),
+            reply(report("processed", "", messages)),
+        ],
+    );
+
+    assert_eq!(
+        outcome.stdout,
+        [
+            "W row 2: own",
+            "W row 5: own group",
+            "E MV45ATOP row 3: bad",
+            "ERROR zinc.prog.abap",
+            "SUMMARY: 1 files, 1 with errors, 0 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 1);
+}
+
+#[test]
+fn an_include_without_a_usable_main_program_is_unchecked() {
+    let function_group = r#"<adtcore:objectReference adtcore:type="FUGR/F" adtcore:name="ZFG" adtcore:uri="/sap/bc/adt/functions/groups/zfg"/>"#;
+    let cases = [
+        (references(""), "the include has no main program"),
+        (
+            r#"<object><ref name="ZA" uri="/sap/bc/adt/programs/programs/za"/></object>"#
+                .to_owned(),
+            "the include has no main program",
+        ),
+        (
+            references(function_group),
+            "the include has no usable main program",
+        ),
+        (
+            references(&program_ref("Z-MAIN")),
+            "the include has no usable main program",
+        ),
+        ("<broken".to_owned(), "unreadable reply"),
+    ];
+
+    for (body, reason) in cases {
+        let (outcome, transport) = run_dir(
+            &[("zinc.prog.abap", "DATA a TYPE i.\n")],
+            vec![
+                Ok(Response::empty(404)),
+                Ok(Response::empty(200)),
+                reply(body),
+            ],
+        );
+
+        assert_eq!(transport.calls.len(), 3);
+        assert_eq!(
+            outcome.stdout,
+            format!(
+                "UNCHECKED zinc.prog.abap: {reason}\nSUMMARY: 1 files, 0 with errors, 1 unchecked"
+            )
+        );
+        assert_eq!(outcome.exit, 2);
+    }
+}
+
+#[test]
+fn a_failed_include_lookup_follows_the_group_search_rule() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(dir.path(), "a.prog.abap", "DATA a TYPE i.\n");
+
+    let plan = check::plan(dir.path()).unwrap();
+    let unsent = TransportError::PreSendConnectivity("refused".to_owned());
+    let mut transport = ScriptedTransport::replies(vec![Err(unsent)]);
+
+    assert!(check::run(&mut transport, &plan).is_err());
+    assert_eq!(transport.calls.len(), 1);
+
+    let dir = tempfile::tempdir().unwrap();
+
+    write(dir.path(), "a.prog.abap", "DATA a TYPE i.\n");
+    write(dir.path(), "b.prog.abap", "REPORT b.\n");
+
+    let plan = check::plan(dir.path()).unwrap();
+    let mut transport = ScriptedTransport::replies(vec![
+        Ok(Response::empty(404)),
+        Ok(Response::empty(200)),
+        Ok(Response::empty(500)),
+        reply(report("processed", "", "")),
+    ]);
+    let outcome = check::run(&mut transport, &plan).unwrap();
+
+    transport.assert_finished();
+    assert_eq!(transport.calls.len(), 4);
+    assert_eq!(
+        outcome.stdout,
+        [
+            "UNCHECKED a.prog.abap: cannot read the main programs of include A: HTTP 500",
+            "OK b.prog.abap",
+            "SUMMARY: 2 files, 0 with errors, 1 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 2);
+
+    for error in [
+        TransportError::NoResponse("the reply timed out".to_owned()),
+        TransportError::PostSendUncertain("HTTP timeout after request send".to_owned()),
+    ] {
+        let mut transport = ScriptedTransport::replies(vec![Err(error)]);
+        let outcome = check::run(&mut transport, &plan).unwrap();
+
+        assert_eq!(transport.calls.len(), 1);
+        assert_eq!(
+            outcome.stdout,
+            [
+                "UNCHECKED a.prog.abap: the check failed: the include lookup failed",
+                "UNCHECKED b.prog.abap: not checked: the connection failed",
+                "SUMMARY: 2 files, 0 with errors, 2 unchecked",
+            ]
+            .join("\n")
+        );
+        assert_eq!(outcome.exit, 2);
+    }
+
+    let mut transport = ScriptedTransport::replies(vec![
+        Ok(Response::empty(404)),
+        Ok(Response::empty(200)),
+        Err(TransportError::PreSendConnectivity("refused".to_owned())),
+    ]);
+
+    assert!(check::run(&mut transport, &plan).is_err());
+    assert_eq!(transport.calls.len(), 3);
+
+    let mut transport = ScriptedTransport::replies(vec![Ok(Response::empty(401))]);
+
+    assert!(check::run(&mut transport, &plan).is_err());
+    assert_eq!(transport.calls.len(), 1);
 }
 
 #[test]
@@ -1128,11 +1372,11 @@ fn a_reply_that_is_not_trusted_or_too_large_or_not_200_is_never_a_pass() {
     };
     let (outcome, _) = run_dir(
         &[
-            ("z00.prog.abap", "R.\n"),
-            ("z01.prog.abap", "R.\n"),
-            ("z02.prog.abap", "R.\n"),
-            ("z03.prog.abap", "R.\n"),
-            ("z04.prog.abap", "R.\n"),
+            ("z00.prog.abap", "REPORT r.\n"),
+            ("z01.prog.abap", "REPORT r.\n"),
+            ("z02.prog.abap", "REPORT r.\n"),
+            ("z03.prog.abap", "REPORT r.\n"),
+            ("z04.prog.abap", "REPORT r.\n"),
         ],
         vec![
             reply("<other/>"),
@@ -1824,7 +2068,7 @@ fn an_invalid_map_line_is_a_refusal() {
 fn the_command_takes_a_map_and_refuses_a_bad_one_before_any_connection() {
     let dir = tempfile::tempdir().unwrap();
 
-    write(dir.path(), "src/free.abap", "DATA a TYPE i.\n");
+    write(dir.path(), "src/free.abap", "REPORT r.\n");
 
     let map = dir.path().join("map.txt");
     let map_arg = map.display().to_string();
