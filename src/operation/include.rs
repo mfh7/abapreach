@@ -192,7 +192,7 @@ pub fn includes_statement(source: &[String], include: &str) -> bool {
 
 /// The complete statements of an ABAP source as lists of blank-separated tokens. A literal stays
 /// one token, so a period inside it ends nothing.
-fn statements(source: &[String]) -> Vec<Vec<String>> {
+pub(crate) fn statements(source: &[String]) -> Vec<Vec<String>> {
     let mut done = Vec::new();
     let mut tokens: Vec<String> = Vec::new();
     let mut word = String::new();

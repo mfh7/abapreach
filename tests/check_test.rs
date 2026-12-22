@@ -110,6 +110,265 @@ fn abapgit_file_names_map_to_their_object() {
 }
 
 #[test]
+fn a_name_the_abapgit_rule_accepts_is_never_decided_by_content() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(dir.path(), "zr_a.prog.abap", "INTERFACE zif_x PUBLIC.\n");
+    write(
+        dir.path(),
+        "zcl_a.clas.locals_imp.abap",
+        "CLASS zcl_a DEFINITION PUBLIC.\n",
+    );
+
+    let plan = check::plan(dir.path()).unwrap();
+    let mut objects = Vec::new();
+
+    for object in &plan.objects {
+        for file in &object.files {
+            objects.push((
+                object.kind,
+                object.name.as_str(),
+                file.path.as_str(),
+                file.include,
+            ));
+        }
+    }
+
+    assert_eq!(
+        objects,
+        [
+            (
+                ObjectKind::Clas,
+                "ZCL_A",
+                "zcl_a.clas.locals_imp.abap",
+                Some(IncludeKind::Ccimp)
+            ),
+            (ObjectKind::Prog, "ZR_A", "zr_a.prog.abap", None),
+        ]
+    );
+}
+
+#[test]
+fn a_name_the_abapgit_rule_rejects_is_checked_as_the_object_its_content_declares() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(
+        dir.path(),
+        "d/lib.abap",
+        "CLASS zcl_b DEFINITION PUBLIC FINAL CREATE PUBLIC.\n",
+    );
+    write(dir.path(), "d/main.abap", "* main\nREPORT zr_a.\n");
+    write(dir.path(), "d/if.abap", "INTERFACE zif_c PUBLIC.\n");
+
+    let plan = check::plan(dir.path()).unwrap();
+    let objects: Vec<(ObjectKind, &str, Vec<&str>)> = plan
+        .objects
+        .iter()
+        .map(|object| {
+            (
+                object.kind,
+                object.name.as_str(),
+                object.files.iter().map(|file| file.path.as_str()).collect(),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        objects,
+        [
+            (ObjectKind::Clas, "ZCL_B", vec!["d/lib.abap"]),
+            (ObjectKind::Intf, "ZIF_C", vec!["d/if.abap"]),
+            (ObjectKind::Prog, "ZR_A", vec!["d/main.abap"]),
+        ]
+    );
+    assert!(plan.settled.is_empty());
+}
+
+#[test]
+fn a_function_module_source_under_a_free_name_is_skipped_until_function_checking_exists() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(dir.path(), "fm.abap", "FUNCTION zfm.\n");
+
+    let plan = check::plan(dir.path()).unwrap();
+
+    assert!(plan.objects.is_empty());
+    assert_eq!(
+        line(&plan, "fm.abap"),
+        (
+            Verdict::Skipped,
+            "SKIPPED fm.abap: function module files are not checked yet".to_owned()
+        )
+    );
+}
+
+#[test]
+fn a_class_include_or_include_program_under_a_free_name_is_skipped_naming_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let reason = "cannot tell the object from the source; a class include or an include program \
+                  needs --map";
+
+    write(
+        dir.path(),
+        "loc.abap",
+        "CLASS lcl DEFINITION CREATE PUBLIC.\n",
+    );
+    write(dir.path(), "inc.abap", "DATA a TYPE i.\n");
+    write(
+        dir.path(),
+        "rep.abap",
+        "REPORT zr_a.\nCLASS lcl DEFINITION CREATE PUBLIC.\n",
+    );
+    write(
+        dir.path(),
+        "def.abap",
+        "CLASS zcl_d DEFINITION DEFERRED PUBLIC.\nCLASS zcl_d DEFINITION PUBLIC CREATE PRIVATE.\n",
+    );
+
+    let plan = check::plan(dir.path()).unwrap();
+    let objects: Vec<(ObjectKind, &str, Vec<&str>)> = plan
+        .objects
+        .iter()
+        .map(|object| {
+            (
+                object.kind,
+                object.name.as_str(),
+                object.files.iter().map(|file| file.path.as_str()).collect(),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        line(&plan, "loc.abap"),
+        (Verdict::Skipped, format!("SKIPPED loc.abap: {reason}"))
+    );
+    assert_eq!(
+        line(&plan, "inc.abap"),
+        (Verdict::Skipped, format!("SKIPPED inc.abap: {reason}"))
+    );
+    assert_eq!(
+        objects,
+        [
+            (ObjectKind::Clas, "ZCL_D", vec!["def.abap"]),
+            (ObjectKind::Prog, "ZR_A", vec!["rep.abap"]),
+        ]
+    );
+}
+
+#[test]
+fn a_source_with_several_candidates_or_none_or_not_utf8_stays_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(
+        dir.path(),
+        "two.abap",
+        "REPORT zr_a.\nINTERFACE zif_a PUBLIC.\n",
+    );
+    write(dir.path(), "empty.abap", "");
+    fs::write(dir.path().join("bad.abap"), [0xff, 0xfe]).unwrap();
+
+    let plan = check::plan(dir.path()).unwrap();
+
+    assert_eq!(
+        line(&plan, "two.abap"),
+        (
+            Verdict::Skipped,
+            "SKIPPED two.abap: the source declares more than one object".to_owned()
+        )
+    );
+    assert_eq!(
+        line(&plan, "empty.abap"),
+        (
+            Verdict::Skipped,
+            "SKIPPED empty.abap: cannot tell the object from the source; a class include or an \
+             include program needs --map"
+                .to_owned()
+        )
+    );
+    assert!(
+        line(&plan, "bad.abap")
+            .1
+            .starts_with("SKIPPED bad.abap: cannot read: "),
+        "{}",
+        line(&plan, "bad.abap").1
+    );
+    assert!(
+        plan.settled
+            .values()
+            .all(|result| result.verdict == Verdict::Skipped)
+    );
+}
+
+#[test]
+fn a_detected_file_with_a_syntax_error_turns_a_zero_exit_directory_into_exit_1() {
+    let message = r#"<chkrun:checkMessage chkrun:type="E" chkrun:shortText="bad"/>"#;
+    let (outcome, transport) = run_dir(
+        &[("lib.abap", "CLASS zcl_b DEFINITION PUBLIC.\n")],
+        vec![reply(report("processed", "", message))],
+    );
+
+    assert_eq!(transport.calls.len(), 1);
+    assert!(
+        String::from_utf8(transport.calls[0].body.clone())
+            .unwrap()
+            .contains("/sap/bc/adt/oo/classes/zcl_b")
+    );
+    assert!(
+        outcome.stdout.contains("ERROR lib.abap"),
+        "{}",
+        outcome.stdout
+    );
+    assert_eq!(outcome.exit, 1);
+}
+
+#[test]
+fn an_assignment_to_a_variable_named_like_a_keyword_is_not_an_object_declaration() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(
+        dir.path(),
+        "lib.abap",
+        "CLASS /ui5/cl_x DEFINITION PUBLIC.\nMETHOD m.\nfunction = 1.\nENDMETHOD.\nENDCLASS.\n",
+    );
+
+    let plan = check::plan(dir.path()).unwrap();
+    let outcome = check::offline(&plan).unwrap();
+
+    assert!(plan.settled.is_empty());
+    assert_eq!(
+        outcome.stdout,
+        concat!(
+            "UNCHECKED lib.abap: a namespaced CLAS name has no verified source path yet: /UI5/CL_X\n",
+            "SUMMARY: 1 files, 0 with errors, 1 unchecked"
+        )
+    );
+    assert_eq!(outcome.exit, 2);
+}
+
+#[test]
+fn a_malformed_class_name_under_a_free_name_is_unchecked_not_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let reason = "object name must be 30 characters or less of A-Z 0-9 _ with an optional \
+                  /NAMESPACE/ prefix: Z=BAD";
+
+    write(dir.path(), "lib.abap", "CLASS z=bad DEFINITION PUBLIC.\n");
+
+    let plan = check::plan(dir.path()).unwrap();
+    let outcome = check::offline(&plan).unwrap();
+
+    assert!(plan.objects.is_empty());
+    assert_eq!(
+        line(&plan, "lib.abap"),
+        (Verdict::Unchecked, format!("UNCHECKED lib.abap: {reason}"))
+    );
+    assert_eq!(
+        outcome.stdout,
+        format!("UNCHECKED lib.abap: {reason}\nSUMMARY: 1 files, 0 with errors, 1 unchecked")
+    );
+    assert_eq!(outcome.exit, 2);
+}
+
+#[test]
 fn the_walk_groups_a_class_with_its_includes_and_settles_other_files() {
     let dir = tempfile::tempdir().unwrap();
 
@@ -302,7 +561,7 @@ fn a_class_is_one_checkrun_and_each_message_goes_to_its_file() {
             "OK zcl_a.clas.abap",
             "E row 4: bad row",
             "ERROR zcl_a.clas.locals_imp.abap",
-            "SKIPPED zcl_a.clas.zz.abap: unknown abapGit name",
+            "SKIPPED zcl_a.clas.zz.abap: cannot tell the object from the source; a class include or an include program needs --map",
             "OK zr_a.prog.abap",
             "SUMMARY: 5 files, 1 with errors, 1 unchecked",
         ]
@@ -426,7 +685,7 @@ fn a_control_character_in_a_path_never_splits_a_line() {
     assert_eq!(
         outcome.stdout,
         [
-            "SKIPPED a b/notes.abap: unknown abapGit name",
+            "SKIPPED a b/notes.abap: cannot tell the object from the source; a class include or an include program needs --map",
             "OK a b/zr_a.prog.abap",
             "SUMMARY: 2 files, 0 with errors, 0 unchecked",
         ]

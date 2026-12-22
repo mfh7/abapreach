@@ -1,6 +1,8 @@
-//! `check <dir>`: the syntax check of the abapGit source files below a directory, on the server
-//! and without saving. The planner maps each file to its object and settles the files that need no
-//! server call; then one checkrun per object sends all its files, a class with its local includes.
+//! `check <dir>`: the syntax check of the abapGit source files below a directory, and of `.abap`
+//! files the abapGit rule rejects, which are mapped by the object their source declares, on the
+//! server and without saving. The planner maps each file to its object and settles the files that
+//! need no server call; then one checkrun per object sends all its files, a class with its local
+//! includes.
 
 use crate::adt::check_reply;
 use crate::cli::{IncludeKind, ObjectKind};
@@ -8,6 +10,7 @@ use crate::domain::Outcome;
 use crate::hash::local_source_lines;
 use crate::object::check_deploy_source;
 use crate::operation::deploy::checkrun_xml_artifacts;
+use crate::operation::include::statements;
 use crate::operation::ping::{UNREADABLE_REPLY, reason_of};
 use crate::operation::quality::QualityError;
 use crate::transport::{Request, SadtTransport};
@@ -95,12 +98,23 @@ struct Mapped {
     source: Result<Vec<String>, String>,
 }
 
+/// The reason of a name the abapGit rule does not recognise; the file is mapped by its source.
+const UNKNOWN_NAME: &str = "unknown abapGit name";
+
+/// The reason of a source whose statements declare no object.
+const NO_CANDIDATE: &str =
+    "cannot tell the object from the source; a class include or an include program needs --map";
+/// The reason of a source whose statements declare more than one distinct object.
+const SEVERAL_OBJECTS: &str = "the source declares more than one object";
+/// The reason a function module source is skipped until function checking exists.
+const FUNC_PLACEHOLDER: &str = "function module files are not checked yet";
+
 /// The object an abapGit file name stands for: `<name>.prog.abap`, `<name>.intf.abap`,
 /// `<name>.clas.abap` and `<name>.clas.<locals_def|locals_imp|macros|testclasses>.abap`; `#`
-/// stands for `/` in a namespace. `Err` is the reason of the `SKIPPED` line.
+/// stands for `/` in a namespace. `Err` is the reason of the `SKIPPED` line, except
+/// `unknown abapGit name`, for which the file is mapped by its source.
 pub fn object_of(file_name: &str) -> Result<(ObjectKind, String, Option<IncludeKind>), String> {
-    const UNKNOWN: &str = "unknown abapGit name";
-    let stem = file_name.strip_suffix(".abap").ok_or(UNKNOWN)?;
+    let stem = file_name.strip_suffix(".abap").ok_or(UNKNOWN_NAME)?;
     let parts: Vec<&str> = stem.split('.').collect();
     let (kind, include) = match parts.as_slice() {
         [_, "prog"] => (ObjectKind::Prog, None),
@@ -113,11 +127,11 @@ pub fn object_of(file_name: &str) -> Result<(ObjectKind, String, Option<IncludeK
                 "locals_imp" => IncludeKind::Ccimp,
                 "macros" => IncludeKind::Ccmac,
                 "testclasses" => IncludeKind::Ccau,
-                _ => return Err(UNKNOWN.to_owned()),
+                _ => return Err(UNKNOWN_NAME.to_owned()),
             }),
         ),
         [_, "fugr", ..] => return Err("function group files are not checked yet".to_owned()),
-        _ => return Err(UNKNOWN.to_owned()),
+        _ => return Err(UNKNOWN_NAME.to_owned()),
     };
 
     Ok((
@@ -125,6 +139,95 @@ pub fn object_of(file_name: &str) -> Result<(ObjectKind, String, Option<IncludeK
         parts[0].replace('#', "/").to_ascii_uppercase(),
         include,
     ))
+}
+
+/// Reads `os` as UTF-8 source lines; `Err` is the reason of the `cannot read:` line.
+fn read_lines(os: &Path) -> Result<Vec<String>, String> {
+    fs::read_to_string(os)
+        .map_err(|error| format!("cannot read: {error}"))
+        .map(|text| local_source_lines(&text))
+}
+
+/// Checks source lines for the object `kind` and `name`: the lines, or the reason the file is
+/// unchecked.
+fn checked_source(kind: ObjectKind, name: &str, lines: Vec<String>) -> Result<Vec<String>, String> {
+    check_deploy_source(kind, name, &lines).map(|()| lines)
+}
+
+fn skip_file(plan: &mut Plan, path: String, os: PathBuf, reason: &str) {
+    let result = FileResult::settled(Verdict::Skipped, &path, reason);
+
+    plan.settled.insert(SettledPath::new(path, os), result);
+}
+
+/// The object a source declares from its complete statements: `REPORT`/`PROGRAM`, a global
+/// `CLASS <name> DEFINITION PUBLIC`, a global `INTERFACE <name> PUBLIC` or `FUNCTION <name>`.
+/// Words match case-insensitively and the name is the second token, upper-cased. `PUBLIC` must
+/// stand right after `DEFINITION` or the interface name, so a local class or interface is not a
+/// candidate. `Err` is the reason the file is skipped.
+fn detect_object(lines: &[String]) -> Result<(ObjectKind, String), String> {
+    let mut found: Option<(ObjectKind, String)> = None;
+
+    for tokens in statements(lines) {
+        let Some(candidate) = candidate_of(&tokens) else {
+            continue;
+        };
+
+        match found.as_ref() {
+            Some(seen) if *seen != candidate => return Err(SEVERAL_OBJECTS.to_owned()),
+            Some(_) => continue,
+            None => {}
+        }
+        found = Some(candidate);
+    }
+
+    match found {
+        None => Err(NO_CANDIDATE.to_owned()),
+        Some((ObjectKind::Func, _)) => Err(FUNC_PLACEHOLDER.to_owned()),
+        Some(candidate) => Ok(candidate),
+    }
+}
+
+/// One candidate object of one statement, if the statement declares one.
+fn candidate_of(tokens: &[String]) -> Option<(ObjectKind, String)> {
+    let word = |index: usize, expected: &str| {
+        tokens
+            .get(index)
+            .is_some_and(|token| token.eq_ignore_ascii_case(expected))
+    };
+    let token = tokens.get(1)?;
+
+    // An assignment such as `function = 1.` names a variable, not an object.
+    if starts_with_assignment_operator(token) {
+        return None;
+    }
+
+    let name = token.to_ascii_uppercase();
+
+    if word(0, "REPORT") || word(0, "PROGRAM") {
+        Some((ObjectKind::Prog, name))
+    } else if word(0, "FUNCTION") {
+        Some((ObjectKind::Func, name))
+    } else if word(0, "CLASS") && word(2, "DEFINITION") && word(3, "PUBLIC") {
+        Some((ObjectKind::Clas, name))
+    } else if word(0, "INTERFACE") && word(2, "PUBLIC") {
+        Some((ObjectKind::Intf, name))
+    } else {
+        None
+    }
+}
+
+/// Whether `token` begins with an ABAP assignment operator (`=`, `+=`, `-=`, `*=`, `/=`,
+/// `&&=` or `?=`), so a statement such as `function = 1.` assigns to a variable. `=>` is a
+/// selector and `==` is not an assignment.
+fn starts_with_assignment_operator(token: &str) -> bool {
+    const OPERATORS: [&str; 7] = ["&&=", "?=", "+=", "-=", "*=", "/=", "="];
+
+    OPERATORS.iter().any(|operator| {
+        token
+            .strip_prefix(operator)
+            .is_some_and(|rest| !rest.starts_with('=') && !rest.starts_with('>'))
+    })
 }
 
 /// Walks `dir` (hidden directories and symbolic links below it are not followed), maps every
@@ -140,19 +243,35 @@ pub fn plan(dir: &Path) -> Result<Plan, String> {
 
     for (path, os) in files {
         let file_name = path.rsplit('/').next().unwrap_or(&path);
-        let (kind, name, include) = match object_of(file_name) {
-            Ok(object) => object,
+        let (kind, name, include, source) = match object_of(file_name) {
+            Ok((kind, name, include)) => {
+                let source = read_lines(&os).and_then(|lines| checked_source(kind, &name, lines));
+                (kind, name, include, source)
+            }
+            Err(reason) if reason == UNKNOWN_NAME => {
+                let lines = match read_lines(&os) {
+                    Ok(lines) => lines,
+                    Err(reason) => {
+                        skip_file(&mut plan, path, os, &reason);
+                        continue;
+                    }
+                };
+                match detect_object(&lines) {
+                    Ok((kind, name)) => {
+                        let source = checked_source(kind, &name, lines);
+                        (kind, name, None, source)
+                    }
+                    Err(reason) => {
+                        skip_file(&mut plan, path, os, &reason);
+                        continue;
+                    }
+                }
+            }
             Err(reason) => {
-                let result = FileResult::settled(Verdict::Skipped, &path, &reason);
-
-                plan.settled.insert(SettledPath::new(path, os), result);
+                skip_file(&mut plan, path, os, &reason);
                 continue;
             }
         };
-        let source = fs::read_to_string(&os)
-            .map_err(|error| format!("cannot read: {error}"))
-            .map(|text| local_source_lines(&text))
-            .and_then(|lines| check_deploy_source(kind, &name, &lines).map(|()| lines));
 
         groups
             .entry((kind.token(), name))
