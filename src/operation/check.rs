@@ -131,7 +131,6 @@ pub fn object_of(file_name: &str) -> Result<(ObjectKind, String, Option<IncludeK
                 _ => return Err(UNKNOWN_NAME.to_owned()),
             }),
         ),
-        [_, "fugr", ..] => return Err("function group files are not checked yet".to_owned()),
         _ => return Err(UNKNOWN_NAME.to_owned()),
     };
 
@@ -140,6 +139,20 @@ pub fn object_of(file_name: &str) -> Result<(ObjectKind, String, Option<IncludeK
         parts[0].replace('#', "/").to_ascii_uppercase(),
         include,
     ))
+}
+
+/// The function group a `<fg>.fugr.<...>.abap` file name names, `#` read as `/`; `None` for any
+/// other file name.
+fn file_group(path: &str) -> Option<String> {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    let stem = file_name.strip_suffix(".abap")?;
+    let mut parts = stem.split('.');
+    let group = parts.next()?;
+
+    match parts.next()? {
+        "fugr" => Some(group.replace('#', "/").to_ascii_uppercase()),
+        _ => None,
+    }
 }
 
 /// Reads `os` as UTF-8 source lines; `Err` is the reason of the `cannot read:` line.
@@ -263,9 +276,13 @@ pub fn plan(dir: &Path) -> Result<Plan, String> {
                     }
                 };
                 match detect_object(&lines) {
-                    Ok((kind, name)) => {
+                    Ok((kind, name)) if kind == ObjectKind::Func || file_group(&path).is_none() => {
                         let source = checked_source(kind, &name, lines);
                         (kind, name, None, source)
+                    }
+                    Ok(_) => {
+                        skip_file(&mut plan, path, os, NO_CANDIDATE);
+                        continue;
                     }
                     Err(reason) => {
                         skip_file(&mut plan, path, os, &reason);
@@ -409,8 +426,7 @@ const MAX_MESSAGES: usize = 100;
 
 /// The reason of every object after a request that failed once it was sent: nothing more is sent.
 const NOT_SENT: &str = "not checked: the connection failed";
-/// The reason of a function module whose group search failed and the check carries on, sent or
-/// unsent, after an earlier answer or not.
+/// Reported on the current file when a group search stops the run.
 const GROUP_SEARCH_FAILED: &str = "the check failed: the function group search failed";
 
 type Checked = Vec<(String, FileResult)>;
@@ -460,6 +476,20 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
             match resolve_group(transport, &object.name, None) {
                 Ok(group) => {
                     answered = true;
+
+                    if let Some(file_group) = file_group(&object.files[0].path) {
+                        let resolved = group.replace("%2F", "/");
+
+                        if file_group != resolved {
+                            let reason = format!(
+                                "the file name says function group {file_group}, but {} is in {resolved}",
+                                object.name
+                            );
+                            checked.extend(unchecked(object, &reason));
+                            continue;
+                        }
+                    }
+
                     Some(group)
                 }
                 Err(error) if error.failure == Failure::Validation => {
