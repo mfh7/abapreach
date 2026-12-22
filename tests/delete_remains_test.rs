@@ -226,12 +226,22 @@ fn a_tadir_row_with_includes_is_planned_and_without_includes_is_half_deleted() {
         &["CLAS:ZCL_A", "CLAS:ZCL_B", "CLAS:ZCL_C", "CLAS:ZCL_D"],
     );
     let out = &report.outcome.stdout;
+    let row_a = row_output(out, "ZCL_A");
     has(
-        &row_output(out, "ZCL_A"),
+        &row_a,
         &[
             "DELETE_SIM: SIMULATED_OK",
             &format!("WILL REMOVE {}", include("ZCL_A", "CM001")),
         ],
+    );
+    let lines: Vec<&str> = row_a.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| *l == format!("WILL REMOVE {}", include("ZCL_A", "CM001")))
+        .expect("include line");
+    assert_eq!(
+        lines.get(at + 1).copied(),
+        Some("WILL REMOVE TADIR entry of ZCL_A if its package is $TMP")
     );
     has(
         &row_output(out, "ZCL_B"),
@@ -256,17 +266,19 @@ fn a_trdir_only_include_is_planned() {
     let mut replies = gate("ZCL_T", "", &[], &["CU"]);
     replies.extend(sim());
     let (_, report) = plan_run(replies, &["CLAS:ZCL_T"]);
+    let row = row_output(&report.outcome.stdout, "ZCL_T");
     has(
-        &row_output(&report.outcome.stdout, "ZCL_T"),
+        &row,
         &["DELETE_SIM: SIMULATED_OK", &format!("WILL REMOVE {inc}")],
     );
+    assert!(!row.contains("WILL REMOVE TADIR entry"), "{row}");
     assert!(snippet_from(&report.outcome.stdout).contains(&format!("= '{inc}'")));
     assert_eq!(report.plan.expect("plan").objects.len(), 1);
 }
 #[test]
 fn the_snippet_text_forces_used_includes_and_passes_the_snippet_rules_for_two_includes() {
     let (cm, cp) = (include("ZCL_TWO", "CM001"), include("ZCL_TWO", "CP"));
-    let mut replies = gate("ZCL_TWO", "", &["CM001", "CP"], &[]);
+    let mut replies = gate("ZCL_TWO", "D", &["CM001", "CP"], &[]);
     replies.extend(sim());
     let (_, report) = plan_run(replies, &["CLAS:ZCL_TWO"]);
     let text = snippet_from(&report.outcome.stdout);
@@ -312,8 +324,8 @@ fn the_generated_not_removed_line_embeds_the_expressions_in_single_braces() {
 }
 #[test]
 fn a_batch_runs_one_simulate_and_shares_one_hash() {
-    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
-    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "D", &["CP"], &[]));
     replies.extend(sim());
     let (transport, report) = plan_run(replies, &["CLAS:ZCL_A", "CLAS:ZCL_B"]);
     let snippet = batch_snippet(&[
@@ -545,7 +557,7 @@ fn a_changed_batch_is_rejected_before_the_run() {
         &connection,
         &plan,
         &["CLAS:ZCL_A"],
-        gate("ZCL_A", "", &["CM001", "CP"], &[]),
+        gate("ZCL_A", "D", &["CM001", "CP"], &[]),
         true,
     );
     has(
@@ -565,8 +577,8 @@ fn a_row_whose_plan_hash_differs_from_the_batch_is_rejected() {
     let connection = Connection::test_insecure();
     let (_, hash) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
     let plan = plan_of(&connection, &[("ZCL_A", &hash), ("ZCL_B", "other-hash")]);
-    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
-    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "D", &["CP"], &[]));
     let seen = check_batch(
         &connection,
         &plan,
@@ -598,8 +610,8 @@ fn a_stale_first_row_hash_rejects_every_row_of_the_batch() {
     let connection = Connection::test_insecure();
     let (_, hash) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
     let plan = plan_of(&connection, &[("ZCL_A", "stale-hash"), ("ZCL_B", &hash)]);
-    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
-    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "D", &["CP"], &[]));
     let seen = check_batch(
         &connection,
         &plan,
@@ -639,8 +651,8 @@ fn a_valid_batch_runs_once_and_the_read_after_the_run_decides_each_row() {
         &connection,
         &[("ZCL_A", &hash), ("ZCL_B", &hash), ("ZCL_C", &hash)],
     );
-    let mut gate_replies = gate("ZCL_A", "", &["CM001"], &[]);
-    gate_replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut gate_replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    gate_replies.extend(gate("ZCL_B", "D", &["CP"], &[]));
     // ZCL_C keeps its unflagged TADIR row and lists one include: the D-755 shape passes the check.
     gate_replies.extend(gate("ZCL_C", "D", &["CM001"], &[]));
     let mut read = gate("ZCL_A", "", &[], &[]);
@@ -694,7 +706,7 @@ fn a_batch_without_a_session_opener_is_rejected_before_the_run() {
         &connection,
         &plan,
         &["CLAS:ZCL_A"],
-        gate("ZCL_A", "", &["CM001"], &[]),
+        gate("ZCL_A", "D", &["CM001"], &[]),
         false,
     );
     has(
@@ -743,8 +755,8 @@ fn a_reused_backend_checks_the_next_batch_again() {
     let connection = Connection::test_insecure();
     let (_, hash_a) = planned_batch(&[("ZCL_A", &["CM001"])]);
     let (_, hash_b) = planned_batch(&[("ZCL_B", &["CP"])]);
-    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
-    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "D", &["CP"], &[]));
     let mut batch = ScriptedTransport::replies(replies);
     let env = RemainsEnv::of(&connection, BackendKind::RfcSadt, CancelFlag::new());
     let (opens, mut opener) = scripted_opener(vec![
@@ -792,8 +804,8 @@ fn a_conflicting_third_row_hash_rejects_every_row_before_the_run() {
         &connection,
         &[("ZCL_A", &hash), ("ZCL_B", &hash), ("ZCL_C", &other)],
     );
-    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
-    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "D", &["CP"], &[]));
     replies.extend(gate("ZCL_C", "D", &["CM001"], &[]));
     let seen = check_batch(
         &connection,
@@ -825,8 +837,8 @@ fn an_oversized_later_row_hash_rejects_every_row_before_the_run() {
     let (_, hash) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
     let oversized = "a".repeat(10_000);
     let plan = plan_of(&connection, &[("ZCL_A", &hash), ("ZCL_B", &oversized)]);
-    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
-    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "D", &["CP"], &[]));
     let seen = check_batch(
         &connection,
         &plan,
@@ -854,9 +866,9 @@ fn a_reused_backend_forgets_the_row_hashes_of_the_last_batch() {
     let connection = Connection::test_insecure();
     let (_, hash_both) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
     let (_, hash_a) = planned_batch(&[("ZCL_A", &["CM001"])]);
-    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
-    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
-    replies.extend(gate("ZCL_A", "", &["CM001"], &[]));
+    let mut replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "D", &["CP"], &[]));
+    replies.extend(gate("ZCL_A", "D", &["CM001"], &[]));
     let mut batch = ScriptedTransport::replies(replies);
     let env = RemainsEnv::of(&connection, BackendKind::RfcSadt, CancelFlag::new());
     let (opens, mut opener) = scripted_opener(vec![gate("ZCL_A", "", &[], &[])]);
@@ -964,8 +976,8 @@ fn a_batch_runs_once_and_each_row_gets_its_own_lines() {
     let (planned, hash) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
     let (inc_a, inc_b) = (include("ZCL_A", "CM001"), include("ZCL_B", "CP"));
     let plan = plan_of(&connection, &[("ZCL_A", &hash), ("ZCL_B", &hash)]);
-    let mut gate_replies = gate("ZCL_A", "", &["CM001"], &[]);
-    gate_replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut gate_replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    gate_replies.extend(gate("ZCL_B", "D", &["CP"], &[]));
     let mut read = gate("ZCL_A", "", &[], &[]);
     read.extend(gate("ZCL_B", "", &[], &[]));
     let stdout = format!("REMOVED {inc_a}\nREMOVED {inc_b}");
@@ -998,8 +1010,8 @@ fn a_refused_run_rejects_every_row_and_reads_nothing_after() {
     let connection = Connection::test_insecure();
     let (_, hash) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
     let plan = plan_of(&connection, &[("ZCL_A", &hash), ("ZCL_B", &hash)]);
-    let mut gate_replies = gate("ZCL_A", "", &["CM001"], &[]);
-    gate_replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut gate_replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    gate_replies.extend(gate("ZCL_B", "D", &["CP"], &[]));
     let refused = "REJECTED: the classrun POST was refused: HTTP 403; the code did not run";
     let seen = run_batch(
         &connection,
@@ -1031,7 +1043,7 @@ fn a_lost_run_is_answered_from_the_read_after_the_run() {
         &connection,
         &plan,
         &["CLAS:ZCL_A"],
-        gate("ZCL_A", "", &["CM001"], &[]),
+        gate("ZCL_A", "D", &["CM001"], &[]),
         vec![gate("ZCL_A", "", &[], &[])],
         run_outcome(&stdout, "", 1, Some(Verdict::Unknown)),
     );
@@ -1051,8 +1063,8 @@ fn a_read_after_the_run_that_cannot_tell_is_partial() {
     let connection = Connection::test_insecure();
     let (_, hash) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
     let plan = plan_of(&connection, &[("ZCL_A", &hash), ("ZCL_B", &hash)]);
-    let mut gate_replies = gate("ZCL_A", "", &["CM001"], &[]);
-    gate_replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut gate_replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    gate_replies.extend(gate("ZCL_B", "D", &["CP"], &[]));
     let seen = run_batch(
         &connection,
         &plan,
@@ -1132,8 +1144,8 @@ fn the_snippet_runs_delete_report_state_i_for_each_include_after_its_rs_delete_p
     let connection = Connection::test_insecure();
     let hash = sha256(&text);
     let plan = plan_of(&connection, &[("ZCL_ONE", &hash), ("ZCL_TWO", &hash)]);
-    let mut gate_replies = gate("ZCL_ONE", "", &["CM001", "CP"], &[]);
-    gate_replies.extend(gate("ZCL_TWO", "", &["CM001"], &[]));
+    let mut gate_replies = gate("ZCL_ONE", "D", &["CM001", "CP"], &[]);
+    gate_replies.extend(gate("ZCL_TWO", "D", &["CM001"], &[]));
     let mut read = gate("ZCL_ONE", "", &[], &[]);
     read.extend(gate("ZCL_TWO", "", &[], &[]));
     let stdout = format!(
@@ -1326,8 +1338,8 @@ fn the_new_run_lines_go_to_the_row_of_their_include_or_class() {
     let (planned, hash) = planned_batch(&[("ZCL_A", &["CM001"]), ("ZCL_B", &["CP"])]);
     let (inc_a, inc_b) = (include("ZCL_A", "CM001"), include("ZCL_B", "CP"));
     let plan = plan_of(&connection, &[("ZCL_A", &hash), ("ZCL_B", &hash)]);
-    let mut gate_replies = gate("ZCL_A", "", &["CM001"], &[]);
-    gate_replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut gate_replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    gate_replies.extend(gate("ZCL_B", "D", &["CP"], &[]));
     let mut read = gate("ZCL_A", "", &[], &[]);
     read.extend(gate("ZCL_B", "", &[], &[]));
     let stdout = format!(
@@ -1371,8 +1383,8 @@ fn the_new_run_lines_go_to_the_row_of_their_include_or_class() {
 #[test]
 fn the_simulate_of_a_remains_plan_shows_the_new_snippet_and_the_same_plan_lines() {
     let (inc_a, inc_b) = (include("ZCL_A", "CM001"), include("ZCL_B", "CP"));
-    let mut replies = gate("ZCL_A", "", &["CM001"], &[]);
-    replies.extend(gate("ZCL_B", "", &["CP"], &[]));
+    let mut replies = gate("ZCL_A", "D", &["CM001"], &[]);
+    replies.extend(gate("ZCL_B", "D", &["CP"], &[]));
     replies.extend(sim());
     let (transport, report) = plan_run(replies, &["CLAS:ZCL_A", "CLAS:ZCL_B"]);
     let out = &report.outcome.stdout;
@@ -1405,7 +1417,7 @@ fn a_plan_made_before_a_partial_run_answers_plan_changed_and_a_new_simulate_plan
  {
     let connection = Connection::test_insecure();
     let (inc_cm, inc_cp) = (include("ZCL_P", "CM001"), include("ZCL_P", "CP"));
-    let mut replies = gate("ZCL_P", "", &["CM001", "CP"], &[]);
+    let mut replies = gate("ZCL_P", "D", &["CM001", "CP"], &[]);
     replies.extend(sim());
     let (_, first) = plan_run(replies, &["CLAS:ZCL_P"]);
     let plan = first.plan.expect("plan");
@@ -1422,7 +1434,7 @@ fn a_plan_made_before_a_partial_run_answers_plan_changed_and_a_new_simulate_plan
         &connection,
         &plan,
         &["CLAS:ZCL_P"],
-        gate("ZCL_P", "", &["CP"], &[]),
+        gate("ZCL_P", "D", &["CP"], &[]),
         vec![],
         run_outcome("", "", 0, Some(Verdict::Ran)),
     );
@@ -1435,7 +1447,7 @@ fn a_plan_made_before_a_partial_run_answers_plan_changed_and_a_new_simulate_plan
         ],
     );
     assert_eq!(seen.report.results[0].status, DeleteStatus::Rejected);
-    let mut replies = gate("ZCL_P", "", &["CP"], &[]);
+    let mut replies = gate("ZCL_P", "D", &["CP"], &[]);
     replies.extend(sim());
     let (_, report) = plan_run(replies, &["CLAS:ZCL_P"]);
     let out = &report.outcome.stdout;
@@ -1535,7 +1547,7 @@ fn the_prog_snippet_runs_delete_report_state_i_and_the_guarded_prog_tadir_step()
         assert!(b[..2].iter().all(|x| x.contains(m)), "{m}");
     }
     let clas = |t| (Clas, "ZCL_T".into(), vec![include("ZCL_T", "CM001")], t);
-    assert_eq!(prog_snippet(&[clas(true)]), prog_snippet(&[clas(false)]));
+    assert!(!prog_snippet(&[clas(false)]).contains("TR_TADIR_INTERFACE"));
 }
 #[test]
 fn a_simulate_of_one_prog_row_sends_six_previews() {
@@ -1572,7 +1584,7 @@ fn a_prog_only_batch_runs_once_and_each_row_gets_its_own_lines() {
     assert!(ra.contains(la) && ra.contains("DELETE: DELETED"));
     assert!(rb.contains(lb) && rb.contains("DELETE: HALF_DELETED"));
     assert!(!ra.contains("ZP_B") && !rb.contains("ZP_A"));
-    let hint = "PROG ZP_B is half-deleted: object directory entry (TADIR); delete PROG:ZP_B --remains can remove them if its source is inactive-only and its package is $TMP";
+    let hint = "PROG ZP_B is half-deleted: object directory entry (TADIR); delete PROG:ZP_B --remains removes its inactive-only source, and its directory entry if its package is $TMP";
     assert_eq!(rs[1].reason.as_deref(), Some(hint));
 }
 #[test]
@@ -1601,5 +1613,19 @@ fn a_tadir_row_that_appears_after_the_simulate_changes_the_hash_and_the_run_answ
     assert!(row.contains("Plan changed since simulate; simulate again"));
     assert!(row.contains("DELETE: REJECTED"));
     assert_eq!(seen.batch.calls.len(), PROG_GATE_PREVIEWS);
+    assert_eq!(seen.opens.get(), 0);
+}
+#[test]
+fn a_class_tadir_row_that_appears_after_the_simulate_answers_plan_changed_and_runs_nothing() {
+    let c = Connection::test_insecure();
+    let mut r = gate("ZCL_A", "", &["CM001"], &[]);
+    r.extend(sim());
+    let (_, rep) = plan_run(r, &["CLAS:ZCL_A"]);
+    let g = gate("ZCL_A", "D", &["CM001"], &[]);
+    let seen = check_batch(&c, &rep.plan.expect("plan"), &["CLAS:ZCL_A"], g, true);
+    let row = row_output(&seen.report.outcome.stdout, "ZCL_A");
+    assert!(row.contains("Plan changed since simulate; simulate again"));
+    assert!(row.contains("DELETE: REJECTED"));
+    assert_eq!(seen.batch.calls.len(), GATE_PREVIEWS);
     assert_eq!(seen.opens.get(), 0);
 }
