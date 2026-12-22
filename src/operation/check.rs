@@ -656,6 +656,11 @@ pub fn offline(plan: &Plan) -> Option<Outcome> {
             continue;
         }
 
+        if let Some(reason) = namespaced_include(object) {
+            checked.extend(unchecked(object, &reason));
+            continue;
+        }
+
         if object.kind == ObjectKind::Func {
             return None;
         }
@@ -677,6 +682,11 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
 
     for object in &plan.objects {
         if let Some(reason) = namespaced_func(object) {
+            checked.extend(unchecked(object, &reason));
+            continue;
+        }
+
+        if let Some(reason) = namespaced_include(object) {
             checked.extend(unchecked(object, &reason));
             continue;
         }
@@ -866,6 +876,19 @@ fn namespaced_func(object: &CheckObject) -> Option<String> {
     }
 
     object.kind.object_uri(&object.name, Some("")).err()
+}
+
+/// A namespaced program include has no verified source path; a program source keeps its path.
+fn namespaced_include(object: &CheckObject) -> Option<String> {
+    if object.kind != ObjectKind::Prog || !object.name.starts_with('/') || is_program_source(object)
+    {
+        return None;
+    }
+
+    Some(format!(
+        "a namespaced include has no verified source path yet: {}",
+        object.name
+    ))
 }
 
 fn unchecked(object: &CheckObject, reason: &str) -> Checked {
