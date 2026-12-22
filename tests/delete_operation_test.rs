@@ -1276,7 +1276,7 @@ fn a_half_deleted_class_with_includes_points_to_delete_remains() {
 }
 
 #[test]
-fn a_half_deleted_program_keeps_the_administrator_text() {
+fn a_half_deleted_program_points_to_delete_remains() {
     let mut fake = Fake::default()
         .absent("ZP")
         .half("ZP", Ok(Some(HALF_PROGRAM_REMAINS.to_owned())));
@@ -1284,9 +1284,10 @@ fn a_half_deleted_program_keeps_the_administrator_text() {
 
     assert_eq!(status_of(&report, "ZP"), DeleteStatus::HalfDeleted);
     assert!(report.outcome.stdout.contains(&format!(
-        "ERROR: PROG ZP is half-deleted: {HALF_PROGRAM_REMAINS}; ABAPReach cannot remove a \
-         half-deleted object yet; ask your SAP administrator to remove the remains"
+        "ERROR: PROG ZP is half-deleted: {HALF_PROGRAM_REMAINS}; delete PROG:ZP --remains can \
+         remove them if its source is inactive-only and its package is $TMP"
     )));
+    assert!(!report.outcome.stdout.contains("ask your SAP administrator"));
 }
 
 #[test]

@@ -952,7 +952,7 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
         &[
             "--simulate",
             "CLAS:zcl_a",
-            "PROG:zprog",
+            "INTF:zif_x",
             "--remains",
             "--plan",
             &plan_arg,
@@ -964,9 +964,9 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
         "{} {}",
         simulated.stdout, simulated.stderr
     );
-    let expected = "== PROG ZPROG ==\nERROR: cannot read PROG ZPROG: --remains removes only \
-                    the remains of a half-deleted CLAS; PROG ZPROG is not a CLAS row\nDELETE_SIM: \
-                    REJECTED\n";
+    let expected = "== INTF ZIF_X ==\nERROR: cannot read INTF ZIF_X: --remains removes only \
+                    the remains of a half-deleted CLAS or PROG; INTF ZIF_X is not a CLAS or PROG \
+                    row\nDELETE_SIM: REJECTED\n";
 
     assert!(simulated.stdout.contains(expected), "{}", simulated.stdout);
     assert!(
@@ -1016,7 +1016,7 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
         &mut sessions,
         directory.path(),
         false,
-        &["CLAS:zcl_a", "PROG:zprog", "--remains", "--plan", &plan_arg],
+        &["CLAS:zcl_a", "INTF:zif_x", "--remains", "--plan", &plan_arg],
     );
 
     assert_eq!(real.code, 2, "{} {}", real.stdout, real.stderr);
@@ -1040,19 +1040,19 @@ fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_de
     // After both calls, no request, preview or classrun source names the non-CLAS row in any case.
     for (_, line) in &sap.borrow().log {
         assert!(
-            !line.to_ascii_uppercase().contains("ZPROG"),
+            !line.to_ascii_uppercase().contains("ZIF_X"),
             "no request names the non-CLAS row: {line}"
         );
     }
     for body in &sap.borrow().previewed {
         assert!(
-            !body.to_ascii_uppercase().contains("ZPROG"),
+            !body.to_ascii_uppercase().contains("ZIF_X"),
             "no preview names the non-CLAS row: {body}"
         );
     }
     for source in &sap.borrow().posted {
         assert!(
-            !source.to_ascii_uppercase().contains("ZPROG"),
+            !source.to_ascii_uppercase().contains("ZIF_X"),
             "no classrun source names the non-CLAS row"
         );
     }
