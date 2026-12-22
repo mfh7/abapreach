@@ -694,7 +694,8 @@ fn an_include_shows_its_own_messages_and_only_errors_of_other_objects() {
 
 #[test]
 fn an_include_without_a_usable_main_program_is_unchecked() {
-    let function_group = r#"<adtcore:objectReference adtcore:type="FUGR/F" adtcore:name="ZFG" adtcore:uri="/sap/bc/adt/functions/groups/zfg"/>"#;
+    let encoded_program = r#"<adtcore:objectReference adtcore:type="PROG/P" adtcore:name="/NS/PROG" adtcore:uri="/sap/bc/adt/programs/programs/%2fns%2fprog"/>"#;
+    let encoded_group = r#"<adtcore:objectReference adtcore:type="FUGR/F" adtcore:name="/NS/FG" adtcore:uri="/sap/bc/adt/functions/groups/%2fns%2ffg"/>"#;
     let cases = [
         (references(""), "the include has no main program"),
         (
@@ -703,11 +704,11 @@ fn an_include_without_a_usable_main_program_is_unchecked() {
             "the include has no main program",
         ),
         (
-            references(function_group),
+            references(encoded_program),
             "the include has no usable main program",
         ),
         (
-            references(&program_ref("Z-MAIN")),
+            references(encoded_group),
             "the include has no usable main program",
         ),
         ("<broken".to_owned(), "unreadable reply"),
@@ -731,6 +732,74 @@ fn an_include_without_a_usable_main_program_is_unchecked() {
             )
         );
         assert_eq!(outcome.exit, 2);
+    }
+}
+
+#[test]
+fn a_function_group_include_is_checked_under_its_group() {
+    let group_ref = |name: &str, uri: &str| {
+        format!(
+            r#"<adtcore:objectReference adtcore:type="FUGR/F" adtcore:name="{name}" adtcore:uri="{uri}"/>"#
+        )
+    };
+    let cases = [
+        (
+            references(&group_ref("ZFGA", "/sap/bc/adt/functions/groups/zfga")),
+            "zfga",
+            "",
+            0,
+            "OK zinc.prog.abap\nSUMMARY: 1 files, 0 with errors, 0 unchecked",
+        ),
+        (
+            references(&group_ref(
+                "ZFGB",
+                "/sap/bc/adt/functions/groups/ZFGB/source/main",
+            )),
+            "zfgb",
+            "",
+            0,
+            "OK zinc.prog.abap\nSUMMARY: 1 files, 0 with errors, 0 unchecked",
+        ),
+        (
+            references(&format!(
+                "{}{}",
+                group_ref("AAA", "/sap/bc/adt/functions/groups/zfgb"),
+                group_ref("BBB", "/sap/bc/adt/functions/groups/zfga"),
+            )),
+            "zfga",
+            r#"<chkrun:checkMessage chkrun:uri="/sap/bc/adt/functions/groups/zfga/includes/zinc/source/main#start=2,0" chkrun:type="E" chkrun:shortText="own"/>"#,
+            1,
+            "E row 2: own\nERROR zinc.prog.abap\nSUMMARY: 1 files, 1 with errors, 0 unchecked",
+        ),
+    ];
+
+    for (main_programs, group, messages, exit, stdout) in cases {
+        let (outcome, transport) = run_dir(
+            &[("zinc.prog.abap", "DATA a TYPE i.\n")],
+            vec![
+                Ok(Response::empty(404)),
+                Ok(Response::empty(200)),
+                reply(main_programs),
+                reply(report("processed", "", messages)),
+            ],
+        );
+
+        assert_eq!(transport.calls.len(), 4);
+        assert_eq!(
+            transport.calls[2].uri,
+            "/sap/bc/adt/programs/includes/zinc/mainprograms"
+        );
+        let body = String::from_utf8(transport.calls[3].body.clone()).unwrap();
+
+        assert!(
+            body.contains(&format!(
+                r#"adtcore:uri="/sap/bc/adt/programs/includes/zinc?context=%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2F{group}""#
+            )),
+            "{body}"
+        );
+        assert!(!body.contains("%2Fsource%2Fmain"), "{body}");
+        assert_eq!(outcome.stdout, stdout);
+        assert_eq!(outcome.exit, exit);
     }
 }
 

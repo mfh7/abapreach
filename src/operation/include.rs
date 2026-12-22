@@ -181,18 +181,22 @@ pub fn parse_main_programs(xml: &str) -> Result<Vec<String>, String> {
 }
 
 /// What `<include>/mainprograms` offers a `check` as its context: the first usable program
-/// reference in name order, or why there is none.
+/// reference in name order, else the first usable function group reference in name order, or why
+/// there is none.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CheckContext {
     Main(String),
+    Group(String),
     NoReference,
     NoUsableReference,
     Unreadable,
 }
 
 /// Reads `<include>/mainprograms` for a `check` and picks the first usable program reference in
-/// name order. A reference is usable when its upper-cased name holds only A-Z, 0-9 and `_` and its
-/// URI is that program's URI, any case; every other reference is ignored. `Err` is a failed
+/// name order; if there is none, the first usable function group reference in name order. A
+/// program reference is usable when its upper-cased name holds only A-Z, 0-9 and `_` and its URI
+/// is that program's URI, any case. A group reference is usable when its URI names a plain
+/// function group (see [`group_reference`]). Every other reference is ignored. `Err` is a failed
 /// request or an HTTP status other than 200.
 pub(crate) fn check_context(
     transport: &mut dyn SadtTransport,
@@ -235,10 +239,49 @@ pub(crate) fn check_context(
         })
         .min();
 
-    Ok(match main {
-        Some(main) => CheckContext::Main(main),
+    if let Some(main) = main {
+        return Ok(CheckContext::Main(main));
+    }
+
+    let group = references
+        .iter()
+        .filter_map(|(_, reference_uri)| group_reference(reference_uri))
+        .min();
+
+    Ok(match group {
+        Some(group) => CheckContext::Group(group),
         None => CheckContext::NoUsableReference,
     })
+}
+
+/// The upper-cased group of a usable group reference URI: `/sap/bc/adt/functions/groups/<fg>`
+/// or that plus `/source/main`, `<fg>` of only A-Z, 0-9 and `_`, any case. The XML name of the
+/// reference is not read, and a namespaced group is not usable.
+fn group_reference(uri: &str) -> Option<String> {
+    const PREFIX: &str = "/sap/bc/adt/functions/groups/";
+    const SUFFIX: &str = "/source/main";
+
+    let rest = uri
+        .get(..PREFIX.len())
+        .filter(|head| head.eq_ignore_ascii_case(PREFIX))
+        .and_then(|_| uri.get(PREFIX.len()..))?;
+    let segment = match rest.len().checked_sub(SUFFIX.len()) {
+        Some(cut)
+            if rest
+                .get(cut..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(SUFFIX)) =>
+        {
+            rest.get(..cut)?
+        }
+        _ => rest,
+    };
+    let group = segment.to_ascii_uppercase();
+    let plain = !group.is_empty()
+        && group
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+
+    plain.then_some(group)
 }
 
 /// The `name` and `uri` of every `objectReference` element of `xml`; nested `object/ref` entries
