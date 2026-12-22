@@ -336,17 +336,23 @@ their transport request and where-used references; no object is changed.
   row). If the checks find either, the row reports `HALF_DELETED`, counts as `FAILED`, and makes
   the command exit with code 1. MCP reports the same status in `objects[].status`.
   With a normal delete (without `--remains`), the checks are read-only. ABAPReach removes nothing
-  for that row and continues with the batch. To remove a class's leftover includes, see
-  [Remove the remains of a half-deleted class](#remove-the-remains-of-a-half-deleted-class).
+  for that row and continues with the batch. To clean up a class or program, see
+  [Remove leftover class or program data](#remove-leftover-class-or-program-data).
   The error is, for a `CLAS` whose remains hold a complete list of class-pool includes and no
   class definition row:
 
   `ERROR: CLAS <NAME> is half-deleted: <remains>; delete CLAS:<NAME> --remains removes the class-pool includes`
 
-  For every other half-deleted row it is the text below. That covers a `CLAS` with only its `TADIR`
-  entry, a `CLAS` whose include list reached the row limit (`<n> or more class-pool includes`), a
-  `CLAS` with a class definition row (`class definition row (SEOCLASS)`), a `PROG` and an `INTF`;
-  `--remains` cannot remove the remains of these rows:
+  For `PROG`, the error is:
+
+  `ERROR: PROG <NAME> is half-deleted: <remains>; delete PROG:<NAME> --remains can remove them if its source is inactive-only and its package is $TMP`
+
+  The cleanup rules below also cover a program with only a directory entry, or with inactive
+  source outside `$TMP`.
+
+  `--remains` cannot clean up an `INTF`, a `CLAS` with only its `TADIR` entry, a `CLAS` whose
+  include list reached the row limit (`<n> or more class-pool includes`), or a `CLAS` with a class
+  definition row (`class definition row (SEOCLASS)`). The error for those rows is:
 
   `ERROR: <KIND> <NAME> is half-deleted: <remains>; ABAPReach cannot remove a half-deleted object yet; ask your SAP administrator to remove the remains`
 
@@ -381,30 +387,58 @@ their transport request and where-used references; no object is changed.
   object is not restored by ABAPReach; restore is in the [roadmap](roadmap.md#lifecycle-and-quality)
   (`Restore an old version`).
 
-### Remove the remains of a half-deleted class
+### Remove leftover class or program data
 
-Use `--remains` to remove class-pool includes left in `REPOSRC` or `TRDIR` after the class
-no longer has a definition. Simulate first to write the plan, then use it to delete the includes:
+Use `--remains` when SAP has removed the class or program but left source or an object directory
+entry behind. Simulate first to write the plan, then use that plan to run the delete.
+
+#### Remove the remains of a half-deleted class
+
+A class must have no class definition in `SEOCLASS` and at least one class-pool include in
+`REPOSRC` or `TRDIR`. The include list must be complete. A `CLAS` with only its `TADIR` entry
+still reports `HALF_DELETED`; a class with nothing left reports `NOT_FOUND`.
 
 ```text
 abapreach delete CLAS:ZCL_EXAMPLE --remains --simulate --plan remains.plan --conn A4H_001
 abapreach delete CLAS:ZCL_EXAMPLE --remains --plan remains.plan --conn A4H_001
 ```
 
-The simulate lists `WILL REMOVE <include>` for each include in the plan. After the run, a new
-session checks SAP for each class. The row is `DELETED` if nothing remains, `HALF_DELETED` if
-anything remains or `PARTIAL` if the read fails. Rows after a read failure are `SKIPPED`. A check
-that blocks the run reports `REJECTED`. A missing plan, mismatched arguments or too many classes
-gives a `STOP` with exit code 2 before the first object read.
+The simulation reads `TADIR`, `SEOCLASS`, `REPOSRC` and `TRDIR`. A failed read rejects that row.
+The simulation lists `WILL REMOVE <include>` for each include. It accepts only names that start
+with the class name padded to 30 characters with `=` and end in a class-pool include suffix.
+If the class still exists, the row is `REJECTED`:
+`CLAS <NAME> still exists; --remains removes only the remains of a half-deleted class; delete it without --remains`.
 
-- The command takes `CLAS` rows only. Before requesting any object data, ABAPReach applies the
-  self-guard, which protects its own objects, and checks that the name starts with `Z` or `Y`.
-  A row that fails either guard is `REJECTED` for that reason. Only `CLAS` rows that pass both
-  guards count toward the limit of 8 classes per command. A larger batch stops with:
-  `STOP: --remains takes at most 8 classes per command; split the batch`
-- A non-`CLAS` row that passes the guards prints this error and `DELETE_SIM: REJECTED`:
-  `ERROR: cannot read <KIND> <NAME>: --remains removes only the remains of a half-deleted CLAS; <KIND> <NAME> is not a CLAS row`
-  The plan holds only rows that the simulate could plan. If you pass the original batch with
+During cleanup, ABAPReach calls `RS_DELETE_PROGRAM` with `force_delete_used_includes = 'X'` for
+each listed include. If SAP reports `sy-subrc 2` (not found), ABAPReach tries to delete the inactive
+version. That can remove an include that exists only as inactive source.
+
+#### Remove the remains of a half-deleted program
+
+Use `PROG:<NAME>` in place of `CLAS:<NAME>` in both commands. The simulation reads the object
+entry (`TADIR`), source (`REPOSRC`) and program directory (`TRDIR`). With no `TRDIR` row, it can
+plan removal of inactive-only source, a `TADIR` entry, or both. It rejects a row if `TRDIR` still
+has an entry, if any source is in another state, or if a read fails. If nothing is left, it
+reports `NOT_FOUND`. It prints `WILL REMOVE <NAME>` for inactive source and
+`WILL REMOVE TADIR entry of <NAME> if its package is $TMP` for a directory entry.
+
+#### Batch limits and recovery
+
+For both kinds, ABAPReach removes inactive source regardless of package. It removes the object
+directory entry (`TADIR`) only if the package is `$TMP` and no planned source removal failed.
+A `TADIR` row marked `DELFLAG = X` does not count as a remnant.
+
+- The command takes one kind per batch (`CLAS` or `PROG`). The limit is 8 rows that pass the
+  name and protected-object checks. Other kinds, names outside the `Z` or `Y` scope and the tool's
+  own objects (including its protected `YCL` classes) do not count. A larger batch stops with
+  `STOP: --remains takes at most 8 rows per command; split the batch`. A batch with both kinds
+  after those checks stops with
+  `STOP: --remains takes rows of one kind per command (CLAS or PROG); split the batch`.
+  Both stop with exit code 2 before reading object data.
+- A row of another kind that passes the name and protected-object checks prints this error and
+  `DELETE_SIM: REJECTED`:
+  `ERROR: cannot read <KIND> <NAME>: --remains removes only the remains of a half-deleted CLAS or PROG; <KIND> <NAME> is not a CLAS or PROG row`.
+  The plan holds only rows the simulation could prepare. If you pass the original batch with
   an omitted row (`REJECTED`, `HALF_DELETED` or `NOT_FOUND`) to the delete, it stops with:
   `STOP: plan does not match the arguments (conn/objects/--tr); simulate again`
   Simulate again with just the rows you intend to delete and use exactly those rows and the same
@@ -412,20 +446,12 @@ gives a `STOP` with exit code 2 before the first object read.
   so repeat the same `--tr` if you supplied one in the simulate.
 - The delete reads the plan file before checking any object. If the file is missing or malformed,
   it stops with `STOP: plan file cannot be read: <path>: <error>`.
-- The simulate reads `TADIR`, `SEOCLASS`, `REPOSRC` and `TRDIR` for each eligible class. A failed
-  read makes that class's row `REJECTED`. The simulate lists only names that start with the class
-  name padded to 30 characters with `=` and end in a class-pool include suffix. A `TADIR` row
-  marked `DELFLAG = X` does not count as a remain.
-  A class with only its `TADIR` entry reports `HALF_DELETED` with the normal error above. A class
-  with nothing left reports `NOT_FOUND`. A class that still exists is `REJECTED`:
-  `CLAS <NAME> still exists; --remains removes only the remains of a half-deleted class; delete it without --remains`
-  For the planned rows, ABAPReach checks one ABAP snippet without running it. The snippet calls
-  `RS_DELETE_PROGRAM` with `force_delete_used_includes = 'X'` for each listed include. Every
-  planned row stores the same hash of that snippet.
-- Before running the snippet, the delete reads the same four tables again for each class.
-  If any read fails or the check rejects a class for another reason, every row is `REJECTED` with:
-  `the check before the run failed for CLAS <NAME>: <reason>; nothing ran`
-  If a class is no longer eligible for removal or any row's hash differs from the new snippet's
+- ABAPReach checks one ABAP snippet for all planned rows without running it. Every planned row
+  stores the same hash of the snippet.
+- Before running the snippet, the delete reads the same tables again for each row.
+  If any read fails or the check rejects a row for another reason, every row is `REJECTED` with:
+  `the check before the run failed for <KIND> <NAME>: <reason>; nothing ran`
+  If a row is no longer eligible for removal or any row's hash differs from the new snippet's
   hash, every row is `REJECTED` with `Plan changed since simulate; simulate again`. Neither case
   runs the snippet. In both the simulate and the delete, the batch stays on its backend after the
   first read. A failed ADT HTTP read does not trigger a retry of the batch over RFC.
@@ -435,42 +461,29 @@ gives a `STOP` with exit code 2 before the first object read.
   reply does not trigger a resend. The ADT HTTP classrun POST has a 600-second limit. The RFC
   library has no call timeout, so the command waits for SAP. If the run is refused before the
   snippet starts, every row is `REJECTED` with the run's reason.
-- After the run, ABAPReach opens a new session and reads the same four tables once per class,
-  stopping at the first read failure. A row prints any run output for its includes before its
-  status: `REMOVED <include>` or
-  `NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc <n> message <msgid> <msgno>`.
+- After the run, ABAPReach opens a new session. For `CLAS` it reads `TADIR`, `SEOCLASS`, `REPOSRC`
+  and `TRDIR`; for `PROG` it reads only `TADIR` and `REPOSRC`. It stops at the first read failure.
+  A row prints any `REMOVED` or `NOT_REMOVED` messages before its status. For example,
+  `REMOVED <name>: inactive version` and `REMOVED <name>: TADIR entry` report those steps separately.
   A lost or timed-out reply after sending the POST gives `RUN_UNKNOWN`. If the run ended
   `RUN_FAILED` or `RUN_UNKNOWN`, ABAPReach adds this warning to each row it reports from the read:
   `W: the snippet run ended <verdict>; the answer comes from the read after the run`
-  - `DELETED`: nothing remains.
-  - `HALF_DELETED`: the normal error above names what is left: `object directory entry (TADIR)`,
-    `class definition row (SEOCLASS)` or `<n> class-pool includes (<names>)`, joined by ` and `
-    when more than one applies. The command leaves the `TADIR` entry alone. If it is still there
-    after the includes are gone, remove it in SE03 or ask your SAP administrator.
+  - `DELETED`: the read found no remnants.
+  - `HALF_DELETED`: the error names what is left. If only a `TADIR` entry remains outside `$TMP`,
+    remove it in SE03 (Change Object Directory Entries) or ask your SAP administrator.
   - `PARTIAL`: the read failed. The row reports:
-    `status unknown: the read after the run failed for CLAS <NAME>: <reason>; the run verdict was <verdict>; the batch members were <list>`
-    Later rows are `SKIPPED`, meaning they have no verdict. ABAPReach sent the snippet for the
-    whole batch, so those includes may already be gone. Inspect the skipped rows in SAP too.
-- The snippet commits after each include. If the process is killed during the run, some includes
-  may be gone and others may remain. A temporary class may also be left in `$TMP`; see
+    `status unknown: the read after the run failed for <KIND> <NAME>: <reason>; the run verdict was <verdict>; the batch members were <list>`
+    Later rows are `SKIPPED` and have no verdict. ABAPReach sent the snippet for the whole batch,
+    so inspect the skipped rows in SAP too.
+- The snippet commits each removal step separately. If the process stops during the run, some
+  remnants may already be gone. A temporary class may also be left in `$TMP`; see
   [runner cleanup](#ddic-and-tran). After a crash or `PARTIAL`, inspect SAP and simulate again
   with `--remains` to see what is left. Do not reuse the old plan.
 - No batch lock prevents two commands from passing the checks and running against the same
-  classes. Run one `--remains` batch per system at a time and avoid overlapping batches on the
-  same classes.
+  objects. Run one `--remains` batch per system at a time.
 
-`--remains` leaves program and interface remains alone. Over MCP, `abap_delete_simulate` and
-`abap_delete` take the boolean `remains` for the same removal. See [MCP tools](mcp.md#tools) for
-token binding, confirmation, the refusal under `run: off`, and the time limits.
-
-`delete CLAS:<NAME> --remains` lists a class-pool include that exists only as inactive source
-(a `REPOSRC` row with no `TRDIR` row) as `WILL REMOVE <include>`. `RS_DELETE_PROGRAM` returns
-`sy-subrc 2`, so the run prints
-`NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 message E4 035` and the include stays.
-The read after the run still finds the include, so the row ends `HALF_DELETED` with the same
-error that names `--remains`. In a live check on the 7.50 system, a lock failure left a test runner class
-half-deleted. The first run removed 8 of 9 includes, leaving the `CS` include and the `TADIR`
-entry. The second run gave the same error and left both in place. A fix is planned for 0.19.1.
+Over MCP, `abap_delete_simulate` and `abap_delete` take the boolean `remains` for the same cleanup.
+See [MCP tools](mcp.md#tools) for tokens, confirmation, the refusal under `run: off`, and time limits.
 
 ## DDIC and TRAN
 
@@ -504,8 +517,8 @@ source programs). The output depends on what the checks find:
   `hint: the class is half-deleted: its object directory entry (TADIR) and <count> class-pool includes remain<list>; the two commands remove the class-pool includes`
 
   For a connection `id` that starts with `-`, the commands print `--conn=<id>` with the full
-  connection ID after the `=`. The commands remove the listed includes and leave the `TADIR`
-  entry, so the row still ends `HALF_DELETED`. See
+  connection ID after the `=`. The commands can remove the listed includes and the `$TMP`
+  directory entry, so the row can end `DELETED`. See
   [class remains cleanup](#remove-the-remains-of-a-half-deleted-class).
   The warning is `W: runner cleanup proof: <n> class-pool includes remain without the class`.
 - **Half-deleted class, row limit reached.** The count in the hint is `<n> or more`. The text

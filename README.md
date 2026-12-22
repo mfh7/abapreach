@@ -93,13 +93,12 @@ What it covers today:
   tools take `TEXT`; the delete tools do not.
 
 The 0.19.0 command line adds [`create TR`](docs/getting-started.md#create-a-transport-request)
-for SAP transport requests, `delete CLAS:<NAME>... --remains` to
-[remove the class-pool includes](docs/deploy-safety.md#remove-the-remains-of-a-half-deleted-class)
-of a half-deleted class, `deploy`, `create` and `delete` of
-[`TEXT`](docs/getting-started.md#deploy-a-text-pool),
+for SAP transport requests, `delete --remains` for leftover class-pool includes,
+[`TEXT`](docs/getting-started.md#deploy-a-text-pool) deploy, create and delete,
 [`read --version`](docs/getting-started.md#read-an-old-version) with `--diff`, and
-[`check <dir>`](docs/getting-started.md#check-a-directory). See the [roadmap](docs/roadmap.md)
-for the rest of the release plan.
+[`check <dir>`](docs/getting-started.md#check-a-directory). In 0.19.1, `check` can identify
+files by their declarations or use `--map`, and `delete --remains` also handles
+[half-deleted programs](docs/deploy-safety.md#remove-the-remains-of-a-half-deleted-program).
 
 Every other feature of the earlier internal tool is scheduled for 1.0.0. Message
 classes come first, in 0.20.0; see the [roadmap](#roadmap).
@@ -396,12 +395,14 @@ text pool read; release binaries for macOS arm64, Windows x64, Linux x64 and Lin
 
 The CLI also deploys, creates and deletes the text pool of a program, class or function
 group in the logon language (`TEXT`). `read --version` reads an old version, and `--diff`
-compares it with the active source. `check <dir>` checks the syntax of abapGit `*.abap`
-files under a directory without saving anything. `create TR` creates a transport request, and
-`delete --remains` removes the class-pool includes of a half-deleted class.
-In MCP, the delete tools take `remains`. The read, simulate, deploy and create tools
-take `TEXT`; the delete tools do not. `abap_ping` returns an error if the system ID
-it receives differs from the configured one.
+compares it with the active source. `check <dir>` checks local `.abap` files without saving
+anything in SAP. `create TR` creates a transport request. `delete --remains` cleans up leftover
+class-pool includes. If a program is absent from the program directory (`TRDIR`), cleanup can
+remove inactive-only source, a `$TMP` object directory entry, or both. See the
+[cleanup rules](docs/deploy-safety.md#remove-leftover-class-or-program-data).
+The MCP delete tools take `remains` for the same cleanup. The read, simulate, deploy and create
+tools take `TEXT`; the delete tools do not. `abap_ping` returns an error if the system ID it
+receives differs from the configured one.
 
 Planned for 0.20.0: message classes. Later, on the way to 1.0.0 (among others):
 CDS and enhancements; restore; ATC and a transport gate; export, drift and locks.
@@ -426,7 +427,7 @@ abapreach create PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT <NAME> [
 abapreach create TR --text '<description>' --conn <id> (--package <pkg> | --customizing) [--simulate]
 abapreach delete TYPE:NAME... [--remains] [--simulate] [--tr <request>] [--owner PROG|CLAS|FUGR]
     --plan <FILE> --conn <SID>_<client>
-abapreach check <DIR> [--backend adt|rfc] --conn <SID>_<client>
+abapreach check <DIR> [--map <FILE>] [--backend adt|rfc] --conn <SID>_<client>
 abapreach run CLAS|PROG|SNIPPET <NAME|FILE> [--simulate] [--plan <FILE>] [--param NAME=VALUE]...
     [--variant <V>] [--alv on|off] [--alv-columns visible|all] [--allow-standard] [--timeout <s>]
     [--max-output <bytes>] [--backend adt|rfc] --conn <SID>_<client>
@@ -465,9 +466,11 @@ program, class or function group; see
 has one; see [Create a text pool](docs/getting-started.md#create-a-text-pool).
 `delete TEXT` (0.19.0) removes the pool of the logon language from a plan written by `--simulate`;
 see [Delete a text pool](docs/getting-started.md#delete-a-text-pool).
-[`check` (0.19.0)](docs/getting-started.md#check-a-directory) syntax-checks abapGit `*.abap` files
-below a directory without saving anything and exits 0 on a pass, 1 on a syntax error, or 2 on a
-refusal or unchecked files without a syntax error.
+With `--remains`, use a batch of either `CLAS` or `PROG` rows; see
+[cleanup rules](docs/deploy-safety.md#batch-limits-and-recovery).
+[`check`](docs/getting-started.md#check-a-directory) syntax-checks local `.abap` files below a
+directory without saving anything. It exits 1 if any file has an error, 2 for a refusal or for
+unchecked files with no errors, and 0 otherwise.
 
 `read --version <id>` (0.19.0) reads an old version of a `PROG`, `FUNC`, `CLAS` or `INTF`, and
 `--diff` compares it with the active source; see

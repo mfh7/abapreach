@@ -168,17 +168,19 @@ Write tools (listed only when `mcp_write` is `token` or `confirm`):
   program, the default, or `I` for an include) applies to `PROG`.
 - `abap_delete_simulate`, `abap_delete`: simulate and delete objects, as `delete`. `objects` take
   `TYPE:NAME` with `TYPE` `PROG`, `FUGR`, `FUNC`, `CLAS`, `INTF`, `DTEL`, `DOMA`, `TABL`, `TTYP` or
-  `TRAN`. Set the optional boolean `remains` to `true` to remove leftover class-pool includes,
-  as with `delete CLAS:<NAME>... --remains`. See the
-  [rules for half-deleted classes](deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
-  The default is `false`. Omitting `remains` keeps the existing behavior, including `HALF_DELETED`.
-  A call with `remains: true` takes up to 8 eligible classes. A `CLAS` row counts only if its name
-  starts with `Z` or `Y` and it passes the self-guard, which protects ABAPReach's own objects.
-  If more than 8 qualify, the server replies:
-  `STOP: --remains takes at most 8 classes per command; split the batch`.
-  A non-`CLAS` row is `REJECTED`. If a non-`CLAS` row passes the self-guard and the `Z` or `Y` name
-  check, the reason is
-  `--remains removes only the remains of a half-deleted CLAS; <KIND> <NAME> is not a CLAS row`.
+  `TRAN`. Set the optional boolean `remains` to `true` to clean up a half-deleted class or program,
+  as with `delete --remains`. This can remove inactive-only source in any package. It removes a
+  leftover object directory entry (`TADIR`) only in `$TMP` after any planned source cleanup succeeds.
+  See [Remove leftover class or program data](deploy-safety.md#remove-leftover-class-or-program-data)
+  for which remnants qualify. The default is `false`: a normal delete reports `HALF_DELETED`
+  when it finds remnants and does not remove them.
+  A call with `remains: true` takes one kind (`CLAS` or `PROG`) and up to 8 rows whose names start
+  with `Z` or `Y` and are not protected as ABAPReach's own objects. If more than 8 qualify, the
+  server replies `STOP: --remains takes at most 8 rows per command; split the batch`. If both kinds
+  qualify in the same call, it replies
+  `STOP: --remains takes rows of one kind per command (CLAS or PROG); split the batch`.
+  A row of another kind that passes the name and protected-object checks is `REJECTED` with
+  `--remains removes only the remains of a half-deleted CLAS or PROG; <KIND> <NAME> is not a CLAS or PROG row`.
   A simulation with a rejected row issues no `plan_token`.
   The token binds the value of `remains`: changing `false` to `true` or `true` to `false` gives
   `STOP: plan_token does not match this call (arguments differ)`.
@@ -205,8 +207,8 @@ and at row boundaries during a delete, never while a request is in flight. If ti
 initial check, it sends nothing, marks no rows `SKIPPED`, and replies:
 `STOP: the time limit of 55 s passed before anything was sent; nothing was changed`.
 The first row runs the snippet for the whole batch. If the limit passes during that run, later rows
-are `SKIPPED` even though the snippet already acted on their includes. When the row checkpoint stops
-the delete, it reports:
+are `SKIPPED` even though the snippet may already have removed their remnants. If the time
+limit or a cancellation stops the delete before another row, it reports:
 `W: stopped before <KIND> <NAME>: the time limit or a cancellation; the rest is SKIPPED`.
 The run POST has a 600 s timeout over ADT HTTP only. Over RFC SADT it has no timeout and waits for
 SAP. If the ADT HTTP POST times out after it was sent, the run verdict is `RUN_UNKNOWN`. The first

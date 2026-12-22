@@ -543,7 +543,7 @@ permissions of its own.
 ## Syntax check
 
 `deploy --simulate` checks one source file against one existing object in SAP. It saves nothing
-and then tries to release the lock. Use [`check <DIR>`](#check-a-directory) to check the abapGit
+and then tries to release the lock. Use [`check <DIR>`](#check-a-directory) to check the
 source files below a directory.
 
 ```sh
@@ -654,7 +654,7 @@ the messages of the activation in the same form (`E row N: <text>`). For the DDI
 
 ### Check a directory
 
-`check` sends abapGit source files to SAP for a syntax check. It takes no lock, writes no source
+`check` sends local `.abap` files to SAP for a syntax check. It takes no lock, writes no source
 and creates no object, so you can use it as a test command in a CI job or for a coding agent.
 
 ```sh
@@ -681,32 +681,74 @@ files for one class in one request. It assigns a message to the file whose SAP s
 prefix of the message location. Without a match, the message goes to the main source, or to the
 first file in path order if there is no main source file.
 
-The command prints these lines without reading the skipped source:
+For other `.abap` names, ABAPReach reads the source to find a declaration: `REPORT` or `PROGRAM`,
+`CLASS <name> DEFINITION PUBLIC` (the main source of a global class), `INTERFACE <name> PUBLIC`,
+or `FUNCTION <name>`. Without a map entry, a `<fg>.fugr.<...>.abap` file must declare a function
+module; other objects in these files are skipped. ABAPReach checks a function module under the
+function group found in SAP and converts its `*"` header in memory, leaving the local file alone.
+For a `<fg>.fugr.<fm>.abap` file, the function group in the name must match SAP's.
 
-- `SKIPPED <file>: function group files are not checked yet` for `<name>.fugr.<...>.abap` files.
-- `SKIPPED <file>: unknown abapGit name` for unrecognized `.abap` names such as `zr_a.PROG.abap`.
-- `SKIPPED <file>: file name is not UTF-8` for a non-UTF-8 directory name or a non-UTF-8 name ending
-  in `.abap`. Each counts as one file. ABAPReach does not enter that directory and ignores other
+`SKIPPED <file>: <reason>` means no check is attempted for that file:
+
+- `cannot tell the object from the source; a class include or an include program needs --map`
+  means there is no suitable declaration for the file. `the source declares more than one object`
+  means there is more than one distinct object, so the command cannot choose one.
+- `cannot read: <error>` means a file with an unrecognized abapGit name could not be read as UTF-8.
+- `file name is not UTF-8` applies to a non-UTF-8 directory name or a non-UTF-8 name ending in
+  `.abap`. Each counts as one file. ABAPReach does not enter that directory and ignores other
   non-UTF-8 names that do not end in `.abap`.
+
+#### Map a file to an object
+
+Use `abapreach check ./src --map objects.txt --conn A4H_001` to override how a file is matched to
+an object. Write one entry per line in the UTF-8 map file:
+
+```text
+<path>.abap <KIND> <NAME> [<include>]
+```
+
+Use `PROG`, `CLAS`, `INTF` or `FUNC`. Only `CLAS` takes `<include>`: `CCDEF`, `CCIMP`, `CCMAC`
+or `CCAU` for local definitions, local implementations, macros or test classes, respectively.
+Blank lines are ignored. Use the exact path on disk relative to the checked directory, with `/`
+as the separator, not the path as printed in the output. A map entry cannot name a path that is
+not UTF-8, contains a line feed, starts with whitespace, or contains `.abap` followed by
+whitespace before the end of the path. A bad line stops the command with exit 2 before it connects.
+
+#### Check an include program
+
+For a `.prog.abap` file or a file mapped as `PROG` without a `REPORT` or `PROGRAM` declaration,
+ABAPReach makes up to three extra GET requests before the syntax check to identify the object and
+look up an include's context. It checks the include under the first usable program in name order,
+or, if there is none, the first usable function group in name order. Names must contain only
+`A-Z`, `0-9` and `_` after conversion to uppercase. If neither is usable, the file is `UNCHECKED`.
+`check` has no `--main` option.
+
+#### Read the directory results
 
 Stdout has one block per file, sorted by relative path, with `/` as the separator. For a checked
 file, SAP messages come before `OK <file>` or `ERROR <file>`. The message formats are
 `E row N: <text>`, `W row N: <text>` and `I row N: <text>`; see [Read the result](#read-the-result)
-for `N`. Only an `E` makes a file `ERROR`. After 100 messages for a file, the line
-`... <n> more messages not shown` stands for the rest. Omitted errors still make the file fail.
+for `N`. Only an `E` makes a file `ERROR`. The messages come from SAP, so even an unchanged SAP
+standard object can show `ERROR`.
+
+When checking an include program, ABAPReach omits `W` and `I` messages from other objects. An
+error from another object prints as `E <OBJECT> row N: <text>` and makes the include file `ERROR`.
+This rule applies only when the message location contains a `/source/main` path for another object.
+Messages without such a path use the usual format.
+
+After 100 messages for a file, the line `... <n> more messages not shown` stands for the rest.
+Omitted errors still make the file fail.
 ABAPReach replaces control characters and Unicode line and paragraph separators with spaces in
 per-file output. It displays invalid UTF-8 in names as `U+FFFD`. The last line counts skipped
 files too: `SUMMARY: <n> files, <e> with errors, <u> unchecked`.
 
 ```text
-UNCHECKED #ui5#cl_x.clas.abap: a namespaced CLAS name has no verified source path yet: /UI5/CL_X
-W row 1: <text>
-OK zcl_a.clas.abap
-E row 4: <text>
-ERROR zcl_a.clas.locals_imp.abap
-SKIPPED zcl_a.clas.zz.abap: unknown abapGit name
-OK zr_a.prog.abap
-SUMMARY: 5 files, 1 with errors, 1 unchecked
+OK report-copy.abap
+E ZEXAMPLE row 4: <text>
+ERROR zexample_top.prog.abap
+SKIPPED zexample_top_copy.abap: cannot tell the object from the source; a class include or an include program needs --map
+UNCHECKED zorphan.prog.abap: the include has no main program
+SUMMARY: 4 files, 1 with errors, 1 unchecked
 ```
 
 `UNCHECKED <file>: <reason>` means the file has no syntax verdict. If a file cannot be sent, the
@@ -714,12 +756,12 @@ command leaves all files for its object unchecked so SAP does not check a class 
 
 | Reason before sending a request | When it applies |
 | :--- | :--- |
-| `cannot read: <error>` | ABAPReach could not read the source as UTF-8. |
+| `cannot read: <error>` | ABAPReach could not read a file matched by an abapGit name or a map entry as UTF-8. |
 | `source file is empty` | Nothing remains after normalizing the source. |
 | `line <n> length <length> > 255 characters (no automatic wrap)` | A line exceeds 255 characters after removing its trailing carriage return and spaces. |
 | `same object file as <path>` | Another file maps to the same source or include. |
 | `<path> of the same object is not checked` | Another file for this object cannot be sent. |
-| `a namespaced CLAS name has no verified source path yet: <NAME>` | The class is namespaced. Interfaces give the same reason with `INTF`. |
+| `a namespaced CLAS name has no verified source path yet: <NAME>` | The class is namespaced. Interfaces and function modules give the same reason with `INTF` or `FUNC`. |
 
 An invalid or too-long object name also leaves the object unchecked. Once SAP answers, the reason
 can be one of these:
@@ -729,15 +771,24 @@ can be one of these:
 | `object does not exist` | SAP marks the check `notProcessed` and its reason contains `does not exist`. ABAPReach does not create a temporary object. |
 | `not processed: <text>` | SAP reports that it did not process the check for another reason. |
 | `the check answered HTTP <n>` | The reply had a status other than 200. The command continues checking other objects. |
-| `unreadable reply` | The reply did not pass the XML checks. It must be one complete XML document with at least one report. Each report must have status `processed` or `notProcessed`, and every message must be `E`, `W` or `I`. |
+| `unreadable reply` | The include context reply or syntax check reply did not pass the XML checks. A syntax check reply must have at least one report, with status `processed` or `notProcessed`, and every message must be `E`, `W` or `I`. |
 | `the reply is larger than 4194304 bytes` | ABAPReach reads the whole reply before applying this limit to parsing. |
+| `cannot resolve the function group of <NAME>: HTTP <n>` or `cannot resolve the function group of <NAME>: the search returned no reference` | SAP did not return a usable function group. |
+| `search response is not UTF-8: <error>` or `cannot parse the search response: <error>` | ABAPReach could not read the function group search reply. |
+| `the file name says function group <FG>, but <NAME> is in <GROUP>` | The name of the function module file disagrees with SAP. |
+| `cannot resolve PROG <NAME>: HTTP <n>` or `cannot read the main programs of include <NAME>: HTTP <n>` | SAP returned an unexpected status during an include lookup. |
+| `the include has no main program` or `the include has no usable main program` | SAP returned no context references, or none that `check` can use. |
 
-If the transport reports that it sent the failed request, or an earlier object got a reply, the
-command neither resends the request nor switches backends. The affected files get
-`the check failed: <reason>`, where the reason is `no answer`, `not authorized`, `HTTP <n>` or
-`request failed`. Later objects that would have been sent get `not checked: the connection failed`.
-Files that need no request keep their own reason. The run still prints its summary. If the first
-request fails before the transport reports sending it, the fallback rules below apply instead.
+| Reason when a request stops the run | When it applies |
+| :--- | :--- |
+| `the check failed: <reason>` | A syntax check request failed after sending or after an earlier reply. The reason is `no answer`, `not authorized`, `HTTP <n>` or `request failed`. |
+| `the check failed: the include lookup failed` | An include lookup request fails and stops the run. A lost GET reply always stops the run; a failure before sending can allow fallback as described below. |
+| `the check failed: the function group search failed` | The search request fails and stops the run, for example if the reply is lost after an earlier reply. |
+| `the check failed: not authorized` | A lookup fails authorization after an earlier reply. |
+| `not checked: the connection failed` | A failed request stopped the run before this object could be sent. |
+
+When a failed request stops the run, the command does not resend it or switch backends. Files
+that need no request keep their own reason, and the run still prints its summary.
 
 | Exit | Meaning |
 | :---: | :--- |
@@ -745,16 +796,23 @@ request fails before the transport reports sending it, the fallback rules below 
 | 1 | At least one `ERROR`, even if other files are `UNCHECKED`. |
 | 2 | At least one `UNCHECKED` and no `ERROR`, a command-line usage error, a refusal before checking, or backend attempts that end without a result. |
 
+Since 0.19.1, files without a recognized abapGit name can be matched by their contents. A run that
+used to exit 0 can now exit 1 or 2 if one of those files gets `ERROR` or `UNCHECKED`. If such a
+file's contents aren't UTF-8, it still reports `SKIPPED` and does not affect the exit code.
+
 For example, an unreadable starting directory gives `STOP: cannot read <DIR>/: <error>` on stderr.
 This line shows the path without replacing control characters. When there is an object to send and
 ABAPReach refuses the backend before any request, stderr starts with `STOP: <message>`.
 
 If ADT HTTP is configured, ABAPReach tries it first. Otherwise it uses RFC SADT if configured.
-ABAPReach falls back to RFC SADT when available if ADT HTTP cannot connect or if the first check
-request fails with a connectivity error and the transport does not report sending it. Stderr has
+If RFC SADT is available, ABAPReach can fall back when ADT HTTP cannot connect or when the first
+syntax check request fails with a connectivity error before sending and no earlier request got
+a reply. An include lookup GET that fails with a connectivity error before sending also allows
+fallback if no earlier object got a reply. Replies to earlier GETs in the same lookup do not
+prevent it. For a function group search over ADT HTTP, a lost reply before any SAP answer also
+allows fallback. Stderr prints
 `NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT`.
-The second check saves nothing in SAP, even if ADT HTTP sent a POST before a token refresh got no
-answer. `--backend adt|rfc` selects one backend and disables fallback.
+`--backend adt|rfc` selects one backend and disables fallback.
 
 When backend attempts produce no result, stdout has no `SUMMARY:` line. Stderr has
 `ERROR: <reason>` and the exit code is 2. This includes both backends failing before a result, a
@@ -1014,12 +1072,13 @@ abapreach delete PROG:ZEXAMPLE --plan delete.plan --conn A4H_001
 Add `--tr TRKORR` when the object is transportable. Delete has a reconciliation and recovery
 path; see [Deploy safety: Delete](deploy-safety.md#delete).
 
-To remove leftover includes from a half-deleted class, simulate with `--remains` first. The
-simulate prints `WILL REMOVE <include>` for each include. The check after the delete run reports
-`DELETED`, `HALF_DELETED` or `PARTIAL` for the class. `--remains` takes only `CLAS` rows, up to 8
-per command, and leaves the `TADIR` entry in place. See
-[class remains cleanup](deploy-safety.md#remove-the-remains-of-a-half-deleted-class) for the
-checks and recovery steps.
+To clean up a half-deleted class or program, simulate with `--remains` first. Use one kind
+(`CLAS` or `PROG`) per command, with up to 8 rows that pass the name and protected-object checks.
+Cleanup can remove inactive-only source in any package. It deletes a leftover object directory
+entry (`TADIR`) only in `$TMP` and only after the planned source cleanup succeeds. A class with
+just its directory entry is not supported. See
+[Remove leftover class or program data](deploy-safety.md#remove-leftover-class-or-program-data)
+for the checks and recovery steps.
 
 ```text
 abapreach delete CLAS:ZCL_EXAMPLE --remains --simulate --plan remains.plan --conn A4H_001
