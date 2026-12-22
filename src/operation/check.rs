@@ -5,14 +5,17 @@
 //! includes.
 
 use crate::adt::check_reply;
+use crate::backend::Failure;
 use crate::cli::{IncludeKind, ObjectKind};
 use crate::domain::Outcome;
 use crate::hash::local_source_lines;
 use crate::object::check_deploy_source;
 use crate::operation::deploy::checkrun_xml_artifacts;
+use crate::operation::func_source::adt_spelling;
 use crate::operation::include::statements;
-use crate::operation::ping::{UNREADABLE_REPLY, reason_of};
+use crate::operation::ping::{NOT_AUTHORIZED, UNREADABLE_REPLY, reason_of};
 use crate::operation::quality::QualityError;
+use crate::operation::read::resolve_group;
 use crate::transport::{Request, SadtTransport};
 use std::collections::BTreeMap;
 use std::fs;
@@ -106,8 +109,6 @@ const NO_CANDIDATE: &str =
     "cannot tell the object from the source; a class include or an include program needs --map";
 /// The reason of a source whose statements declare more than one distinct object.
 const SEVERAL_OBJECTS: &str = "the source declares more than one object";
-/// The reason a function module source is skipped until function checking exists.
-const FUNC_PLACEHOLDER: &str = "function module files are not checked yet";
 
 /// The object an abapGit file name stands for: `<name>.prog.abap`, `<name>.intf.abap`,
 /// `<name>.clas.abap` and `<name>.clas.<locals_def|locals_imp|macros|testclasses>.abap`; `#`
@@ -151,6 +152,12 @@ fn read_lines(os: &Path) -> Result<Vec<String>, String> {
 /// Checks source lines for the object `kind` and `name`: the lines, or the reason the file is
 /// unchecked.
 fn checked_source(kind: ObjectKind, name: &str, lines: Vec<String>) -> Result<Vec<String>, String> {
+    let lines = if kind == ObjectKind::Func {
+        adt_spelling(&lines)
+    } else {
+        lines
+    };
+
     check_deploy_source(kind, name, &lines).map(|()| lines)
 }
 
@@ -183,7 +190,6 @@ fn detect_object(lines: &[String]) -> Result<(ObjectKind, String), String> {
 
     match found {
         None => Err(NO_CANDIDATE.to_owned()),
-        Some((ObjectKind::Func, _)) => Err(FUNC_PLACEHOLDER.to_owned()),
         Some(candidate) => Ok(candidate),
     }
 }
@@ -403,6 +409,9 @@ const MAX_MESSAGES: usize = 100;
 
 /// The reason of every object after a request that failed once it was sent: nothing more is sent.
 const NOT_SENT: &str = "not checked: the connection failed";
+/// The reason of a function module whose group search failed and the check carries on, sent or
+/// unsent, after an earlier answer or not.
+const GROUP_SEARCH_FAILED: &str = "the check failed: the function group search failed";
 
 type Checked = Vec<(String, FileResult)>;
 
@@ -412,7 +421,16 @@ pub fn offline(plan: &Plan) -> Option<Outcome> {
     let mut checked = Vec::new();
 
     for object in &plan.objects {
-        match uris(object) {
+        if let Some(reason) = namespaced_func(object) {
+            checked.extend(unchecked(object, &reason));
+            continue;
+        }
+
+        if object.kind == ObjectKind::Func {
+            return None;
+        }
+
+        match uris(object, None) {
             Ok(_) => return None,
             Err(reason) => checked.extend(unchecked(object, &reason)),
         }
@@ -428,7 +446,55 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
     let (mut answered, mut failed) = (false, false);
 
     for object in &plan.objects {
-        let (uri, sources) = match uris(object) {
+        if let Some(reason) = namespaced_func(object) {
+            checked.extend(unchecked(object, &reason));
+            continue;
+        }
+
+        let group = if object.kind == ObjectKind::Func {
+            if failed {
+                checked.extend(unchecked(object, NOT_SENT));
+                continue;
+            }
+
+            match resolve_group(transport, &object.name, None) {
+                Ok(group) => {
+                    answered = true;
+                    Some(group)
+                }
+                Err(error) if error.failure == Failure::Validation => {
+                    answered = true;
+                    checked.extend(unchecked(object, &error.message));
+                    continue;
+                }
+                Err(error)
+                    if !answered
+                        && matches!(
+                            error.failure,
+                            Failure::PreSendConnectivity | Failure::Authorization
+                        ) =>
+                {
+                    return Err(QualityError::Failed {
+                        failure: error.failure,
+                        message: error.message,
+                    });
+                }
+                Err(error) => {
+                    failed = true;
+                    let reason = if error.failure == Failure::Authorization {
+                        format!("the check failed: {NOT_AUTHORIZED}")
+                    } else {
+                        GROUP_SEARCH_FAILED.to_owned()
+                    };
+                    checked.extend(unchecked(object, &reason));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
+        let (uri, sources) = match uris(object, group.as_deref()) {
             Ok(uris) => uris,
             Err(reason) => {
                 checked.extend(unchecked(object, &reason));
@@ -462,6 +528,15 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
     Ok(finish(plan, checked))
 }
 
+/// A namespaced function module has no verified path; the refusal text is the object contract's.
+fn namespaced_func(object: &CheckObject) -> Option<String> {
+    if object.kind != ObjectKind::Func || !object.name.starts_with('/') {
+        return None;
+    }
+
+    object.kind.object_uri(&object.name, Some("")).err()
+}
+
 fn unchecked(object: &CheckObject, reason: &str) -> Checked {
     object
         .files
@@ -485,12 +560,12 @@ fn one_line(text: &str) -> String {
 }
 
 /// Returns the object URI and the source URI of each file; `Err` is the reason no request is sent.
-fn uris(object: &CheckObject) -> Result<(String, Vec<String>), String> {
-    let uri = object.kind.object_uri(&object.name, None)?;
+fn uris(object: &CheckObject, group: Option<&str>) -> Result<(String, Vec<String>), String> {
+    let uri = object.kind.object_uri(&object.name, group)?;
     let sources = object
         .files
         .iter()
-        .map(|file| object.kind.source_uri(&object.name, None, file.include))
+        .map(|file| object.kind.source_uri(&object.name, group, file.include))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok((uri, sources))
