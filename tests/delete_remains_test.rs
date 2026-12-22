@@ -1,14 +1,15 @@
 //! `delete CLAS <NAME> --remains`, the planning half: guards, gate, snippet, simulate and bound.
 mod common;
 use abapreach::backend::BackendKind;
+use abapreach::cli::DeleteKind::{Clas, Prog};
 use abapreach::cli::DeleteTarget;
 use abapreach::config::Connection;
 use abapreach::domain::Outcome;
 use abapreach::operation::delete::{self, Context, DeleteReport, DeleteStatus, Plan};
 use abapreach::operation::delete_adt::Opener;
 use abapreach::operation::delete_remains::{
-    GATE_PREVIEWS, MAX_REMAINS_ROWS, RemainsDelete, RemainsEnv, SESSION_PREVIEWS,
-    SIMULATE_PREVIEWS, batch_snippet,
+    GATE_PREVIEWS, MAX_REMAINS_ROWS, PROG_GATE_PREVIEWS, PlannedRow, RemainsDelete, RemainsEnv,
+    SESSION_PREVIEWS, SIMULATE_PREVIEWS, batch_snippet as prog_snippet,
 };
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::run::{RunResult, Verdict};
@@ -48,6 +49,29 @@ fn gate(name: &str, spec: &str, repo: &[&str], trdir: &[&str]) -> Vec<Reply> {
         Ok(Response::text(200, preview(&[("PROGNAME", &rv)]))),
         Ok(Response::text(200, preview(&[("NAME", &dv)]))),
     ]
+}
+fn prog_gate(name: &str, tadir: bool, states: &[&str], trdir: bool) -> Vec<Reply> {
+    let z: &[Option<&str>] = &[];
+    let (p, o, n, d): (&[_], &[_], &[_], &[_]) = if tadir {
+        (&[Some("R3TR")], &[Some("PROG")], &[Some(name)], &[Some("")])
+    } else {
+        (z, z, z, z)
+    };
+    let st: Vec<_> = states.iter().map(|s| Some(*s)).collect();
+    let pg = vec![Some(name); states.len()];
+    let one = [Some(name)];
+    let d = preview(&[("PGMID", p), ("OBJECT", o), ("OBJ_NAME", n), ("DELFLAG", d)]);
+    let s = preview(&[("PROGNAME", &pg), ("R3STATE", &st)]);
+    let t = preview(&[("NAME", if trdir { &one[..] } else { z })]);
+    [d, s, t].map(|b| Ok(Response::text(200, b))).to_vec()
+}
+fn batch_snippet(rows: &[(String, Vec<String>)]) -> String {
+    let f = |(n, v): &(String, Vec<String>)| (Clas, n.clone(), v.clone(), true);
+    prog_snippet(&rows.iter().map(f).collect::<Vec<_>>())
+}
+fn pr(n: &str, f: u8) -> PlannedRow {
+    let l = if f != 2 { vec![n.into()] } else { vec![] };
+    (Prog, n.into(), l, f != 1)
 }
 fn sim() -> Vec<Reply> {
     let t000 = preview(&[
@@ -361,7 +385,7 @@ fn a_batch_over_the_bound_stops_before_any_request() {
     assert_eq!(outcome.exit, 2);
     assert_eq!(
         outcome.stderr.trim(),
-        "STOP: --remains takes at most 8 classes per command; split the batch"
+        "STOP: --remains takes at most 8 rows per command; split the batch"
     );
 }
 #[test]
@@ -1429,4 +1453,153 @@ fn a_plan_made_before_a_partial_run_answers_plan_changed_and_a_new_simulate_plan
     assert_ne!(new_hash, old_hash);
     let plan = report.plan.expect("plan");
     assert_eq!(plan.objects[0].2, new_hash);
+}
+#[test]
+fn the_prog_gate_decides_each_shape_by_trdir_reposrc_state_and_tadir() {
+    let sh = [
+        ("Z1", false, &[][..], true),
+        ("Z2", true, &["A"][..], false),
+        ("Z3", true, &["I"][..], false),
+        ("Z4", false, &["I"][..], false),
+        ("Z5", true, &[][..], false),
+        ("Z6", false, &[][..], false),
+    ];
+    let mut r = Vec::new();
+    for &(n, t, s, d) in &sh {
+        r.extend(prog_gate(n, t, s, d));
+    }
+    r.extend(sim());
+    let ns: Vec<String> = sh.iter().map(|(n, ..)| format!("PROG:{n}")).collect();
+    let (_, rep) = plan_run(r, &ns.iter().map(String::as_str).collect::<Vec<_>>());
+    let row = |n: &str| row_output(&rep.outcome.stdout, n);
+    let (rej, ok) = ("DELETE_SIM: REJECTED", "DELETE_SIM: SIMULATED_OK");
+    let td = |n: &str| format!("WILL REMOVE TADIR entry of {n} if its package is $TMP");
+    let still = "still exists; --remains removes only the remains of a half-deleted program; delete it without --remains";
+    let odd = "has a source row that is not inactive-only (REPOSRC R3STATE A) and no TRDIR row; --remains does not know this shape";
+    has(&row("Z1"), &[rej, &format!("PROG Z1 {still}")]);
+    has(&row("Z2"), &[rej, &format!("PROG Z2 {odd}")]);
+    has(&row("Z3"), &[ok, "WILL REMOVE Z3", &td("Z3")]);
+    let (z4, z5) = (row("Z4"), row("Z5"));
+    has(&z4, &[ok, "WILL REMOVE Z4"]);
+    has(&z5, &[ok, &td("Z5")]);
+    assert!(!z4.contains(&td("Z4")) && !z5.lines().any(|l| l == "WILL REMOVE Z5"));
+    assert!(row("Z6").contains("DELETE_SIM: NOT_FOUND"));
+    let snip = prog_snippet(&[pr("Z3", 3), pr("Z4", 1), pr("Z5", 2)]);
+    assert_eq!(snippet_from(&rep.outcome.stdout), snip);
+    let pl = rep.plan.expect("plan");
+    assert_eq!(pl.objects.len(), 3);
+    for x in &pl.objects {
+        assert!(x.0 == "PROG" && x.2 == sha256(&snip));
+    }
+}
+#[test]
+fn a_prog_evidence_read_that_cannot_tell_rejects_the_row() {
+    let col = preview(&[("PROGNAME", &[Some("ZP_COL")])]);
+    let (pc, rs) = ([Some("ZP_CAP"); 3], [Some("I"); 3]);
+    let cap = preview(&[("PROGNAME", &pc), ("R3STATE", &rs)]);
+    let diff = preview(&[("PROGNAME", &[Some("ZP_OTHER")]), ("R3STATE", &[Some("I")])]);
+    let cs = [
+        ("ZP_COL", col, "ERROR: REPOSRC"),
+        ("ZP_CAP", cap, "REPOSRC returned the row limit of 3"),
+        ("ZP_DIFF", diff, "REPOSRC returned a different program"),
+    ];
+    let mut r = Vec::new();
+    for (n, b, _) in &cs {
+        let mut g = prog_gate(n, false, &[], false);
+        g[1] = Ok(Response::text(200, b.clone()));
+        r.extend(g);
+    }
+    let (tr, rep) = plan_run(r, &["PROG:ZP_COL", "PROG:ZP_CAP", "PROG:ZP_DIFF"]);
+    for (n, _, why) in cs {
+        let row = row_output(&rep.outcome.stdout, n);
+        has(&row, &["DELETE_SIM: REJECTED", why]);
+    }
+    assert_eq!(tr.calls.len(), 3 * PROG_GATE_PREVIEWS);
+    assert_eq!(rep.plan.expect("plan").objects.len(), 0);
+}
+#[test]
+fn the_prog_snippet_runs_delete_report_state_i_and_the_guarded_prog_tadir_step() {
+    let text = prog_snippet(&[pr("ZP_A", 3), pr("ZP_B", 2), pr("ZP_C", 1)]);
+    assert!(run_snippet::check(&text).is_ok());
+    assert!(text.lines().all(|l| l.chars().count() <= MAX_LINE));
+    assert!(!text.contains("RS_DELETE_PROGRAM"));
+    let b: Vec<&str> = text.split("CLEAR lv_left.").skip(1).collect();
+    let at = |s: &str| b[0].find(s).expect(s);
+    let d = at("DELETE REPORT 'ZP_A' STATE 'I'.");
+    let f = at("IF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.");
+    let g = at("IF lv_left = abap_false AND sy-subrc = 0 AND lv_devclass = '$TMP'.");
+    assert!(d < f && f < g && b[0].contains("obj_name = 'ZP_A'"));
+    assert!(!b[1].contains("DELETE REPORT") && b[1].contains("obj_name = 'ZP_B'"));
+    assert!(!b[2].contains("obj_name = 'ZP_C'"));
+    for m in "object = 'PROG'\nwi_tadir_object       = 'PROG'\nAND delflag <> 'X'.".lines() {
+        assert!(b[..2].iter().all(|x| x.contains(m)), "{m}");
+    }
+    let clas = |t| (Clas, "ZCL_T".into(), vec![include("ZCL_T", "CM001")], t);
+    assert_eq!(prog_snippet(&[clas(true)]), prog_snippet(&[clas(false)]));
+}
+#[test]
+fn a_simulate_of_one_prog_row_sends_six_previews() {
+    let mut r = prog_gate("ZP_ONE", false, &["I"], false);
+    r.extend(sim());
+    let (tr, rep) = plan_run(r, &["PROG:ZP_ONE"]);
+    assert_eq!(tr.calls.len(), PROG_GATE_PREVIEWS + SIMULATE_PREVIEWS);
+    assert_eq!(tr.calls.len(), 6);
+    assert!(rep.plan.unwrap().objects[0].2 == sha256(&snippet_from(&rep.outcome.stdout)));
+}
+#[test]
+fn a_prog_only_batch_runs_once_and_each_row_gets_its_own_lines() {
+    let c = Connection::test_insecure();
+    let mut g = prog_gate("ZP_A", false, &["I"], false);
+    g.extend(prog_gate("ZP_B", true, &[], false));
+    let mut r = g.clone();
+    r.extend(sim());
+    let (_, rep) = plan_run(r, &["PROG:ZP_A", "PROG:ZP_B"]);
+    let snip = prog_snippet(&[pr("ZP_A", 1), pr("ZP_B", 2)]);
+    let rp = |n: &str, t: bool| prog_gate(n, t, &[], false).into_iter().take(2);
+    let read: Vec<Reply> = rp("ZP_A", false).chain(rp("ZP_B", true)).collect();
+    let la = "REMOVED ZP_A: inactive version";
+    let lb = "NOT_REMOVED ZP_B: TR_TADIR_INTERFACE sy-subrc 1";
+    let out = run_outcome(&format!("{la}\n{lb}"), "", 0, Some(Verdict::Ran));
+    let plan = rep.plan.expect("plan");
+    let seen = run_batch(&c, &plan, &["PROG:ZP_A", "PROG:ZP_B"], g, vec![read], out);
+    assert_eq!((seen.runs.get(), seen.opens.get()), (1, 1));
+    assert_eq!(seen.texts.borrow().front().unwrap(), &snip);
+    assert_eq!(seen.batch.calls.len(), 2 * PROG_GATE_PREVIEWS);
+    let rs = &seen.report.results;
+    assert!(rs[0].status == DeleteStatus::Deleted && rs[1].status == DeleteStatus::HalfDeleted);
+    let o = &seen.report.outcome.stdout;
+    let (ra, rb) = (row_output(o, "ZP_A"), row_output(o, "ZP_B"));
+    assert!(ra.contains(la) && ra.contains("DELETE: DELETED"));
+    assert!(rb.contains(lb) && rb.contains("DELETE: HALF_DELETED"));
+    assert!(!ra.contains("ZP_B") && !rb.contains("ZP_A"));
+    let hint = "PROG ZP_B is half-deleted: object directory entry (TADIR); delete PROG:ZP_B --remains can remove them if its source is inactive-only and its package is $TMP";
+    assert_eq!(rs[1].reason.as_deref(), Some(hint));
+}
+#[test]
+fn a_batch_that_mixes_clas_and_prog_rows_is_refused_before_any_request() {
+    let mut t = ScriptedTransport::replies(vec![]);
+    let (c, p) = (Connection::test_insecure(), Policies::default());
+    let env = RemainsEnv::of(&c, BackendKind::RfcSadt, CancelFlag::new());
+    let mut b = RemainsDelete::new(&mut t, env);
+    let ts = ["CLAS:ZCL_A".parse().unwrap(), "PROG:ZP_A".parse().unwrap()];
+    let path = tempfile::tempdir().unwrap().path().join("plan.json");
+    let ctx = context_of(&c, &p);
+    let o = delete::run_until(&mut b, &ctx, &ts, None, true, &path, &mut || false);
+    assert!(t.calls.is_empty());
+    let stop = "STOP: --remains takes rows of one kind per command (CLAS or PROG); split the batch";
+    assert_eq!((o.exit, o.stderr.trim()), (2, stop));
+}
+#[test]
+fn a_tadir_row_that_appears_after_the_simulate_changes_the_hash_and_the_run_answers_plan_changed() {
+    let c = Connection::test_insecure();
+    let mut r = prog_gate("ZP", false, &["I"], false);
+    r.extend(sim());
+    let (_, rep) = plan_run(r, &["PROG:ZP"]);
+    let g = prog_gate("ZP", true, &["I"], false);
+    let seen = check_batch(&c, &rep.plan.expect("plan"), &["PROG:ZP"], g, true);
+    let row = row_output(&seen.report.outcome.stdout, "ZP");
+    assert!(row.contains("Plan changed since simulate; simulate again"));
+    assert!(row.contains("DELETE: REJECTED"));
+    assert_eq!(seen.batch.calls.len(), PROG_GATE_PREVIEWS);
+    assert_eq!(seen.opens.get(), 0);
 }

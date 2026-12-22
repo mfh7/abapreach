@@ -13,7 +13,7 @@ use crate::operation::payload::Kind;
 use crate::operation::read_table::{ReadTableError, fetch};
 use crate::operation::runner_template::OutType;
 use crate::transport::{SadtTransport, TransportError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The only tables a preview of this module reads, in the order of [`Table`].
 pub const FIXED_TABLES: [&str; 12] = [
@@ -582,6 +582,66 @@ pub fn program_source_rows(transport: &mut dyn SadtTransport, name: &str) -> Res
             Err(format!("REPOSRC {message}"))
         }
     }
+}
+
+/// The distinct `R3STATE` values of the source rows of the program `name`, sorted and upper-case,
+/// from one preview: a program whose `TRDIR` row is gone but whose source rows remain. A reply
+/// that does not name `PROGNAME` and `R3STATE`, returns the row cap, or names another program
+/// cannot tell the states and is an `Err` starting with `REPOSRC`.
+pub fn program_source_states(
+    transport: &mut dyn SadtTransport,
+    name: &str,
+) -> Result<Vec<String>, String> {
+    const ROW_LIMIT: u32 = 3;
+    let upper = name.to_ascii_uppercase();
+    let name = literal_within(&upper, 40).map_err(|reason| format!("REPOSRC {reason}"))?;
+    let body = format!("SELECT PROGNAME, R3STATE FROM REPOSRC WHERE PROGNAME = '{name}'");
+    let data = fetch(transport, Table::Reposrc.name(), &body, ROW_LIMIT)
+        .map_err(|error| describe(Table::Reposrc, &error))?;
+    let (Some(program), Some(state)) = (
+        data.columns.iter().position(|column| column == "PROGNAME"),
+        data.columns.iter().position(|column| column == "R3STATE"),
+    ) else {
+        return Err("REPOSRC answered without the expected columns".to_owned());
+    };
+    if data.rows.len() >= ROW_LIMIT as usize {
+        return Err(format!("REPOSRC returned the row limit of {ROW_LIMIT}"));
+    }
+    let mut states: BTreeSet<String> = BTreeSet::new();
+    for row in &data.rows {
+        let Some(got) = row.get(program) else {
+            return Err(NO_PROGRAM.to_owned());
+        };
+        let got = got.trim().to_ascii_uppercase();
+        if got.is_empty() {
+            return Err(NO_PROGRAM.to_owned());
+        }
+        if !got.eq_ignore_ascii_case(name) {
+            return Err("REPOSRC returned a different program".to_owned());
+        }
+        let Some(value) = row.get(state) else {
+            return Err("REPOSRC answered without a source state".to_owned());
+        };
+        states.insert(value.trim().to_ascii_uppercase());
+    }
+    Ok(states.into_iter().collect())
+}
+
+/// Whether `TRDIR` still holds a row for the program `name`, from one preview: an existing
+/// program, which `--remains` refuses. `Err` is the reason it could not be read, starting with
+/// `TRDIR`.
+pub fn program_trdir_row(transport: &mut dyn SadtTransport, name: &str) -> Result<bool, String> {
+    let upper = name.to_ascii_uppercase();
+    let name = literal_within(&upper, 40).map_err(|reason| format!("TRDIR {reason}"))?;
+    probe(
+        transport,
+        Table::Trdir,
+        "NAME",
+        &format!("NAME = '{name}'"),
+        "NAME",
+        name,
+    )
+    .map(|row| row.is_some())
 }
 
 /// Whether `rest` is the suffix of a class-pool include: two characters starting with `C` (`CP`,

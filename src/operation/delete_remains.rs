@@ -13,7 +13,8 @@ use crate::operation::run::{DEFAULT_TIMEOUT_SECS, RunResult, Verdict};
 use crate::operation::run_plan::{RawArgs, RunArgs};
 use crate::operation::run_runner::{DEFAULT_MAX_OUTPUT, RunCall, RunSettings, unix_now};
 use crate::operation::runner_evidence::{
-    Includes, class_row, directory_row, runner_class_includes, runner_class_trdir_includes,
+    Includes, class_row, directory_row, program_source_rows, program_source_states,
+    program_trdir_row, runner_class_includes, runner_class_trdir_includes,
 };
 use crate::operation::runner_route::random_nonce;
 use crate::transport::SadtTransport;
@@ -25,13 +26,15 @@ use std::collections::BTreeSet;
 pub const SESSION_PREVIEWS: usize = 35;
 /// One snippet simulate: `check_client` reads `T000`, `preflight` reads `T000` and `TRNSPACE`.
 pub const SIMULATE_PREVIEWS: usize = 3;
-/// The previews the gate sends per member: TADIR, SEOCLASS, REPOSRC and TRDIR.
+/// The previews the gate sends per CLAS member: TADIR, SEOCLASS, REPOSRC and TRDIR.
 pub const GATE_PREVIEWS: usize = 4;
+/// The previews the gate sends per PROG member: TADIR, REPOSRC states and TRDIR.
+pub const PROG_GATE_PREVIEWS: usize = 3;
 /// The most classes per batch: the batch session's one preview budget after one snippet simulate.
 pub const MAX_REMAINS_ROWS: usize = (SESSION_PREVIEWS - SIMULATE_PREVIEWS) / GATE_PREVIEWS;
 const HALF_DELETED_TADIR: &str = "object directory entry (TADIR)";
 const NOT_YET: &str = "--remains cannot delete yet";
-const NOT_CLAS: &str = "--remains removes only the remains of a half-deleted CLAS;";
+const OTHER_KIND: &str = "--remains removes only the remains of a half-deleted CLAS or PROG;";
 /// The length of a `sha256_hex` digest, the format of the batch hash.
 const HASH_LEN: usize = 64;
 
@@ -54,13 +57,18 @@ impl RemainsEnv {
     }
 }
 enum GateRow {
-    Planned { includes: Vec<String> },
+    Planned { includes: Vec<String>, tadir: bool },
     HalfDeleted,
     NotFound,
     Rejected(String),
 }
 
-struct Gate(Vec<(String, GateRow)>, String, Vec<String>, Option<usize>);
+struct Gate(
+    Vec<(DeleteKind, String, GateRow)>,
+    String,
+    Vec<String>,
+    Option<usize>,
+);
 enum Answer {
     Clean,
     Remains(String),
@@ -82,7 +90,7 @@ enum BatchState {
 pub struct RemainsDelete<'a> {
     transport: &'a mut dyn SadtTransport,
     env: RemainsEnv,
-    members: Vec<String>,
+    members: Vec<(DeleteKind, String)>,
     gate: Option<Gate>,
     open: Option<&'a mut Opener<'a>>,
     run: Option<&'a mut (dyn FnMut(&str) -> RunResult + 'a)>,
@@ -120,14 +128,14 @@ impl<'a> RemainsDelete<'a> {
             return;
         }
         let members = std::mem::take(&mut self.members);
-        let mut rows: Vec<(String, GateRow)> = Vec::new();
-        let mut planned: Vec<(String, Vec<String>)> = Vec::new();
-        for member in members {
-            let answer = self.gate_member(&member);
-            if let GateRow::Planned { includes } = &answer {
-                planned.push((member.clone(), includes.clone()));
+        let mut rows: Vec<(DeleteKind, String, GateRow)> = Vec::new();
+        let mut planned: Vec<PlannedRow> = Vec::new();
+        for (kind, member) in members {
+            let answer = self.gate_member(kind, &member);
+            if let GateRow::Planned { includes, tadir } = &answer {
+                planned.push((kind, member.clone(), includes.clone(), *tadir));
             }
-            rows.push((member, answer));
+            rows.push((kind, member, answer));
         }
         let (mut hash, mut runner, mut first) = (String::new(), Vec::new(), None);
         if !planned.is_empty() {
@@ -137,10 +145,10 @@ impl<'a> RemainsDelete<'a> {
                     runner = got_runner;
                     first = rows
                         .iter()
-                        .position(|(_, row)| matches!(row, GateRow::Planned { .. }));
+                        .position(|(_, _, row)| matches!(row, GateRow::Planned { .. }));
                 }
                 Err(reason) => {
-                    for (_, row) in &mut rows {
+                    for (_, _, row) in &mut rows {
                         if matches!(row, GateRow::Planned { .. }) {
                             *row = GateRow::Rejected(reason.clone());
                         }
@@ -150,7 +158,10 @@ impl<'a> RemainsDelete<'a> {
         }
         self.gate = Some(Gate(rows, hash, runner, first));
     }
-    fn gate_member(&mut self, name: &str) -> GateRow {
+    fn gate_member(&mut self, kind: DeleteKind, name: &str) -> GateRow {
+        if kind == DeleteKind::Prog {
+            return self.gate_program(name);
+        }
         let directory = directory_row(&mut *self.transport, "CLAS", name);
         let class = class_row(&mut *self.transport, name);
         let sources = runner_class_includes(&mut *self.transport, name);
@@ -179,10 +190,57 @@ impl<'a> RemainsDelete<'a> {
         let set: BTreeSet<String> = sources.into_iter().chain(subc).collect();
         let includes: Vec<String> = set.into_iter().collect();
         if !includes.is_empty() {
-            return GateRow::Planned { includes };
+            return GateRow::Planned {
+                includes,
+                tadir: directory,
+            };
         }
         if directory {
             return GateRow::HalfDeleted;
+        }
+        GateRow::NotFound
+    }
+    /// The PROG gate: three previews, always all three, then the decision table of D-927.
+    fn gate_program(&mut self, name: &str) -> GateRow {
+        let directory = directory_row(&mut *self.transport, "PROG", name);
+        let states = program_source_states(&mut *self.transport, name);
+        let trdir = program_trdir_row(&mut *self.transport, name);
+        let directory = match directory {
+            Ok(found) => found,
+            Err(reason) => return GateRow::Rejected(reason),
+        };
+        let states = match states {
+            Ok(found) => found,
+            Err(reason) => return GateRow::Rejected(reason),
+        };
+        let trdir = match trdir {
+            Ok(found) => found,
+            Err(reason) => return GateRow::Rejected(reason),
+        };
+        if trdir {
+            return GateRow::Rejected(format!(
+                "PROG {name} still exists; --remains removes only the remains of a half-deleted \
+                 program; delete it without --remains"
+            ));
+        }
+        if !states.is_empty() && states != ["I"] {
+            return GateRow::Rejected(format!(
+                "PROG {name} has a source row that is not inactive-only (REPOSRC R3STATE {}) and \
+                 no TRDIR row; --remains does not know this shape",
+                states.join(",")
+            ));
+        }
+        if !states.is_empty() {
+            return GateRow::Planned {
+                includes: vec![name.to_owned()],
+                tadir: directory,
+            };
+        }
+        if directory {
+            return GateRow::Planned {
+                includes: Vec::new(),
+                tadir: true,
+            };
         }
         GateRow::NotFound
     }
@@ -250,31 +308,53 @@ fn includes_of(
     }
 }
 
+/// One planned member of a batch: its kind, its name, the names its snippet steps remove
+/// (`<NAME>` for a program, the includes of a class) and whether the TADIR step is planned.
+pub type PlannedRow = (DeleteKind, String, Vec<String>, bool);
+
 /// The snippet text of one batch: every name is a safe ABAP literal that passed the prefix and
 /// suffix check; no `tadir_devclass`/`corrnumber`, which would ask for a request. The package of
-/// each class is read at run time, so the gate needs no extra preview.
-pub fn batch_snippet(planned: &[(String, Vec<String>)]) -> String {
+/// each class or program is read at run time, so the gate needs no extra preview. A `Clas` row
+/// renders the class-pool includes and always its TADIR step; a `Prog` row renders the
+/// inactive-version delete of its report step, when planned, and its TADIR step only when the
+/// gate saw a TADIR row of that program.
+pub fn batch_snippet(planned: &[PlannedRow]) -> String {
     const CALL: &str = "CALL FUNCTION 'RS_DELETE_PROGRAM'\n  EXPORTING\n    program                    = '{include}'\n    suppress_popup             = 'X'\n    force_delete_used_includes = 'X'\n  EXCEPTIONS\n    enqueue_lock               = 1\n    object_not_found           = 2\n    permission_failure         = 3\n    reject_deletion            = 4\n    OTHERS                     = 5.\nlv_rc = sy-subrc.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {include}| ELSE |NOT_REMOVED {include}: RS_DELETE_PROGRAM sy-subrc { sy-subrc } message { sy-msgid } { sy-msgno }| ) ).\nCOMMIT WORK.\nIF lv_rc = 2.\nDELETE REPORT '{include}' STATE 'I'.\nlv_rc = sy-subrc.\nprint( COND string( WHEN lv_rc = 0 THEN |REMOVED {include}: inactive version| ELSE |NOT_REMOVED {include}: DELETE REPORT STATE I sy-subrc { lv_rc }| ) ).\nIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.\nCOMMIT WORK.\nELSEIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.";
-    const TADIR: &str = "CLEAR lv_devclass.\nSELECT SINGLE devclass FROM tadir INTO lv_devclass WHERE pgmid = 'R3TR' AND object = 'CLAS' AND obj_name = '{name}' AND delflag <> 'X'.\nIF lv_left = abap_false AND sy-subrc = 0 AND lv_devclass = '$TMP'.\nCALL FUNCTION 'TR_TADIR_INTERFACE'\n  EXPORTING\n    wi_delete_tadir_entry = 'X'\n    wi_tadir_pgmid        = 'R3TR'\n    wi_tadir_object       = 'CLAS'\n    wi_tadir_obj_name     = '{name}'\n    wi_test_modus         = ' '\n  EXCEPTIONS\n    OTHERS                = 1.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {name}: TADIR entry| ELSE |NOT_REMOVED {name}: TR_TADIR_INTERFACE sy-subrc { sy-subrc }| ) ).\nCOMMIT WORK.\nENDIF.";
+    const TADIR: &str = "CLEAR lv_devclass.\nSELECT SINGLE devclass FROM tadir INTO lv_devclass WHERE pgmid = 'R3TR' AND object = '{object}' AND obj_name = '{name}' AND delflag <> 'X'.\nIF lv_left = abap_false AND sy-subrc = 0 AND lv_devclass = '$TMP'.\nCALL FUNCTION 'TR_TADIR_INTERFACE'\n  EXPORTING\n    wi_delete_tadir_entry = 'X'\n    wi_tadir_pgmid        = 'R3TR'\n    wi_tadir_object       = '{object}'\n    wi_tadir_obj_name     = '{name}'\n    wi_test_modus         = ' '\n  EXCEPTIONS\n    OTHERS                = 1.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {name}: TADIR entry| ELSE |NOT_REMOVED {name}: TR_TADIR_INTERFACE sy-subrc { sy-subrc }| ) ).\nCOMMIT WORK.\nENDIF.";
+    const REPORT: &str = "DELETE REPORT '{name}' STATE 'I'.\nlv_rc = sy-subrc.\nprint( COND string( WHEN lv_rc = 0 THEN |REMOVED {name}: inactive version| ELSE |NOT_REMOVED {name}: DELETE REPORT STATE I sy-subrc { lv_rc }| ) ).\nIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.\nCOMMIT WORK.";
     let mut lines: Vec<String> = vec![
         "DATA lv_rc TYPE sy-subrc.".to_owned(),
         "DATA lv_devclass TYPE tadir-devclass.".to_owned(),
         "DATA lv_left TYPE abap_bool.".to_owned(),
     ];
-    for (name, includes) in planned {
+    for (kind, name, list, tadir) in planned {
         lines.push("CLEAR lv_left.".to_owned());
-        let includes: BTreeSet<&String> = includes.iter().collect();
-        for include in includes {
-            lines.push(CALL.replace("{include}", include));
+        match kind {
+            DeleteKind::Prog => {
+                if !list.is_empty() {
+                    lines.push(REPORT.replace("{name}", name));
+                }
+                if *tadir {
+                    lines.push(TADIR.replace("{object}", "PROG").replace("{name}", name));
+                }
+            }
+            _ => {
+                let includes: BTreeSet<&String> = list.iter().collect();
+                for include in includes {
+                    lines.push(CALL.replace("{include}", include));
+                }
+                lines.push(TADIR.replace("{object}", "CLAS").replace("{name}", name));
+            }
         }
-        lines.push(TADIR.replace("{name}", name));
     }
     lines.join("\n") + "\n"
 }
 
 impl DeleteBackend for RemainsDelete<'_> {
     fn inspect(&mut self, kind: DeleteKind, name: &str) -> Result<Option<ObjectFacts>, String> {
-        Err(format!("{NOT_CLAS} {kind} {name} is not a CLAS row"))
+        Err(format!(
+            "{OTHER_KIND} {kind} {name} is not a CLAS or PROG row"
+        ))
     }
     fn delete(&mut self, _kind: DeleteKind, _name: &str, _tr: Option<&str>) -> DeleteReply {
         DeleteReply::Rejected(NOT_YET.to_owned())
@@ -290,25 +370,45 @@ impl DeleteBackend for RemainsDelete<'_> {
         self.members = rows
             .iter()
             .filter(|(kind, name)| {
-                *kind == DeleteKind::Clas && !is_self(*kind, name, None) && in_scope(name)
+                matches!(kind, DeleteKind::Clas | DeleteKind::Prog)
+                    && !is_self(*kind, name, None)
+                    && in_scope(name)
             })
-            .map(|(_, name)| name.clone())
+            .cloned()
             .collect();
         if self.members.len() > MAX_REMAINS_ROWS {
             return Err(format!(
-                "--remains takes at most {MAX_REMAINS_ROWS} classes per command; split the batch"
+                "--remains takes at most {MAX_REMAINS_ROWS} rows per command; split the batch"
             ));
+        }
+        let class = self
+            .members
+            .iter()
+            .any(|(kind, _)| *kind == DeleteKind::Clas);
+        let program = self
+            .members
+            .iter()
+            .any(|(kind, _)| *kind == DeleteKind::Prog);
+        if class && program {
+            return Err(
+                "--remains takes rows of one kind per command (CLAS or PROG); split the batch"
+                    .to_owned(),
+            );
         }
         Ok(())
     }
     fn plans_in_run(&self, kind: DeleteKind) -> bool {
-        kind == DeleteKind::Clas
+        matches!(kind, DeleteKind::Clas | DeleteKind::Prog)
     }
     /// Keeps a bounded copy of the member hashes only: the plan file has no length limit on a
     /// hash, so a string that is not a digest length becomes the invalid marker `None`.
     fn preflight_hashes(&mut self, rows: &[(DeleteKind, &str, &str)]) {
-        for (_, name, hash) in rows {
-            if !self.members.iter().any(|member| member == *name) {
+        for (kind, name, hash) in rows {
+            if !self
+                .members
+                .iter()
+                .any(|(member_kind, member)| member_kind == kind && member == name)
+            {
                 continue;
             }
             self.row_hashes
@@ -316,26 +416,36 @@ impl DeleteBackend for RemainsDelete<'_> {
         }
     }
     fn plan_row(&mut self, kind: DeleteKind, name: &str, _tr: Option<&str>) -> RowPlan {
-        if kind != DeleteKind::Clas {
-            return RowPlan::Rejected(format!("{NOT_CLAS} {kind} {name} is not a CLAS row"));
+        if !matches!(kind, DeleteKind::Clas | DeleteKind::Prog) {
+            return RowPlan::Rejected(format!(
+                "{OTHER_KIND} {kind} {name} is not a CLAS or PROG row"
+            ));
         }
         self.gate_once();
         let Some(Gate(rows, hash, runner, first)) = &self.gate else {
             return RowPlan::Rejected("the --remains gate did not run".to_owned());
         };
-        let Some(index) = rows.iter().position(|(member, _)| member == name) else {
+        let Some(index) = rows
+            .iter()
+            .position(|(member_kind, member, _)| *member_kind == kind && member == name)
+        else {
             return RowPlan::Rejected(format!(
-                "CLAS {name} is not a member of this --remains batch"
+                "{kind} {name} is not a member of this --remains batch"
             ));
         };
-        match &rows[index].1 {
+        match &rows[index].2 {
             GateRow::Rejected(reason) => RowPlan::Rejected(reason.clone()),
             GateRow::HalfDeleted => RowPlan::HalfDeleted(HALF_DELETED_TADIR.to_owned()),
             GateRow::NotFound => RowPlan::NotFound,
-            GateRow::Planned { includes } => {
+            GateRow::Planned { includes, tadir } => {
                 let mut lines: Vec<String> = Vec::new();
                 for include in includes {
                     lines.push(format!("WILL REMOVE {include}"));
+                }
+                if kind == DeleteKind::Prog && *tadir {
+                    lines.push(format!(
+                        "WILL REMOVE TADIR entry of {name} if its package is $TMP"
+                    ));
                 }
                 if *first == Some(index) {
                     lines.extend(runner.iter().cloned());
@@ -349,10 +459,14 @@ impl DeleteBackend for RemainsDelete<'_> {
         }
     }
     fn half_deleted(&mut self, kind: DeleteKind, name: &str) -> Result<Option<String>, String> {
-        if kind != DeleteKind::Clas {
+        if !matches!(kind, DeleteKind::Clas | DeleteKind::Prog) {
             return Ok(None);
         }
-        let Some(index) = self.members.iter().position(|member| member == name) else {
+        let Some(index) = self
+            .members
+            .iter()
+            .position(|(member_kind, member)| *member_kind == kind && member == name)
+        else {
             return Ok(None);
         };
         match self.batch.as_ref() {
@@ -373,17 +487,23 @@ impl DeleteBackend for RemainsDelete<'_> {
     ) -> DeleteReply {
         self.pending_lines.clear();
 
-        if kind != DeleteKind::Clas {
-            return DeleteReply::Rejected(format!("{NOT_CLAS} {kind} {name} is not a CLAS row"));
+        if !matches!(kind, DeleteKind::Clas | DeleteKind::Prog) {
+            return DeleteReply::Rejected(format!(
+                "{OTHER_KIND} {kind} {name} is not a CLAS or PROG row"
+            ));
         }
 
         if is_self(kind, name, None) {
             return DeleteReply::Rejected(self_rejection(kind, name));
         }
 
-        let Some(index) = self.members.iter().position(|member| member == name) else {
+        let Some(index) = self
+            .members
+            .iter()
+            .position(|(member_kind, member)| *member_kind == kind && member == name)
+        else {
             return DeleteReply::Rejected(format!(
-                "CLAS {name} is not a member of this --remains batch"
+                "{kind} {name} is not a member of this --remains batch"
             ));
         };
 
@@ -424,29 +544,32 @@ impl RemainsDelete<'_> {
     /// read after it answers every member row, so later rows send nothing.
     fn start_batch(&mut self, plan_hash: &str) {
         let members = self.members.clone();
-        let mut planned = Vec::new();
+        let mut planned: Vec<PlannedRow> = Vec::new();
         let mut rows = Vec::new();
-        for member in &members {
-            let answer = self.gate_member(member);
-            if let GateRow::Planned { includes } = &answer {
-                planned.push((member.clone(), includes.clone()));
+        for (kind, member) in &members {
+            let answer = self.gate_member(*kind, member);
+            if let GateRow::Planned { includes, tadir } = &answer {
+                planned.push((*kind, member.clone(), includes.clone(), *tadir));
             }
-            rows.push((member.clone(), answer));
+            rows.push((*kind, member.clone(), answer));
         }
         let rejected =
             |text: String| BatchState::RejectedAll(text, vec![Vec::new(); members.len()]);
-        if let Some((member, reason)) = rows.iter().find_map(|(member, row)| match row {
-            GateRow::Rejected(reason) => Some((member.clone(), reason.clone())),
-            _ => None,
-        }) {
-            let text =
-                format!("the check before the run failed for CLAS {member}: {reason}; nothing ran");
+        if let Some((kind, member, reason)) =
+            rows.iter().find_map(|(kind, member, row)| match row {
+                GateRow::Rejected(reason) => Some((*kind, member.clone(), reason.clone())),
+                _ => None,
+            })
+        {
+            let text = format!(
+                "the check before the run failed for {kind} {member}: {reason}; nothing ran"
+            );
             self.batch = Some(rejected(text));
             return;
         }
         let all_planned = rows
             .iter()
-            .all(|(_, row)| matches!(row, GateRow::Planned { .. }));
+            .all(|(_, _, row)| matches!(row, GateRow::Planned { .. }));
         let snippet = batch_snippet(&planned);
         let hash = sha256_hex(&snippet);
         let stored_mismatch = self
@@ -521,23 +644,27 @@ impl RemainsDelete<'_> {
         };
         RunCall::new(&settings).execute(&mut *self.transport, None, open)
     }
-    fn read_after_run(&mut self, members: &[String], verdict: Verdict) -> Vec<Answer> {
+    fn read_after_run(
+        &mut self,
+        members: &[(DeleteKind, String)],
+        verdict: Verdict,
+    ) -> Vec<Answer> {
         let list = members
             .iter()
-            .map(|member| format!("CLAS {member}"))
+            .map(|(kind, member)| format!("{kind} {member}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let text_of = |member: &str, reason: &str| {
+        let text_of = |kind: DeleteKind, member: &str, reason: &str| {
             format!(
-                "the read after the run failed for CLAS {member}: {reason}; the run verdict was {}; \
-                 the batch members were {list}",
+                "the read after the run failed for {kind} {member}: {reason}; the run verdict was \
+                 {}; the batch members were {list}",
                 verdict.token()
             )
         };
         let cannot = |reason: &str| -> Vec<Answer> {
             members
                 .iter()
-                .map(|member| Answer::CannotTell(text_of(member, reason)))
+                .map(|(kind, member)| Answer::CannotTell(text_of(*kind, member, reason)))
                 .collect()
         };
         let Some(open) = self.open.as_deref_mut() else {
@@ -549,15 +676,18 @@ impl RemainsDelete<'_> {
         };
         let mut answers = Vec::with_capacity(members.len());
         let mut stopped: Option<String> = None;
-        for member in members {
+        for (kind, member) in members {
             let read = match &stopped {
                 Some(reason) => Err(reason.clone()),
-                None => read_member(&mut *session, member),
+                None => match kind {
+                    DeleteKind::Prog => read_member_program(&mut *session, member),
+                    _ => read_member(&mut *session, member),
+                },
             };
             match read {
                 Ok(answer) => answers.push(answer),
                 Err(reason) => {
-                    answers.push(Answer::CannotTell(text_of(member, &reason)));
+                    answers.push(Answer::CannotTell(text_of(*kind, member, &reason)));
                     stopped = Some(reason);
                 }
             }
@@ -580,8 +710,8 @@ fn run_text(result: &RunResult) -> String {
 }
 
 fn distribute_lines(
-    members: &[String],
-    planned: &[(String, Vec<String>)],
+    members: &[(DeleteKind, String)],
+    planned: &[PlannedRow],
     result: &RunResult,
 ) -> Vec<Vec<String>> {
     let mut lines: Vec<Vec<String>> = vec![Vec::new(); members.len()];
@@ -594,8 +724,8 @@ fn distribute_lines(
             .and_then(|name| {
                 planned
                     .iter()
-                    .position(|(_, includes)| includes.iter().any(|include| include == name))
-                    .or_else(|| members.iter().position(|member| member == name))
+                    .position(|(_, _, list, _)| list.iter().any(|include| include == name))
+                    .or_else(|| members.iter().position(|(_, member)| member == name))
             })
             .unwrap_or(0);
         lines[index].push(line.to_owned());
@@ -641,6 +771,24 @@ fn read_member(transport: &mut dyn SadtTransport, name: &str) -> Result<Answer, 
             "{count} class-pool includes ({})",
             include_list(&names)
         ));
+    }
+    Ok(if parts.is_empty() {
+        Answer::Clean
+    } else {
+        Answer::Remains(parts.join(" and "))
+    })
+}
+
+/// The read after the run of a `PROG` row: its `TADIR` row and its `REPOSRC` rows, two previews.
+fn read_member_program(transport: &mut dyn SadtTransport, name: &str) -> Result<Answer, String> {
+    let tadir = directory_row(transport, "PROG", name)?;
+    let sources = program_source_rows(transport, name)?;
+    let mut parts = Vec::new();
+    if tadir {
+        parts.push("object directory entry (TADIR)".to_owned());
+    }
+    if sources {
+        parts.push("source rows (REPOSRC)".to_owned());
     }
     Ok(if parts.is_empty() {
         Answer::Clean
