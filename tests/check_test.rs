@@ -69,6 +69,16 @@ fn line(plan: &check::Plan, path: &str) -> (Verdict, String) {
     (results[0].verdict, results[0].lines.join("\n"))
 }
 
+fn lines(text: &str) -> Vec<String> {
+    text.split('\n').map(str::to_owned).collect()
+}
+
+fn search(group: &str, module: &str) -> String {
+    format!(
+        r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core"><adtcore:objectReference adtcore:type="FUGR/FF" adtcore:name="{module}" adtcore:uri="/sap/bc/adt/functions/groups/{group}/fmodules/{module}"/></adtcore:objectReferences>"#
+    )
+}
+
 #[test]
 fn abapgit_file_names_map_to_their_object() {
     assert_eq!(
@@ -185,21 +195,374 @@ fn a_name_the_abapgit_rule_rejects_is_checked_as_the_object_its_content_declares
 }
 
 #[test]
-fn a_function_module_source_under_a_free_name_is_skipped_until_function_checking_exists() {
+fn every_header_form_of_a_function_module_is_rewritten_to_adt_spelling_on_its_own_line() {
     let dir = tempfile::tempdir().unwrap();
+    let input = r##"FUNCTION zfm. "#EC *
+*"----------------------------------------------------------------------
+*"*"Lokale Schnittstelle:
+*"  IMPORTING
+*"     REFERENCE(I_REF) TYPE RSD_IOBJNM
+*"     VALUE(I_UNTYPED)
+*"     REFERENCE(I_REF_UNTYPED) DEFAULT 'X'
+*"     VALUE(I_WRAP) TYPE CHAR10
+*"       OPTIONAL
+*"     VALUE(I_TAB) TYPE TABLE
+*"     VALUE(I_R) TYPE REF TO CL_RSBK_DTP
+*"     VALUE(I_LIKE) LIKE DISVARIANT
+*"     VALUE(I_LIKE_STRUCT) LIKE DISVARIANT STRUCTURE
+*"       DISVARIANT
+*"     VALUE(I_DEFAULT)
+*"       DEFAULT 'X'
+*"  EXPORTING
+*"     REFERENCE(E_OUT) TYPE CHAR20
+*"  CHANGING
+*"     VALUE(C_CH) TYPE CHAR10
+*"  TABLES
+*"      T_STRUCT STRUCTURE DSELC
+*"      T_UNTYPED OPTIONAL
+*"      T_LIKE LIKE DISVARIANT
+*"      T_TYPED TYPE TABLE
+*"  EXCEPTIONS
+*"      NOT_FOUND
+*"  RAISING
+*"      CX_STATIC_CHECK
+*"----------------------------------------------------------------------
+  WRITE 'x'.
+ENDFUNCTION.
+"##;
+    let expected = r##"FUNCTION zfm
 
-    write(dir.path(), "fm.abap", "FUNCTION zfm.\n");
+
+  IMPORTING
+     I_REF TYPE RSD_IOBJNM
+     VALUE(I_UNTYPED) TYPE any ##ADT_PARAMETER_UNTYPED
+     I_REF_UNTYPED TYPE any DEFAULT 'X' ##ADT_PARAMETER_UNTYPED
+     VALUE(I_WRAP) TYPE CHAR10
+       OPTIONAL
+     VALUE(I_TAB) TYPE TABLE
+     VALUE(I_R) TYPE REF TO CL_RSBK_DTP
+     VALUE(I_LIKE) LIKE DISVARIANT
+     VALUE(I_LIKE_STRUCT) LIKE DISVARIANT
+
+     VALUE(I_DEFAULT) TYPE any
+       DEFAULT 'X' ##ADT_PARAMETER_UNTYPED
+  EXPORTING
+     E_OUT TYPE CHAR20
+  CHANGING
+     VALUE(C_CH) TYPE CHAR10
+  TABLES
+      T_STRUCT LIKE DSELC
+      T_UNTYPED TYPE STANDARD TABLE OPTIONAL ##ADT_PARAMETER_UNTYPED
+      T_LIKE LIKE DISVARIANT
+      T_TYPED TYPE TABLE
+  EXCEPTIONS
+      NOT_FOUND
+  RAISING
+      CX_STATIC_CHECK. "#EC *
+
+  WRITE 'x'.
+ENDFUNCTION.
+"##;
+
+    write(dir.path(), "fm.abap", input);
+
+    let plan = check::plan(dir.path()).unwrap();
+    let rewritten = &plan.objects[0].files[0].lines;
+
+    assert_eq!(rewritten.len(), lines(input).len());
+    assert_eq!(rewritten, &lines(expected));
+}
+
+#[test]
+fn a_default_operand_named_like_a_section_and_one_holding_like_structure_keep_their_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = r##"FUNCTION zfm.
+*"---
+*"  IMPORTING
+*"     VALUE(I_OPERAND)
+*"       DEFAULT a LIKE b STRUCTURE c d
+*"     VALUE(I_RAISING) DEFAULT
+*"       RAISING
+*"  RAISING
+*"      CX_STATIC_CHECK
+*"---
+  WRITE 'x'.
+ENDFUNCTION.
+"##;
+    let expected = r##"FUNCTION zfm
+
+  IMPORTING
+     VALUE(I_OPERAND) TYPE any
+       DEFAULT a LIKE b STRUCTURE c d ##ADT_PARAMETER_UNTYPED
+     VALUE(I_RAISING) TYPE any DEFAULT
+       RAISING ##ADT_PARAMETER_UNTYPED
+  RAISING
+      CX_STATIC_CHECK.
+
+  WRITE 'x'.
+ENDFUNCTION.
+"##;
+
+    write(dir.path(), "fm.abap", input);
 
     let plan = check::plan(dir.path()).unwrap();
 
-    assert!(plan.objects.is_empty());
+    assert_eq!(plan.objects[0].files[0].lines, lines(expected));
+}
+
+#[test]
+fn a_like_structure_operand_named_like_a_modifier_keeps_the_modifier() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = r##"FUNCTION zfm.
+*"---
+*"  IMPORTING
+*"     A LIKE ls_data STRUCTURE optional OPTIONAL
+*"     C LIKE default STRUCTURE ty_row OPTIONAL
+*"---
+  WRITE 'x'.
+ENDFUNCTION.
+"##;
+    let expected = r##"FUNCTION zfm
+
+  IMPORTING
+     A LIKE ls_data OPTIONAL
+     C LIKE default OPTIONAL.
+
+  WRITE 'x'.
+ENDFUNCTION.
+"##;
+
+    write(dir.path(), "fm.abap", input);
+
+    let plan = check::plan(dir.path()).unwrap();
+
+    assert_eq!(plan.objects[0].files[0].lines, lines(expected));
+}
+
+#[test]
+fn an_adt_format_function_and_a_header_without_entries_are_sent_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let adt = "FUNCTION zfm\n  IMPORTING\n    VALUE(iv) TYPE i.\n  WRITE 'x'.\nENDFUNCTION.\n";
+
+    write(dir.path(), "adt.abap", adt);
+
+    let plan = check::plan(dir.path()).unwrap();
+
+    assert_eq!(plan.objects[0].files[0].lines, lines(adt));
+
+    let dir = tempfile::tempdir().unwrap();
+    let empty_header = concat!(
+        "FUNCTION zfm. \"#EC *\r\n",
+        "*\"---\r\n",
+        "*\"*\"Local Interface:\r\n",
+        "*\"---\r\n",
+        "  WRITE 'x'.\r\n",
+        "ENDFUNCTION.\r\n",
+    );
+
+    write(dir.path(), "fm.abap", empty_header);
+
+    let plan = check::plan(dir.path()).unwrap();
+
     assert_eq!(
-        line(&plan, "fm.abap"),
-        (
-            Verdict::Skipped,
-            "SKIPPED fm.abap: function module files are not checked yet".to_owned()
+        plan.objects[0].files[0].lines,
+        lines(concat!(
+            "FUNCTION zfm. \"#EC *\r\n",
+            "\r\n",
+            "\r\n",
+            "\r\n",
+            "  WRITE 'x'.\r\n",
+            "ENDFUNCTION.\r\n",
+        ))
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let stray = "FUNCTION zfm.\n*\"---\n  WRITE 'x'.\n*\" stray\nENDFUNCTION.\n";
+    write(dir.path(), "stray.abap", stray);
+
+    let plan = check::plan(dir.path()).unwrap();
+    let (verdict, text) = line(&plan, "stray.abap");
+
+    assert_eq!(verdict, Verdict::Unchecked);
+    assert!(
+        text.starts_with("UNCHECKED stray.abap: line 4 starts with *\""),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_function_module_source_under_a_free_name_is_checked_under_its_function_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let source =
+        "FUNCTION zfm.\n*\"  IMPORTING\n*\"     VALUE(i_a) TYPE c\n  WRITE 'x'.\nENDFUNCTION.\n";
+
+    write(dir.path(), "fm.abap", source);
+
+    let plan = check::plan(dir.path()).unwrap();
+
+    assert!(check::offline(&plan).is_none());
+
+    let error = concat!(
+        r#"<chkrun:checkMessage "#,
+        r#"chkrun:uri="/sap/bc/adt/functions/groups/zfg/fmodules/zfm/source/main#start=3,0" "#,
+        r#"chkrun:type="E" chkrun:shortText="bad"/>"#,
+    );
+    let replies = vec![
+        reply(search("zfg", "zfm")),
+        reply(report("processed", "", error)),
+    ];
+    let mut transport = ScriptedTransport::replies(replies);
+    let outcome = check::run(&mut transport, &plan).unwrap();
+    let body = String::from_utf8(transport.calls[1].body.clone()).unwrap();
+
+    transport.assert_finished();
+    assert_eq!(transport.calls.len(), 2);
+    assert_eq!(
+        transport.calls[0].uri,
+        "/sap/bc/adt/repository/informationsystem/search?operation=quickSearch&query=ZFM&maxResults=10&objectType=FUGR%2FFF"
+    );
+    assert!(
+        body.contains("/sap/bc/adt/functions/groups/zfg/fmodules/zfm"),
+        "{body}"
+    );
+    assert_eq!(
+        outcome.stdout,
+        [
+            "E row 3: bad",
+            "ERROR fm.abap",
+            "SUMMARY: 1 files, 1 with errors, 0 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 1);
+}
+
+#[test]
+fn a_function_group_that_cannot_be_resolved_leaves_only_that_file_unchecked() {
+    let empty = r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core"/>"#;
+    let found_b = search("zfg", "zfm_b");
+    let (outcome, transport) = run_dir(
+        &[
+            ("a.abap", "FUNCTION zfm_a.\n  WRITE 'x'.\nENDFUNCTION.\n"),
+            ("b.abap", "FUNCTION zfm_b.\n  WRITE 'x'.\nENDFUNCTION.\n"),
+        ],
+        vec![
+            reply(empty),
+            reply(found_b),
+            reply(report("processed", "", "")),
+        ],
+    );
+
+    assert_eq!(transport.calls.len(), 3);
+    assert_eq!(
+        outcome.stdout,
+        [
+            "UNCHECKED a.abap: cannot resolve the function group of ZFM_A: the search returned no reference",
+            "OK b.abap",
+            "SUMMARY: 2 files, 0 with errors, 1 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 2);
+
+    let dir = tempfile::tempdir().unwrap();
+
+    write(
+        dir.path(),
+        "fm.abap",
+        "FUNCTION /X/Y.\n  WRITE 'x'.\nENDFUNCTION.\n",
+    );
+
+    let plan = check::plan(dir.path()).unwrap();
+    let outcome = check::offline(&plan).unwrap();
+
+    assert_eq!(
+        outcome.stdout,
+        concat!(
+            "UNCHECKED fm.abap: a namespaced FUNC name has no verified source path yet: /X/Y\n",
+            "SUMMARY: 1 files, 0 with errors, 1 unchecked"
         )
     );
+    assert_eq!(outcome.exit, 2);
+}
+
+#[test]
+fn a_failed_function_group_search_is_routed_when_unsent_and_stops_the_run_otherwise() {
+    let two = tempfile::tempdir().unwrap();
+
+    write(
+        two.path(),
+        "a.abap",
+        "FUNCTION zfm_a.\n  WRITE 'x'.\nENDFUNCTION.\n",
+    );
+    write(
+        two.path(),
+        "b.abap",
+        "FUNCTION zfm_b.\n  WRITE 'x'.\nENDFUNCTION.\n",
+    );
+
+    let plan = check::plan(two.path()).unwrap();
+    let unsent = TransportError::PreSendConnectivity("refused".to_owned());
+    let mut transport = ScriptedTransport::replies(vec![Err(unsent)]);
+
+    assert!(check::run(&mut transport, &plan).is_err());
+    assert_eq!(transport.calls.len(), 1);
+
+    let sent = TransportError::PostSendUncertain("HTTP timeout after request send".to_owned());
+    let mut transport = ScriptedTransport::replies(vec![Err(sent)]);
+    let outcome = check::run(&mut transport, &plan).unwrap();
+
+    assert_eq!(transport.calls.len(), 1);
+    assert_eq!(
+        outcome.stdout,
+        [
+            "UNCHECKED a.abap: the check failed: the function group search failed",
+            "UNCHECKED b.abap: not checked: the connection failed",
+            "SUMMARY: 2 files, 0 with errors, 2 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 2);
+
+    let mut transport = ScriptedTransport::replies(vec![Ok(Response::empty(401))]);
+
+    assert!(check::run(&mut transport, &plan).is_err());
+    assert_eq!(transport.calls.len(), 1);
+
+    let mixed = tempfile::tempdir().unwrap();
+
+    write(
+        mixed.path(),
+        "a.clas.abap",
+        "CLASS zcl_a DEFINITION PUBLIC.\n",
+    );
+    write(
+        mixed.path(),
+        "b.abap",
+        "FUNCTION zfm.\n  WRITE 'x'.\nENDFUNCTION.\n",
+    );
+    write(mixed.path(), "c.prog.abap", "REPORT zr_c.\n");
+
+    let plan = check::plan(mixed.path()).unwrap();
+    let mut transport = ScriptedTransport::replies(vec![
+        reply(report("processed", "", "")),
+        Ok(Response::empty(401)),
+    ]);
+    let outcome = check::run(&mut transport, &plan).unwrap();
+
+    assert_eq!(transport.calls.len(), 2);
+    assert_eq!(
+        outcome.stdout,
+        [
+            "OK a.clas.abap",
+            "UNCHECKED b.abap: the check failed: not authorized",
+            "UNCHECKED c.prog.abap: not checked: the connection failed",
+            "SUMMARY: 3 files, 0 with errors, 2 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 2);
 }
 
 #[test]

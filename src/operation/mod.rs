@@ -14,6 +14,7 @@ pub mod dictionary;
 pub mod doctor;
 pub mod doctor_runner;
 pub mod dumps;
+mod func_source;
 pub mod inactive;
 pub mod include;
 pub mod payload;
