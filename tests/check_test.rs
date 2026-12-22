@@ -1507,6 +1507,100 @@ fn a_plan_without_a_request_is_settled_offline_and_no_file_is_exit_zero() {
     assert!(check::offline(&check::plan(dir.path()).unwrap()).is_none());
 }
 
+#[test]
+fn a_namespaced_include_is_unchecked_without_a_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let map = dir.path().join("map.txt");
+
+    write(dir.path(), "zn.prog.abap", "DATA a TYPE i.\n");
+    write(dir.path(), "#ns#inc2.prog.abap", "DATA a TYPE i.\n");
+    fs::write(&map, "zn.prog.abap PROG /NS/INC\n").unwrap();
+
+    let plan = check::plan_with_map(dir.path(), &map).unwrap();
+    let outcome = check::offline(&plan).unwrap();
+
+    assert_eq!(
+        outcome.stdout,
+        [
+            "UNCHECKED #ns#inc2.prog.abap: a namespaced include has no verified source path yet: /NS/INC2",
+            "UNCHECKED zn.prog.abap: a namespaced include has no verified source path yet: /NS/INC",
+            "SUMMARY: 2 files, 0 with errors, 2 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 2);
+
+    write(dir.path(), "zr_a.prog.abap", "REPORT zr_a.\n");
+    let plan = check::plan_with_map(dir.path(), &map).unwrap();
+    let mut transport = ScriptedTransport::replies(vec![reply(report("processed", "", ""))]);
+    let outcome = check::run(&mut transport, &plan).unwrap();
+
+    transport.assert_finished();
+    assert_eq!(transport.calls.len(), 1);
+    assert_eq!(
+        outcome.stdout,
+        [
+            "UNCHECKED #ns#inc2.prog.abap: a namespaced include has no verified source path yet: /NS/INC2",
+            "UNCHECKED zn.prog.abap: a namespaced include has no verified source path yet: /NS/INC",
+            "OK zr_a.prog.abap",
+            "SUMMARY: 3 files, 0 with errors, 2 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 2);
+
+    let dir = tempfile::tempdir().unwrap();
+    let map = dir.path().join("map.txt");
+
+    write(dir.path(), "zn.prog.abap", "DATA a TYPE i.\n");
+    write(dir.path(), "#ns#inc2.prog.abap", "DATA a TYPE i.\n");
+    write(
+        dir.path(),
+        "zcl_a.clas.abap",
+        "CLASS zcl_a DEFINITION PUBLIC.\n",
+    );
+    fs::write(&map, "zn.prog.abap PROG /NS/INC\n").unwrap();
+
+    let plan = check::plan_with_map(dir.path(), &map).unwrap();
+    let sent = TransportError::PostSendUncertain("HTTP timeout after request send".to_owned());
+    let mut transport = ScriptedTransport::replies(vec![Err(sent)]);
+    let outcome = check::run(&mut transport, &plan).unwrap();
+
+    transport.assert_finished();
+    assert_eq!(transport.calls.len(), 1);
+    assert_eq!(
+        outcome.stdout,
+        [
+            "UNCHECKED #ns#inc2.prog.abap: a namespaced include has no verified source path yet: /NS/INC2",
+            "UNCHECKED zcl_a.clas.abap: the check failed: no answer",
+            "UNCHECKED zn.prog.abap: a namespaced include has no verified source path yet: /NS/INC",
+            "SUMMARY: 3 files, 0 with errors, 3 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 2);
+}
+
+#[test]
+fn a_namespaced_program_keeps_its_request() {
+    let (outcome, transport) = run_dir(
+        &[("#ns#rep.prog.abap", "REPORT /ns/rep.\n")],
+        vec![reply(report("processed", "", ""))],
+    );
+
+    assert_eq!(transport.calls.len(), 1);
+    let body = String::from_utf8(transport.calls[0].body.clone()).unwrap();
+    assert!(
+        body.contains("/sap/bc/adt/programs/programs/%2fns%2frep"),
+        "{body}"
+    );
+    assert_eq!(
+        outcome.stdout,
+        "OK #ns#rep.prog.abap\nSUMMARY: 1 files, 0 with errors, 0 unchecked"
+    );
+    assert_eq!(outcome.exit, 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_control_character_in_a_path_never_splits_a_line() {
