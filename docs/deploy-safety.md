@@ -345,7 +345,7 @@ their transport request and where-used references; no object is changed.
 
   For `PROG`, the error is:
 
-  `ERROR: PROG <NAME> is half-deleted: <remains>; delete PROG:<NAME> --remains can remove them if its source is inactive-only and its package is $TMP`
+  `ERROR: PROG <NAME> is half-deleted: <remains>; delete PROG:<NAME> --remains removes its inactive-only source, and its directory entry if its package is $TMP`
 
   The cleanup rules below also cover a program with only a directory entry, or with inactive
   source outside `$TMP`.
@@ -404,8 +404,10 @@ abapreach delete CLAS:ZCL_EXAMPLE --remains --plan remains.plan --conn A4H_001
 ```
 
 The simulation reads `TADIR`, `SEOCLASS`, `REPOSRC` and `TRDIR`. A failed read rejects that row.
-The simulation lists `WILL REMOVE <include>` for each include. It accepts only names that start
-with the class name padded to 30 characters with `=` and end in a class-pool include suffix.
+The simulation lists `WILL REMOVE <include>` for each include. If it finds a directory entry, it
+then lists `WILL REMOVE TADIR entry of <NAME> if its package is $TMP`. Without that line, the
+cleanup does not touch the entry. The simulation accepts only include names that start with the
+class name padded to 30 characters with `=` and end in a class-pool include suffix.
 If the class still exists, the row is `REJECTED`:
 `CLAS <NAME> still exists; --remains removes only the remains of a half-deleted class; delete it without --remains`.
 

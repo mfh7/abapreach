@@ -723,6 +723,9 @@ or, if there is none, the first usable function group in name order. Names must 
 `A-Z`, `0-9` and `_` after conversion to uppercase. If neither is usable, the file is `UNCHECKED`.
 `check` has no `--main` option.
 
+For a namespaced include, `check` sends no request, marks the file `UNCHECKED`, and continues
+with the other files.
+
 #### Read the directory results
 
 Stdout has one block per file, sorted by relative path, with `/` as the separator. For a checked
@@ -762,6 +765,7 @@ command leaves all files for its object unchecked so SAP does not check a class 
 | `same object file as <path>` | Another file maps to the same source or include. |
 | `<path> of the same object is not checked` | Another file for this object cannot be sent. |
 | `a namespaced CLAS name has no verified source path yet: <NAME>` | The class is namespaced. Interfaces and function modules give the same reason with `INTF` or `FUNC`. |
+| `a namespaced include has no verified source path yet: <NAME>` | A program file or a `PROG` map entry has a namespaced name, and its source does not identify one program: it has no `REPORT` or `PROGRAM` declaration, or it declares more than one object. |
 
 An invalid or too-long object name also leaves the object unchecked. Once SAP answers, the reason
 can be one of these:
