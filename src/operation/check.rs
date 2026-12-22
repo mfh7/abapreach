@@ -9,7 +9,7 @@ use crate::backend::Failure;
 use crate::cli::{IncludeKind, ObjectKind};
 use crate::domain::Outcome;
 use crate::hash::{local_source_lines, validate_name_within};
-use crate::object::{check_deploy_source, context_uri};
+use crate::object::{check_deploy_source, context_uri, group_context_uri};
 use crate::operation::deploy::checkrun_xml_artifacts;
 use crate::operation::func_source::adt_spelling;
 use crate::operation::include::{
@@ -682,6 +682,7 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
         }
 
         let mut include_main: Option<String> = None;
+        let mut include_group: Option<String> = None;
         let group = if object.kind == ObjectKind::Func {
             if failed {
                 checked.extend(unchecked(object, NOT_SENT));
@@ -754,6 +755,10 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
                         answered = true;
                         include_main = Some(main);
                     }
+                    Ok(Some(CheckContext::Group(group))) => {
+                        answered = true;
+                        include_group = Some(group);
+                    }
                     Ok(Some(CheckContext::NoReference)) => {
                         answered = true;
                         checked.extend(unchecked(object, "the include has no main program"));
@@ -798,6 +803,11 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
                 context_uri(&object.name, main),
                 vec![ProgTarget::include(&object.name).source_uri()],
             )
+        } else if let Some(group) = include_group.as_deref() {
+            (
+                group_context_uri(&object.name, group),
+                vec![ProgTarget::include(&object.name).source_uri()],
+            )
         } else {
             match uris(object, group.as_deref()) {
                 Ok(uris) => uris,
@@ -819,7 +829,7 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
                 checked.extend(results(
                     object,
                     &sources,
-                    include_main.is_some(),
+                    include_main.is_some() || include_group.is_some(),
                     response.status,
                     &response.body,
                 ));

@@ -3,8 +3,8 @@
 
 use abapreach::cli::Subc;
 use abapreach::object::{
-    PackageScope, context_uri, include_uri, mainprograms_uri, program_creation_request_uri,
-    program_validation_uri,
+    PackageScope, context_uri, group_context_uri, include_uri, mainprograms_uri,
+    program_creation_request_uri, program_validation_uri,
 };
 use abapreach::operation::create::program_creation_body;
 use abapreach::operation::deploy::{activation_request_xml, checkrun_xml_for, encode_lock_handle};
@@ -472,7 +472,6 @@ fn a_context_that_is_not_a_program_uri_is_refused_in_a_body_uri() {
         // Not a `programs/programs/<p>` URI.
         "%2Fsap%2Fbc%2Fadt%2Fprograms%2Fincludes%2Fzincl_b",
         "%2Fsap%2Fbc%2Fadt%2Foo%2Fclasses%2Fzcl_a",
-        "%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2Fzfg",
         "%2Fsap%2Fbc%2Fadt%2Fprograms%2Fprograms",
         "%2Fsap%2Fbc%2Fadt%2Fprograms%2Fprograms%2F",
         // Deeper than the program, traversal, escaping tricks and extra keys.
@@ -494,6 +493,29 @@ fn a_context_that_is_not_a_program_uri_is_refused_in_a_body_uri() {
 
         assert_refused(&[checkrun(&object, &source), activation(&object)]);
     }
+}
+
+#[test]
+fn a_checkrun_admits_a_function_group_context() {
+    let source = format!("{INCLUDE}/source/main");
+    let group = group_context_uri("zincl_a", "zfg");
+
+    assert_eq!(
+        group,
+        format!("{INCLUDE}?context=%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2Fzfg")
+    );
+    assert_admitted(&[checkrun(&group, &source)]);
+    assert_refused(&[checkrun(
+        &format!("{INCLUDE}?context=%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2Fsfes%2Fsource%2Fmain"),
+        &source,
+    )]);
+}
+
+#[test]
+fn an_activation_refuses_a_function_group_context() {
+    let group = group_context_uri("zincl_a", "zfg");
+
+    assert_refused(&[activation(&group)]);
 }
 
 #[test]

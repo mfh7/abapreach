@@ -334,6 +334,19 @@ pub fn context_uri(include: &str, main: &str) -> String {
     )
 }
 
+/// The URI an include is checked under when its context is a function group: the include itself
+/// with `?context=<encoded URI of the group>`, the group in lower case.
+pub fn group_context_uri(include: &str, group: &str) -> String {
+    format!(
+        "{}?context={}",
+        include_uri(include),
+        query_value(&format!(
+            "/sap/bc/adt/functions/groups/{}",
+            group.to_ascii_lowercase()
+        ))
+    )
+}
+
 /// The URI the create POST of a program or include goes to; a transportable package adds its
 /// `corrNr` so that SAP records the object in that request instead of generating one.
 pub fn program_creation_request_uri(subc: Subc, scope: &PackageScope) -> String {

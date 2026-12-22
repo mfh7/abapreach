@@ -36,6 +36,8 @@ const PROGRAM_INCLUDES: &str = "/sap/bc/adt/programs/includes";
 const PROGRAM_VALIDATION: &str = "/sap/bc/adt/programs/validation";
 /// The only `context` an include request carries: the encoded URI prefix of a main program.
 const CONTEXT_PREFIX: &str = "context=%2Fsap%2Fbc%2Fadt%2Fprograms%2Fprograms%2F";
+/// The encoded URI prefix of a function group, the other context a checkrun body may carry.
+const GROUP_CONTEXT_PREFIX: &str = "context=%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2F";
 const DATA_PREVIEW: &str = "/sap/bc/adt/datapreview/ddic";
 /// The row limit of the 740 data preview.
 const MAX_PREVIEW_ROWS: u32 = 5000;
@@ -578,11 +580,20 @@ fn activation_target(reference: &ObjectRef) -> Option<Path> {
     }
 }
 
-/// `context=<encoded /sap/bc/adt/programs/programs/<name>>`, the only query of a body URI.
+/// `context=<encoded /sap/bc/adt/programs/programs/<name>>`, the only query an activation
+/// reference may carry.
 fn is_context(query: &str) -> bool {
     query
         .strip_prefix(CONTEXT_PREFIX)
         .is_some_and(|name| is_name(name, false))
+}
+
+/// `context=<encoded /sap/bc/adt/functions/groups/<fg>>`, the other context a checkrun body may
+/// carry.
+fn is_group_context(query: &str) -> bool {
+    query
+        .strip_prefix(GROUP_CONTEXT_PREFIX)
+        .is_some_and(|group| is_name(group, false))
 }
 
 /// Whether `text` holds a query or fragment delimiter, raw or percent-encoded. An object name
@@ -653,12 +664,13 @@ fn attributes_are_clean(element: &BytesStart<'_>, is_check_object: bool) -> bool
     true
 }
 
-/// `<include>?context=<main program>`, the URI of an include checked or activated with context.
+/// `<include>?context=<main program or function group>`, the URI of an include checked with
+/// context.
 fn is_contextual_include(uri: &str) -> bool {
     let (path, query) = split_query(uri);
 
     parse_path(path).is_some_and(|parsed| parsed.kind == Kind::Incl && parsed.part == Part::Object)
-        && query.is_some_and(is_context)
+        && query.is_some_and(|query| is_context(query) || is_group_context(query))
 }
 
 /// The create body of a program or include names the endpoint's own object type and, for an
