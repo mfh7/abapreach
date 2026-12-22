@@ -174,6 +174,10 @@ pub enum Command {
         /// Every *.abap file below it; hidden directories are skipped
         dir: PathBuf,
 
+        /// A file of '<path>.abap <KIND> <NAME> [<include>]' lines that says what files are
+        #[arg(long, value_name = "FILE")]
+        map: Option<PathBuf>,
+
         #[arg(long)]
         backend: Option<Backend>,
 

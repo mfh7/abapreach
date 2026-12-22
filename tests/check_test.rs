@@ -1565,3 +1565,316 @@ fn an_insecure_connection_prints_its_warning_first_on_stdout_even_offline() {
         )
     );
 }
+
+#[test]
+fn a_mapped_file_is_the_object_the_map_names_and_other_files_keep_their_rule() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(
+        dir.path(),
+        "zcl_a.clas.abap",
+        "CLASS zcl_a DEFINITION PUBLIC.\n",
+    );
+    write(dir.path(), "my include.abap", "* local include\n");
+    write(dir.path(), "zr_a.prog.abap", "REPORT zr_a.\n");
+    write(
+        dir.path(),
+        "fm.abap",
+        "FUNCTION zfm_a.\n  WRITE 'x'.\nENDFUNCTION.\n",
+    );
+    write(dir.path(), "zr_c.prog.abap", "REPORT zr_c.\n");
+    write(dir.path(), "notes.abap", "DATA a TYPE i.\n");
+    write(dir.path(), "if.abap", "INTERFACE zif_a PUBLIC.\n");
+    write(
+        dir.path(),
+        "zother.fugr.zfm_b.abap",
+        "FUNCTION zfm_b.\n  WRITE 'x'.\nENDFUNCTION.\n",
+    );
+
+    let map = dir.path().join("map.txt");
+    fs::write(
+        &map,
+        concat!(
+            "\u{feff}my include.abap CLAS zcl_a CCIMP\n",
+            "\n",
+            "zr_a.prog.abap PROG ZR_B\n",
+            "fm.abap FUNC zfm_a\n",
+            "if.abap INTF zif_m\n",
+            "zother.fugr.zfm_b.abap FUNC zfm_b\n",
+        ),
+    )
+    .unwrap();
+
+    let plan = check::plan_with_map(dir.path(), &map).unwrap();
+    type Shape<'a> = (ObjectKind, &'a str, Vec<(&'a str, Option<IncludeKind>)>);
+    let objects: Vec<Shape> = plan
+        .objects
+        .iter()
+        .map(|object| {
+            (
+                object.kind,
+                object.name.as_str(),
+                object
+                    .files
+                    .iter()
+                    .map(|file| (file.path.as_str(), file.include))
+                    .collect(),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        objects,
+        [
+            (
+                ObjectKind::Clas,
+                "ZCL_A",
+                vec![
+                    ("my include.abap", Some(IncludeKind::Ccimp)),
+                    ("zcl_a.clas.abap", None),
+                ]
+            ),
+            (ObjectKind::Func, "ZFM_A", vec![("fm.abap", None)]),
+            (
+                ObjectKind::Func,
+                "ZFM_B",
+                vec![("zother.fugr.zfm_b.abap", None)]
+            ),
+            (ObjectKind::Intf, "ZIF_M", vec![("if.abap", None)]),
+            (ObjectKind::Prog, "ZR_B", vec![("zr_a.prog.abap", None)]),
+            (ObjectKind::Prog, "ZR_C", vec![("zr_c.prog.abap", None)]),
+        ]
+    );
+
+    assert_eq!(
+        line(&plan, "notes.abap"),
+        (
+            Verdict::Skipped,
+            "SKIPPED notes.abap: cannot tell the object from the source; a class include or an \
+             include program needs --map"
+                .to_owned()
+        )
+    );
+
+    let mut transport = ScriptedTransport::replies(vec![
+        reply(report("processed", "", "")),
+        reply(search("zfg", "zfm_a")),
+        reply(report("processed", "", "")),
+        reply(search("zfg", "zfm_b")),
+        reply(report("processed", "", "")),
+        reply(report("processed", "", "")),
+        reply(report("processed", "", "")),
+    ]);
+    let outcome = check::run(&mut transport, &plan).unwrap();
+
+    transport.assert_finished();
+    assert_eq!(transport.calls.len(), 7);
+    let body = |index: usize| String::from_utf8(transport.calls[index].body.clone()).unwrap();
+    assert!(
+        body(0).contains("/sap/bc/adt/oo/classes/zcl_a/includes/implementations")
+            && body(0).contains("/sap/bc/adt/oo/classes/zcl_a/source/main"),
+        "{}",
+        body(0)
+    );
+    assert!(
+        body(2).contains("/sap/bc/adt/functions/groups/zfg/fmodules/zfm_a"),
+        "{}",
+        body(2)
+    );
+    assert!(
+        body(4).contains("/sap/bc/adt/oo/interfaces/zif_m"),
+        "{}",
+        body(4)
+    );
+    assert!(
+        body(5).contains("/sap/bc/adt/programs/programs/zr_b"),
+        "{}",
+        body(5)
+    );
+    assert_eq!(
+        outcome.stdout,
+        [
+            "OK fm.abap",
+            "OK if.abap",
+            "OK my include.abap",
+            "SKIPPED notes.abap: cannot tell the object from the source; a class include or an \
+             include program needs --map",
+            "OK zcl_a.clas.abap",
+            "UNCHECKED zother.fugr.zfm_b.abap: the file name says function group ZOTHER, but \
+             ZFM_B is in ZFG",
+            "OK zr_a.prog.abap",
+            "OK zr_c.prog.abap",
+            "SUMMARY: 8 files, 0 with errors, 1 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 2);
+
+    let empty = dir.path().join("empty.map");
+    fs::write(&empty, "").unwrap();
+    let plain = check::plan(dir.path()).unwrap();
+    let with_empty = check::plan_with_map(dir.path(), &empty).unwrap();
+
+    assert_eq!(format!("{with_empty:?}"), format!("{plain:?}"));
+}
+
+#[test]
+fn a_map_path_that_names_no_checkable_file_is_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(dir.path(), "zr_a.prog.abap", "REPORT zr_a.\n");
+    write(dir.path(), "notes.txt", "not a source\n");
+    write(dir.path(), ".hidden/zr_b.prog.abap", "REPORT zr_b.\n");
+
+    let map = dir.path().join("map.txt");
+    let refuse = |text: &str| {
+        fs::write(&map, text).unwrap();
+        check::plan_with_map(dir.path(), &map).unwrap_err()
+    };
+
+    assert_eq!(
+        refuse("missing.abap PROG zr_a\n"),
+        format!(
+            "map line 1: no such file below {}: missing.abap",
+            dir.path().display()
+        )
+    );
+    assert_eq!(
+        refuse("notes.txt PROG zr_a\n"),
+        "map line 1: expected <path>.abap <KIND> <NAME> [<include>]"
+    );
+    assert_eq!(
+        refuse(".hidden/zr_b.prog.abap PROG zr_b\n"),
+        "map line 1: .hidden/zr_b.prog.abap lies under a hidden directory"
+    );
+    assert_eq!(
+        refuse("zr_a.prog.abap PROG zr_a\nzr_a.prog.abap PROG zr_b\n"),
+        "map line 2: zr_a.prog.abap is already mapped on line 1"
+    );
+    assert_eq!(
+        refuse("absent\rpath.abap PROG zr_a\n"),
+        format!(
+            "map line 1: no such file below {}: absent path.abap",
+            dir.path().display()
+        )
+    );
+
+    let absent = dir.path().join("no\nsuch");
+    let stop = check::plan_with_map(&absent, &map).unwrap_err();
+
+    assert!(!stop.contains('\n'), "{stop}");
+}
+
+#[test]
+fn an_invalid_map_line_is_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(dir.path(), "zr_a.prog.abap", "REPORT zr_a.\n");
+    write(
+        dir.path(),
+        "zcl_a.clas.abap",
+        "CLASS zcl_a DEFINITION PUBLIC.\n",
+    );
+
+    let map = dir.path().join("map.txt");
+    let refuse = |text: &str| {
+        fs::write(&map, text).unwrap();
+        check::plan_with_map(dir.path(), &map).unwrap_err()
+    };
+
+    assert_eq!(
+        refuse("zr_a.prog.abap PROG\n"),
+        "map line 1: expected <path>.abap <KIND> <NAME> [<include>]"
+    );
+    assert_eq!(
+        refuse("zr_a.prog.abap prog zr_a\n"),
+        "map line 1: unknown KIND prog; use PROG, CLAS, INTF or FUNC"
+    );
+    assert_eq!(
+        refuse("zr_a.prog.abap pr\u{1b}og zr_a\n"),
+        "map line 1: unknown KIND pr og; use PROG, CLAS, INTF or FUNC"
+    );
+    assert_eq!(
+        refuse("zr_a.prog.abap PROG zr_a CCIMP\n"),
+        "map line 1: only a CLAS line takes an include"
+    );
+    assert_eq!(
+        refuse("zcl_a.clas.abap CLAS zcl_a LOCALS\n"),
+        "map line 1: unknown include LOCALS; use CCDEF, CCIMP, CCMAC or CCAU"
+    );
+    let long = "Z".repeat(31);
+    assert_eq!(
+        refuse(&format!("zcl_a.clas.abap CLAS {long}\n")),
+        format!("map line 1: object name > 30 characters: {long}")
+    );
+    assert_eq!(
+        refuse("zr_a.prog.abap PROG zr_a CCIMP extra\n"),
+        "map line 1: expected <path>.abap <KIND> <NAME> [<include>]"
+    );
+
+    let absent = dir.path().join("absent.map");
+    assert!(
+        check::plan_with_map(dir.path(), &absent)
+            .unwrap_err()
+            .starts_with("cannot read ")
+    );
+}
+
+#[test]
+fn the_command_takes_a_map_and_refuses_a_bad_one_before_any_connection() {
+    let dir = tempfile::tempdir().unwrap();
+
+    write(dir.path(), "src/free.abap", "DATA a TYPE i.\n");
+
+    let map = dir.path().join("map.txt");
+    let map_arg = map.display().to_string();
+
+    fs::write(&map, "free.abap PROG zr_m\n").unwrap();
+
+    let mut sessions = Sessions::default();
+    sessions
+        .adt
+        .push_back(ScriptedTransport::replies(vec![reply(report(
+            "processed",
+            "",
+            "",
+        ))]));
+
+    let (code, stdout, stderr) =
+        check_command(dir.path(), &["--map", map_arg.as_str()], &mut sessions);
+
+    assert_eq!(
+        (
+            code,
+            stdout.as_str(),
+            stderr.as_str(),
+            sessions.opened.as_slice()
+        ),
+        (
+            0,
+            "OK free.abap\nSUMMARY: 1 files, 0 with errors, 0 unchecked",
+            "",
+            ["adt"].as_slice()
+        )
+    );
+
+    fs::write(&map, "free.abap PROG\n").unwrap();
+    let mut sessions = Sessions::default();
+    let (code, stdout, stderr) =
+        check_command(dir.path(), &["--map", map_arg.as_str()], &mut sessions);
+
+    assert_eq!(
+        (
+            code,
+            stdout.as_str(),
+            stderr.as_str(),
+            sessions.opened.as_slice()
+        ),
+        (
+            2,
+            "",
+            "STOP: map line 1: expected <path>.abap <KIND> <NAME> [<include>]",
+            [].as_slice()
+        )
+    );
+}

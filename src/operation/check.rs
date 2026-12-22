@@ -8,7 +8,7 @@ use crate::adt::check_reply;
 use crate::backend::Failure;
 use crate::cli::{IncludeKind, ObjectKind};
 use crate::domain::Outcome;
-use crate::hash::local_source_lines;
+use crate::hash::{local_source_lines, validate_name_within};
 use crate::object::check_deploy_source;
 use crate::operation::deploy::checkrun_xml_artifacts;
 use crate::operation::func_source::adt_spelling;
@@ -17,7 +17,7 @@ use crate::operation::ping::{NOT_AUTHORIZED, UNREADABLE_REPLY, reason_of};
 use crate::operation::quality::QualityError;
 use crate::operation::read::resolve_group;
 use crate::transport::{Request, SadtTransport};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -253,46 +253,86 @@ fn starts_with_assignment_operator(token: &str) -> bool {
 /// `*.abap` file and reads it. An object with one unchecked file is not checked at all. `Err` is
 /// a refusal: a directory cannot be read.
 pub fn plan(dir: &Path) -> Result<Plan, String> {
+    plan_dir(dir, None)
+}
+
+/// Like [`plan`], with the map file `map`: a mapped file is the object the map names and every
+/// other file keeps the rule of [`plan`]. `Err` is a refusal: a directory or the map cannot be
+/// read, or a map line is bad.
+pub fn plan_with_map(dir: &Path, map: &Path) -> Result<Plan, String> {
+    plan_dir(dir, Some(map))
+}
+
+/// The path is the exact relative path `walk` builds, not the printed one.
+struct MapEntry {
+    path: String,
+    kind: ObjectKind,
+    name: String,
+    include: Option<IncludeKind>,
+}
+
+fn plan_dir(dir: &Path, map: Option<&Path>) -> Result<Plan, String> {
     let mut plan = Plan::default();
     let mut files = Vec::new();
-    walk(dir, "", &mut files, &mut plan.settled)?;
+    walk(dir, "", &mut files, &mut plan.settled).map_err(|message| {
+        if map.is_some() {
+            one_line(&message)
+        } else {
+            message
+        }
+    })?;
     files.sort();
+
+    let mapped = match map {
+        Some(map) => read_map(map, dir, &files).map_err(|message| one_line(&message))?,
+        None => BTreeMap::new(),
+    };
 
     let mut groups: BTreeMap<(&'static str, String), (ObjectKind, Vec<Mapped>)> = BTreeMap::new();
 
     for (path, os) in files {
-        let file_name = path.rsplit('/').next().unwrap_or(&path);
-        let (kind, name, include, source) = match object_of(file_name) {
-            Ok((kind, name, include)) => {
-                let source = read_lines(&os).and_then(|lines| checked_source(kind, &name, lines));
-                (kind, name, include, source)
-            }
-            Err(reason) if reason == UNKNOWN_NAME => {
-                let lines = match read_lines(&os) {
-                    Ok(lines) => lines,
-                    Err(reason) => {
-                        skip_file(&mut plan, path, os, &reason);
-                        continue;
-                    }
-                };
-                match detect_object(&lines) {
-                    Ok((kind, name)) if kind == ObjectKind::Func || file_group(&path).is_none() => {
-                        let source = checked_source(kind, &name, lines);
-                        (kind, name, None, source)
-                    }
-                    Ok(_) => {
-                        skip_file(&mut plan, path, os, NO_CANDIDATE);
-                        continue;
-                    }
-                    Err(reason) => {
-                        skip_file(&mut plan, path, os, &reason);
-                        continue;
+        let (kind, name, include, source) = if let Some(entry) = mapped.get(&path) {
+            let source =
+                read_lines(&os).and_then(|lines| checked_source(entry.kind, &entry.name, lines));
+
+            (entry.kind, entry.name.clone(), entry.include, source)
+        } else {
+            let file_name = path.rsplit('/').next().unwrap_or(&path);
+            match object_of(file_name) {
+                Ok((kind, name, include)) => {
+                    let source =
+                        read_lines(&os).and_then(|lines| checked_source(kind, &name, lines));
+                    (kind, name, include, source)
+                }
+                Err(reason) if reason == UNKNOWN_NAME => {
+                    let lines = match read_lines(&os) {
+                        Ok(lines) => lines,
+                        Err(reason) => {
+                            skip_file(&mut plan, path, os, &reason);
+                            continue;
+                        }
+                    };
+                    match detect_object(&lines) {
+                        Ok((kind, name))
+                            if kind == ObjectKind::Func || file_group(&path).is_none() =>
+                        {
+                            let source = checked_source(kind, &name, lines);
+                            (kind, name, None, source)
+                        }
+                        Ok(_) => {
+                            skip_file(&mut plan, path, os, NO_CANDIDATE);
+                            continue;
+                        }
+                        Err(reason) => {
+                            skip_file(&mut plan, path, os, &reason);
+                            continue;
+                        }
                     }
                 }
-            }
-            Err(reason) => {
-                skip_file(&mut plan, path, os, &reason);
-                continue;
+                Err(reason) => {
+                    skip_file(&mut plan, path, os, &reason);
+                    continue;
+                }
             }
         };
 
@@ -313,6 +353,147 @@ pub fn plan(dir: &Path) -> Result<Plan, String> {
     }
 
     Ok(plan)
+}
+
+/// Reads the map file `map` and returns its entries by path; `Err` is the refusal of the first
+/// bad line in map order, or of the map file itself.
+fn read_map(
+    map: &Path,
+    dir: &Path,
+    files: &[(String, PathBuf)],
+) -> Result<BTreeMap<String, MapEntry>, String> {
+    let text = fs::read_to_string(map)
+        .map_err(|error| format!("cannot read {}: {error}", map.display()))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let walked: BTreeSet<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+    let mut mapped: BTreeMap<String, MapEntry> = BTreeMap::new();
+    let mut mapped_at: BTreeMap<String, usize> = BTreeMap::new();
+
+    for (index, line) in text.lines().enumerate() {
+        let line_no = index + 1;
+        let Some(entry) = parse_map_line(line_no, line)? else {
+            continue;
+        };
+
+        if hidden_part(&entry.path) {
+            return Err(format!(
+                "map line {line_no}: {} lies under a hidden directory",
+                entry.path
+            ));
+        }
+
+        if let Some(earlier) = mapped_at.get(&entry.path) {
+            return Err(format!(
+                "map line {line_no}: {} is already mapped on line {earlier}",
+                entry.path
+            ));
+        }
+
+        if !walked.contains(entry.path.as_str()) {
+            return Err(format!(
+                "map line {line_no}: no such file below {}: {}",
+                dir.display(),
+                entry.path
+            ));
+        }
+
+        mapped_at.insert(entry.path.clone(), line_no);
+        mapped.insert(entry.path.clone(), entry);
+    }
+
+    Ok(mapped)
+}
+
+/// Whether a directory part of `path` starts with `.` and is neither `.` nor `..`.
+fn hidden_part(path: &str) -> bool {
+    path.split('/')
+        .rev()
+        .skip(1)
+        .any(|part| part.starts_with('.') && part != "." && part != "..")
+}
+
+/// Parses one map line: `None` for a blank line, `Err` for a refusal.
+fn parse_map_line(line_no: usize, line: &str) -> Result<Option<MapEntry>, String> {
+    let line = line.trim_start();
+
+    if line.is_empty() {
+        return Ok(None);
+    }
+
+    let expected = || format!("map line {line_no}: expected <path>.abap <KIND> <NAME> [<include>]");
+    let Some(end) = path_end(line) else {
+        return Err(expected());
+    };
+    let path = &line[..end];
+    let fields: Vec<&str> = line[end..].split_whitespace().collect();
+
+    if fields.len() < 2 || fields.len() > 3 {
+        return Err(expected());
+    }
+
+    let kind = match fields[0] {
+        "PROG" => ObjectKind::Prog,
+        "CLAS" => ObjectKind::Clas,
+        "INTF" => ObjectKind::Intf,
+        "FUNC" => ObjectKind::Func,
+        other => {
+            return Err(format!(
+                "map line {line_no}: unknown KIND {other}; use PROG, CLAS, INTF or FUNC"
+            ));
+        }
+    };
+    let include = match fields.get(2) {
+        None => None,
+        Some(word) => {
+            let include = match *word {
+                "CCDEF" => IncludeKind::Ccdef,
+                "CCIMP" => IncludeKind::Ccimp,
+                "CCMAC" => IncludeKind::Ccmac,
+                "CCAU" => IncludeKind::Ccau,
+                other => {
+                    return Err(format!(
+                        "map line {line_no}: unknown include {other}; use CCDEF, CCIMP, CCMAC or CCAU"
+                    ));
+                }
+            };
+
+            if kind != ObjectKind::Clas {
+                return Err(format!(
+                    "map line {line_no}: only a CLAS line takes an include"
+                ));
+            }
+
+            Some(include)
+        }
+    };
+    let name = fields[1].to_ascii_uppercase();
+
+    validate_name_within(&name, kind.max_name())
+        .map_err(|error| format!("map line {line_no}: {error}"))?;
+
+    Ok(Some(MapEntry {
+        path: path.to_owned(),
+        kind,
+        name,
+        include,
+    }))
+}
+
+/// The end of the `<path>.abap` of a map line: the first `.abap` followed by whitespace.
+fn path_end(line: &str) -> Option<usize> {
+    let mut from = 0;
+
+    while let Some(index) = line[from..].find(".abap") {
+        let end = from + index + ".abap".len();
+
+        if line[end..].starts_with(char::is_whitespace) {
+            return Some(end);
+        }
+
+        from = end;
+    }
+
+    None
 }
 
 /// Checks the object only when every file is readable, valid and alone in its slot; otherwise
