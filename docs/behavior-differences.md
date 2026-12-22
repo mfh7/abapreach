@@ -269,14 +269,16 @@ and transport paths as the CLI. One live check on the 7.50 system over ADT HTTP 
 client to simulate the deletion and run it through the confirmation form. The real run printed
 `REMOVED` and ended `DELETED`.
 
-An include that exists only as inactive source (`REPOSRC` has a row and `TRDIR` does not) is an
-exception. After a lock failure leaves a runner half-deleted, the plan lists its `CS` include as
-`WILL REMOVE <include>`, but the run prints
-`NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 message E4 035`. The read after the run
-still finds the include, so the row ends `HALF_DELETED` with the same error that names
-`--remains`. A second run gives the same result. A fix is planned for 0.19.1.
+In 0.19.0, cleanup could leave an inactive-only class-pool include behind. In one check after a
+lock failure, the plan listed the `CS` include as `WILL REMOVE <include>`, but the run printed
+`NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 message E4 035` and ended `HALF_DELETED`.
+A second run left the same include and directory entry in place.
 
-See [the class remains rules](deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
+In 0.19.1, when `RS_DELETE_PROGRAM` reports `sy-subrc 2`, cleanup also tries to remove the
+inactive version. If source cleanup succeeds, it can remove the leftover `TADIR` entry in
+`$TMP`. For a program with no `TRDIR` entry, `--remains` can remove inactive-only source,
+a `$TMP` directory entry, or both. See
+[Remove leftover class or program data](deploy-safety.md#remove-leftover-class-or-program-data).
 
 ## `create PROG` grammar (0.15.0)
 
@@ -319,8 +321,9 @@ the 0.16.0 contract settled. Operations and their footprint are in
 - **f. Leftover runner class.** When the temporary class cannot be removed, the result carries the
   token `RUNNER_LEFTOVER` and exits 1. The text prints both delete commands if the class still
   exists, if cleanup could not check the class or its directory entry, or if only the directory
-  entry remains. A half-deleted class gets the two `--remains` commands and
-  a hint when the include list is complete; a half-deleted class whose include list reached the
+  entry remains. The normal delete commands do not remove a directory entry on its own.
+  A half-deleted class gets the two `--remains` commands and a hint when at least one include
+  remains and the list is complete; a half-deleted class whose include list reached the
   row limit and a class whose includes could not be checked get a hint without a command; see
   [runner cleanup in Deploy safety](deploy-safety.md#ddic-and-tran). A class
   shared by one CLI command prints its report as soon as the command closes the class. The `I:`
@@ -709,7 +712,7 @@ system (4 cells, with the same result on the serial rerun). These are limits of 
   test helper also had one `RfcInvoke rc=3` error.
 - The leftover check found nothing on the 7.40 and 758 systems. On the 7.50 system, only a
   half-deleted runner class remained after a lock failure. Its `CS` include is the
-  [known limit of `--remains`](deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
+  [inactive-only include that cleanup could not remove in 0.19.0](#19-removing-half-deleted-class-includes-uses-a-temporary-class-0190).
 
 The runner activation stress check on the 7.50 system ran six `adt` lanes at once. Each lane
 repeated `create DOMA` followed by `delete DOMA` in `$TMP`. The check ran twice for 15 minutes

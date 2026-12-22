@@ -16,6 +16,35 @@ internal repository where that implementation was developed. See the
 
 ## [Unreleased]
 
+### Added
+- `check` reads `.abap` files without a recognized abapGit name and identifies programs, global
+  classes, global interfaces and function modules from their declarations. It checks function
+  modules under their SAP function group, including files named `<fg>.fugr.<fm>.abap`, and
+  converts the `*"` header in memory. A mismatched function group leaves the file `UNCHECKED`.
+  Use `--map <FILE>` to assign a file to an object explicitly. See
+  [Check a directory](docs/getting-started.md#check-a-directory). (#55)
+- `delete PROG:<NAME> --remains` can remove inactive-only source, a leftover object directory
+  entry (`TADIR`), or both. It refuses a program with a `TRDIR` entry or source in any other
+  state. Source cleanup works in any package; directory entry removal is limited to `$TMP`.
+  This also applies to `remains: true` in MCP. Use one kind (`CLAS` or `PROG`) per batch, with
+  up to 8 rows that pass the name and protected-object checks. See
+  [Remove leftover class or program data](docs/deploy-safety.md#remove-leftover-class-or-program-data). (#45)
+
+### Changed
+- A `check` run that exited 0 in 0.19.0 can now exit 1 (`ERROR`) or 2 (`UNCHECKED`) because
+  it checks files it used to skip by name. If such a file's contents aren't UTF-8, it still
+  reports `SKIPPED` and has no effect on the exit code. (#55)
+
+### Fixed
+- `check` checks an include under its main program or function group. In 0.19.0, checking
+  some includes on their own could report a false `ERROR` for unchanged source or miss a real
+  syntax error. When the location in a message identifies another object's `/source/main` path,
+  `check` omits warnings and information and prints the object name with errors. (#55)
+- `delete CLAS:<NAME> --remains` can now remove inactive-only class-pool includes. Once cleanup
+  removes the listed includes, it can also remove the class's `TADIR` entry if the package is
+  `$TMP`, so the class can end `DELETED`. A class with only its `TADIR` entry is still unsupported.
+  The MCP delete tools use the same cleanup. (#38)
+
 ## [0.19.0] - 2026-12-17
 
 ### Added
