@@ -315,9 +315,9 @@ pub type PlannedRow = (DeleteKind, String, Vec<String>, bool);
 /// The snippet text of one batch: every name is a safe ABAP literal that passed the prefix and
 /// suffix check; no `tadir_devclass`/`corrnumber`, which would ask for a request. The package of
 /// each class or program is read at run time, so the gate needs no extra preview. A `Clas` row
-/// renders the class-pool includes and always its TADIR step; a `Prog` row renders the
-/// inactive-version delete of its report step, when planned, and its TADIR step only when the
-/// gate saw a TADIR row of that program.
+/// renders the class-pool includes and its TADIR step only when the gate saw a TADIR row of that
+/// class; a `Prog` row renders the inactive-version delete of its report step, when planned, and
+/// its TADIR step only when the gate saw a TADIR row of that program.
 pub fn batch_snippet(planned: &[PlannedRow]) -> String {
     const CALL: &str = "CALL FUNCTION 'RS_DELETE_PROGRAM'\n  EXPORTING\n    program                    = '{include}'\n    suppress_popup             = 'X'\n    force_delete_used_includes = 'X'\n  EXCEPTIONS\n    enqueue_lock               = 1\n    object_not_found           = 2\n    permission_failure         = 3\n    reject_deletion            = 4\n    OTHERS                     = 5.\nlv_rc = sy-subrc.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {include}| ELSE |NOT_REMOVED {include}: RS_DELETE_PROGRAM sy-subrc { sy-subrc } message { sy-msgid } { sy-msgno }| ) ).\nCOMMIT WORK.\nIF lv_rc = 2.\nDELETE REPORT '{include}' STATE 'I'.\nlv_rc = sy-subrc.\nprint( COND string( WHEN lv_rc = 0 THEN |REMOVED {include}: inactive version| ELSE |NOT_REMOVED {include}: DELETE REPORT STATE I sy-subrc { lv_rc }| ) ).\nIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.\nCOMMIT WORK.\nELSEIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.";
     const TADIR: &str = "CLEAR lv_devclass.\nSELECT SINGLE devclass FROM tadir INTO lv_devclass WHERE pgmid = 'R3TR' AND object = '{object}' AND obj_name = '{name}' AND delflag <> 'X'.\nIF lv_left = abap_false AND sy-subrc = 0 AND lv_devclass = '$TMP'.\nCALL FUNCTION 'TR_TADIR_INTERFACE'\n  EXPORTING\n    wi_delete_tadir_entry = 'X'\n    wi_tadir_pgmid        = 'R3TR'\n    wi_tadir_object       = '{object}'\n    wi_tadir_obj_name     = '{name}'\n    wi_test_modus         = ' '\n  EXCEPTIONS\n    OTHERS                = 1.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {name}: TADIR entry| ELSE |NOT_REMOVED {name}: TR_TADIR_INTERFACE sy-subrc { sy-subrc }| ) ).\nCOMMIT WORK.\nENDIF.";
@@ -343,7 +343,9 @@ pub fn batch_snippet(planned: &[PlannedRow]) -> String {
                 for include in includes {
                     lines.push(CALL.replace("{include}", include));
                 }
-                lines.push(TADIR.replace("{object}", "CLAS").replace("{name}", name));
+                if *tadir {
+                    lines.push(TADIR.replace("{object}", "CLAS").replace("{name}", name));
+                }
             }
         }
     }
@@ -442,7 +444,7 @@ impl DeleteBackend for RemainsDelete<'_> {
                 for include in includes {
                     lines.push(format!("WILL REMOVE {include}"));
                 }
-                if kind == DeleteKind::Prog && *tadir {
+                if *tadir {
                     lines.push(format!(
                         "WILL REMOVE TADIR entry of {name} if its package is $TMP"
                     ));

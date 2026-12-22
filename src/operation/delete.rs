@@ -560,8 +560,8 @@ fn half_deleted_reason(kind: DeleteKind, name: &str, remains: &str) -> String {
         )
     } else if kind == DeleteKind::Prog {
         format!(
-            "{kind} {name} is half-deleted: {remains}; delete PROG:{name} --remains can remove them \
-             if its source is inactive-only and its package is $TMP"
+            "{kind} {name} is half-deleted: {remains}; delete PROG:{name} --remains removes its \
+             inactive-only source, and its directory entry if its package is $TMP"
         )
     } else {
         format!(

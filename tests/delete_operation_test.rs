@@ -1284,8 +1284,8 @@ fn a_half_deleted_program_points_to_delete_remains() {
 
     assert_eq!(status_of(&report, "ZP"), DeleteStatus::HalfDeleted);
     assert!(report.outcome.stdout.contains(&format!(
-        "ERROR: PROG ZP is half-deleted: {HALF_PROGRAM_REMAINS}; delete PROG:ZP --remains can \
-         remove them if its source is inactive-only and its package is $TMP"
+        "ERROR: PROG ZP is half-deleted: {HALF_PROGRAM_REMAINS}; delete PROG:ZP --remains removes \
+         its inactive-only source, and its directory entry if its package is $TMP"
     )));
     assert!(!report.outcome.stdout.contains("ask your SAP administrator"));
 }
