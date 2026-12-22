@@ -34,6 +34,9 @@ internal repository where that implementation was developed. See the
 - A `check` run that exited 0 in 0.19.0 can now exit 1 (`ERROR`) or 2 (`UNCHECKED`) because
   it checks files it used to skip by name. If such a file's contents aren't UTF-8, it still
   reports `SKIPPED` and has no effect on the exit code. (#55)
+- 0.19.0 sent a namespaced include file, such as `#ns#inc.prog.abap`, to SAP as a program.
+  `check` now leaves it `UNCHECKED` without a request, so the run exits 2, or 1 if another file
+  has an `ERROR`. (#55)
 
 ### Fixed
 - `check` checks an include under its main program or function group. In 0.19.0, checking
