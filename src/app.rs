@@ -1319,8 +1319,14 @@ fn execute(
                 },
             )
         }
-        Command::Check { dir, backend, .. } => {
-            let plan = match check::plan(&dir) {
+        Command::Check {
+            dir, backend, map, ..
+        } => {
+            let planned = match map {
+                Some(map) => check::plan_with_map(&dir, &map),
+                None => check::plan(&dir),
+            };
+            let plan = match planned {
                 Ok(plan) => plan,
                 Err(message) => return stop(message),
             };

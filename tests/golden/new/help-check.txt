@@ -6,6 +6,7 @@ Arguments:
   <DIR>  Every *.abap file below it; hidden directories are skipped
 
 Options:
+      --map <FILE>         A file of '<path>.abap <KIND> <NAME> [<include>]' lines that says what files are
       --backend <BACKEND>  [possible values: adt, rfc]
       --conn <CONN>        
   -h, --help               Print help
