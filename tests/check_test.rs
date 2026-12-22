@@ -107,7 +107,7 @@ fn abapgit_file_names_map_to_their_object() {
     );
     assert_eq!(
         object_of("zfg.fugr.zfm.abap"),
-        Err("function group files are not checked yet".to_owned())
+        Err("unknown abapGit name".to_owned())
     );
     assert_eq!(
         object_of("zcl_a.clas.locals_xyz.abap"),
@@ -732,6 +732,168 @@ fn a_malformed_class_name_under_a_free_name_is_unchecked_not_skipped() {
 }
 
 #[test]
+fn a_function_module_file_of_a_function_group_is_checked_under_that_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = concat!(
+        "FUNCTION zfm.\n",
+        "*\"----------------------------------------------------------------------\n",
+        "*\"*\"Local Interface:\n",
+        "*\"  IMPORTING\n",
+        "*\"     VALUE(I_A) TYPE C\n",
+        "*\"----------------------------------------------------------------------\n",
+        "  WRITE 'x'.\n",
+        "ENDFUNCTION.\n",
+    );
+
+    write(dir.path(), "zfg.fugr.other.abap", source);
+
+    let plan = check::plan(dir.path()).unwrap();
+
+    assert!(check::offline(&plan).is_none());
+
+    let error = concat!(
+        r#"<chkrun:checkMessage "#,
+        r#"chkrun:uri="/sap/bc/adt/functions/groups/zfg/fmodules/zfm/source/main#start=3,0" "#,
+        r#"chkrun:type="E" chkrun:shortText="bad"/>"#,
+    );
+    let replies = vec![
+        reply(search("zfg", "zfm")),
+        reply(report("processed", "", error)),
+    ];
+    let mut transport = ScriptedTransport::replies(replies);
+    let outcome = check::run(&mut transport, &plan).unwrap();
+    let body = String::from_utf8(transport.calls[1].body.clone()).unwrap();
+
+    transport.assert_finished();
+    assert_eq!(transport.calls.len(), 2);
+    assert_eq!(
+        transport.calls[0].uri,
+        "/sap/bc/adt/repository/informationsystem/search?operation=quickSearch&query=ZFM&maxResults=10&objectType=FUGR%2FFF"
+    );
+    assert!(
+        body.contains("/sap/bc/adt/functions/groups/zfg/fmodules/zfm"),
+        "{body}"
+    );
+    assert_eq!(
+        outcome.stdout,
+        [
+            "E row 3: bad",
+            "ERROR zfg.fugr.other.abap",
+            "SUMMARY: 1 files, 1 with errors, 0 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 1);
+}
+
+#[test]
+fn a_function_group_file_the_system_does_not_confirm_is_unchecked_and_the_run_goes_on() {
+    let empty = r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core"/>"#;
+    let (outcome, transport) = run_dir(
+        &[
+            (
+                "zother.fugr.zfm_a.abap",
+                "FUNCTION zfm_a.\n  WRITE 'x'.\nENDFUNCTION.\n",
+            ),
+            (
+                "zfg.fugr.zfm_b.abap",
+                "FUNCTION zfm_b.\n  WRITE 'x'.\nENDFUNCTION.\n",
+            ),
+            (
+                "zfg.fugr.zfm_c.abap",
+                "FUNCTION zfm_c.\n  WRITE 'x'.\nENDFUNCTION.\n",
+            ),
+            (
+                "#ns#zfg.fugr.zfm_d.abap",
+                "FUNCTION zfm_d.\n  WRITE 'x'.\nENDFUNCTION.\n",
+            ),
+        ],
+        vec![
+            reply(search("zfg", "zfm_a")),
+            reply(empty),
+            reply(search("zfg", "zfm_c")),
+            reply(report("processed", "", "")),
+            reply(search("%2fns%2fzfg", "zfm_d")),
+            reply(report("processed", "", "")),
+        ],
+    );
+
+    assert_eq!(transport.calls.len(), 6);
+    for (index, name) in [(0, "ZFM_A"), (1, "ZFM_B"), (2, "ZFM_C"), (4, "ZFM_D")] {
+        assert!(
+            transport.calls[index]
+                .uri
+                .contains(&format!("query={name}&")),
+            "{}",
+            transport.calls[index].uri
+        );
+    }
+    let body = String::from_utf8(transport.calls[5].body.clone()).unwrap();
+    assert!(
+        body.contains("/sap/bc/adt/functions/groups/%2fns%2fzfg/fmodules/zfm_d"),
+        "{body}"
+    );
+    assert_eq!(
+        outcome.stdout,
+        [
+            "OK #ns#zfg.fugr.zfm_d.abap",
+            "UNCHECKED zfg.fugr.zfm_b.abap: cannot resolve the function group of ZFM_B: the search returned no reference",
+            "OK zfg.fugr.zfm_c.abap",
+            "UNCHECKED zother.fugr.zfm_a.abap: the file name says function group ZOTHER, but ZFM_A is in ZFG",
+            "SUMMARY: 4 files, 0 with errors, 2 unchecked",
+        ]
+        .join("\n")
+    );
+    assert_eq!(outcome.exit, 2);
+    assert_eq!(outcome.stderr, "");
+}
+
+#[test]
+fn function_group_files_without_a_function_declaration_stay_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let reason = "cannot tell the object from the source; a class include or an include program \
+                  needs --map";
+
+    write(dir.path(), "zfg.fugr.sapl.abap", "INCLUDE zfg_top.\n");
+    write(dir.path(), "zfg.fugr.pool.abap", "FUNCTION-POOL zfg.\n");
+    write(dir.path(), "zfg.fugr.rep.abap", "REPORT zr_a.\n");
+    write(
+        dir.path(),
+        "zfg.fugr.two.abap",
+        "FUNCTION zfm_a.\nFUNCTION zfm_b.\n",
+    );
+    fs::write(dir.path().join("zfg.fugr.bad.abap"), [0xff, 0xfe]).unwrap();
+
+    let plan = check::plan(dir.path()).unwrap();
+
+    assert!(plan.objects.is_empty());
+    for path in [
+        "zfg.fugr.sapl.abap",
+        "zfg.fugr.pool.abap",
+        "zfg.fugr.rep.abap",
+    ] {
+        assert_eq!(
+            line(&plan, path),
+            (Verdict::Skipped, format!("SKIPPED {path}: {reason}"))
+        );
+    }
+    assert_eq!(
+        line(&plan, "zfg.fugr.two.abap"),
+        (
+            Verdict::Skipped,
+            "SKIPPED zfg.fugr.two.abap: the source declares more than one object".to_owned()
+        )
+    );
+    assert!(
+        line(&plan, "zfg.fugr.bad.abap")
+            .1
+            .starts_with("SKIPPED zfg.fugr.bad.abap: cannot read: "),
+        "{}",
+        line(&plan, "zfg.fugr.bad.abap").1
+    );
+}
+
+#[test]
 fn the_walk_groups_a_class_with_its_includes_and_settles_other_files() {
     let dir = tempfile::tempdir().unwrap();
 
@@ -769,15 +931,9 @@ fn the_walk_groups_a_class_with_its_includes_and_settles_other_files() {
                 "ZCL_A",
                 vec!["src/zcl_a.clas.abap", "src/zcl_a.clas.locals_imp.abap"]
             ),
+            (ObjectKind::Func, "ZFM", vec!["src/zfg.fugr.zfm.abap"]),
             (ObjectKind::Prog, "ZR_A", vec!["src/zr_a.prog.abap"]),
         ]
-    );
-    assert_eq!(
-        line(&plan, "src/zfg.fugr.zfm.abap"),
-        (
-            Verdict::Skipped,
-            "SKIPPED src/zfg.fugr.zfm.abap: function group files are not checked yet".to_owned()
-        )
     );
     assert_eq!(line(&plan, "src/zr_c.prog.abap").0, Verdict::Unchecked);
     assert!(
@@ -792,7 +948,7 @@ fn the_walk_groups_a_class_with_its_includes_and_settles_other_files() {
             "UNCHECKED src/zr_d.prog.abap: source file is empty".to_owned()
         )
     );
-    assert_eq!(plan.settled.len(), 3);
+    assert_eq!(plan.settled.len(), 2);
     assert!(check::plan(&dir.path().join("missing")).is_err());
 }
 
