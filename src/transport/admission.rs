@@ -34,7 +34,8 @@ const INTERFACES: &str = "/sap/bc/adt/oo/interfaces";
 const PROGRAMS: &str = "/sap/bc/adt/programs/programs";
 const PROGRAM_INCLUDES: &str = "/sap/bc/adt/programs/includes";
 const PROGRAM_VALIDATION: &str = "/sap/bc/adt/programs/validation";
-/// The only `context` an include request carries: the encoded URI prefix of a main program.
+/// The `context` of an include request: the encoded URI prefix of a main program, or of a
+/// function group in a checkrun only. Activation stays program-only.
 const CONTEXT_PREFIX: &str = "context=%2Fsap%2Fbc%2Fadt%2Fprograms%2Fprograms%2F";
 /// The encoded URI prefix of a function group, the other context a checkrun body may carry.
 const GROUP_CONTEXT_PREFIX: &str = "context=%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2F";
@@ -611,8 +612,9 @@ fn mentions_context(text: &str) -> bool {
 }
 
 /// A checkrun body names objects by URI. Its `checkObject` of an include may carry the main
-/// program as `?context=`; no other URI of the body may carry a query, a fragment or a context,
-/// whichever element holds it. A body without any such URI is judged as before.
+/// program, or the function group in a checkrun only, as `?context=`; no other URI of the body
+/// may carry a query, a fragment or a context, whichever element holds it. A body without any
+/// such URI is judged as before.
 fn is_checkrun_body(body: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(body) else {
         return !mentions_context(&String::from_utf8_lossy(body));

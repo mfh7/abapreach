@@ -708,6 +708,10 @@ fn an_include_without_a_usable_main_program_is_unchecked() {
             "the include has no usable main program",
         ),
         (
+            references(&program_ref("Z-MAIN")),
+            "the include has no usable main program",
+        ),
+        (
             references(encoded_group),
             "the include has no usable main program",
         ),
