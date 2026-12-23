@@ -17,6 +17,14 @@ internal repository where that implementation was developed. See the
 
 ## [Unreleased]
 
+### Changed
+- `delete --remains` prints the `NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 ...` line for
+  a class-pool include only when the fallback `DELETE REPORT ... STATE 'I'` fails too; when the
+  fallback succeeds, only `REMOVED <include>: inactive version` is printed. A `--remains` plan
+  made with 0.19.1 that holds at least one `CLAS` row must be simulated again, also when the plan
+  mixes `CLAS` and `PROG` rows, because the plan hash covers the whole batch; only `PROG`-only
+  plans stay valid.
+
 ## [0.19.1] - 2026-12-23
 
 The matrix for this release ran selected test groups on the 758 system only. On the 7.40

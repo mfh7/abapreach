@@ -467,10 +467,12 @@ A `TADIR` row marked `DELFLAG = X` does not count as a remnant.
   and `TRDIR`; for `PROG` it reads only `TADIR` and `REPOSRC`. It stops at the first read failure.
   A row prints any `REMOVED` or `NOT_REMOVED` messages before its status. For example,
   `REMOVED <name>: inactive version` and `REMOVED <name>: TADIR entry` report those steps separately.
-  If `NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 ...` is followed by
-  `REMOVED <include>: inactive version` for the same include, the first call did not remove the
-  include, and the fallback deleted its inactive version. These lines do not show whether
-  anything is left. The read after the run determines the row status.
+  For an include whose `RS_DELETE_PROGRAM` call reports `sy-subrc 2`, the fallback
+  `DELETE REPORT ... STATE 'I'` decides what prints: when it succeeds, only
+  `REMOVED <include>: inactive version` is printed; when it fails too, the
+  `NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 ...` line is printed first, then the
+  `NOT_REMOVED <include>: DELETE REPORT STATE I sy-subrc ...` line. These lines do not show
+  whether anything is left. The read after the run determines the row status.
   A lost or timed-out reply after sending the POST gives `RUN_UNKNOWN`. If the run ended
   `RUN_FAILED` or `RUN_UNKNOWN`, ABAPReach adds this warning to each row it reports from the read:
   `W: the snippet run ended <verdict>; the answer comes from the read after the run`
