@@ -316,8 +316,8 @@ fn the_generated_not_removed_line_embeds_the_expressions_in_single_braces() {
     assert_eq!(
         line,
         format!(
-            "print( COND string( WHEN sy-subrc = 0 THEN |REMOVED {inc}| ELSE |NOT_REMOVED {inc}: \
-             RS_DELETE_PROGRAM sy-subrc {{ sy-subrc }} message {{ sy-msgid }} {{ sy-msgno }}| ) )."
+            "lv_not_removed = |NOT_REMOVED {inc}: RS_DELETE_PROGRAM sy-subrc \
+             {{ sy-subrc }} message {{ sy-msgid }} {{ sy-msgno }}|."
         )
     );
     assert!(!text.contains("{{"), "doubled braces are not ABAP: {text}");
@@ -1091,7 +1091,7 @@ fn a_read_after_the_run_that_cannot_tell_is_partial() {
 
 fn include_block(inc: &str) -> String {
     format!(
-        "CALL FUNCTION 'RS_DELETE_PROGRAM'\n  EXPORTING\n    program                    = '{inc}'\n    suppress_popup             = 'X'\n    force_delete_used_includes = 'X'\n  EXCEPTIONS\n    enqueue_lock               = 1\n    object_not_found           = 2\n    permission_failure         = 3\n    reject_deletion            = 4\n    OTHERS                     = 5.\nlv_rc = sy-subrc.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {inc}| ELSE |NOT_REMOVED {inc}: RS_DELETE_PROGRAM sy-subrc {{ sy-subrc }} message {{ sy-msgid }} {{ sy-msgno }}| ) ).\nCOMMIT WORK.\nIF lv_rc = 2.\nDELETE REPORT '{inc}' STATE 'I'.\nlv_rc = sy-subrc.\nprint( COND string( WHEN lv_rc = 0 THEN |REMOVED {inc}: inactive version| ELSE |NOT_REMOVED {inc}: DELETE REPORT STATE I sy-subrc {{ lv_rc }}| ) ).\nIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.\nCOMMIT WORK.\nELSEIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF."
+        "CALL FUNCTION 'RS_DELETE_PROGRAM'\n  EXPORTING\n    program                    = '{inc}'\n    suppress_popup             = 'X'\n    force_delete_used_includes = 'X'\n  EXCEPTIONS\n    enqueue_lock               = 1\n    object_not_found           = 2\n    permission_failure         = 3\n    reject_deletion            = 4\n    OTHERS                     = 5.\nlv_rc = sy-subrc.\nIF lv_rc = 2.\nlv_not_removed = |NOT_REMOVED {inc}: RS_DELETE_PROGRAM sy-subrc {{ sy-subrc }} message {{ sy-msgid }} {{ sy-msgno }}|.\nELSE.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {inc}| ELSE |NOT_REMOVED {inc}: RS_DELETE_PROGRAM sy-subrc {{ sy-subrc }} message {{ sy-msgid }} {{ sy-msgno }}| ) ).\nENDIF.\nCOMMIT WORK.\nIF lv_rc = 2.\nDELETE REPORT '{inc}' STATE 'I'.\nlv_rc = sy-subrc.\nIF lv_rc <> 0.\nprint( lv_not_removed ).\nENDIF.\nprint( COND string( WHEN lv_rc = 0 THEN |REMOVED {inc}: inactive version| ELSE |NOT_REMOVED {inc}: DELETE REPORT STATE I sy-subrc {{ lv_rc }}| ) ).\nIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.\nCOMMIT WORK.\nELSEIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF."
     )
 }
 
@@ -1118,7 +1118,7 @@ fn the_snippet_runs_delete_report_state_i_for_each_include_after_its_rs_delete_p
         text.trim_end_matches('\n')
     );
     let expected = format!(
-        "DATA lv_rc TYPE sy-subrc.\nDATA lv_devclass TYPE tadir-devclass.\nDATA lv_left TYPE abap_bool.\nCLEAR lv_left.\n{}\n{}\n{}\nCLEAR lv_left.\n{}\n{}\n",
+        "DATA lv_rc TYPE sy-subrc.\nDATA lv_devclass TYPE tadir-devclass.\nDATA lv_left TYPE abap_bool.\nDATA lv_not_removed TYPE string.\nCLEAR lv_left.\n{}\n{}\n{}\nCLEAR lv_left.\n{}\n{}\n",
         include_block(&cm),
         include_block(&cp),
         tadir_block("ZCL_ONE"),
@@ -1139,8 +1139,8 @@ fn the_snippet_runs_delete_report_state_i_for_each_include_after_its_rs_delete_p
         assert!(block.ends_with("ENDIF."), "{block}");
         assert!(block.contains("IF lv_rc = 2."), "{block}");
     }
-    // A fake run where the inactive-only include fails RS_DELETE_PROGRAM and the fallback
-    // removes it: both lines reach the row of that include.
+    // A fake run where one fallback succeeds and one fails: the successful fallback prints only
+    // its REMOVED line, the failed fallback prints both NOT_REMOVED lines.
     let connection = Connection::test_insecure();
     let hash = sha256(&text);
     let plan = plan_of(&connection, &[("ZCL_ONE", &hash), ("ZCL_TWO", &hash)]);
@@ -1149,7 +1149,7 @@ fn the_snippet_runs_delete_report_state_i_for_each_include_after_its_rs_delete_p
     let mut read = gate("ZCL_ONE", "", &[], &[]);
     read.extend(gate("ZCL_TWO", "", &[], &[]));
     let stdout = format!(
-        "NOT_REMOVED {cm}: RS_DELETE_PROGRAM sy-subrc 2 message E4 035\nREMOVED {cm}: inactive version\nREMOVED {cp}\nREMOVED {other}"
+        "REMOVED {cm}: inactive version\nNOT_REMOVED {cp}: RS_DELETE_PROGRAM sy-subrc 2 message E4 035\nNOT_REMOVED {cp}: DELETE REPORT STATE I sy-subrc 4\nREMOVED {other}"
     );
     let seen = run_batch(
         &connection,
@@ -1164,10 +1164,12 @@ fn the_snippet_runs_delete_report_state_i_for_each_include_after_its_rs_delete_p
     has(
         &row_one,
         &[
-            &format!("NOT_REMOVED {cm}: RS_DELETE_PROGRAM sy-subrc 2 message E4 035"),
             &format!("REMOVED {cm}: inactive version"),
+            &format!("NOT_REMOVED {cp}: RS_DELETE_PROGRAM sy-subrc 2 message E4 035"),
+            &format!("NOT_REMOVED {cp}: DELETE REPORT STATE I sy-subrc 4"),
         ],
     );
+    assert!(!row_one.contains(&format!("NOT_REMOVED {cm}")), "{row_one}");
     assert!(!row_one.contains(&other), "{row_one}");
     has(
         &row_output(&seen.report.outcome.stdout, "ZCL_TWO"),
@@ -1535,6 +1537,16 @@ fn the_prog_snippet_runs_delete_report_state_i_and_the_guarded_prog_tadir_step()
     assert!(run_snippet::check(&text).is_ok());
     assert!(text.lines().all(|l| l.chars().count() <= MAX_LINE));
     assert!(!text.contains("RS_DELETE_PROGRAM"));
+    assert_eq!(
+        text.lines()
+            .filter(|l| l.starts_with("DATA "))
+            .collect::<Vec<_>>(),
+        [
+            "DATA lv_rc TYPE sy-subrc.",
+            "DATA lv_devclass TYPE tadir-devclass.",
+            "DATA lv_left TYPE abap_bool.",
+        ]
+    );
     let b: Vec<&str> = text.split("CLEAR lv_left.").skip(1).collect();
     let at = |s: &str| b[0].find(s).expect(s);
     let d = at("DELETE REPORT 'ZP_A' STATE 'I'.");

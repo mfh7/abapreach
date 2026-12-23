@@ -576,7 +576,7 @@ fn the_main_program_answer_lists_names_once_in_upper_case() {
 
 #[test]
 fn a_main_program_reference_that_is_not_a_program_is_refused() {
-    let function_group = r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core"><adtcore:objectReference adtcore:uri="/sap/bc/adt/functions/groups/yfg_utils" adtcore:type="FUGR/F" adtcore:name="YFG_UTILS"/></adtcore:objectReferences>"#;
+    let function_group = r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core"><adtcore:objectReference adtcore:uri="/sap/bc/adt/functions/groups/zfg_demos" adtcore:type="FUGR/F" adtcore:name="ZFG_DEMOS"/></adtcore:objectReferences>"#;
 
     assert!(parse_main_programs(function_group).is_err());
     assert!(parse_main_programs("<broken").is_err());
