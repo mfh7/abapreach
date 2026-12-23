@@ -630,22 +630,22 @@ fn a_function_group_without_function_modules_has_no_members() {
 fn the_recorded_member_listing_yields_its_function_module_and_ignores_its_includes() {
     let recorded = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/m4/nodestructure-hd1-yfg-utils.xml"
+        "/tests/fixtures/m4/nodestructure-one-function.xml"
     ))
     .unwrap();
-    let uri = "/sap/bc/adt/repository/nodestructure?parent_type=FUGR%2FF&parent_name=YFG_UTILS&withShortDescriptions=false";
+    let uri = "/sap/bc/adt/repository/nodestructure?parent_type=FUGR%2FF&parent_name=ZFG_DEMOS&withShortDescriptions=false";
     let main = Fake::default()
         .get(
-            "/sap/bc/adt/functions/groups/yfg_utils",
+            "/sap/bc/adt/functions/groups/zfg_demos",
             200,
             &group_metadata(),
         )
         .post(uri, 200, &recorded);
     let (result, _, _) = with_backend(main, vec![], |backend| {
-        backend.inspect(DeleteKind::Fugr, "YFG_UTILS")
+        backend.inspect(DeleteKind::Fugr, "ZFG_DEMOS")
     });
 
-    assert_eq!(facts(result).contents, ["FUNC YFM_UTILS_SOURCE_DEPLOY"]);
+    assert_eq!(facts(result).contents, ["FUNC ZFM_DEMOS_SOURCE_SAMPLE"]);
 }
 
 #[test]

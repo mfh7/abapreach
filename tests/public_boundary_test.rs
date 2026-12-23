@@ -17,18 +17,10 @@ const FORBIDDEN: [&str; 3] = [
 /// The closed list of files that may hold a forbidden string, each with its reason. A file that no
 /// longer holds one is a stale exception and fails the test, so the list cannot grow quiet.
 /// `src/operation/delete.rs` is not here: its self-guard holds only the prefix `YFM_UTILS_`.
-const EXCEPTIONS: [(&str, &str); 4] = [
+const EXCEPTIONS: [(&str, &str); 2] = [
     (
         "tests/delete_operation_test.rs",
         "the delete self-guard test names the tool's own function module",
-    ),
-    (
-        "tests/delete_adt_test.rs",
-        "the delete self-guard test reads the function group of the tool through ADT",
-    ),
-    (
-        "tests/fixtures/m4/nodestructure-hd1-yfg-utils.xml",
-        "the recorded function group of the tool that the self-guard test reads",
     ),
     (
         "tests/rfc_sadt_test.rs",
