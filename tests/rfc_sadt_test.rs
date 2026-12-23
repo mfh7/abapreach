@@ -1199,10 +1199,10 @@ fn delete_of_a_part_mcp_function_module_fallback_and_unrelated_endpoints_are_ref
         Request::post("/mcp", Vec::new()),
         Request::post("/sap/bc/adt/mcp", Vec::new()),
         Request::post("/sap/bc/mcp/tools/call", Vec::new()),
-        Request::post("/sap/bc/rfc/YFM_UTILS_SOURCE_DEPLOY", Vec::new()),
+        Request::post("/sap/bc/rfc/ZFM_DEMOS_SOURCE_SAMPLE", Vec::new()),
         Request::post("/sap/bc/soap/rfc?sap-client=100", Vec::new()),
         Request::post(
-            "/sap/bc/adt/rfc/functions/YFM_UTILS_SOURCE_DEPLOY",
+            "/sap/bc/adt/rfc/functions/ZFM_DEMOS_SOURCE_SAMPLE",
             Vec::new(),
         ),
         // Unrelated ADT endpoints.

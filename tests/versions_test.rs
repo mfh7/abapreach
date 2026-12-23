@@ -179,7 +179,7 @@ fn a_function_module_prints_the_version_lines_of_its_feed() {
 #[test]
 fn a_class_reads_the_feed_of_its_main_and_of_a_named_include() {
     for (include, segment) in [(None, "main"), (Some("CCIMP"), "implementations")] {
-        let mut rest = vec!["CLAS", "YCL_UTILS_SOURCE_DEPLOY"];
+        let mut rest = vec!["CLAS", "ZCL_DEMOS_SOURCE_SAMPLE"];
 
         if let Some(include) = include {
             rest.extend(["--include", include]);
@@ -349,10 +349,10 @@ fn read_version_writes_the_source_of_that_version_from_its_feed_entry() {
             "/sap/bc/adt/programs/programs/rsparam/source/main/versions/20240506070809/00000/content",
         ),
         (
-            vec!["CLAS", "YCL_UTILS_SOURCE_DEPLOY"],
+            vec!["CLAS", "ZCL_DEMOS_SOURCE_SAMPLE"],
             "00070",
             feed("clas-hd1.xml"),
-            "/sap/bc/adt/oo/classes/ycl_utils_source_deploy/includes/main/versions/20261030090000/\
+            "/sap/bc/adt/oo/classes/zcl_demos_source_sample/includes/main/versions/20261030090000/\
              00070/content",
         ),
     ];
@@ -441,11 +441,11 @@ fn a_version_that_cannot_be_read_is_an_error_with_exit_1() {
             "ERROR: version 00013 is not in the version list of PROG RSPARAM",
         ),
         (
-            vec!["CLAS", "YCL_UTILS_SOURCE_DEPLOY", "--include", "CCIMP"],
+            vec!["CLAS", "ZCL_DEMOS_SOURCE_SAMPLE", "--include", "CCIMP"],
             "00071",
             vec![Ok(feed("clas-hd1.xml"))],
             "ERROR: the version list gives no readable source for version 00071 of CLAS \
-             YCL_UTILS_SOURCE_DEPLOY CCIMP",
+             ZCL_DEMOS_SOURCE_SAMPLE CCIMP",
         ),
         (
             vec!["PROG", "RSPARAM"],
@@ -537,16 +537,16 @@ fn read_version_diff_prints_a_unified_diff_from_the_version_to_the_active_source
             "/sap/bc/adt/programs/programs/rsparam/source/main?version=active",
         ),
         (
-            vec!["CLAS", "YCL_UTILS_SOURCE_DEPLOY"],
+            vec!["CLAS", "ZCL_DEMOS_SOURCE_SAMPLE"],
             "00070",
             feed("clas-hd1.xml"),
-            "/sap/bc/adt/oo/classes/ycl_utils_source_deploy/includes/main/versions/\
+            "/sap/bc/adt/oo/classes/zcl_demos_source_sample/includes/main/versions/\
              20261030090000/00070/content",
             "x\ny\n",
             "x\nz\n",
             "--- version 00070\n+++ active\n@@ -1,2 +1,2 @@\n x\n-y\n+z",
-            "/sap/bc/adt/oo/classes/ycl_utils_source_deploy/includes/main/versions",
-            "/sap/bc/adt/oo/classes/ycl_utils_source_deploy/source/main?version=active",
+            "/sap/bc/adt/oo/classes/zcl_demos_source_sample/includes/main/versions",
+            "/sap/bc/adt/oo/classes/zcl_demos_source_sample/source/main?version=active",
         ),
     ];
 

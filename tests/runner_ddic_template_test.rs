@@ -1240,7 +1240,7 @@ fn blank_numc_components_are_cleared_before_any_row_is_serialized_or_compared() 
     // live definition, the file side of the proof, and the active side of the table check all go
     // through `canonicalize`, so the hash, the deploy comparison, and the proof see the same
     // rows. A NUMC value with a digit is never touched. The Python baseline
-    // (`YCL_UTILS_DDIC_DEPLOY.canonicalize`) has no such step.
+    // (the reference tool's canonicalize) has no such step.
     for kind in KINDS {
         let text = text(kind);
         let canonicalize = body(&text, "canonicalize");

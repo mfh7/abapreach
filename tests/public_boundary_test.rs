@@ -17,16 +17,10 @@ const FORBIDDEN: [&str; 3] = [
 /// The closed list of files that may hold a forbidden string, each with its reason. A file that no
 /// longer holds one is a stale exception and fails the test, so the list cannot grow quiet.
 /// `src/operation/delete.rs` is not here: its self-guard holds only the prefix `YFM_UTILS_`.
-const EXCEPTIONS: [(&str, &str); 2] = [
-    (
-        "tests/delete_operation_test.rs",
-        "the delete self-guard test names the tool's own function module",
-    ),
-    (
-        "tests/rfc_sadt_test.rs",
-        "the admission test that rejects a request to a function module REST path",
-    ),
-];
+const EXCEPTIONS: [(&str, &str); 1] = [(
+    "tests/delete_operation_test.rs",
+    "the delete self-guard test names the tool's own function module",
+)];
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

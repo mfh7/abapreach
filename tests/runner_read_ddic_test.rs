@@ -4,7 +4,7 @@
 //! generated payload carries, so the product code sees exactly what a real run would send. No SAP.
 //!
 //! The XML fixtures under `tests/fixtures/m6/` are in the layout that `rfc-deploy read` writes
-//! (the envelope of `YCL_UTILS_DDIC_DEPLOY.serialize`: XML header, `abapGit` root, the asXML
+//! (the envelope of the reference tool's serialize: XML header, `abapGit` root, the asXML
 //! document indented by one blank per level). They are written to that layout, not recorded from
 //! a system; the live byte comparison against the Python tool is Task 30.
 //!
