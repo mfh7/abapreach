@@ -19,6 +19,10 @@ internal repository where that implementation was developed. See the
 
 ## [0.19.1] - 2026-12-23
 
+The matrix for this release ran selected test groups on the 758 system only. On the 7.40
+system, only `check` on include programs ran, over ADT HTTP. This build was not checked on
+the 7.50 system. See [0.19.1 release checks](docs/behavior-differences.md#0191-release-checks-rc1).
+
 ### Added
 - `check` reads `.abap` files without a recognized abapGit name and identifies programs, global
   classes, global interfaces and function modules from their declarations. It checks function
