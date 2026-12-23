@@ -2381,6 +2381,40 @@ runs did not record `UNSUPPORTED`, so their entries give `PASS` and `FAIL` only.
 See [Behavior differences: 0.19.0 release checks](behavior-differences.md#0190-release-checks-rc4)
 for the serial reruns and the runner activation stress check.
 
+### Results of the 0.19.1 release checks
+
+Selected groups from the test matrix ran on the 758 system only, using the `v0.19.1-rc.1`
+binaries (commit `7529de3`) on Linux x64. The smoke test recorded 48 `PASS` and 3 `UNSUPPORTED`.
+The matrix counts combine both halves of each access path:
+
+| Path | `PASS` | `UNSUPPORTED` | `PENDING` | `FAIL` |
+| :--- | ---: | ---: | ---: | ---: |
+| `adt` | 164 | 51 | 0 | 0 |
+| `rfc-gui` | 176 | 37 | 1 | 0 |
+| `rfc-sdk` | 177 | 37 | 0 | 0 |
+| Total | 517 | 125 | 1 | 0 |
+
+The final cleanup check on one `rfc-gui` run reached the listing's 1000-row limit. A complete
+listing after all runs found no live test object. The cell stays `PENDING`; no cell was rerun.
+
+The following checks used a local build of `7529de3`; only the matrix used the rc.1 release
+binaries:
+
+- `check` on include programs: a report include and a function group include returned `OK`
+  (exit 0) unchanged and `E` on the affected row (exit 1) after adding an unknown type. This ran
+  on all three paths on the 758 system and over ADT HTTP on the 7.40 system.
+- A namespaced include file next to an ordinary file: `check` returned `UNCHECKED` and `OK`,
+  respectively, and exited 2 on the 758 system over RFC SDK and RFC GUI.
+- Live `delete --remains` checks on the 758 system removed leftover class-pool includes and
+  program data in `$TMP` over ADT HTTP and RFC SDK. No row remained after any real removal. The
+  command refused to remove a program that still existed and left it unchanged. These checks did
+  not use RFC through the SAP GUI library.
+
+The matrix did not run on the 7.40 or 7.50 system. Only the include program check ran on the 7.40
+system, over ADT HTTP. No checks on `7529de3` ran over RFC on the 7.40 system or at all on the
+7.50 system. See [Behavior differences: 0.19.1 release checks](behavior-differences.md#0191-release-checks-rc1)
+for the groups, the reasons for `UNSUPPORTED`, and the full cleanup results.
+
 ### Unsupported cells
 
 An UNSUPPORTED cell has one of these reasons:

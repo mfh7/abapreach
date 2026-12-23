@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.19.0-blue" alt="version 0.19.0">
+  <img src="https://img.shields.io/badge/version-0.19.1-blue" alt="version 0.19.1">
   <img src="https://img.shields.io/badge/macOS_arm64-SAP_GUI_for_Java_8.10-2ea44f" alt="macOS arm64 SAP GUI for Java 8.10">
   <img src="https://img.shields.io/badge/Windows_x64-tested-2ea44f" alt="Windows x64 tested">
   <img src="https://img.shields.io/badge/Linux_x64_%7C_arm64-tested-2ea44f" alt="Linux x64 and arm64 tested">
@@ -249,7 +249,7 @@ and `port` runs on RFC only. The result of each path in the live test matrix is 
 
 ## Platforms
 
-Release 0.19.0 targets macOS arm64, Windows x64, Linux x64 and Linux arm64. The RFC
+Release 0.19.1 targets macOS arm64, Windows x64, Linux x64 and Linux arm64. The RFC
 library lookup per OS, the release file checks, the Linux glibc baseline and the
 credential file permission rules are in
 [Getting started: Platforms and release binaries](docs/getting-started.md#platforms-and-release-binaries).
@@ -261,14 +261,13 @@ matrix (0.18.4, run on rc.1; rc.2 has no product code change) recorded 1989 `PAS
 0 `FAIL` and 527 `UNSUPPORTED` in 2516 cells. Every `UNSUPPORTED` cell has its reason
 listed. Every first-run `FAIL` came from the setup of a test host or from one
 Windows Update restart, and each passed on rerun or became `UNSUPPORTED`.
-The 0.19.0 release checks ran selected test groups on `v0.19.0-rc.4` (commit
-`f07133b`) on the three systems, not the full matrix; the latest full matrix stays
-0.18.4. Their results are in [Getting started: Results of the 0.19.0
-release checks](docs/getting-started.md#results-of-the-0190-release-checks) and [Behavior
-differences: 0.19.0 release checks](docs/behavior-differences.md#0190-release-checks-rc4).
+For 0.19.1, selected matrix groups ran on `v0.19.1-rc.1` (commit `7529de3`)
+on the 758 system only. The latest full matrix is still 0.18.4. See
+[Getting started: Results of the 0.19.1 release checks](docs/getting-started.md#results-of-the-0191-release-checks)
+and [Behavior differences: 0.19.1 release checks](docs/behavior-differences.md#0191-release-checks-rc1).
 Results by platform and system are in
 [Getting started: Tested environment](docs/getting-started.md#tested-environment). The
-full release-by-release check history, from 0.16.1 to 0.19.0, is in
+full release-by-release check history, from 0.16.1 to 0.19.1, is in
 [Behavior differences](docs/behavior-differences.md#0161-release-checks-0161-rc2-0161-rc4).
 
 An explicit `ABAPREACH_RFC_LIBRARY` that cannot be loaded stops the command with an
@@ -387,7 +386,7 @@ ABAPReach is a Rust CLI. It replaces an earlier internal tool that was used in d
 SAP development. 1.0.0 ships when every feature of that tool runs in the Rust binary,
 behaves the same, and passes a live test.
 
-Shipped through 0.19.0: programs, function modules, classes and interfaces (read,
+Shipped through 0.19.1: programs, function modules, classes and interfaces (read,
 deploy, create, delete); program includes; `doctor`; the MCP server; `read-table`;
 DDIC objects and transaction codes; inactive objects, activation, ABAP Unit and `run`;
 read-only SQL, object search, where-used, short dumps and ping; version history and

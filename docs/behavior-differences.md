@@ -280,6 +280,26 @@ inactive version. If source cleanup succeeds, it can remove the leftover `TADIR`
 a `$TMP` directory entry, or both. See
 [Remove leftover class or program data](deploy-safety.md#remove-leftover-class-or-program-data).
 
+Live `delete --remains` checks used test leftovers in `$TMP` on the 758 system and a local build
+of `7529de3`:
+
+| Leftover or object | Access path | Result |
+| :--- | :--- | :--- |
+| `CLAS`: active class-pool include with a directory entry | ADT HTTP, RFC SDK | `DELETED`; also removed the entry |
+| `CLAS`: active class-pool include without a directory entry | ADT HTTP | `DELETED`; no entry to remove |
+| `CLAS`: inactive-only include with a directory entry | ADT HTTP, RFC SDK | `NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 ...`, then `REMOVED <include>: inactive version`; removed the entry and ended `DELETED` |
+| `PROG`: inactive source only | ADT HTTP | `DELETED` |
+| `PROG`: directory entry only | ADT HTTP | `DELETED` |
+| `PROG`: inactive source and directory entry | ADT HTTP, RFC SDK | `DELETED` |
+| `PROG`: program still exists | ADT HTTP | `--remains` refused; program unchanged |
+
+The read after each real removal found no row left. These checks did not use RFC through the
+SAP GUI library.
+
+On the 7.50 system, a 0.19.1 build from before rc.1 ran the inactive-only include removal and
+directory entry steps once on a leftover runner class. `PROG --remains` has not run on the
+7.50 system.
+
 ## `create PROG` grammar (0.15.0)
 
 The 0.15.0 grammar covers the create and delete cases of the reference test suite
@@ -675,6 +695,48 @@ and 14 UNSUPPORTED. All of them ran on rc.3. The per-difference results are unde
   module of the reference tool is not installed (24), fault injection (18) and ADT HTTP cells for the RFC
   library loader (7).
 - The 758 system ran on macOS arm64 and Linux x64 only; Linux arm64 and Windows x64 had no run on it.
+
+### 0.19.1 release checks (rc.1)
+
+The matrix used the `v0.19.1-rc.1` release binaries (commit `7529de3`) on the 758 system
+(SAP_BASIS 758), with Linux x64 as the only host platform. The
+[release CI run](https://github.com/mfh7/abapreach/actions/runs/51210906884) passed.
+
+The run covered selected groups, not the full matrix: `core`, `create-prog`, `include`, `m5-mcp`,
+`fault`, `delete`, `m6-ddic`, `m6-delete`, `m6-tran`, `m6-runner` and `m6-mcp`. The smoke test
+before the matrix recorded 48 `PASS` and 3 `UNSUPPORTED`. Each of the three access paths ran in
+two halves, for six runs in all. A cell is one test scenario on one access path. No cell was rerun.
+
+| Path | `PASS` | `UNSUPPORTED` | `PENDING` | `FAIL` |
+| :--- | ---: | ---: | ---: | ---: |
+| `adt` (ADT HTTP) | 164 | 51 | 0 | 0 |
+| `rfc-gui` (RFC through the SAP GUI library) | 176 | 37 | 1 | 0 |
+| `rfc-sdk` (RFC through the SAP NetWeaver RFC SDK) | 177 | 37 | 0 | 0 |
+| Total | 517 | 125 | 1 | 0 |
+
+The `PENDING` cell was the final cleanup check (`sweep-end`) of one `rfc-gui` run. Its object
+listing reached the 1000-row limit while other runs were still in progress. After all six
+finished, a complete listing found no live test object. The original cell stays `PENDING`.
+
+`UNSUPPORTED` cells had one of these reasons: the 758 system takes only `$TMP` objects, so the
+run used no transportable objects; there was no second developer user; only the offline fake
+could produce the fault; or the access path or SAP release could not run the test.
+
+Only the matrix used the rc.1 release binaries. The two `check` tests below and the
+[live `delete --remains` checks](#19-removing-half-deleted-class-includes-uses-a-temporary-class-0190)
+used a local build of `7529de3`:
+
+- `check` on include programs: a report include and a function group include each returned
+  `OK` with exit 0 for unchanged source. Adding an unknown type gave `E` on the affected row
+  and exit 1. This ran on the 758 system over ADT HTTP, RFC SDK and RFC GUI, and on the 7.40
+  system over ADT HTTP.
+- A namespaced include file next to an ordinary file: `check` reported `UNCHECKED` for the
+  namespaced include and `OK` for the ordinary file, with exit 2. This ran on the 758 system
+  over RFC SDK and RFC GUI.
+
+The matrix did not run on the 7.40 or 7.50 system. On the 7.40 system, only the include program
+check ran, over ADT HTTP; nothing ran there over RFC on `7529de3`. Nothing ran on the 7.50 system
+on `7529de3`.
 
 ### 0.19.0 release checks (rc.4)
 

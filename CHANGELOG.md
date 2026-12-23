@@ -4,17 +4,20 @@ All notable changes to ABAPReach are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-**Current Rust CLI:** version `0.18.4` supports `PROG`, `FUNC`, `CLAS` (including local
+**Current Rust CLI:** version `0.19.1` supports `PROG`, `FUNC`, `CLAS` (including local
 includes) and `INTF` objects, program includes, the DDIC types `DTEL`, `DOMA`, `TABL` and `TTYP`,
-and `TRAN`, and reads text pools (`TEXT`). Its commands are `read`, `deploy`, `create`, `delete`,
-`read-table`, `sql`, `search`, `where-used`, `dumps`, `dump`, `ping`, `versions`, `inactive`,
-`activate`, `aunit`, `run`, `doctor` and the MCP server. Earlier versions supported `PROG` only.
+and `TRAN`. It reads, deploys, creates and deletes text pools (`TEXT`). Its commands are `read`,
+`deploy`, `create`, `create TR`, `delete`, `check`, `read-table`, `sql`, `search`, `where-used`,
+`dumps`, `dump`, `ping`, `versions`, `inactive`, `activate`, `aunit`, `run`, `doctor` and the MCP
+server. Earlier versions supported `PROG` only.
 Versions `0.1.0` to `0.10.0` below describe the earlier Python implementation,
 not features available in the current Rust CLI. Their tags live in the
 internal repository where that implementation was developed. See the
 [roadmap](docs/roadmap.md) for the path to 1.0.0, which brings all of them to Rust.
 
 ## [Unreleased]
+
+## [0.19.1] - 2026-12-23
 
 ### Added
 - `check` reads `.abap` files without a recognized abapGit name and identifies programs, global
