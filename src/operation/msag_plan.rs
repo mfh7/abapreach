@@ -164,8 +164,10 @@ fn check_serializer(element: &BytesStart<'_>) -> Result<(), String> {
 pub fn parse_file(text: &str, name: &str) -> Result<ParsedFile, String> {
     let mut reader = Reader::from_str(text);
     reader.config_mut().check_comments = true;
-    let mut parser = Parser::default();
-    parser.name = name;
+    let mut parser = Parser {
+        name,
+        ..Default::default()
+    };
     loop {
         match reader.read_event().map_err(|e| format!("XML error: {e}"))? {
             Event::Start(element) => parser.enter(&element, false)?,

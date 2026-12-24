@@ -105,11 +105,13 @@ fn cases_c_d_and_e_warn_and_case_g_prints_nothing() {
             ("001".to_owned(), "Old".to_owned()),
         ],
     };
-    let mut findings = Findings::default();
-    findings.deleted_long_text = set(&["004", "001"]);
-    findings.runner_selfdef = set(&["002"]);
-    findings.added_long_text = set(&["005"]);
-    findings.changed_without_t100u = set(&["007"]);
+    let findings = Findings {
+        deleted_long_text: set(&["004", "001"]),
+        runner_selfdef: set(&["002"]),
+        added_long_text: set(&["005"]),
+        changed_without_t100u: set(&["007"]),
+        ..Default::default()
+    };
     let report = report(&plan, &findings);
     assert_eq!(
         report.lines,
@@ -139,11 +141,13 @@ fn every_number_in_case_a_b_or_f_is_refused_with_its_case() {
         changed: vec![changed("009"), changed("002")],
         deleted: vec![("004".to_owned(), "Old".to_owned())],
     };
-    let mut findings = Findings::default();
-    findings.runner_flag_true = set(&["009", "002"]);
-    findings.runner_long_text_without_english = set(&["002"]);
-    findings.deleted_other_id = set(&["004"]);
-    findings.runner_selfdef = set(&["002"]);
+    let findings = Findings {
+        runner_flag_true: set(&["009", "002"]),
+        runner_long_text_without_english: set(&["002"]),
+        deleted_other_id: set(&["004"]),
+        runner_selfdef: set(&["002"]),
+        ..Default::default()
+    };
     let report = report(&plan, &findings);
     assert_eq!(
         report.refused,

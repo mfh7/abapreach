@@ -230,7 +230,7 @@ fn simulate_http(
     replies: Vec<Reply>,
     base: Option<&str>,
 ) -> Exit {
-    rig.adt(ok(&reply_xml("ZMSG", "EN", "DE", "")));
+    rig.adt(ok(reply_xml("ZMSG", "EN", "DE", "")));
     let mut all = vec![ok(live)];
     all.extend(replies);
     rig.adt_replies(all);
@@ -787,8 +787,8 @@ fn a_lost_reply_sends_no_further_statement() {
 fn dokil_takes_100_numbers_per_statement() {
     // No message in the file: no DOKIL statement.
     let mut rig = make_rig("{}");
-    rig.adt(ok(&reply_xml("ZMSG", "EN", "DE", "")));
-    let mut replies = vec![ok(&reply_xml("ZMSG", "DE", "DE", ""))];
+    rig.adt(ok(reply_xml("ZMSG", "EN", "DE", "")));
+    let mut replies = vec![ok(reply_xml("ZMSG", "DE", "DE", ""))];
     replies.extend(statement("T100", empty(&["MSGNR"])));
     replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
     rig.adt_replies(replies);
@@ -810,8 +810,8 @@ fn dokil_takes_100_numbers_per_statement() {
     let messages: String = (1..=101)
         .map(|number| msg(&format!("{number:03}"), "Text"))
         .collect();
-    rig.adt(ok(&reply_xml("ZMSG", "EN", "DE", "")));
-    let mut replies = vec![ok(&reply_xml("ZMSG", "DE", "DE", &messages))];
+    rig.adt(ok(reply_xml("ZMSG", "EN", "DE", "")));
+    let mut replies = vec![ok(reply_xml("ZMSG", "DE", "DE", &messages))];
     replies.extend(statement("T100", empty(&["MSGNR"])));
     replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
     replies.extend(statement(
