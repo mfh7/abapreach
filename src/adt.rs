@@ -924,12 +924,14 @@ struct UsageEntry {
 /// The namespace of a message class reply root.
 pub const MESSAGE_CLASS_NAMESPACE: &str = "http://www.sap.com/adt/MessageClass";
 
-/// One message of a message class reply: its three-digit number and its text, when the reply has
-/// one.
+/// One message of a message class reply: its three-digit number, its text and its two flags,
+/// when the reply has them.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MessageClassMessage {
     pub number: String,
     pub text: Option<String>,
+    pub self_explainatory: Option<String>,
+    pub documented: Option<String>,
 }
 
 /// A message class reply: the class name, description, reply language and master language, and
@@ -987,6 +989,8 @@ pub fn parse_message_class(xml: &str) -> Result<MessageClass, String> {
                         match key.as_str() {
                             "msgno" => message.number = value,
                             "msgtext" => message.text = Some(value),
+                            "selfexplainatory" => message.self_explainatory = Some(value),
+                            "documented" => message.documented = Some(value),
                             _ => {}
                         }
                     }

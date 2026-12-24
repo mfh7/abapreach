@@ -496,11 +496,11 @@ fn language_key(label: &str, code: &str) -> Result<char, String> {
     sap_language(code).ok_or_else(|| format!("{label} {code:?} is not a known SAP language code"))
 }
 
-fn is_three_digits(number: &str) -> bool {
+pub(crate) fn is_three_digits(number: &str) -> bool {
     number.len() == 3 && number.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-fn check_text(label: &str, value: &str) -> Result<(), String> {
+pub(crate) fn check_text(label: &str, value: &str) -> Result<(), String> {
     let Some(character) = value
         .chars()
         .find(|&character| character == '\n' || character == '\r' || !is_xml_char(character))

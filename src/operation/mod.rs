@@ -19,6 +19,7 @@ pub mod inactive;
 pub mod include;
 pub mod language;
 pub mod msag;
+pub mod msag_plan;
 pub mod payload;
 pub mod ping;
 pub mod quality;
