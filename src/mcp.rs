@@ -1108,7 +1108,7 @@ fn build_tools(
     let mut tools = vec![
         tool(
             "abap_read_source",
-            "Read live source and its hash. Read-only for PROG, FUNC, CLAS, INTF and MSAG; a message class is read in its master language, and translations, self-explanatory flags and long texts are not in the file and not checked. For DTEL, DOMA, TABL, TTYP, TRAN and TEXT it creates and deletes a temporary class in $TMP on the SAP system (no definition is written), takes the single in-flight slot, and returns the XML (TRAN: six lines) and its hash.",
+            "Read live source and its hash. Read-only for PROG, FUNC, CLAS, INTF and MSAG; a message class is read in its master language, the file holds no translations, numbers that exist only in other languages or are not 3 digits, self-explanatory flags or long texts, and a `W:` note counts them or says `not checked`. For DTEL, DOMA, TABL, TTYP, TRAN and TEXT it creates and deletes a temporary class in $TMP on the SAP system (no definition is written), takes the single in-flight slot, and returns the XML (TRAN: six lines) and its hash.",
             json!({
                 "conn": conn, "type": object_type(&read_kinds), "name": name,
                 "include": include, "fugr": fugr, "main": main, "owner": owner,

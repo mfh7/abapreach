@@ -1,20 +1,25 @@
 //! Message classes (`MSAG`): reading a message class reply and rendering its abapGit XML file.
 
 use crate::adt::{MessageClass, MessageClassMessage, is_xml_char, parse_message_class};
-use crate::app::{Attempt, Exit, Factories, end_session, exit_of, preview_error_attempt, route};
+use crate::app::{
+    Attempt, Exit, Factories, done, end_session, exit_of, preview_error_attempt, route,
+};
 use crate::backend::{BackendKind, Failure, OperationKind};
 use crate::cli::{IncludeKind, LineRange};
 use crate::config::Connection;
 use crate::hash::source_hash;
 use crate::operation::dictionary::PreviewError;
 use crate::operation::language::sap_language;
+use crate::operation::read_table::{CLI_MAX_ROWS, TableData};
+use crate::operation::sql;
 use crate::operation::text::squeeze;
 use crate::operation::where_used::{Kind as WhereUsedKind, check_plain_name};
-use crate::transport::{Request, SadtTransport, TransportError};
+use crate::policy::Policies;
+use crate::transport::{Request, Response, SadtTransport, TransportError};
 use quick_xml::escape::partial_escape;
+use std::collections::BTreeSet;
 
-pub const READ_NOTE: &str =
-    "W: translations, self-explanatory flags and long texts are not in the file and not checked";
+const NOT_CHECKED: &str = "not checked";
 pub fn prepare(
     include: Option<IncludeKind>,
     fugr: Option<&str>,
@@ -71,7 +76,7 @@ fn finish(c: &MessageClass, master: &str, found: &mut Option<MsagFile>) -> Attem
     match render(c) {
         Ok(file) => {
             *found = Some(file);
-            crate::mcp_read::done()
+            done()
         }
         Err(message) => bad(format!("cannot render the message class: {message}")),
     }
@@ -84,6 +89,7 @@ pub fn read(
     found: &mut Option<MsagFile>,
 ) -> Exit {
     let (mut chosen, mut master) = (None, None);
+    let mut report_line = None;
     let mut first = route(
         OperationKind::ReadMsag,
         backend,
@@ -91,31 +97,42 @@ pub fn read(
         conn,
         factories,
         |t, sel, _, _| {
-            let result = fetch(t, name);
-            let note = end_session(t);
-            let class = match result {
+            let class = match fetch(t, name) {
                 Ok(class) => class,
-                Err(error) => return preview_error_attempt(error).noted(note),
+                Err(error) => {
+                    let note = end_session(t);
+                    return preview_error_attempt(error).noted(note);
+                }
             };
             let language = match master_language(&class) {
                 Ok(language) => language,
-                Err(error) => return preview_error_attempt(error).noted(note),
+                Err(error) => {
+                    let note = end_session(t);
+                    return preview_error_attempt(error).noted(note);
+                }
             };
             if sel.backend == BackendKind::RfcSadt
                 && conn.lang.trim().eq_ignore_ascii_case(&language)
             {
-                return finish(&class, &language, found).noted(note);
+                let attempt = finish(&class, &language, found);
+                if attempt.outcome.exit == 0 {
+                    report_line = Some(report(t, &class, &language, &conn.policies));
+                }
+                let note = end_session(t);
+                return attempt.noted(note);
             }
             chosen = Some(sel.backend);
             master = Some(language);
-            crate::mcp_read::done().noted(note)
+            let note = end_session(t);
+            done().noted(note)
         },
     );
     if first.code != 0 {
         return first;
     }
     let (Some(backend), Some(language)) = (chosen, master) else {
-        crate::app::append_note(&mut first.stderr, Some(READ_NOTE.to_owned()));
+        let line = report_line.unwrap_or_else(|| Counts::default().line());
+        crate::app::append_note(&mut first.stderr, Some(line));
         return first;
     };
     let mut connection = conn.clone();
@@ -130,7 +147,13 @@ pub fn read(
     let second = match opened {
         Ok(mut t) => {
             let attempt = match fetch(&mut *t, name) {
-                Ok(class) => finish(&class, &language, found),
+                Ok(class) => {
+                    let attempt = finish(&class, &language, found);
+                    if attempt.outcome.exit == 0 {
+                        report_line = Some(report(&mut *t, &class, &language, &conn.policies));
+                    }
+                    attempt
+                }
                 Err(error) => preview_error_attempt(error),
             };
             attempt.noted(end_session(&mut *t))
@@ -142,7 +165,8 @@ pub fn read(
     };
     let mut exit = exit_of(vec![first.stderr], second.outcome);
     if exit.code == 0 {
-        crate::app::append_note(&mut exit.stderr, Some(READ_NOTE.to_owned()));
+        let line = report_line.unwrap_or_else(|| Counts::default().line());
+        crate::app::append_note(&mut exit.stderr, Some(line));
         return exit;
     }
     if matches!(second.failure, Some(Failure::Authorization)) {
@@ -153,6 +177,191 @@ pub fn read(
     }
     exit
 }
+/// The `DOKIL` row over `numbers` of `class`: the read report asks the long-text header rows, the
+/// deletion form has no `id` or `typ` filter.
+pub fn dokil_select(class: &str, numbers: &[String], deletion: bool) -> String {
+    let objects: Vec<String> = numbers
+        .iter()
+        .map(|number| format!("'{class}{number}'"))
+        .collect();
+
+    if deletion {
+        format!(
+            "SELECT object, id, langu, dokstate, selfdef FROM dokil WHERE object IN ({})",
+            objects.join(", ")
+        )
+    } else {
+        format!(
+            "SELECT object, langu, dokstate, selfdef FROM dokil WHERE id = 'NA' AND typ = 'E' AND object IN ({})",
+            objects.join(", ")
+        )
+    }
+}
+fn t100_select(class: &str, key: char) -> String {
+    format!("SELECT DISTINCT msgnr FROM t100 WHERE arbgb = '{class}' AND sprsl <> '{key}'")
+}
+fn t100u_select(class: &str) -> String {
+    format!("SELECT msgnr, selfdef FROM t100u WHERE arbgb = '{class}'")
+}
+#[derive(Default)]
+struct Counts {
+    translations: Option<usize>,
+    only_other: Option<usize>,
+    not_three: Option<usize>,
+    flags: Option<usize>,
+    long_texts: Option<usize>,
+}
+impl Counts {
+    fn line(&self) -> String {
+        let show = |value: Option<usize>| match value {
+            Some(count) => count.to_string(),
+            None => NOT_CHECKED.to_owned(),
+        };
+        format!(
+            "W: not in the file: translations {}, numbers only in other languages {}, self-explanatory flags {}, long texts {}, numbers that are not 3 digits {}",
+            show(self.translations),
+            show(self.only_other),
+            show(self.flags),
+            show(self.long_texts),
+            show(self.not_three),
+        )
+    }
+}
+struct Recorder<'a> {
+    inner: &'a mut dyn SadtTransport,
+    lost: bool,
+}
+impl SadtTransport for Recorder<'_> {
+    fn request(&mut self, request: Request) -> Result<Response, TransportError> {
+        let result = self.inner.request(request);
+        if let Err(error) = &result
+            && matches!(
+                Failure::from(error),
+                Failure::PreSendConnectivity | Failure::PostSendUncertain
+            )
+        {
+            self.lost = true;
+        }
+        result
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        self.inner.close()
+    }
+}
+fn cells(data: &TableData, name: &str) -> Option<Vec<String>> {
+    let index = data.column(name)?;
+
+    Some(
+        data.rows
+            .iter()
+            .map(|row| row[index].trim().to_owned())
+            .collect(),
+    )
+}
+fn run_select(recorder: &mut Recorder<'_>, text: &str, policies: &Policies) -> Option<TableData> {
+    let query = sql::Query::new(text, CLI_MAX_ROWS, CLI_MAX_ROWS, policies).ok()?;
+    let data = sql::run(recorder, query, policies).ok()?;
+    (data.rows.len() < CLI_MAX_ROWS as usize).then_some(data)
+}
+fn report(
+    transport: &mut dyn SadtTransport,
+    class: &MessageClass,
+    master: &str,
+    policies: &Policies,
+) -> String {
+    let mut counts = Counts::default();
+    let Some(key) = sap_language(master) else {
+        return counts.line();
+    };
+    let file: BTreeSet<String> = class.messages.iter().map(|m| m.number.clone()).collect();
+    let mut recorder = Recorder {
+        inner: transport,
+        lost: false,
+    };
+
+    let t100 = run_select(&mut recorder, &t100_select(&class.name, key), policies);
+    if let Some(numbers) = t100.as_ref().and_then(|data| cells(data, "MSGNR")) {
+        let numbers: BTreeSet<String> = numbers.into_iter().collect();
+        let translations = numbers.iter().filter(|n| file.contains(*n)).count();
+        let only_other = numbers
+            .iter()
+            .filter(|n| !file.contains(*n) && is_three_digits(n))
+            .count();
+        counts.translations = Some(translations);
+        counts.only_other = Some(only_other);
+        counts.not_three = Some(numbers.len() - translations - only_other);
+    }
+    if recorder.lost {
+        return counts.line();
+    }
+
+    let mut flags: Option<BTreeSet<String>> = None;
+    let t100u = run_select(&mut recorder, &t100u_select(&class.name), policies);
+    if recorder.lost {
+        return counts.line();
+    }
+    if let Some(data) = t100u.as_ref()
+        && let (Some(numbers), Some(selfdefs)) = (cells(data, "MSGNR"), cells(data, "SELFDEF"))
+    {
+        let mut marked = BTreeSet::new();
+        for (number, selfdef) in numbers.into_iter().zip(selfdefs) {
+            if file.contains(&number) && !selfdef.trim().is_empty() {
+                marked.insert(number);
+            }
+        }
+        flags = Some(marked);
+    }
+
+    let mut dokil_flags = BTreeSet::new();
+    let mut long_texts = BTreeSet::new();
+    let mut dokil_known = true;
+    let numbers: Vec<String> = file.iter().cloned().collect();
+    for chunk in numbers.chunks(100) {
+        let text = dokil_select(&class.name, chunk, false);
+        let Some(data) = run_select(&mut recorder, &text, policies) else {
+            dokil_known = false;
+            break;
+        };
+        if recorder.lost {
+            return counts.line();
+        }
+        let (Some(objects), Some(states), Some(selfdefs)) = (
+            cells(&data, "OBJECT"),
+            cells(&data, "DOKSTATE"),
+            cells(&data, "SELFDEF"),
+        ) else {
+            dokil_known = false;
+            break;
+        };
+        for ((object, state), selfdef) in objects.into_iter().zip(states).zip(selfdefs) {
+            let Some(number) = object.strip_prefix(&class.name) else {
+                continue;
+            };
+            if !file.contains(number) {
+                continue;
+            }
+            if !state.trim().eq_ignore_ascii_case("N") {
+                long_texts.insert(number.to_owned());
+            }
+            if !selfdef.trim().is_empty() {
+                dokil_flags.insert(number.to_owned());
+            }
+        }
+    }
+    if recorder.lost {
+        return counts.line();
+    }
+    if dokil_known {
+        counts.long_texts = Some(long_texts.len());
+        if let Some(flags) = flags.as_mut() {
+            flags.extend(dokil_flags);
+            counts.flags = Some(flags.len());
+        }
+    }
+    counts.line()
+}
+
 /// The abapGit file of one message class and the hash of its lines.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MsagFile {

@@ -7,7 +7,7 @@ use crate::config::{
     Config, ConfigPaths, Connection, LocalCredentialsPermission, local_credentials_permission,
     scrub, tls_warning,
 };
-use crate::domain::{Origin, Outcome};
+use crate::domain::{Origin, Outcome, Status};
 use crate::extension::{
     CreateRequest, ExtensionDelete, ExtensionKind, ExtensionOp, ExtensionOptions, MixedDelete,
     ReadRequest, Registry, RunContext, SharedFactories, adt_label, adt_pin,
@@ -553,6 +553,20 @@ fn stop_attempt(message: &str) -> Attempt {
             exit: exit.code,
             stdout: exit.stdout,
             stderr: exit.stderr,
+        },
+        failure: None,
+        fallback_allowed: false,
+        detail: None,
+    }
+}
+
+pub(crate) fn done() -> Attempt {
+    Attempt {
+        outcome: Outcome {
+            status: Some(Status::Active),
+            exit: 0,
+            stdout: String::new(),
+            stderr: String::new(),
         },
         failure: None,
         fallback_allowed: false,

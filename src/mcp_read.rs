@@ -5,7 +5,7 @@
 
 mod features;
 
-use crate::app::{Attempt, Factories, end_session, read_attempt, route};
+use crate::app::{Attempt, Factories, done, end_session, read_attempt, route};
 use crate::backend::OperationKind;
 use crate::cli::{IncludeKind, LineRange, ObjectKind};
 use crate::config::{Config, ConfigPaths, Connection, McpPolicies, scrub};
@@ -615,20 +615,6 @@ fn scrub_strings(value: &mut Value, secrets: &[String]) {
             .values_mut()
             .for_each(|field| scrub_strings(field, secrets)),
         _ => {}
-    }
-}
-
-pub(crate) fn done() -> Attempt {
-    Attempt {
-        outcome: Outcome {
-            status: Some(Status::Active),
-            exit: 0,
-            stdout: String::new(),
-            stderr: String::new(),
-        },
-        failure: None,
-        fallback_allowed: false,
-        detail: None,
     }
 }
 

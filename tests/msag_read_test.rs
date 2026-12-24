@@ -1,12 +1,15 @@
 //! `read MSAG` on the command line and in MCP: the master language session, the file and its
 //! hash, the local option rules, and the refusals of every other command and write tool.
+
+mod common;
+
 use abapreach::adt::parse_message_class;
 use abapreach::config::{Config, ConfigPaths, Connection};
 use abapreach::mcp::{ToolHandler, ToolResult, holds_slot, tool_list};
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{McpTools, TokenGate};
 use abapreach::operation::deploy::CancelFlag;
-use abapreach::operation::msag::{READ_NOTE, render};
+use abapreach::operation::msag::{dokil_select, render};
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
 use serde_json::{Value, json};
@@ -105,6 +108,14 @@ impl Rig {
         let s = self.session(vec![reply]);
         self.fake.rfc.push_back(s);
     }
+    fn adt_replies(&mut self, replies: Vec<Reply>) {
+        let s = self.session(replies);
+        self.fake.adt.push_back(s);
+    }
+    fn rfc_replies(&mut self, replies: Vec<Reply>) {
+        let s = self.session(replies);
+        self.fake.rfc.push_back(s);
+    }
     fn cli(&mut self, args: &[&str]) -> Exit {
         let mut argv = vec!["abapreach".to_owned()];
         argv.extend(args.iter().map(|arg| (*arg).to_owned()));
@@ -142,8 +153,53 @@ fn reply_xml(name: &str, language: &str, master: &str, messages: &str) -> String
 fn ok(body: impl AsRef<str>) -> Reply {
     Ok(Response::text(200, body))
 }
+fn dd02l(table: &str) -> Reply {
+    ok(common::preview(&[
+        ("TABNAME", &[Some(table)]),
+        ("TABCLASS", &[Some("TRANSP")]),
+        ("VIEWCLASS", &[None]),
+    ]))
+}
+fn statement(table: &str, reply: Reply) -> Vec<Reply> {
+    vec![dd02l(table), reply]
+}
+fn empty(columns: &[&str]) -> Reply {
+    let none: &[Option<&str>] = &[];
+    let columns: Vec<(&str, &[Option<&str>])> = columns.iter().map(|name| (*name, none)).collect();
+    ok(common::preview(&columns))
+}
+fn w_line(t: &str, o: &str, f: &str, l: &str, n: &str) -> String {
+    format!(
+        "W: not in the file: translations {t}, numbers only in other languages {o}, self-explanatory flags {f}, long texts {l}, numbers that are not 3 digits {n}"
+    )
+}
+fn zero_line() -> String {
+    w_line("0", "0", "0", "0", "0")
+}
 fn rendered(xml: &str) -> abapreach::operation::msag::MsagFile {
     render(&parse_message_class(xml).unwrap()).unwrap()
+}
+
+fn t100_rows(numbers: &[&str]) -> Reply {
+    let cells: Vec<Option<&str>> = numbers.iter().map(|number| Some(*number)).collect();
+    ok(common::preview(&[("MSGNR", &cells)]))
+}
+fn t100u_rows(rows: &[(&str, &str)]) -> Reply {
+    let numbers: Vec<Option<&str>> = rows.iter().map(|(number, _)| Some(*number)).collect();
+    let flags: Vec<Option<&str>> = rows.iter().map(|(_, flag)| Some(*flag)).collect();
+    ok(common::preview(&[("MSGNR", &numbers), ("SELFDEF", &flags)]))
+}
+fn dokil_rows(rows: &[(&str, &str, &str, &str)]) -> Reply {
+    let objects: Vec<Option<&str>> = rows.iter().map(|(object, ..)| Some(*object)).collect();
+    let languages: Vec<Option<&str>> = rows.iter().map(|(_, langu, ..)| Some(*langu)).collect();
+    let states: Vec<Option<&str>> = rows.iter().map(|(_, _, state, _)| Some(*state)).collect();
+    let flags: Vec<Option<&str>> = rows.iter().map(|(_, _, _, flag)| Some(*flag)).collect();
+    ok(common::preview(&[
+        ("OBJECT", &objects),
+        ("LANGU", &languages),
+        ("DOKSTATE", &states),
+        ("SELFDEF", &flags),
+    ]))
 }
 fn read_cli(rig: &mut Rig) -> (Exit, PathBuf) {
     let out = rig.out();
@@ -172,7 +228,14 @@ fn read_msag_writes_the_file_from_a_second_session_in_the_master_language() {
         &[msg("001", "Erste"), msg("002", "Zweite")].join(""),
     );
     rig.adt(ok(&first));
-    rig.adt(ok(&second));
+    let mut replies = vec![ok(&second)];
+    replies.extend(statement("T100", empty(&["MSGNR"])));
+    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    replies.extend(statement(
+        "DOKIL",
+        empty(&["OBJECT", "LANGU", "DOKSTATE", "SELFDEF"]),
+    ));
+    rig.adt_replies(replies);
     let out = rig.out();
     let out_arg = out.to_str().unwrap().to_owned();
     let exit = rig.cli(&["read", "MSAG", "zmsg", &out_arg, "--conn", "DEV_100"]);
@@ -195,9 +258,9 @@ fn read_msag_writes_the_file_from_a_second_session_in_the_master_language() {
             file.hash
         )
     );
-    assert_eq!(exit.stderr, READ_NOTE);
+    assert_eq!(exit.stderr, zero_line());
     let calls = rig.fake.log.calls.borrow();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 8);
     assert_eq!(calls[0].method, "GET");
     assert_eq!(calls[0].uri, "/sap/bc/adt/messageclass/zmsg");
     assert_eq!(calls[0].headers["Accept"], "*/*");
@@ -207,7 +270,14 @@ fn read_msag_writes_the_file_from_a_second_session_in_the_master_language() {
 #[test]
 fn rfc_uses_one_session_when_the_logon_language_is_the_master_language() {
     let mut rig = make_rig("{}");
-    rig.rfc(ok(reply_xml("ZMSG", "EN", "EN", &msg("001", "One"))));
+    let mut replies = vec![ok(reply_xml("ZMSG", "EN", "EN", &msg("001", "One")))];
+    replies.extend(statement("T100", empty(&["MSGNR"])));
+    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    replies.extend(statement(
+        "DOKIL",
+        empty(&["OBJECT", "LANGU", "DOKSTATE", "SELFDEF"]),
+    ));
+    rig.rfc_replies(replies);
     let out = rig.out();
     let out_arg = out.to_str().unwrap().to_owned();
     let exit = rig.cli(&[
@@ -223,12 +293,16 @@ fn rfc_uses_one_session_when_the_logon_language_is_the_master_language() {
     assert_eq!(exit.code, 0, "{}", exit.stderr);
     assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN"]);
     assert!(rig.fake.log.adt.borrow().is_empty());
-    assert_eq!(rig.fake.log.calls.borrow().len(), 1);
+    assert_eq!(rig.fake.log.calls.borrow().len(), 7);
     assert_eq!(rig.fake.log.closes.get(), 1);
+    assert_eq!(exit.stderr, zero_line());
     assert!(out.exists());
     let mut rig = make_rig("{}");
     rig.rfc(ok(reply_xml("ZMSG", "EN", "DE", "")));
-    rig.rfc(ok(reply_xml("ZMSG", "DE", "DE", "")));
+    let mut replies = vec![ok(reply_xml("ZMSG", "DE", "DE", ""))];
+    replies.extend(statement("T100", empty(&["MSGNR"])));
+    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    rig.rfc_replies(replies);
     let out = rig.out();
     let out_arg = out.to_str().unwrap().to_owned();
     let exit = rig.cli(&[
@@ -243,6 +317,7 @@ fn rfc_uses_one_session_when_the_logon_language_is_the_master_language() {
     ]);
     assert_eq!(exit.code, 0, "{}", exit.stderr);
     assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN", "DE"]);
+    assert_eq!(exit.stderr, zero_line());
     assert!(out.exists());
 }
 #[test]
@@ -448,7 +523,14 @@ fn abap_read_source_reads_msag_without_the_write_tools_with_the_cli_hash() {
     let expected = rendered(&second);
     let mut mcp_rig = make_rig("{}");
     mcp_rig.adt(ok(&first));
-    mcp_rig.adt(ok(&second));
+    let mut replies = vec![ok(&second)];
+    replies.extend(statement("T100", empty(&["MSGNR"])));
+    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    replies.extend(statement(
+        "DOKIL",
+        empty(&["OBJECT", "LANGU", "DOKSTATE", "SELFDEF"]),
+    ));
+    mcp_rig.adt_replies(replies.clone());
     let arguments = json!({"conn": "DEV_100", "type": "MSAG", "name": "zmsg"});
     let result = mcp_rig.read(arguments.clone());
     assert!(!result.is_error, "{}", result.text);
@@ -461,7 +543,7 @@ fn abap_read_source_reads_msag_without_the_write_tools_with_the_cli_hash() {
         result.structured["notes"]
             .as_str()
             .unwrap()
-            .contains(READ_NOTE)
+            .contains(&zero_line())
     );
     assert_eq!(
         mcp_rig.fake.log.adt.borrow().as_slice(),
@@ -473,14 +555,227 @@ fn abap_read_source_reads_msag_without_the_write_tools_with_the_cli_hash() {
     assert!(tools.iter().all(|tool| tool["name"] != "abap_deploy"));
     let mut cli_rig = make_rig("{}");
     cli_rig.adt(ok(&first));
-    cli_rig.adt(ok(&second));
+    cli_rig.adt_replies(replies);
     let out = cli_rig.out();
     let out_arg = out.to_str().unwrap().to_owned();
     let exit = cli_rig.cli(&["read", "MSAG", "ZMSG", &out_arg, "--conn", "DEV_100"]);
     assert_eq!(exit.code, 0, "{}", exit.stderr);
     assert!(exit.stdout.contains(&expected.hash), "{}", exit.stdout);
+    assert_eq!(exit.stderr, zero_line());
     assert_eq!(
         fs::read_to_string(&out).unwrap(),
         format!("{}\n", expected.lines.join("\n"))
+    );
+}
+
+#[test]
+fn read_msag_counts_what_the_file_leaves_out() {
+    let mut rig = make_rig("{}");
+    let first = reply_xml("ZMSG", "EN", "DE", &msg("001", "First"));
+    let messages = [
+        msg("001", "Erste"),
+        msg("002", "Zweite"),
+        msg("003", "Dritte"),
+    ]
+    .join("");
+    let second = reply_xml("ZMSG", "DE", "DE", &messages);
+    rig.adt(ok(&first));
+    let mut replies = vec![ok(&second)];
+    replies.extend(statement("T100", t100_rows(&["001", "001", "009", "DEE"])));
+    replies.extend(statement(
+        "T100U",
+        t100u_rows(&[("001", "X"), ("002", " "), ("009", "X")]),
+    ));
+    let dokil = [
+        ("ZMSG002", "E", "A", "X"),
+        ("ZMSG002", "D", "N", ""),
+        ("ZMSG001", "E", "A", ""),
+        ("ZMSG003", "D", "N", ""),
+    ];
+    replies.extend(statement("DOKIL", dokil_rows(&dokil)));
+    rig.adt_replies(replies);
+    let out = rig.out();
+    let out_arg = out.to_str().unwrap().to_owned();
+    let exit = rig.cli(&["read", "MSAG", "ZMSG", &out_arg, "--conn", "DEV_100"]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stderr, w_line("1", "1", "2", "2", "1"));
+    let file = rendered(&second);
+    let written = fs::read_to_string(&out).unwrap();
+    assert_eq!(written, format!("{}\n", file.lines.join("\n")));
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.len(), 8);
+    let all: Vec<String> = calls
+        .iter()
+        .map(|call| {
+            String::from_utf8_lossy(&call.body)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    let all = all.join("\n");
+    assert!(all.contains("SELECT DISTINCT MSGNR FROM T100 WHERE ARBGB = 'ZMSG' AND SPRSL <> 'D'"));
+    assert!(all.contains("SELECT MSGNR, SELFDEF FROM T100U WHERE ARBGB = 'ZMSG'"));
+    assert!(all.contains("SELECT OBJECT, LANGU, DOKSTATE, SELFDEF FROM DOKIL WHERE ID = 'NA' AND TYP = 'E' AND OBJECT IN ( 'ZMSG001', 'ZMSG002', 'ZMSG003' )"));
+}
+
+#[test]
+fn an_unknown_select_reads_not_checked_and_still_writes_the_file() {
+    let first = reply_xml("ZMSG", "EN", "DE", &msg("001", "First"));
+    let second = reply_xml("ZMSG", "DE", "DE", &msg("001", "Erste"));
+    let file = rendered(&second);
+    let run = |rig: &mut Rig, replies: Vec<Reply>| {
+        rig.adt(ok(&first));
+        rig.adt_replies(replies);
+        let out = rig.out();
+        let out_arg = out.to_str().unwrap().to_owned();
+        let exit = rig.cli(&["read", "MSAG", "ZMSG", &out_arg, "--conn", "DEV_100"]);
+        assert_eq!(exit.code, 0, "{}", exit.stderr);
+        let written = fs::read_to_string(&out).unwrap();
+        assert_eq!(written, format!("{}\n", file.lines.join("\n")));
+        exit
+    };
+    // A denied table: T100 is refused before any request.
+    let mut rig = make_rig(r#"{"read_table_denied":["T100"]}"#);
+    let mut replies = vec![ok(&second)];
+    replies.extend(statement("T100U", t100u_rows(&[("001", "X")])));
+    replies.extend(statement("DOKIL", dokil_rows(&[("ZMSG001", "E", "A", "")])));
+    let exit = run(&mut rig, replies);
+    assert_eq!(
+        exit.stderr,
+        w_line("not checked", "not checked", "1", "1", "not checked")
+    );
+
+    // A failed reply: T100U answers HTTP 500.
+    let mut rig = make_rig("{}");
+    let mut replies = vec![ok(&second)];
+    replies.extend(statement("T100", t100_rows(&["001"])));
+    replies.extend(statement("T100U", Ok(Response::text(500, "<exc/>"))));
+    replies.extend(statement("DOKIL", dokil_rows(&[("ZMSG001", "E", "A", "")])));
+    let exit = run(&mut rig, replies);
+    assert_eq!(exit.stderr, w_line("1", "0", "not checked", "1", "0"));
+
+    // 5000 rows: the T100 statement reached its row limit.
+    let mut rig = make_rig("{}");
+    let many: Vec<Option<&str>> = vec![Some("001"); 5000];
+    let mut replies = vec![ok(&second)];
+    replies.extend(statement("T100", ok(common::preview(&[("MSGNR", &many)]))));
+    replies.extend(statement("T100U", t100u_rows(&[("001", " ")])));
+    replies.extend(statement(
+        "DOKIL",
+        dokil_rows(&[("ZMSG001", "E", "A", "X")]),
+    ));
+    let exit = run(&mut rig, replies);
+    assert_eq!(
+        exit.stderr,
+        w_line("not checked", "not checked", "1", "1", "not checked")
+    );
+}
+
+#[test]
+fn a_lost_reply_sends_no_further_statement() {
+    for error in [
+        TransportError::PreSendConnectivity("down".into()),
+        TransportError::PostSendUncertain("lost".into()),
+    ] {
+        let mut rig = make_rig("{}");
+        let first = reply_xml("ZMSG", "EN", "DE", &msg("001", "First"));
+        let second = reply_xml("ZMSG", "DE", "DE", &msg("001", "Erste"));
+        rig.adt(ok(&first));
+        rig.adt_replies(vec![ok(&second), Err(error)]);
+        let out = rig.out();
+        let out_arg = out.to_str().unwrap().to_owned();
+        let exit = rig.cli(&["read", "MSAG", "ZMSG", &out_arg, "--conn", "DEV_100"]);
+        assert_eq!(exit.code, 0, "{}", exit.stderr);
+        assert_eq!(
+            exit.stderr,
+            w_line(
+                "not checked",
+                "not checked",
+                "not checked",
+                "not checked",
+                "not checked"
+            )
+        );
+        let file = rendered(&second);
+        let written = fs::read_to_string(&out).unwrap();
+        assert_eq!(written, format!("{}\n", file.lines.join("\n")));
+        assert_eq!(rig.fake.log.calls.borrow().len(), 3);
+        assert_eq!(rig.fake.log.closes.get(), 2);
+    }
+}
+
+#[test]
+fn dokil_takes_100_numbers_per_statement() {
+    // No message in the file: no DOKIL statement.
+    let mut rig = make_rig("{}");
+    rig.adt(ok(&reply_xml("ZMSG", "EN", "DE", "")));
+    let mut replies = vec![ok(&reply_xml("ZMSG", "DE", "DE", ""))];
+    replies.extend(statement("T100", empty(&["MSGNR"])));
+    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    rig.adt_replies(replies);
+    let out = rig.out();
+    let out_arg = out.to_str().unwrap().to_owned();
+    let exit = rig.cli(&["read", "MSAG", "ZMSG", &out_arg, "--conn", "DEV_100"]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stderr, zero_line());
+    assert_eq!(rig.fake.log.calls.borrow().len(), 6);
+    let calls = rig.fake.log.calls.borrow();
+    assert!(
+        calls
+            .iter()
+            .all(|call| !String::from_utf8_lossy(&call.body).contains("DOKIL"))
+    );
+
+    // 101 messages: one DOKIL statement of 100 numbers and one of 1.
+    let mut rig = make_rig("{}");
+    let messages: String = (1..=101)
+        .map(|number| msg(&format!("{number:03}"), "Text"))
+        .collect();
+    rig.adt(ok(&reply_xml("ZMSG", "EN", "DE", "")));
+    let mut replies = vec![ok(&reply_xml("ZMSG", "DE", "DE", &messages))];
+    replies.extend(statement("T100", empty(&["MSGNR"])));
+    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    replies.extend(statement(
+        "DOKIL",
+        empty(&["OBJECT", "LANGU", "DOKSTATE", "SELFDEF"]),
+    ));
+    replies.extend(statement(
+        "DOKIL",
+        empty(&["OBJECT", "LANGU", "DOKSTATE", "SELFDEF"]),
+    ));
+    rig.adt_replies(replies);
+    let out = rig.out();
+    let out_arg = out.to_str().unwrap().to_owned();
+    let exit = rig.cli(&["read", "MSAG", "ZMSG", &out_arg, "--conn", "DEV_100"]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stderr, zero_line());
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.len(), 10);
+    let dokil: Vec<String> = calls
+        .iter()
+        .map(|call| String::from_utf8_lossy(&call.body).into_owned())
+        .filter(|body| body.starts_with("SELECT OBJECT, LANGU, DOKSTATE, SELFDEF FROM DOKIL"))
+        .collect();
+    assert_eq!(dokil.len(), 2);
+    assert_eq!(dokil[0].matches("'ZMSG").count(), 100);
+    assert!(dokil[0].contains("'ZMSG001'"), "{}", dokil[0]);
+    assert!(dokil[0].contains("'ZMSG100'"), "{}", dokil[0]);
+    assert!(!dokil[0].contains("'ZMSG101'"), "{}", dokil[0]);
+    assert_eq!(dokil[1].matches("'ZMSG").count(), 1);
+    assert!(dokil[1].contains("'ZMSG101'"), "{}", dokil[1]);
+}
+
+#[test]
+fn the_dokil_select_for_deletions_has_no_id_or_typ_filter() {
+    let numbers = vec!["001".to_owned(), "002".to_owned()];
+    let deletion = dokil_select("ZMSG", &numbers, true);
+    assert_eq!(
+        deletion,
+        "SELECT object, id, langu, dokstate, selfdef FROM dokil WHERE object IN ('ZMSG001', 'ZMSG002')"
+    );
+    assert_eq!(
+        dokil_select("ZMSG", &numbers, false),
+        "SELECT object, langu, dokstate, selfdef FROM dokil WHERE id = 'NA' AND typ = 'E' AND object IN ('ZMSG001', 'ZMSG002')"
     );
 }
