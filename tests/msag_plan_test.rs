@@ -18,6 +18,7 @@ fn class(description: &str, messages: Vec<MessageClassMessage>) -> MessageClass 
         description: description.to_owned(),
         language: "EN".to_owned(),
         master_language: "EN".to_owned(),
+        package: None,
         messages,
     }
 }

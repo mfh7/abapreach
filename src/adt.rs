@@ -924,6 +924,9 @@ struct UsageEntry {
 /// The namespace of a message class reply root.
 pub const MESSAGE_CLASS_NAMESPACE: &str = "http://www.sap.com/adt/MessageClass";
 
+/// The ADT core namespace of the attributes and the package reference.
+const ADT_CORE_NAMESPACE: &str = "http://www.sap.com/adt/core";
+
 /// One message of a message class reply: its three-digit number, its text and its two flags,
 /// when the reply has them.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -934,14 +937,15 @@ pub struct MessageClassMessage {
     pub documented: Option<String>,
 }
 
-/// A message class reply: the class name, description, reply language and master language, and
-/// its messages in reply order.
+/// A message class reply: the class name, description, reply language, master language, package
+/// name and its messages in reply order.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MessageClass {
     pub name: String,
     pub description: String,
     pub language: String,
     pub master_language: String,
+    pub package: Option<String>,
     pub messages: Vec<MessageClassMessage>,
 }
 
@@ -961,10 +965,12 @@ pub fn parse_message_class(xml: &str) -> Result<MessageClass, String> {
         match &event {
             Event::Start(element) | Event::Empty(element) => {
                 let name = local_name(element);
-                let in_namespace = matches!(
-                    namespace,
-                    ResolveResult::Bound(bound) if bound.into_inner() == MESSAGE_CLASS_NAMESPACE
-                );
+                let namespace = match namespace {
+                    ResolveResult::Bound(bound) => Some(bound.into_inner()),
+                    _ => None,
+                };
+                let in_namespace = namespace == Some(MESSAGE_CLASS_NAMESPACE);
+                let in_adt_core = namespace == Some(ADT_CORE_NAMESPACE);
 
                 if !root_seen {
                     if name != "messageClass" || !in_namespace {
@@ -981,6 +987,12 @@ pub fn parse_message_class(xml: &str) -> Result<MessageClass, String> {
                             "language" => class.language = value,
                             "masterLanguage" => class.master_language = value,
                             _ => {}
+                        }
+                    }
+                } else if depth == 1 && in_adt_core && name == "packageRef" {
+                    for (key, value) in attributes_of(element)? {
+                        if key == "name" && !value.is_empty() {
+                            class.package = Some(value);
                         }
                     }
                 } else if depth == 1 && in_namespace && name == "messages" {

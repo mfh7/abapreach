@@ -6,7 +6,8 @@
 
 use super::Request;
 use crate::adt::{
-    ActivationBody, ObjectRef, USAGE_REQUEST_XML, classify_activation, parse_object_refs,
+    ActivationBody, ObjectRef, USAGE_REQUEST_XML, classify_activation, parse_message_class,
+    parse_object_refs,
 };
 use crate::operation::ping::{SYSTEM_INFORMATION_ACCEPT, SYSTEM_INFORMATION_URI};
 use crate::operation::read_table::validate_preview_body;
@@ -131,7 +132,10 @@ impl Admission {
                     || is_message_class_read(request, path, query)
             }
             "DELETE" => request.body.is_empty() && is_delete(path, query),
-            "PUT" => is_put(path, query) && has_content_type(request, "text/plain; charset=utf-8"),
+            "PUT" => {
+                (is_put(path, query) && has_content_type(request, "text/plain; charset=utf-8"))
+                    || is_message_class_put(request, path, query)
+            }
             "POST" => {
                 if let Some(preaudit) = uri.strip_prefix(ACTIVATION) {
                     return has_content_type(request, "application/xml")
@@ -812,15 +816,54 @@ fn is_read(uri: &str, path: &str, query: Option<&str>) -> bool {
 }
 
 /// `GET /sap/bc/adt/messageclass/<plain name>` with no query and no body: the existence read of
-/// `where-used` for a message class. It lives apart from `parse_path`, so no write (PUT, DELETE,
-/// LOCK) or part below the class is admitted.
+/// `where-used` for a message class. It lives apart from `parse_path`, so only that read shape is
+/// admitted here.
 fn is_message_class_read(request: &Request, path: &str, query: Option<&str>) -> bool {
-    query.is_none()
-        && request.body.is_empty()
-        && path
-            .strip_prefix(MESSAGE_CLASS)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|name| is_name(name, false) && name.len() <= 20)
+    query.is_none() && request.body.is_empty() && message_class_name(path).is_some()
+}
+
+/// The plain message class name of an ADT path, at most 20 characters.
+fn message_class_name(path: &str) -> Option<&str> {
+    path.strip_prefix(MESSAGE_CLASS)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|name| is_name(name, false) && name.len() <= 20)
+}
+
+/// `POST /sap/bc/adt/messageclass/<name>` with the LOCK or UNLOCK query and an empty body.
+fn is_message_class_post(request: &Request, path: &str, query: Option<&str>) -> bool {
+    let Some(query) = query else {
+        return false;
+    };
+
+    request.body.is_empty()
+        && message_class_name(path).is_some()
+        && (query == LOCK || query.strip_prefix(UNLOCK).is_some_and(is_encoded_handle))
+}
+
+/// `PUT /sap/bc/adt/messageclass/<name>?lockHandle=<handle>[&corrNr=<request>]` with the message
+/// class content type and a body naming that class.
+fn is_message_class_put(request: &Request, path: &str, query: Option<&str>) -> bool {
+    let Some(name) = message_class_name(path) else {
+        return false;
+    };
+    let Some(query) = query else {
+        return false;
+    };
+
+    if !is_lock_and_request(query)
+        || !has_content_type(request, "application/vnd.sap.adt.mc.messageclass+xml")
+    {
+        return false;
+    }
+
+    let Ok(body) = std::str::from_utf8(&request.body) else {
+        return false;
+    };
+    let Ok(class) = parse_message_class(body) else {
+        return false;
+    };
+
+    class.name.eq_ignore_ascii_case(name)
 }
 
 /// `USERNAME=<user>` or `USERNAME=*`, the user filter of the inactive-objects list.
@@ -1066,6 +1109,10 @@ fn is_post(request: &Request, uri: &str, path: &str, query: Option<&str>) -> boo
 
     if is_create(path, query) {
         return has_content_type(request, "application/*") && is_create_body(path, &request.body);
+    }
+
+    if is_message_class_post(request, path, query) {
+        return true;
     }
 
     let Some(parsed) = parse_path(path) else {

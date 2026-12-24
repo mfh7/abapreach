@@ -172,6 +172,23 @@ fn reply_xml(name: &str, language: &str, master: &str, messages: &str) -> String
         r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="{name}" adtcore:description="Text" adtcore:language="{language}" adtcore:masterLanguage="{master}">{messages}</mc:messageClass>"#
     )
 }
+fn reply_with_package(package: &str) -> String {
+    format!(
+        r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:description="Text" adtcore:language="EN" adtcore:masterLanguage="EN">{package}</mc:messageClass>"#
+    )
+}
+#[test]
+fn a_message_class_reply_gives_its_package_name() {
+    let named = reply_with_package(r#"<adtcore:packageRef adtcore:name="ZPKG"/>"#);
+    assert_eq!(
+        parse_message_class(&named).unwrap().package.as_deref(),
+        Some("ZPKG")
+    );
+    let absent = reply_with_package("");
+    assert_eq!(parse_message_class(&absent).unwrap().package, None);
+    let empty = reply_with_package(r#"<adtcore:packageRef adtcore:name=""/>"#);
+    assert_eq!(parse_message_class(&empty).unwrap().package, None);
+}
 fn ok(body: impl AsRef<str>) -> Reply {
     Ok(Response::text(200, body))
 }
@@ -207,6 +224,7 @@ fn msag_xml(name: &str, master: &str, rows: &[(&str, &str)]) -> String {
         description: "Text".to_owned(),
         language: master.to_owned(),
         master_language: master.to_owned(),
+        package: None,
         messages: rows
             .iter()
             .map(|(number, text)| MessageClassMessage {

@@ -54,6 +54,26 @@ fn raw_post(uri: &str) -> Request {
     with_headers(Request::post(uri, USAGE_REQUEST_XML.as_bytes().to_vec()))
 }
 
+const MESSAGE_CLASS_BODY_TYPE: &str = "application/vnd.sap.adt.mc.messageclass+xml";
+
+fn message_class_body(name: &str) -> Vec<u8> {
+    format!(
+        r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="{name}"/>"#
+    )
+    .into_bytes()
+}
+
+fn message_class_put(uri: &str, body: Vec<u8>, content_type: &str) -> Request {
+    let mut request = Request::put(uri, body);
+    request
+        .headers
+        .insert("Content-Type".to_owned(), content_type.to_owned());
+    request
+        .headers
+        .insert("Accept".to_owned(), "application/*".to_owned());
+    request
+}
+
 #[track_caller]
 fn assert_refused(requests: &[Request]) {
     for request in requests {
@@ -461,6 +481,32 @@ fn the_message_class_read_and_usage_shapes_are_admitted() {
 }
 
 #[test]
+fn the_message_class_lock_unlock_and_put_are_admitted() {
+    let lock = post(
+        "/sap/bc/adt/messageclass/zmsg?_action=LOCK&accessMode=MODIFY",
+        Vec::new(),
+    );
+    let unlock = post(
+        "/sap/bc/adt/messageclass/ZMSG?_action=UNLOCK&lockHandle=a%2Bb%3D",
+        Vec::new(),
+    );
+    let put = message_class_put(
+        "/sap/bc/adt/messageclass/zmsg?lockHandle=a%2Bb%3D",
+        message_class_body("ZMSG"),
+        MESSAGE_CLASS_BODY_TYPE,
+    );
+    let put_with_request = message_class_put(
+        "/sap/bc/adt/messageclass/ZMSG?lockHandle=a%2Bb%3D&corrNr=DEVK900001",
+        message_class_body("zmsg"),
+        MESSAGE_CLASS_BODY_TYPE,
+    );
+
+    for request in [lock, unlock, put, put_with_request] {
+        assert!(admits(&request), "{request:?}");
+    }
+}
+
+#[test]
 fn every_other_message_class_request_is_refused() {
     let body = USAGE_REQUEST_XML.as_bytes().to_vec();
     let mut put = Request::put(
@@ -486,10 +532,29 @@ fn every_other_message_class_request_is_refused() {
         put,
         Request::delete("/sap/bc/adt/messageclass/zmsg?lockHandle=A1B2"),
         post(
-            "/sap/bc/adt/messageclass/zmsg?_action=LOCK&accessMode=MODIFY",
+            "/sap/bc/adt/messageclass/zmsg?_action=LOCK&accessMode=READ",
+            Vec::new(),
+        ),
+        post(
+            "/sap/bc/adt/messageclass/zmsg?_action=UNLOCK&lockHandle=A1B2&corrNr=DEVK900001",
             Vec::new(),
         ),
         post("/sap/bc/adt/messageclass/zmsg", body.clone()),
+        message_class_put(
+            "/sap/bc/adt/messageclass/zmsg?lockHandle=A1B2",
+            message_class_body("ZMSG"),
+            "text/plain; charset=utf-8",
+        ),
+        message_class_put(
+            "/sap/bc/adt/messageclass/zmsg?lockHandle=a%2BB&corrNr=DEVK900001",
+            message_class_body("ZOTHER"),
+            MESSAGE_CLASS_BODY_TYPE,
+        ),
+        message_class_put(
+            "/sap/bc/adt/messageclass/%2fns%2fzmsg?lockHandle=A1B2",
+            message_class_body("ZMSG"),
+            MESSAGE_CLASS_BODY_TYPE,
+        ),
         usage_post("/sap/bc/adt/messageclass"),
         usage_post("/sap/bc/adt/messageclass/zmsg/messages/1"),
         usage_post("/sap/bc/adt/messageclass/zmsg/messages/001/longtext"),
