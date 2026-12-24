@@ -13,6 +13,7 @@
 use crate::backend::{BackendKind, Failure};
 use crate::cli::ObjectKind;
 use crate::operation::dictionary::PreviewError;
+use crate::operation::language::sap_language;
 use crate::operation::read::{ReadProg, ReadTarget};
 use crate::operation::read_table::{
     CLI_MAX_ROWS, Query, ReadTable, ReadTableRequest, TableData, identifier,
@@ -863,38 +864,6 @@ pub fn read_dump(
         short_text,
         source,
     })
-}
-
-/// The SAP language key of an ISO language code: the one-character key `SNAPT` holds.
-fn sap_language(iso: &str) -> Option<char> {
-    const KEYS: [(&str, char); 22] = [
-        ("EN", 'E'),
-        ("DE", 'D'),
-        ("FR", 'F'),
-        ("ES", 'S'),
-        ("IT", 'I'),
-        ("PT", 'P'),
-        ("NL", 'N'),
-        ("JA", 'J'),
-        ("RU", 'R'),
-        ("ZH", '1'),
-        ("PL", 'L'),
-        ("DA", 'K'),
-        ("FI", 'U'),
-        ("SV", 'V'),
-        ("NO", 'O'),
-        ("TR", 'T'),
-        ("KO", '3'),
-        ("CS", 'C'),
-        ("HU", 'H'),
-        ("EL", 'G'),
-        ("HE", 'B'),
-        ("AR", 'A'),
-    ];
-
-    KEYS.iter()
-        .find(|(code, _)| code.eq_ignore_ascii_case(iso.trim()))
-        .map(|(_, key)| *key)
 }
 
 /// The short text of the error from `SNAPT`: in English, else in the logon language, else in the

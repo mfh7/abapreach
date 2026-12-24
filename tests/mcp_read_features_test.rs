@@ -603,7 +603,7 @@ fn abap_where_used_refuses_what_the_cli_refuses() {
 fn abap_where_used_passes_the_message_to_the_search() {
     let mut rig = rig();
     let calls = rig.session(vec![
-        ok(r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass"><mc:messages><mc:message mc:msgno="305" mc:msgty="E"/></mc:messages></mc:messageClass>"#),
+        ok(r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:description="Test class" adtcore:language="EN" adtcore:masterLanguage="EN"><mc:messages mc:msgno="305" mc:msgty="E"/></mc:messageClass>"#),
         ok(fixture("usage-prog-750.xml")),
     ]);
     let result = rig.call(

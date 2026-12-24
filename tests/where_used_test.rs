@@ -143,11 +143,11 @@ fn bodies(transport: &ScriptedTransport) -> Vec<String> {
 fn message_class_reply(numbers: &[&str]) -> String {
     let messages: String = numbers
         .iter()
-        .map(|number| format!(r#"<mc:message mc:msgno="{number}" mc:msgty="E"/>"#))
+        .map(|number| format!(r#"<mc:messages mc:msgno="{number}" mc:msgty="E"/>"#))
         .collect();
 
     format!(
-        r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass"><mc:messages>{messages}</mc:messages></mc:messageClass>"#
+        r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:description="Test class" adtcore:language="EN" adtcore:masterLanguage="EN">{messages}</mc:messageClass>"#
     )
 }
 

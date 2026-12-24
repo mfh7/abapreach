@@ -599,7 +599,7 @@ fn read_message_class(
         });
     }
 
-    let numbers =
+    let class =
         parse_message_class(&String::from_utf8_lossy(&response.body)).map_err(|message| {
             PreviewError::Rejected(format!(
                 "cannot read the message class reply: {}",
@@ -608,7 +608,10 @@ fn read_message_class(
         })?;
 
     if let Some(number) = query.message()
-        && !numbers.iter().any(|listed| listed == number)
+        && !class
+            .messages
+            .iter()
+            .any(|message| message.number == number)
     {
         warnings.push(format!(
             "W: message {number} is not listed in the logon language and may not exist"

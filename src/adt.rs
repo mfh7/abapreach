@@ -924,75 +924,104 @@ struct UsageEntry {
 /// The namespace of a message class reply root.
 pub const MESSAGE_CLASS_NAMESPACE: &str = "http://www.sap.com/adt/MessageClass";
 
-/// The message numbers (`mc:msgno`) of a message class reply. The root must be `messageClass` in
-/// the MessageClass namespace; another shape is an error, never a missing class.
-pub fn parse_message_class(xml: &str) -> Result<Vec<String>, String> {
+/// One message of a message class reply: its three-digit number and its text, when the reply has
+/// one.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MessageClassMessage {
+    pub number: String,
+    pub text: Option<String>,
+}
+
+/// A message class reply: the class name, description, reply language and master language, and
+/// its messages in reply order.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MessageClass {
+    pub name: String,
+    pub description: String,
+    pub language: String,
+    pub master_language: String,
+    pub messages: Vec<MessageClassMessage>,
+}
+
+/// The message class reply parsed: the root must be `messageClass` in the MessageClass namespace,
+/// with one flat `mc:messages` child per message. Another root shape is an error, never a missing
+/// class, and so is a reply cut before the root closes; a self-closed root is closed.
+pub fn parse_message_class(xml: &str) -> Result<MessageClass, String> {
     let mut reader = NsReader::from_str(xml);
-    let mut numbers = Vec::new();
-    let mut root_seen = false;
-    let mut msgno_text = String::new();
-    let mut in_msgno = false;
+    let mut class = MessageClass::default();
+    let (mut root_seen, mut root_closed, mut depth) = (false, false, 0usize);
 
     loop {
-        match reader
+        let (namespace, event) = reader
             .read_resolved_event()
-            .map_err(|error| error.to_string())?
-        {
-            (namespace, Event::Start(element) | Event::Empty(element)) => {
-                let name = local_name(&element);
+            .map_err(|error| error.to_string())?;
+
+        match &event {
+            Event::Start(element) | Event::Empty(element) => {
+                let name = local_name(element);
+                let in_namespace = matches!(
+                    namespace,
+                    ResolveResult::Bound(bound) if bound.into_inner() == MESSAGE_CLASS_NAMESPACE
+                );
 
                 if !root_seen {
-                    let in_namespace = matches!(
-                        namespace,
-                        ResolveResult::Bound(bound) if bound.into_inner() == MESSAGE_CLASS_NAMESPACE
-                    );
-
                     if name != "messageClass" || !in_namespace {
                         return Err(format!(
                             "not a message class reply: root {name} is not messageClass in the MessageClass namespace"
                         ));
                     }
-
                     root_seen = true;
+                    root_closed = matches!(event, Event::Empty(_));
+                    for (key, value) in attributes_of(element)? {
+                        match key.as_str() {
+                            "name" => class.name = value,
+                            "description" => class.description = value,
+                            "language" => class.language = value,
+                            "masterLanguage" => class.master_language = value,
+                            _ => {}
+                        }
+                    }
+                } else if depth == 1 && in_namespace && name == "messages" {
+                    let mut message = MessageClassMessage::default();
+                    for (key, value) in attributes_of(element)? {
+                        match key.as_str() {
+                            "msgno" => message.number = value,
+                            "msgtext" => message.text = Some(value),
+                            _ => {}
+                        }
+                    }
+                    class.messages.push(message);
                 }
 
-                for (key, value) in attributes_of(&element)? {
-                    if key == "msgno" && !value.trim().is_empty() {
-                        numbers.push(value.trim().to_owned());
+                if matches!(event, Event::Start(_)) {
+                    depth += 1;
+                }
+            }
+            Event::End(_) => {
+                if depth > 0 {
+                    depth -= 1;
+
+                    if depth == 0 && root_seen {
+                        root_closed = true;
                     }
                 }
-
-                if name == "msgno" {
-                    msgno_text.clear();
-                    in_msgno = true;
-                }
             }
-            (_, Event::Text(text)) if in_msgno => {
-                msgno_text.push_str(&text.xml_content(XmlVersion::Implicit1_0));
-            }
-            (_, Event::End(element))
-                if in_msgno && element.local_name().into_inner() == "msgno" =>
-            {
-                let number = msgno_text.trim().to_owned();
-
-                if !number.is_empty() {
-                    numbers.push(number);
-                }
-
-                in_msgno = false;
-            }
-            (_, Event::Eof) => {
+            Event::Eof => {
                 if !root_seen {
                     return Err("not a message class reply: no root element".to_owned());
                 }
-
+                if !root_closed {
+                    return Err(
+                        "not a message class reply: the root element is not closed".to_owned()
+                    );
+                }
                 break;
             }
             _ => {}
         }
     }
 
-    Ok(numbers)
+    Ok(class)
 }
 
 /// The objects that use the asked object, from a `usageReferenceResult`. The reply is a tree: a
@@ -1491,7 +1520,7 @@ fn forbidden_character(code: u32) -> String {
 }
 
 /// The characters XML 1.0 allows in a document.
-fn is_xml_char(character: char) -> bool {
+pub(crate) fn is_xml_char(character: char) -> bool {
     matches!(character, '\t' | '\n' | '\r')
         || ('\u{20}'..='\u{D7FF}').contains(&character)
         || ('\u{E000}'..='\u{FFFD}').contains(&character)
