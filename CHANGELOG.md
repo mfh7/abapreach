@@ -17,6 +17,13 @@ internal repository where that implementation was developed. See the
 
 ## [Unreleased]
 
+### Added
+- `where-used MSAG <CLASS>` lists the objects that use a message class, and `--message <NNN>` (3
+  digits) searches for one message; the MCP tool `abap_where_used` takes `message` too. A class
+  that does not exist is an error. A number that the class does not list in the logon language
+  prints a `W:` line and is still searched. On the 758 system a class-level search mostly lists
+  the objects that name the class, not every message use.
+
 ### Changed
 - `delete --remains` prints the `NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 ...` line for
   a class-pool include only when the fallback `DELETE REPORT ... STATE 'I'` fails too; when the
