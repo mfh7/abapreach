@@ -361,7 +361,7 @@ fn an_unknown_type_lists_the_new_types() {
         ),
         (
             "deploy",
-            "PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT",
+            "PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG",
         ),
         (
             "create",

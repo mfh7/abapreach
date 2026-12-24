@@ -3,7 +3,7 @@
 
 mod common;
 
-use abapreach::adt::parse_message_class;
+use abapreach::adt::{MessageClass, MessageClassMessage, parse_message_class};
 use abapreach::backend::BackendKind;
 use abapreach::config::{Config, ConfigPaths, Connection};
 use abapreach::mcp::{ToolHandler, ToolResult, holds_slot, tool_list};
@@ -181,6 +181,30 @@ fn zero_line() -> String {
 }
 fn rendered(xml: &str) -> abapreach::operation::msag::MsagFile {
     render(&parse_message_class(xml).unwrap()).unwrap()
+}
+fn msag_xml(name: &str, master: &str, rows: &[(&str, &str)]) -> String {
+    let class = MessageClass {
+        name: name.to_owned(),
+        description: "Text".to_owned(),
+        language: master.to_owned(),
+        master_language: master.to_owned(),
+        messages: rows
+            .iter()
+            .map(|(number, text)| MessageClassMessage {
+                number: (*number).to_owned(),
+                text: Some((*text).to_owned()),
+                self_explainatory: Some("false".to_owned()),
+                documented: None,
+            })
+            .collect(),
+    };
+
+    render(&class).unwrap().lines.join("\n")
+}
+fn write_msag(rig: &Rig, name: &str, text: &str) -> String {
+    let path = rig.dir.path().join(name);
+    fs::write(&path, text).unwrap();
+    path.to_str().unwrap().to_owned()
 }
 
 fn t100_rows(numbers: &[&str]) -> Reply {
@@ -538,12 +562,156 @@ fn the_source_options_are_refused_before_connect_for_msag() {
     }
 }
 #[test]
-fn msag_is_refused_by_every_other_command_and_write_tool() {
-    let cli_cases: [(&[&str], &str); 5] = [
+fn deploy_msag_without_simulate_stops_before_the_file_is_read() {
+    let mut rig = make_rig("{}");
+    let missing = rig.dir.path().join("missing.msag.xml");
+    let path = missing.to_str().unwrap();
+    let exit = rig.cli(&["deploy", "MSAG", "ZMSG", path, "--conn", "DEV_100"]);
+    assert_eq!(exit.code, 2, "{exit:?}");
+    assert_eq!(
+        exit.stderr,
+        "STOP: deploy for message classes is not available yet; use --simulate"
+    );
+    assert!(rig.none_opened());
+}
+#[test]
+fn deploy_msag_simulate_refuses_each_foreign_option_before_connect() {
+    let cases: [(&[&str], &str); 6] = [
+        (&["--tr", "ZREQ"], "--tr does not apply to MSAG"),
+        (&["--include", "CCIMP"], "--include is only valid for CLAS"),
         (
-            &["deploy", "MSAG", "ZMSG", "f.abap", "--conn", "DEV_100"],
-            "MSAG",
+            &["--create-include"],
+            "--create-include requires CLAS with --include",
         ),
+        (&["--fugr", "ZFG"], "--fugr is only valid for FUNC"),
+        (&["--main", "ZPROG"], "--main is only valid for PROG"),
+        (&["--owner", "PROG"], "--owner applies only to TEXT"),
+    ];
+    for (extra, fragment) in cases {
+        let mut rig = make_rig("{}");
+        let path = write_msag(&rig, "zmsg.msag.xml", &msag_xml("ZMSG", "DE", &[]));
+        let mut args = vec![
+            "deploy",
+            "MSAG",
+            "ZMSG",
+            &path,
+            "--simulate",
+            "--conn",
+            "DEV_100",
+        ];
+        args.extend_from_slice(extra);
+        let exit = rig.cli(&args);
+        assert_eq!(exit.code, 2, "{extra:?}: {exit:?}");
+        assert!(exit.stderr.contains(fragment), "{extra:?}: {}", exit.stderr);
+        assert!(rig.none_opened());
+    }
+}
+#[test]
+fn deploy_msag_simulate_refuses_a_bad_name_or_file_before_connect() {
+    let mut rig = make_rig("{}");
+    let file = write_msag(&rig, "zmsg.msag.xml", &msag_xml("ZMSG", "DE", &[]));
+    let missing = rig.dir.path().join("missing.msag.xml");
+    let missing = missing.to_str().unwrap();
+    let other = write_msag(&rig, "other.msag.xml", &msag_xml("ZOTHER", "DE", &[]));
+    let cases: [(&str, &str, &str); 3] = [
+        (
+            "/NS/ZMSG",
+            &file,
+            "a namespaced MSAG name is not supported yet: /NS/ZMSG",
+        ),
+        ("ZMSG", missing, "cannot read"),
+        ("ZMSG", &other, r#"T100A ARBGB "ZOTHER" is not ZMSG"#),
+    ];
+    for (name, path, fragment) in cases {
+        let exit = rig.cli(&[
+            "deploy",
+            "MSAG",
+            name,
+            path,
+            "--simulate",
+            "--conn",
+            "DEV_100",
+        ]);
+        assert_eq!(exit.code, 2, "{name}: {exit:?}");
+        assert!(exit.stderr.contains(fragment), "{name}: {}", exit.stderr);
+        assert!(rig.none_opened());
+    }
+}
+#[test]
+fn deploy_msag_simulate_upper_cases_the_name_and_passes_the_result_through() {
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "false"));
+    let file = msag_xml("ZMSG", "DE", &[("001", "New")]);
+    let mut rig = make_rig("{}");
+    let path = write_msag(&rig, "zmsg.msag.xml", &file);
+    rig.adt(ok(&live));
+    let mut replies = vec![ok(&live)];
+    replies.extend(lookup_ok_for_one());
+    rig.adt_replies(replies);
+    let exit = rig.cli(&[
+        "deploy",
+        "MSAG",
+        "zmsg",
+        &path,
+        "--simulate",
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert!(
+        exit.stdout
+            .ends_with("SIMULATED_OK\ndeploy for message classes is not available yet"),
+        "{}",
+        exit.stdout
+    );
+    assert!(rig.fake.log.rfc.borrow().is_empty());
+
+    let mut rig = make_rig("{}");
+    let path = write_msag(&rig, "zmsg.msag.xml", &file);
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    let base = "0".repeat(64);
+    let exit = rig.cli(&[
+        "deploy",
+        "MSAG",
+        "ZMSG",
+        &path,
+        "--simulate",
+        "--base",
+        &base,
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert!(
+        exit.stderr.starts_with("STOP: live changed"),
+        "{}",
+        exit.stderr
+    );
+
+    let live_en = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let same = msag_xml("ZMSG", "EN", &[("001", "Old")]);
+    let mut rig = make_rig("{}");
+    let path = write_msag(&rig, "zmsg.msag.xml", &same);
+    rig.rfc(ok(&live_en));
+    let exit = rig.cli(&[
+        "deploy",
+        "MSAG",
+        "ZMSG",
+        &path,
+        "--simulate",
+        "--backend",
+        "rfc",
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "no changes");
+    assert!(rig.fake.log.adt.borrow().is_empty());
+    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN"]);
+}
+#[test]
+fn msag_is_refused_by_every_other_command_and_write_tool() {
+    let cli_cases: [(&[&str], &str); 4] = [
         (
             &["create", "MSAG", "ZMSG", "--text", "t", "--conn", "DEV_100"],
             "MSAG",
@@ -591,6 +759,13 @@ fn msag_is_refused_by_every_other_command_and_write_tool() {
     ] {
         let result = kind(tool, extra);
         assert!(result.is_error, "{tool}: {}", result.text);
+        if tool == "abap_simulate" {
+            assert!(
+                result.text.ends_with("TRAN, TEXT") && !result.text.contains("MSAG"),
+                "{}",
+                result.text
+            );
+        }
     }
     assert!(rig.none_opened());
 }

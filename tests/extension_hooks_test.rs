@@ -619,6 +619,7 @@ fn the_help_of_every_widened_command_names_the_type_and_the_option() {
 fn the_unknown_type_texts_list_the_extension_type() {
     let (registry, _) = registry();
     let (read, _) = stops(&["read", "BOGUS", "x", "out"], "dev_100", &registry);
+    let (deploy, _) = stops(&["deploy", "BOGUS", "x", "f"], "dev_100", &registry);
     let (create, _) = stops(
         &["create", "BOGUS", "ZX", "--text", "t"],
         "dev_100",
@@ -631,6 +632,12 @@ fn the_unknown_type_texts_list_the_extension_type() {
             "[possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG, XTEST]"
         ),
         "{read}"
+    );
+    assert!(
+        deploy.contains(
+            "[possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG, XTEST]"
+        ),
+        "{deploy}"
     );
     assert!(
         create.contains(

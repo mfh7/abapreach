@@ -69,9 +69,11 @@ pub enum Command {
         conn: String,
     },
     /// Writes a file to one existing object; `--simulate` checks it and saves nothing
-    #[command(after_help = "TRAN has no deploy; use create or delete.")]
+    #[command(
+        after_help = "TRAN has no deploy; use create or delete. MSAG works only with --simulate."
+    )]
     Deploy {
-        #[arg(value_parser = extended_type::<ObjectKind>(&READ_RUNNER_KINDS, Vec::new(), &[]))]
+        #[arg(value_parser = extended_type::<ObjectKind>(&READ_RUNNER_KINDS, Vec::new(), &SIDE_TOKENS))]
         kind: TypeArg<ObjectKind>,
         name: String,
         file: PathBuf,
@@ -81,6 +83,8 @@ pub enum Command {
         /// source, or when SAP reports the check of a `PROG` include at its first activation under
         /// `--main` as not processed; that case gives a warning, not a rejection. For DTEL, DOMA,
         /// TABL, TTYP and TEXT a simulate still creates and deletes a temporary class in $TMP.
+        /// For MSAG a simulate compares the file with the live class, reads T100, T100U and DOKIL,
+        /// saves nothing and makes no temporary class.
         #[arg(long)]
         simulate: bool,
 
@@ -542,8 +546,9 @@ pub const READ_RUNNER_KINDS: [Kind; 6] = [
     Kind::Text,
 ];
 
-/// The extra type tokens only `read` takes, after the runner types and before the extension ones.
-const READ_SIDE_TOKENS: [&str; 1] = ["MSAG"];
+/// The extra type tokens `read` and `deploy` take, after the runner types and before the extension
+/// ones.
+const SIDE_TOKENS: [&str; 1] = ["MSAG"];
 
 /// The types `create` takes through the temporary class: [`RUNNER_KINDS`] and the text pool. The
 /// MCP create takes them all as well.
@@ -692,7 +697,7 @@ impl FromStr for DeleteTarget {
 }
 
 /// The type argument of `read`, `deploy` and `create`: a standard type, a DDIC or transaction
-/// type, `MSAG` of `read`, or one of the registered extension.
+/// type, `MSAG` of `read` or `deploy`, or one of the registered extension.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TypeArg<K> {
     Standard(K),
@@ -713,14 +718,14 @@ fn create_type<K: ValueEnum + Clone + Send + Sync + 'static>()
     extended_type::<K>(&CREATE_RUNNER_KINDS, Vec::new(), &[])
 }
 
-/// The standard types, [`READ_RUNNER_KINDS`] and [`READ_SIDE_TOKENS`], for `read`.
+/// The standard types, [`READ_RUNNER_KINDS`] and [`SIDE_TOKENS`], for `read`.
 fn read_type<K: ValueEnum + Clone + Send + Sync + 'static>()
 -> impl TypedValueParser<Value = TypeArg<K>> {
-    extended_type::<K>(&READ_RUNNER_KINDS, Vec::new(), &READ_SIDE_TOKENS)
+    extended_type::<K>(&READ_RUNNER_KINDS, Vec::new(), &SIDE_TOKENS)
 }
 
-/// The standard types, the `runners` types, the `side` tokens (`read` only) and `extensions`, for
-/// a registered extension. The help of a type shows in the long `--help`.
+/// The standard types, the `runners` types, the `side` tokens (`read` and `deploy`) and
+/// `extensions`, for a registered extension. The help of a type shows in the long `--help`.
 fn extended_type<K: ValueEnum + Clone + Send + Sync + 'static>(
     runners: &'static [Kind],
     extensions: Vec<ExtensionKind>,
@@ -803,7 +808,7 @@ pub fn command(registry: &Registry) -> clap::Command {
                 arg.value_parser(extended_type::<ObjectKind>(
                     &READ_RUNNER_KINDS,
                     reads,
-                    &READ_SIDE_TOKENS,
+                    &SIDE_TOKENS,
                 ))
             })
         })
@@ -813,7 +818,7 @@ pub fn command(registry: &Registry) -> clap::Command {
                 arg.value_parser(extended_type::<ObjectKind>(
                     &READ_RUNNER_KINDS,
                     deploys,
-                    &[],
+                    &SIDE_TOKENS,
                 ))
             })
         })

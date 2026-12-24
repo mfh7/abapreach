@@ -37,6 +37,8 @@ use crate::operation::doctor::Doctor;
 use crate::operation::dumps::{self, DumpQuery, ListOptions, ListQuery};
 use crate::operation::inactive;
 use crate::operation::msag;
+use crate::operation::msag_plan;
+use crate::operation::msag_simulate;
 use crate::operation::payload::Kind;
 use crate::operation::ping;
 use crate::operation::quality;
@@ -1973,7 +1975,42 @@ fn execute(
 
                     return runner_exit(checked);
                 }
-                TypeArg::Msag => return stop("MSAG is read only"),
+                TypeArg::Msag => {
+                    if !simulate {
+                        return stop(
+                            "deploy for message classes is not available yet; use --simulate",
+                        );
+                    }
+                    if tr.is_some() {
+                        return stop("--tr does not apply to MSAG");
+                    }
+                    if create_include {
+                        return stop("--create-include requires CLAS with --include");
+                    }
+                    let name =
+                        match msag::prepare(include, fugr.as_deref(), main.as_deref(), None, &name)
+                        {
+                            Ok(name) => name,
+                            Err(message) => return stop(message),
+                        };
+                    let text = match read_xml(&file) {
+                        Ok(text) => text,
+                        Err(exit) => return exit,
+                    };
+                    let parsed = match msag_plan::parse_file(&text, &name) {
+                        Ok(parsed) => parsed,
+                        Err(message) => return stop(message),
+                    };
+
+                    return msag_simulate::simulate(
+                        connection,
+                        factories,
+                        backend.map(backend_kind),
+                        &name,
+                        &parsed,
+                        base.as_deref(),
+                    );
+                }
                 // `deploy` parses an extension type only so that it can say why it stops.
                 TypeArg::Extension(kind) => {
                     return stop(
