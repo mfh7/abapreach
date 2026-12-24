@@ -22,8 +22,8 @@ use crate::extension::{
 use crate::hash::local_source_lines;
 use crate::mcp::{Answer, Form, NoSession, Session, ToolHandler, ToolResult};
 use crate::mcp_read::{
-    READ_TYPES, ReadTools, SECRET_REJECTED, diagnostic, holds_secret, optional, required,
-    status_token,
+    READ_SOURCE_TYPES, READ_TYPES, ReadTools, SECRET_REJECTED, diagnostic, holds_secret, optional,
+    required, status_token,
 };
 use crate::object::{
     check_create, check_create_extension, check_deploy_options, check_deploy_source,
@@ -37,7 +37,11 @@ use crate::operation::deploy::{
     CancelFlag, Change, DeployInput, DeployProg, DeployScope, DeploySource, NEW_INCLUDE_WARNING,
     known_lock_handles,
 };
+use crate::operation::msag;
+use crate::operation::msag_plan;
+use crate::operation::msag_simulate;
 use crate::operation::runner_reconcile::Clock as WaitClock;
+use crate::operation::simulate_ddic::SECRET_STOP;
 use crate::policy::{Confirmer, McpWrite, RunPolicy};
 use crate::transport::rfc::FunctionApi;
 use crate::transport::{SadtTransport, TransportError};
@@ -579,9 +583,23 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             return self.runner_deploy(connection, kind, arguments, execute, session, deadline);
         }
 
+        if arguments.get("type").and_then(Value::as_str) == Some("MSAG") {
+            if execute {
+                return Err(
+                    "deploy for message classes is not available yet; use abap_simulate".to_owned(),
+                );
+            }
+            return self.msag_simulate(connection, arguments, session, deadline);
+        }
+
         runner::owner_of(arguments, None)?;
 
-        let kind = parse::<ObjectKind>(required(arguments, "type")?, READ_TYPES)?;
+        let types = if execute {
+            READ_TYPES
+        } else {
+            READ_SOURCE_TYPES
+        };
+        let kind = parse::<ObjectKind>(required(arguments, "type")?, types)?;
         let name = required(arguments, "name")?;
         let source = optional(arguments, "source")?;
         let edits = match arguments.get("edits") {
@@ -779,6 +797,61 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             false,
             execute.then(|| Settled::new("abap_deploy", name, &cancel, session)),
         ))
+    }
+
+    /// `abap_simulate` of a message class: the CLI report over the live class, with the local
+    /// option rules of the file and no plan_token.
+    fn msag_simulate(
+        &mut self,
+        connection: Connection,
+        arguments: &Map<String, Value>,
+        session: &mut dyn Session,
+        deadline: Deadline,
+    ) -> Result<ToolResult, String> {
+        for key in [
+            "edits",
+            "base",
+            "tr",
+            "include",
+            "fugr",
+            "main",
+            "create_include",
+            "lines",
+            "owner",
+        ] {
+            if !matches!(
+                arguments.get(key),
+                None | Some(Value::Null) | Some(Value::Bool(false))
+            ) {
+                return Err(format!("{key} does not apply to MSAG"));
+            }
+        }
+
+        let name = required(arguments, "name")?.to_ascii_uppercase();
+        let name = msag::prepare(None, None, None, None, &name)?;
+        let source = required(arguments, "source")?;
+        let file = msag_plan::parse_file(source, &name)?;
+        let cancel = session.cancel();
+
+        Self::proceed(&deadline, &cancel, self.limits)?;
+
+        let mut factories = WithCancel {
+            inner: self.read.factories(),
+            cancel: cancel.clone(),
+            opened: None,
+        };
+        let exit =
+            msag_simulate::simulate_mcp(&connection, &mut factories, None, &name, &file, None);
+
+        drop(factories);
+
+        if exit.stderr.lines().any(|line| line == SECRET_STOP) {
+            return Ok(ToolResult::error(SECRET_REJECTED.to_owned()));
+        }
+
+        let status = msag_status(&exit);
+
+        Ok(self.finish(&connection, &exit, status, None, json!({}), false, None))
     }
 
     fn create(
@@ -2131,6 +2204,23 @@ impl<G: WriteGate> McpTools<'_, G> {
         });
 
         Self::with_notices(result, carried)
+    }
+}
+
+/// The status of a message class simulate: a pass says SIMULATED_OK on stdout, a refusal is a
+/// `REJECTED:` line on either stream and no changes has no status.
+fn msag_status(exit: &Exit) -> Option<Status> {
+    if exit.code == 0 && exit.stdout.lines().any(|line| line == "SIMULATED_OK") {
+        Some(Status::SimulatedOk)
+    } else if exit
+        .stdout
+        .lines()
+        .chain(exit.stderr.lines())
+        .any(|line| line.starts_with("REJECTED:"))
+    {
+        Some(Status::Rejected)
+    } else {
+        None
     }
 }
 

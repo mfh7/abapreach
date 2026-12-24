@@ -8,7 +8,7 @@ use crate::config::Connection;
 use crate::domain::Outcome;
 use crate::operation::delete_remains::SESSION_PREVIEWS;
 use crate::operation::dictionary::PreviewError;
-use crate::operation::msag::{master_session, render};
+use crate::operation::msag::{holds_raw_secret, master_session, render};
 use crate::operation::msag_lookup::{lookup, previews};
 use crate::operation::msag_plan::{ParsedFile, Plan, plan};
 use crate::operation::msag_report::report;
@@ -24,6 +24,31 @@ pub fn simulate(
     name: &str,
     file: &ParsedFile,
     base: Option<&str>,
+) -> Exit {
+    run_operation(connection, factories, backend, name, file, base, false)
+}
+
+/// The MCP simulate: [`simulate`] plus the secret guard on the raw description and message texts
+/// of the live class and of the parsed file, before the plan.
+pub(crate) fn simulate_mcp(
+    connection: &Connection,
+    factories: &mut dyn Factories,
+    backend: Option<BackendKind>,
+    name: &str,
+    file: &ParsedFile,
+    base: Option<&str>,
+) -> Exit {
+    run_operation(connection, factories, backend, name, file, base, true)
+}
+
+fn run_operation(
+    connection: &Connection,
+    factories: &mut dyn Factories,
+    backend: Option<BackendKind>,
+    name: &str,
+    file: &ParsedFile,
+    base: Option<&str>,
+    guard_secrets: bool,
 ) -> Exit {
     master_session(
         OperationKind::SimulateMsag,
@@ -41,6 +66,7 @@ pub fn simulate(
                 file,
                 base,
                 &connection.policies,
+                guard_secrets.then_some(connection),
             )
         },
     )
@@ -55,7 +81,24 @@ fn run(
     file: &ParsedFile,
     base: Option<&str>,
     policies: &Policies,
+    secret_guard: Option<&Connection>,
 ) -> Attempt {
+    if let Some(connection) = secret_guard {
+        let live = std::iter::once(class.description.as_str()).chain(
+            class
+                .messages
+                .iter()
+                .filter_map(|message| message.text.as_deref()),
+        );
+        let file_texts = std::iter::once(file.description.as_str())
+            .chain(file.messages.iter().map(|message| message.1.as_str()));
+
+        if holds_raw_secret(connection, live) || holds_raw_secret(connection, file_texts) {
+            return preview_error_attempt(PreviewError::Refused(
+                "payload contains a configured secret".to_owned(),
+            ));
+        }
+    }
     let live = match render(class) {
         Ok(file) => file,
         Err(message) => {

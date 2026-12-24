@@ -403,6 +403,20 @@ fn report(
 pub struct MsagFile {
     pub lines: Vec<String>,
     pub hash: String,
+    /// The description and message texts before XML escaping, for the MCP secret check.
+    pub(crate) raw: Vec<String>,
+}
+
+/// Whether a raw description or message text holds a configured secret. The rendered file escapes
+/// the text and the report prints it with `{:?}`, so a secret with a quote, a backslash, `&` or
+/// `<` can pass a check of that output.
+pub(crate) fn holds_raw_secret(
+    connection: &Connection,
+    texts: impl IntoIterator<Item = impl AsRef<str>>,
+) -> bool {
+    texts
+        .into_iter()
+        .any(|text| connection.holds_secret(text.as_ref()))
 }
 
 /// Reads a message class and returns its reply body. 404 and an empty 200 body (740) mean the
@@ -499,7 +513,7 @@ pub fn render(class: &MessageClass) -> Result<MsagFile, String> {
         lines.push("   <T100/>".to_owned());
     } else {
         lines.push("   <T100>".to_owned());
-        for message in messages {
+        for message in &messages {
             lines.push("    <T100>".to_owned());
             lines.push(element("     ", "SPRSL", &master));
             lines.push(element("     ", "ARBGB", &class.name));
@@ -516,8 +530,11 @@ pub fn render(class: &MessageClass) -> Result<MsagFile, String> {
 
     lines.extend(["  </asx:values>", " </asx:abap>", "</abapGit>"].map(str::to_owned));
 
+    let raw = std::iter::once(class.description.clone())
+        .chain(messages.iter().filter_map(|message| message.text.clone()))
+        .collect();
     let hash = source_hash(&lines);
-    Ok(MsagFile { lines, hash })
+    Ok(MsagFile { lines, hash, raw })
 }
 
 fn element(indent: &str, tag: &str, value: &str) -> String {

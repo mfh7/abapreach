@@ -1068,6 +1068,12 @@ fn build_tools(
         "description": format!("Objects as TYPE:NAME, TYPE {}", delete_kinds.join("|")),
         "items": {"type": "string"},
     });
+    let simulate_properties = json!({
+        "conn": conn, "type": object_type(&read_kinds), "name": name, "source": source,
+        "edits": edits, "base": base,
+        "tr": tr, "include": include, "fugr": fugr, "create_include": create_include,
+        "main": main, "owner": owner,
+    });
     let deploy_properties = json!({
         "conn": conn, "type": object_type(&source_kinds), "name": name, "source": source,
         "edits": edits, "base": base,
@@ -1212,8 +1218,8 @@ fn build_tools(
         tools.extend([
             write_tool(
                 "abap_simulate",
-                "Simulate a source or XML deploy, or an edits deploy (diff and checks). For DTEL, DOMA, TABL, TTYP and TEXT it creates and deletes a temporary class in $TMP (no definition is written); a TEXT simulate takes no tr. Issues a plan_token only if the simulation is OK.",
-                deploy_properties.clone(),
+                "Simulate a source or XML deploy, or an edits deploy (diff and checks). For DTEL, DOMA, TABL, TTYP and TEXT it creates and deletes a temporary class in $TMP (no definition is written); a TEXT simulate takes no tr. Issues a plan_token only if the simulation is OK. For MSAG it reads T100, T100U and DOKIL, saves nothing, creates no temporary class and issues no plan_token yet.",
+                simulate_properties.clone(),
                 &["conn", "type", "name"],
             ),
             write_tool(

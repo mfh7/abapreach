@@ -564,9 +564,8 @@ fn the_schemas_name_the_new_types_the_arguments_and_the_footprint() {
     ]);
 
     assert_eq!(types("abap_read_source"), read_source);
-    for name in ["abap_simulate", "abap_deploy"] {
-        assert_eq!(types(name), source, "{name}");
-    }
+    assert_eq!(types("abap_simulate"), read_source);
+    assert_eq!(types("abap_deploy"), source);
 
     for name in ["abap_create_simulate", "abap_create"] {
         let properties = &find(name)["inputSchema"]["properties"];

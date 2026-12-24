@@ -353,23 +353,26 @@ fn the_tool_schemas_carry_the_m5_arguments() {
         );
     }
 
-    // A read offers the source types, the DDIC and transaction types, TEXT and MSAG; a deploy
-    // offers the same without MSAG.
+    // A read and a simulate offer the source types, the DDIC and transaction types, TEXT and
+    // MSAG; a deploy offers the same without MSAG.
     assert_eq!(
         find("abap_read_source")["inputSchema"]["properties"]["type"]["enum"],
         json!([
             "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT", "MSAG"
         ])
     );
-    for name in ["abap_simulate", "abap_deploy"] {
-        assert_eq!(
-            find(name)["inputSchema"]["properties"]["type"]["enum"],
-            json!([
-                "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"
-            ]),
-            "{name}"
-        );
-    }
+    assert_eq!(
+        find("abap_simulate")["inputSchema"]["properties"]["type"]["enum"],
+        json!([
+            "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT", "MSAG"
+        ])
+    );
+    assert_eq!(
+        find("abap_deploy")["inputSchema"]["properties"]["type"]["enum"],
+        json!([
+            "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"
+        ])
+    );
 
     for name in ["abap_delete_simulate", "abap_delete"] {
         let description = find(name)["inputSchema"]["properties"]["objects"]["description"]

@@ -30,11 +30,12 @@ use std::fmt::Write;
 use std::ops::RangeInclusive;
 use std::path::Path;
 
-/// The refusal of a type no read tool knows. The write tools use the same list without `MSAG`.
+/// The refusal of a type `abap_deploy` does not know; `abap_read_source` and `abap_simulate` use
+/// [`READ_SOURCE_TYPES`], which adds `MSAG`.
 pub(crate) const READ_TYPES: &str =
     "type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT";
 
-/// The refusal of a type `abap_read_source` does not know.
+/// The refusal of a type `abap_read_source` or `abap_simulate` does not know.
 pub(crate) const READ_SOURCE_TYPES: &str =
     "type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG";
 
@@ -380,7 +381,7 @@ impl<'a> ReadTools<'a> {
             return Ok(ToolResult::error(notes));
         };
         let payload = file.lines.join("\n");
-        if holds_secret(&connection, &payload) {
+        if holds_secret(&connection, &payload) || msag::holds_raw_secret(&connection, &file.raw) {
             return Ok(ToolResult::error(SECRET_REJECTED.to_owned()));
         }
         let mut block = format!("{payload}\n");
