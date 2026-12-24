@@ -779,3 +779,44 @@ fn the_dokil_select_for_deletions_has_no_id_or_typ_filter() {
         "SELECT object, langu, dokstate, selfdef FROM dokil WHERE id = 'NA' AND typ = 'E' AND object IN ('ZMSG001', 'ZMSG002')"
     );
 }
+#[test]
+fn an_adt_http_reply_in_another_language_names_the_master_language() {
+    let first = reply_xml("ZMSG", "EN", "PL", &msg("001", "One"));
+    let second = reply_xml("ZMSG", "EN", "PL", &msg("001", "One"));
+    let mut rig = make_rig("{}");
+    rig.adt(ok(&first));
+    rig.adt(ok(&second));
+    let (exit, out) = read_cli(&mut rig);
+    assert_failed(
+        &exit,
+        &out,
+        &[
+            "adtcore:language \"EN\" != PL",
+            "the system did not answer in the master language PL, which may not be installed there",
+        ],
+    );
+    assert_eq!(rig.fake.log.adt.borrow().len(), 2);
+
+    let mut rig = make_rig("{}");
+    rig.rfc(ok(&first));
+    rig.rfc(ok(&second));
+    let out = rig.out();
+    let out_arg = out.to_str().unwrap().to_owned();
+    let exit = rig.cli(&[
+        "read",
+        "MSAG",
+        "ZMSG",
+        &out_arg,
+        "--conn",
+        "DEV_100",
+        "--backend",
+        "rfc",
+    ]);
+    assert_failed(&exit, &out, &["adtcore:language \"EN\" != PL"]);
+    assert!(
+        !exit.stderr.contains("may not be installed"),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN", "PL"]);
+}

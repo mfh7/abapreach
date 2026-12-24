@@ -62,7 +62,12 @@ fn master_language(class: &MessageClass) -> Result<String, PreviewError> {
     Ok(code.to_owned())
 }
 /// Checks the language and renders; on 740 `adtcore:language` always reports the master language.
-fn finish(c: &MessageClass, master: &str, found: &mut Option<MsagFile>) -> Attempt {
+fn finish(
+    c: &MessageClass,
+    master: &str,
+    backend: BackendKind,
+    found: &mut Option<MsagFile>,
+) -> Attempt {
     let bad = |m: String| preview_error_attempt(PreviewError::Rejected(m));
     if !c.master_language.trim().eq_ignore_ascii_case(master) {
         return bad(format!(
@@ -71,7 +76,14 @@ fn finish(c: &MessageClass, master: &str, found: &mut Option<MsagFile>) -> Attem
         ));
     }
     if !c.language.trim().eq_ignore_ascii_case(master) {
-        return bad(format!("adtcore:language {:?} != {master}", c.language));
+        let message = match backend {
+            BackendKind::AdtHttp => format!(
+                "adtcore:language {:?} != {master}; the system did not answer in the master language {master}, which may not be installed there",
+                c.language
+            ),
+            BackendKind::RfcSadt => format!("adtcore:language {:?} != {master}", c.language),
+        };
+        return bad(message);
     }
     match render(c) {
         Ok(file) => {
@@ -114,7 +126,7 @@ pub fn read(
             if sel.backend == BackendKind::RfcSadt
                 && conn.lang.trim().eq_ignore_ascii_case(&language)
             {
-                let attempt = finish(&class, &language, found);
+                let attempt = finish(&class, &language, sel.backend, found);
                 if attempt.outcome.exit == 0 {
                     report_line = Some(report(t, &class, &language, &conn.policies));
                 }
@@ -148,7 +160,7 @@ pub fn read(
         Ok(mut t) => {
             let attempt = match fetch(&mut *t, name) {
                 Ok(class) => {
-                    let attempt = finish(&class, &language, found);
+                    let attempt = finish(&class, &language, backend, found);
                     if attempt.outcome.exit == 0 {
                         report_line = Some(report(&mut *t, &class, &language, &conn.policies));
                     }
@@ -177,8 +189,8 @@ pub fn read(
     }
     exit
 }
-/// The `DOKIL` row over `numbers` of `class`: the read report asks the long-text header rows, the
-/// deletion form has no `id` or `typ` filter.
+/// Builds the `DOKIL` statement over `numbers` of `class`: the read report asks the long-text
+/// header rows, the deletion form has no `id` or `typ` filter.
 pub fn dokil_select(class: &str, numbers: &[String], deletion: bool) -> String {
     let objects: Vec<String> = numbers
         .iter()
@@ -200,7 +212,7 @@ pub fn dokil_select(class: &str, numbers: &[String], deletion: bool) -> String {
 fn t100_select(class: &str, key: char) -> String {
     format!("SELECT DISTINCT msgnr FROM t100 WHERE arbgb = '{class}' AND sprsl <> '{key}'")
 }
-fn t100u_select(class: &str) -> String {
+pub(crate) fn t100u_select(class: &str) -> String {
     format!("SELECT msgnr, selfdef FROM t100u WHERE arbgb = '{class}'")
 }
 #[derive(Default)]
@@ -249,7 +261,7 @@ impl SadtTransport for Recorder<'_> {
         self.inner.close()
     }
 }
-fn cells(data: &TableData, name: &str) -> Option<Vec<String>> {
+pub(crate) fn cells(data: &TableData, name: &str) -> Option<Vec<String>> {
     let index = data.column(name)?;
 
     Some(

@@ -2,7 +2,7 @@
 
 use crate::adt::{MessageClass, MessageClassMessage, reference_text};
 use crate::operation::language::sap_language;
-use crate::operation::msag::{check_text, is_three_digits};
+use crate::operation::msag::{check_text, is_three_digits, render};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use std::collections::{BTreeMap, BTreeSet};
@@ -210,6 +210,7 @@ pub fn parse_file(text: &str, name: &str) -> Result<ParsedFile, String> {
 }
 /// Compares a checked file with the live class and returns what a deploy would change.
 pub fn plan(file: &ParsedFile, live: &MessageClass) -> Result<Plan, String> {
+    render(live)?;
     for message in &live.messages {
         if message.self_explainatory.as_deref() == Some("true")
             && message.documented.as_deref() == Some("true")

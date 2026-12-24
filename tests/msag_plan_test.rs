@@ -299,3 +299,28 @@ fn a_trailing_blank_is_refused_only_on_an_added_or_changed_text() {
     let trimmed = parse_file(&trimmed, "ZMSG").unwrap();
     assert_eq!(plan(&trimmed, &live).unwrap().changed.len(), 1);
 }
+#[test]
+fn a_live_class_that_does_not_render_stops_the_plan() {
+    let file = rendered("Class text", &[("001", "First")]);
+    let file = parse_file(&file, "ZMSG").unwrap();
+    let cases = [
+        (
+            class("Class text", vec![message("12", "Short", Some("false"))]),
+            "3 digits",
+        ),
+        (
+            class(
+                "Class text",
+                vec![
+                    message("001", "First", Some("false")),
+                    message("001", "Again", Some("false")),
+                ],
+            ),
+            "more than once",
+        ),
+    ];
+    for (live, fragment) in cases {
+        let error = plan(&file, &live).unwrap_err();
+        assert!(error.contains(fragment), "{fragment}: {error}");
+    }
+}
