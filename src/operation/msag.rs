@@ -15,8 +15,13 @@ use quick_xml::escape::partial_escape;
 
 pub const READ_NOTE: &str =
     "W: translations, self-explanatory flags and long texts are not in the file and not checked";
-#[rustfmt::skip]
-pub fn prepare(include: Option<IncludeKind>, fugr: Option<&str>, main: Option<&str>, lines: Option<LineRange>, name: &str) -> Result<String, String> {
+pub fn prepare(
+    include: Option<IncludeKind>,
+    fugr: Option<&str>,
+    main: Option<&str>,
+    lines: Option<LineRange>,
+    name: &str,
+) -> Result<String, String> {
     match (include, fugr, main, lines) {
         (Some(_), _, _, _) => return Err("--include is only valid for CLAS".into()),
         (_, Some(_), _, _) => return Err("--fugr is only valid for FUNC".into()),
@@ -71,8 +76,13 @@ fn finish(c: &MessageClass, master: &str, found: &mut Option<MsagFile>) -> Attem
         Err(message) => bad(format!("cannot render the message class: {message}")),
     }
 }
-#[rustfmt::skip]
-pub fn read(conn: &Connection, factories: &mut dyn Factories, backend: Option<BackendKind>, name: &str, found: &mut Option<MsagFile>) -> Exit {
+pub fn read(
+    conn: &Connection,
+    factories: &mut dyn Factories,
+    backend: Option<BackendKind>,
+    name: &str,
+    found: &mut Option<MsagFile>,
+) -> Exit {
     let (mut chosen, mut master) = (None, None);
     let mut first = route(
         OperationKind::ReadMsag,

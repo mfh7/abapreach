@@ -564,13 +564,12 @@ fn check_message_class(
     warnings: &mut Vec<String>,
 ) -> Result<(), PreviewError> {
     let body = read_message_class(transport, &query.name)?;
-    let class =
-        parse_message_class(&String::from_utf8_lossy(&body)).map_err(|message| {
-            PreviewError::Rejected(format!(
-                "cannot read the message class reply: {}",
-                squeeze(&message)
-            ))
-        })?;
+    let class = parse_message_class(&String::from_utf8_lossy(&body)).map_err(|message| {
+        PreviewError::Rejected(format!(
+            "cannot read the message class reply: {}",
+            squeeze(&message)
+        ))
+    })?;
 
     if let Some(number) = query.message()
         && !class
