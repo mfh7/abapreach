@@ -1,15 +1,66 @@
-//! Message classes (`MSAG`): the abapGit XML file rendered from a message class reply.
+//! Message classes (`MSAG`): reading a message class reply and rendering its abapGit XML file.
 
 use crate::adt::{MessageClass, MessageClassMessage, is_xml_char};
+use crate::backend::Failure;
 use crate::hash::source_hash;
+use crate::operation::dictionary::PreviewError;
 use crate::operation::language::sap_language;
-use quick_xml::escape::escape;
+use crate::transport::{Request, SadtTransport, TransportError};
+use quick_xml::escape::partial_escape;
 
 /// The abapGit file of one message class and the hash of its lines.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MsagFile {
     pub lines: Vec<String>,
     pub hash: String,
+}
+
+/// Reads a message class and returns its reply body. 404 and an empty 200 body (740) mean the
+/// class does not exist, any other status is an error.
+pub fn read_message_class(
+    transport: &mut dyn SadtTransport,
+    name: &str,
+) -> Result<Vec<u8>, PreviewError> {
+    let uri = format!("/sap/bc/adt/messageclass/{}", name.to_ascii_lowercase());
+    let mut request = Request::get(uri);
+
+    request
+        .headers
+        .insert("Accept".to_owned(), "*/*".to_owned());
+
+    let response = transport.request(request).map_err(|error| failed(&error))?;
+
+    if let Some(error) = response.authorization_failure() {
+        return Err(failed(&error));
+    }
+
+    if response.status == 404 || (response.status == 200 && response.body.is_empty()) {
+        return Err(PreviewError::Rejected(format!(
+            "message class {name} does not exist"
+        )));
+    }
+
+    if response.status != 200 {
+        let status = response.status;
+        let error = TransportError::Http {
+            status,
+            message: String::new(),
+        };
+
+        return Err(PreviewError::Failed {
+            failure: Failure::from(&error),
+            message: format!("the message class read answered HTTP {status}"),
+        });
+    }
+
+    Ok(response.body)
+}
+
+fn failed(error: &TransportError) -> PreviewError {
+    PreviewError::Failed {
+        failure: Failure::from(error),
+        message: error.to_string(),
+    }
 }
 
 /// Renders a message class as its abapGit XML file: `T100A` with the class name, its description
@@ -83,7 +134,7 @@ fn element(indent: &str, tag: &str, value: &str) -> String {
     if value.is_empty() {
         format!("{indent}<{tag}/>")
     } else {
-        format!("{indent}<{tag}>{}</{tag}>", escape(value))
+        format!("{indent}<{tag}>{}</{tag}>", partial_escape(value))
     }
 }
 

@@ -116,6 +116,8 @@ pub struct Connection {
     pub user: String,
     pub password: String,
     pub lang: String,
+    /// The logon language of ADT HTTP requests; `None` leaves it to the server default.
+    pub http_language: Option<String>,
     /// `None` for an RFC-only server: the config has no `host`/`port` ADT endpoint.
     pub adt: Option<AdtConfig>,
     /// `None` for an ADT-only server: the config has no `rfc` block.
@@ -195,6 +197,7 @@ impl Connection {
             user: "user".to_owned(),
             password: "password".to_owned(),
             lang: "EN".to_owned(),
+            http_language: None,
             adt: Some(AdtConfig {
                 host: "example.com".to_owned(),
                 port: 443,
@@ -521,6 +524,7 @@ impl Config {
             user,
             password,
             lang: server.lang.clone().unwrap_or_else(|| "EN".to_owned()),
+            http_language: None,
             adt,
             rfc,
             saprouter_source,

@@ -103,12 +103,12 @@ fn an_omitted_text_and_a_class_without_messages_are_valid() {
 
 #[test]
 fn markup_characters_are_escaped_once() {
-    let xml = reply(
-        "EN",
-        "EN",
-        "A &amp; B &lt;C&gt;",
-        &message("001", Some("1 &amp; 2 &lt;3&gt;")),
+    let messages = format!(
+        "{}{}",
+        message("001", Some("1 &amp; 2 &lt;3&gt;")),
+        message("002", Some("say &quot;hi&quot; &amp; &apos;bye&apos;")),
     );
+    let xml = reply("EN", "EN", "A &amp; B &lt;C&gt;", &messages);
     let file = render(&parse_message_class(&xml).unwrap()).unwrap();
 
     assert!(
@@ -120,6 +120,12 @@ fn markup_characters_are_escaped_once() {
     assert!(
         file.lines
             .contains(&"     <TEXT>1 &amp; 2 &lt;3&gt;</TEXT>".to_owned()),
+        "{:?}",
+        file.lines
+    );
+    assert!(
+        file.lines
+            .contains(&r#"     <TEXT>say "hi" &amp; 'bye'</TEXT>"#.to_owned()),
         "{:?}",
         file.lines
     );

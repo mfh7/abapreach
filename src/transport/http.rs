@@ -70,6 +70,7 @@ pub struct HttpConfig {
     pub client: String,
     pub username: String,
     pub password: String,
+    pub language: Option<String>,
     pub ca_file: Option<PathBuf>,
     pub insecure: bool,
     pub timeout: Duration,
@@ -81,6 +82,7 @@ pub struct HttpTransport {
     client_id: String,
     username: String,
     password: String,
+    language: Option<String>,
     csrf_token: Option<String>,
     session_open: bool,
     /// The registry key of a real connection; `None` for a scripted one.
@@ -130,6 +132,7 @@ impl HttpTransport {
             client_id: config.client,
             username: config.username,
             password: config.password,
+            language: config.language,
             csrf_token: None,
             session_open: false,
             session_id: Some(NEXT_SESSION.fetch_add(1, Ordering::Relaxed)),
@@ -197,6 +200,7 @@ impl HttpTransport {
             client_id: "100".to_owned(),
             username: "user".to_owned(),
             password: "password".to_owned(),
+            language: None,
             csrf_token: None,
             session_open: false,
             session_id: None,
@@ -299,13 +303,19 @@ impl HttpTransport {
     }
 
     fn request_url(&self, uri: &str) -> Result<Url, TransportError> {
-        // Append the client as text: re-encoding the query would alter encoded lock handles.
+        // Append the client and language as text: re-encoding the query would alter encoded
+        // lock handles.
         let separator = if uri.contains('?') { '&' } else { '?' };
-        let relative = format!(
+        let mut relative = format!(
             "{}{separator}sap-client={}",
             uri.trim_start_matches('/'),
             self.client_id
         );
+
+        if let Some(language) = &self.language {
+            relative.push_str("&sap-language=");
+            relative.push_str(language);
+        }
 
         self.base_url
             .join(&relative)

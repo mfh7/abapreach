@@ -16,6 +16,7 @@ use crate::backend::Failure;
 use crate::cli::{CreateKind, ObjectKind};
 use crate::domain::Outcome;
 use crate::operation::dictionary::{Dictionary, PreviewError, TransportDictionary, check_entities};
+use crate::operation::msag::read_message_class;
 use crate::operation::read::resolve_group;
 use crate::operation::read_table::{
     CLI_MAX_ROWS, Query as PreviewQuery, ReadTableRequest, TableData, fetch, identifier,
@@ -291,7 +292,7 @@ fn check_plain_name(kind: Kind, name: &str) -> Result<(), String> {
 
     if name.starts_with('/') {
         return Err(format!(
-            "a namespaced {token} name has no verified where-used path yet: {name}"
+            "a namespaced {token} name is not supported yet: {name}"
         ));
     }
 
@@ -489,7 +490,7 @@ fn run_counted(
     let mut warnings = Vec::new();
 
     if query.kind == Kind::Msag {
-        read_message_class(transport, query, &mut warnings)?;
+        check_message_class(transport, query, &mut warnings)?;
     }
 
     let mut route = route_of(transport, query, &mut warnings)?;
@@ -555,52 +556,16 @@ fn run_counted(
     Ok(Listing { hits, warnings })
 }
 
-/// Reads a message class before its where-used search: 404 and an empty 200 body (740) mean the
-/// class does not exist, while another status or body shape is an error. An unlisted message
-/// number is only a warning, because the reply holds one logon language.
-fn read_message_class(
+/// Checks a message class before its where-used search. An unlisted message number is only a
+/// warning, because the reply holds one logon language.
+fn check_message_class(
     transport: &mut dyn SadtTransport,
     query: &Query,
     warnings: &mut Vec<String>,
 ) -> Result<(), PreviewError> {
-    let uri = format!(
-        "/sap/bc/adt/messageclass/{}",
-        query.name.to_ascii_lowercase()
-    );
-    let mut request = Request::get(uri);
-
-    request
-        .headers
-        .insert("Accept".to_owned(), "*/*".to_owned());
-
-    let response = transport.request(request).map_err(|error| failed(&error))?;
-
-    if let Some(error) = response.authorization_failure() {
-        return Err(failed(&error));
-    }
-
-    if response.status == 404 || (response.status == 200 && response.body.is_empty()) {
-        return Err(PreviewError::Rejected(format!(
-            "message class {} does not exist",
-            query.name
-        )));
-    }
-
-    if response.status != 200 {
-        let status = response.status;
-        let error = TransportError::Http {
-            status,
-            message: String::new(),
-        };
-
-        return Err(PreviewError::Failed {
-            failure: Failure::from(&error),
-            message: format!("the message class read answered HTTP {status}"),
-        });
-    }
-
+    let body = read_message_class(transport, &query.name)?;
     let class =
-        parse_message_class(&String::from_utf8_lossy(&response.body)).map_err(|message| {
+        parse_message_class(&String::from_utf8_lossy(&body)).map_err(|message| {
             PreviewError::Rejected(format!(
                 "cannot read the message class reply: {}",
                 squeeze(&message)

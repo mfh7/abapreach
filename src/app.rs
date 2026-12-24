@@ -180,6 +180,7 @@ impl Factories for RealFactories {
             client: connection.client.clone(),
             username: connection.user.clone(),
             password: connection.password.clone(),
+            language: connection.http_language.clone(),
             ca_file: adt.ca_file.clone(),
             insecure: adt.insecure,
             timeout: HTTP_TIMEOUT,

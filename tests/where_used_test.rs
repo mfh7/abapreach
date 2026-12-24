@@ -190,6 +190,18 @@ fn a_message_class_name_is_plain_and_at_most_twenty_characters() {
 }
 
 #[test]
+fn a_namespaced_name_is_refused_without_naming_where_used() {
+    for token in ["PROG", "MSAG"] {
+        let error = Query::new(token, "/NS/ZNAME", 10).unwrap_err();
+
+        assert_eq!(
+            error,
+            format!("a namespaced {token} name is not supported yet: /NS/ZNAME")
+        );
+    }
+}
+
+#[test]
 fn a_message_number_has_three_digits_and_belongs_to_msag_only() {
     let message = |number: &str| Query::with_message("MSAG", "ZMSG", 10, Some(number));
 

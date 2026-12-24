@@ -35,6 +35,7 @@ fn config(base_url: &str, timeout_ms: u64) -> HttpConfig {
         client: "100".to_owned(),
         username: "user".to_owned(),
         password: "password".to_owned(),
+        language: None,
         ca_file: None,
         insecure: false,
         timeout: Duration::from_millis(timeout_ms),
@@ -470,6 +471,47 @@ fn a_session_that_is_only_dropped_is_still_logged_off() {
         "the logoff carries the session cookies: {}",
         heads[1]
     );
+}
+
+#[test]
+fn an_http_request_carries_sap_language_only_when_asked() {
+    let (base_url, server) = serve(vec![COOKIES, OK, OK]);
+    let mut transport = HttpTransport::connect(HttpConfig {
+        language: Some("DE".to_owned()),
+        ..config(&base_url, 5000)
+    })
+    .unwrap();
+
+    transport
+        .request(Request::get("/sap/bc/adt/discovery"))
+        .unwrap();
+    transport.request(Request::get("/lock")).unwrap();
+    transport.close().unwrap();
+
+    let heads = server.join().unwrap();
+    assert_eq!(heads.len(), 3);
+    for head in &heads {
+        let request_line = head.lines().next().unwrap();
+        assert!(
+            request_line.contains("?sap-client=100&sap-language=DE "),
+            "{request_line}"
+        );
+        assert!(
+            !head.to_ascii_lowercase().contains("\r\nsap-language:"),
+            "{head}"
+        );
+    }
+
+    let (base_url, server) = serve(vec![OK]);
+    let mut transport = HttpTransport::connect(config(&base_url, 5000)).unwrap();
+    transport
+        .request(Request::get("/sap/bc/adt/discovery"))
+        .unwrap();
+
+    let heads = server.join().unwrap();
+    assert_eq!(heads.len(), 1);
+    assert!(heads[0].starts_with("GET /sap/bc/adt/discovery?sap-client=100 HTTP/1.1"));
+    assert!(!heads[0].to_ascii_lowercase().contains("sap-language"));
 }
 
 #[test]
