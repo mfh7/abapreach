@@ -55,10 +55,11 @@ impl ReadTools<'_> {
     ) -> Result<ToolResult, String> {
         let object_type = required(arguments, "type")?;
         let name = required(arguments, "name")?;
+        let message = optional(arguments, "message")?;
         let max =
             count(arguments, "max", &where_used::MAX_RESULTS)?.unwrap_or(where_used::DEFAULT_MAX);
         let connection = self.connection(arguments)?;
-        let query = WhereUsedQuery::new(object_type, name, max)?;
+        let query = WhereUsedQuery::with_message(object_type, name, max, message)?;
         let mut found = None;
         let exit = run_where_used(&connection, &mut *self.factories, &query, &mut found);
 

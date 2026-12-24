@@ -3235,6 +3235,17 @@ fn usage_reply(name: &str) -> Result<Response, TransportError> {
     source(&fs::read_to_string(common::fixture_path_in("m9", name)).unwrap())
 }
 
+fn message_class_reply(numbers: &[&str]) -> Result<Response, TransportError> {
+    let messages: String = numbers
+        .iter()
+        .map(|number| format!(r#"<mc:message mc:msgno="{number}"/>"#))
+        .collect();
+
+    source(&format!(
+        r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass"><mc:messages>{messages}</mc:messages></mc:messageClass>"#
+    ))
+}
+
 fn discovery_reply(hrefs: &[&str]) -> Result<Response, TransportError> {
     let collections: String = hrefs
         .iter()
@@ -3314,11 +3325,13 @@ fn where_used_takes_a_type_a_name_and_an_optional_maximum_of_one_to_five_thousan
             object_type,
             name,
             max,
+            message,
             conn,
         } => {
             assert_eq!(object_type, "CLAS");
             assert_eq!(name, "CL_ABAP_ZIP");
             assert_eq!(max, 200);
+            assert_eq!(message, None);
             assert_eq!(conn, "dev_100");
         }
         other => panic!("{other:?}"),
@@ -3362,7 +3375,9 @@ fn where_used_takes_a_type_a_name_and_an_optional_maximum_of_one_to_five_thousan
 #[test]
 fn where_used_stops_locally_on_a_type_or_name_outside_the_rules() {
     for args in [
-        vec!["MSAG", "ZMSG"],
+        vec!["MSAG", "ZMSG", "--message", "1"],
+        vec!["MSAG", "/NS/ZMSG"],
+        vec!["CLAS", "ZCL_A", "--message", "001"],
         vec!["TRAN", "SE38"],
         vec!["DDLS", "ZDDL"],
         vec!["BOGUS", "ZNAME"],
@@ -3422,6 +3437,36 @@ fn where_used_over_adt_posts_the_object_query_and_prints_the_sorted_users() {
         abapreach::adt::USAGE_REQUEST_XML.as_bytes()
     );
     assert_eq!(calls.closes, 1);
+}
+
+#[test]
+fn the_message_flag_reaches_the_message_usage_uri() {
+    let replies = vec![
+        message_class_reply(&["305"]),
+        usage_reply("usage-prog-750.xml"),
+    ];
+    let (calls, adt) = shared(ScriptedTransport::replies(replies));
+    let mut fake = Fake::default();
+    fake.adt.push_back(adt);
+
+    let args = ["msag", "zmsg", "--message", "305", "--conn", "dev_100"];
+    let exit = where_used(&args, &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    let expected = "USED-BY PROG RFVISL00 package=FVVI via=ADT\nWHERE-USED: 1";
+    assert_eq!(table_of(&exit), expected);
+    assert_eq!(exit.stderr, "");
+
+    let calls = calls.borrow();
+    assert_eq!(calls.calls.len(), 2);
+    assert_eq!(calls.calls[0].method, "GET");
+    assert_eq!(calls.calls[0].uri, "/sap/bc/adt/messageclass/zmsg");
+    assert_eq!(calls.calls[0].headers["Accept"], "*/*");
+    assert_eq!(calls.calls[1].method, "POST");
+    assert_eq!(
+        calls.calls[1].uri,
+        format!("{USAGE_URI}?uri=/sap/bc/adt/messageclass/zmsg/messages/305")
+    );
 }
 
 #[test]

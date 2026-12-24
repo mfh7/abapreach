@@ -1,6 +1,7 @@
 use quick_xml::escape::{EscapeError, ParseCharRefError, resolve_predefined_entity};
 use quick_xml::events::{BytesRef, BytesStart, Event};
-use quick_xml::{Error, Reader, XmlVersion};
+use quick_xml::name::ResolveResult;
+use quick_xml::{Error, NsReader, Reader, XmlVersion};
 use std::collections::HashSet;
 
 /// The `atom:id` of the inactive version in the version list of an object.
@@ -918,6 +919,80 @@ struct UsageEntry {
     uri: String,
     parent_uri: String,
     object: UsingObject,
+}
+
+/// The namespace of a message class reply root.
+pub const MESSAGE_CLASS_NAMESPACE: &str = "http://www.sap.com/adt/MessageClass";
+
+/// The message numbers (`mc:msgno`) of a message class reply. The root must be `messageClass` in
+/// the MessageClass namespace; another shape is an error, never a missing class.
+pub fn parse_message_class(xml: &str) -> Result<Vec<String>, String> {
+    let mut reader = NsReader::from_str(xml);
+    let mut numbers = Vec::new();
+    let mut root_seen = false;
+    let mut msgno_text = String::new();
+    let mut in_msgno = false;
+
+    loop {
+        match reader
+            .read_resolved_event()
+            .map_err(|error| error.to_string())?
+        {
+            (namespace, Event::Start(element) | Event::Empty(element)) => {
+                let name = local_name(&element);
+
+                if !root_seen {
+                    let in_namespace = matches!(
+                        namespace,
+                        ResolveResult::Bound(bound) if bound.into_inner() == MESSAGE_CLASS_NAMESPACE
+                    );
+
+                    if name != "messageClass" || !in_namespace {
+                        return Err(format!(
+                            "not a message class reply: root {name} is not messageClass in the MessageClass namespace"
+                        ));
+                    }
+
+                    root_seen = true;
+                }
+
+                for (key, value) in attributes_of(&element)? {
+                    if key == "msgno" && !value.trim().is_empty() {
+                        numbers.push(value.trim().to_owned());
+                    }
+                }
+
+                if name == "msgno" {
+                    msgno_text.clear();
+                    in_msgno = true;
+                }
+            }
+            (_, Event::Text(text)) if in_msgno => {
+                msgno_text.push_str(&text.xml_content(XmlVersion::Implicit1_0));
+            }
+            (_, Event::End(element))
+                if in_msgno && element.local_name().into_inner() == "msgno" =>
+            {
+                let number = msgno_text.trim().to_owned();
+
+                if !number.is_empty() {
+                    numbers.push(number);
+                }
+
+                in_msgno = false;
+            }
+            (_, Event::Eof) => {
+                if !root_seen {
+                    return Err("not a message class reply: no root element".to_owned());
+                }
+
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(numbers)
 }
 
 /// The objects that use the asked object, from a `usageReferenceResult`. The reply is a tree: a

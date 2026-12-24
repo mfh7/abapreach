@@ -329,7 +329,6 @@ fn an_object_uri_of_another_kind_or_part_is_refused() {
         usage_post("/sap/bc/adt/functions/groups/zfg/fmodules/zfm/source/main"),
         usage_post("/sap/bc/adt/functions/groups/zfg/fmodules"),
         usage_post("/sap/bc/adt/packages/zpack"),
-        usage_post("/sap/bc/adt/messageclass/zmsg"),
         usage_post("/sap/bc/adt/vit/wb/object_type/devck/object_name/ZPACK"),
         usage_post("/sap/bc/adt/oo/classrun/zcl_a"),
         usage_post("/sap/bc/adt/datapreview/freestyle"),
@@ -442,6 +441,63 @@ fn a_body_other_than_the_usage_request_is_refused_for_every_kind() {
             post(uri.clone(), b"SELECT * FROM T001".to_vec()),
         ]);
     }
+}
+
+#[test]
+fn the_message_class_read_and_usage_shapes_are_admitted() {
+    let mut get = Request::get("/sap/bc/adt/messageclass/zmsg");
+    get.headers.insert("Accept".to_owned(), "*/*".to_owned());
+
+    for request in [get, Request::get("/sap/bc/adt/messageclass/ZMSG")] {
+        assert!(admits(&request), "{request:?}");
+    }
+    for object in [
+        "/sap/bc/adt/messageclass/zmsg",
+        "/sap/bc/adt/messageclass/zmsg/messages/001",
+        "/sap/bc/adt/messageclass/ZMSG/messages/305",
+    ] {
+        assert!(admits(&usage_post(object)), "{object}");
+    }
+}
+
+#[test]
+fn every_other_message_class_request_is_refused() {
+    let body = USAGE_REQUEST_XML.as_bytes().to_vec();
+    let mut put = Request::put(
+        "/sap/bc/adt/messageclass/zmsg?_action=LOCK&accessMode=MODIFY",
+        body.clone(),
+    );
+    put.headers.insert(
+        "Content-Type".to_owned(),
+        "text/plain; charset=utf-8".to_owned(),
+    );
+    let mut get_body = Request::new("GET", "/sap/bc/adt/messageclass/zmsg", b"x".to_vec());
+    get_body
+        .headers
+        .insert("Accept".to_owned(), "*/*".to_owned());
+
+    assert_refused(&[
+        Request::get("/sap/bc/adt/messageclass"),
+        Request::get("/sap/bc/adt/messageclass/"),
+        Request::get("/sap/bc/adt/messageclass/zmsg?x=1"),
+        get_body,
+        Request::get("/sap/bc/adt/messageclass/%2fns%2fzmsg"),
+        Request::get("/sap/bc/adt/messageclass/zmsg/messages/001"),
+        put,
+        Request::delete("/sap/bc/adt/messageclass/zmsg?lockHandle=A1B2"),
+        post(
+            "/sap/bc/adt/messageclass/zmsg?_action=LOCK&accessMode=MODIFY",
+            Vec::new(),
+        ),
+        post("/sap/bc/adt/messageclass/zmsg", body.clone()),
+        usage_post("/sap/bc/adt/messageclass"),
+        usage_post("/sap/bc/adt/messageclass/zmsg/messages/1"),
+        usage_post("/sap/bc/adt/messageclass/zmsg/messages/001/longtext"),
+        usage_post("/sap/bc/adt/messageclass/zmsg/messages/abc"),
+        raw_post(&format!(
+            "{USAGE}?uri=/sap/bc/adt/messageclass/%2fns%2fzmsg"
+        )),
+    ]);
 }
 
 /// The cross-reference previews are admitted by the existing DDIC data preview shape, which this

@@ -1225,12 +1225,14 @@ fn execute(
             object_type,
             name,
             max,
+            message,
             ..
         } => {
-            let query = match WhereUsedQuery::new(&object_type, &name, max) {
-                Ok(query) => query,
-                Err(message) => return stop(message),
-            };
+            let query =
+                match WhereUsedQuery::with_message(&object_type, &name, max, message.as_deref()) {
+                    Ok(query) => query,
+                    Err(message) => return stop(message),
+                };
 
             run_where_used(connection, factories, &query, &mut None)
         }

@@ -34,6 +34,7 @@ const INTERFACES: &str = "/sap/bc/adt/oo/interfaces";
 const PROGRAMS: &str = "/sap/bc/adt/programs/programs";
 const PROGRAM_INCLUDES: &str = "/sap/bc/adt/programs/includes";
 const PROGRAM_VALIDATION: &str = "/sap/bc/adt/programs/validation";
+const MESSAGE_CLASS: &str = "/sap/bc/adt/messageclass";
 /// The `context` of an include request: the encoded URI prefix of a main program, or of a
 /// function group in a checkrun only. Activation stays program-only.
 const CONTEXT_PREFIX: &str = "context=%2Fsap%2Fbc%2Fadt%2Fprograms%2Fprograms%2F";
@@ -124,7 +125,11 @@ impl Admission {
         match request.method.as_str() {
             // The discovery is read as the `doctor` probe and `where-used` send it: nothing else.
             "GET" if uri == DISCOVERY => request.body.is_empty() && request.headers.is_empty(),
-            "GET" => is_read(uri, path, query) || is_system_information(request),
+            "GET" => {
+                is_read(uri, path, query)
+                    || is_system_information(request)
+                    || is_message_class_read(request, path, query)
+            }
             "DELETE" => request.body.is_empty() && is_delete(path, query),
             "PUT" => is_put(path, query) && has_content_type(request, "text/plain; charset=utf-8"),
             "POST" => {
@@ -806,6 +811,18 @@ fn is_read(uri: &str, path: &str, query: Option<&str>) -> bool {
     }
 }
 
+/// `GET /sap/bc/adt/messageclass/<plain name>` with no query and no body: the existence read of
+/// `where-used` for a message class. It lives apart from `parse_path`, so no write (PUT, DELETE,
+/// LOCK) or part below the class is admitted.
+fn is_message_class_read(request: &Request, path: &str, query: Option<&str>) -> bool {
+    query.is_none()
+        && request.body.is_empty()
+        && path
+            .strip_prefix(MESSAGE_CLASS)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|name| is_name(name, false) && name.len() <= 20)
+}
+
 /// `USERNAME=<user>` or `USERNAME=*`, the user filter of the inactive-objects list.
 fn is_inactive_user(query: &str) -> bool {
     query.strip_prefix("USERNAME=").is_some_and(|user| {
@@ -1260,6 +1277,24 @@ fn is_where_used_uri(uri: &str) -> bool {
         })
     {
         return is_name(name, false);
+    }
+
+    if let Some(rest) = uri
+        .strip_prefix(MESSAGE_CLASS)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        let (name, tail) = split_segment(rest);
+
+        if !is_name(name, false) || name.len() > 20 {
+            return false;
+        }
+
+        return match tail {
+            "" => true,
+            tail => tail.strip_prefix("/messages/").is_some_and(|number| {
+                number.len() == 3 && number.bytes().all(|byte| byte.is_ascii_digit())
+            }),
+        };
     }
 
     parse_path(uri).is_some_and(|parsed| {

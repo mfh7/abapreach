@@ -1163,6 +1163,7 @@ fn build_tools(
                 "conn": conn,
                 "type": property("string", &format!("Object type, one of {}", where_used::type_tokens())),
                 "name": name,
+                "message": property("string", "MSAG only: one message number of 3 digits; on 758 a class-level search mostly lists who names the class, not every message use, so ask for one message"),
                 "max": {"type": "integer", "description": format!("Maximum objects (default {})", where_used::DEFAULT_MAX), "minimum": where_used::MAX_RESULTS.start(), "maximum": where_used::MAX_RESULTS.end()},
             }),
             &["conn", "type", "name"],

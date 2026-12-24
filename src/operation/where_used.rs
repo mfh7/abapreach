@@ -1,6 +1,7 @@
 //! `where-used`: the objects that use one object.
 //!
-//! PROG, FUNC, FUGR, CLAS and INTF go through the ADT `usageReferences` search. A DDIC type
+//! PROG, FUNC, FUGR, CLAS, INTF and MSAG go through the ADT `usageReferences` search; MSAG
+//! first reads its message class. A DDIC type
 //! (DTEL, DOMA, TABL, TTYP) goes through it only when the discovery document of the release lists
 //! the collection of the type; otherwise the standard cross-reference tables are read through the
 //! internal data preview, the way `read-table` reads a table. The type and the name are checked
@@ -8,8 +9,8 @@
 //! request that leaves the process is one of the exact shapes the RFC SADT admission knows.
 
 use crate::adt::{
-    USAGE_REQUEST_XML, UsingObject, discovery_collections, parse_usage_objects,
-    usage_references_uri,
+    USAGE_REQUEST_XML, UsingObject, discovery_collections, parse_message_class,
+    parse_usage_objects, usage_references_uri,
 };
 use crate::backend::Failure;
 use crate::cli::{CreateKind, ObjectKind};
@@ -77,9 +78,10 @@ pub enum Kind {
     Doma,
     Tabl,
     Ttyp,
+    Msag,
 }
 
-const KINDS: [(&str, Kind); 9] = [
+const KINDS: [(&str, Kind); 10] = [
     ("PROG", Kind::Prog),
     ("FUNC", Kind::Func),
     ("FUGR", Kind::Fugr),
@@ -89,6 +91,7 @@ const KINDS: [(&str, Kind); 9] = [
     ("DOMA", Kind::Doma),
     ("TABL", Kind::Tabl),
     ("TTYP", Kind::Ttyp),
+    ("MSAG", Kind::Msag),
 ];
 
 impl Kind {
@@ -103,12 +106,14 @@ impl Kind {
             Self::Doma => "DOMA",
             Self::Tabl => "TABL",
             Self::Ttyp => "TTYP",
+            Self::Msag => "MSAG",
         }
     }
 
     fn max_name(self) -> usize {
         match self {
             Self::Prog => 40,
+            Self::Msag => 20,
             _ => 30,
         }
     }
@@ -136,12 +141,14 @@ pub fn type_tokens() -> String {
         .join(", ")
 }
 
-/// The where-used search of one run: a type and a name that passed every local rule.
+/// The where-used search of one run: a type and a name that passed every local rule, and for an
+/// MSAG search an optional message number.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Query {
     kind: Kind,
     name: String,
     max: u32,
+    message: Option<String>,
 }
 
 impl Query {
@@ -149,6 +156,25 @@ impl Query {
     /// takes a plain name (letters, digits and `_`), because no other form has a verified ADT
     /// path; a DDIC type takes any DDIC identifier, a namespace included.
     pub fn new(type_token: &str, name: &str, max: u32) -> Result<Self, String> {
+        Self::build(type_token, name, max, None)
+    }
+
+    /// [`Query::new`] with an optional MSAG message number: exactly 3 digits, never padded.
+    pub fn with_message(
+        type_token: &str,
+        name: &str,
+        max: u32,
+        message: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::build(type_token, name, max, message)
+    }
+
+    fn build(
+        type_token: &str,
+        name: &str,
+        max: u32,
+        message: Option<&str>,
+    ) -> Result<Self, String> {
         if !MAX_RESULTS.contains(&max) {
             return Err(format!(
                 "max must be between {} and {}",
@@ -158,7 +184,6 @@ impl Query {
         }
 
         let kind = match type_token.to_ascii_uppercase().as_str() {
-            "MSAG" => return Err("where-used of MSAG is not available in this version".to_owned()),
             "TRAN" => {
                 return Err(
                     "where-used of TRAN is not supported: no ADT where-used path exists for a transaction"
@@ -179,7 +204,17 @@ impl Query {
             check_plain_name(kind, &name)?;
         }
 
-        Ok(Self { kind, name, max })
+        let message = match message {
+            Some(message) => Some(check_message(kind, message)?),
+            None => None,
+        };
+
+        Ok(Self {
+            kind,
+            name,
+            max,
+            message,
+        })
     }
 
     pub fn kind(&self) -> Kind {
@@ -194,8 +229,13 @@ impl Query {
         self.max
     }
 
-    /// The object URI the where-used request names. A FUNC needs its function group, and a DDIC
-    /// type the collection the run chose.
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    /// The object URI the where-used request names. A FUNC needs its function group, a DDIC type
+    /// the collection the run chose, and an MSAG search the lower-case class URI, with the
+    /// message below it when a message number was asked.
     fn object_uri(&self, group: Option<&str>, collection: Option<&str>) -> Result<String, String> {
         match self.kind {
             Kind::Prog => ObjectKind::Prog.object_uri(&self.name, None),
@@ -208,8 +248,42 @@ impl Query {
 
                 Ok(format!("{collection}/{}", self.name.to_ascii_lowercase()))
             }
+            Kind::Msag => {
+                let base = format!(
+                    "/sap/bc/adt/messageclass/{}",
+                    self.name.to_ascii_lowercase()
+                );
+
+                match &self.message {
+                    Some(number) => Ok(format!("{base}/messages/{number}")),
+                    None => Ok(base),
+                }
+            }
         }
     }
+}
+
+/// The message number of an MSAG search: exactly 3 digits, never padded, and only for MSAG.
+fn check_message(kind: Kind, message: &str) -> Result<String, String> {
+    if kind != Kind::Msag {
+        return Err(format!(
+            "a message number only goes with MSAG, not {}",
+            kind.token()
+        ));
+    }
+
+    if message.len() == 3 && message.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(message.to_owned());
+    }
+
+    if !message.is_empty() && message.len() < 3 && message.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(format!(
+            "a message number is exactly 3 digits: write {message:0>3}, not {message}"
+        ));
+    }
+
+    Err(format!("a message number is exactly 3 digits: {message:?}"))
 }
 
 fn check_plain_name(kind: Kind, name: &str) -> Result<(), String> {
@@ -413,6 +487,11 @@ fn run_counted(
     budget: &Budget,
 ) -> Result<Listing, PreviewError> {
     let mut warnings = Vec::new();
+
+    if query.kind == Kind::Msag {
+        read_message_class(transport, query, &mut warnings)?;
+    }
+
     let mut route = route_of(transport, query, &mut warnings)?;
     let mut hits = None;
 
@@ -474,6 +553,69 @@ fn run_counted(
     }
 
     Ok(Listing { hits, warnings })
+}
+
+/// Reads a message class before its where-used search: 404 and an empty 200 body (740) mean the
+/// class does not exist, while another status or body shape is an error. An unlisted message
+/// number is only a warning, because the reply holds one logon language.
+fn read_message_class(
+    transport: &mut dyn SadtTransport,
+    query: &Query,
+    warnings: &mut Vec<String>,
+) -> Result<(), PreviewError> {
+    let uri = format!(
+        "/sap/bc/adt/messageclass/{}",
+        query.name.to_ascii_lowercase()
+    );
+    let mut request = Request::get(uri);
+
+    request
+        .headers
+        .insert("Accept".to_owned(), "*/*".to_owned());
+
+    let response = transport.request(request).map_err(|error| failed(&error))?;
+
+    if let Some(error) = response.authorization_failure() {
+        return Err(failed(&error));
+    }
+
+    if response.status == 404 || (response.status == 200 && response.body.is_empty()) {
+        return Err(PreviewError::Rejected(format!(
+            "message class {} does not exist",
+            query.name
+        )));
+    }
+
+    if response.status != 200 {
+        let status = response.status;
+        let error = TransportError::Http {
+            status,
+            message: String::new(),
+        };
+
+        return Err(PreviewError::Failed {
+            failure: Failure::from(&error),
+            message: format!("the message class read answered HTTP {status}"),
+        });
+    }
+
+    let numbers =
+        parse_message_class(&String::from_utf8_lossy(&response.body)).map_err(|message| {
+            PreviewError::Rejected(format!(
+                "cannot read the message class reply: {}",
+                squeeze(&message)
+            ))
+        })?;
+
+    if let Some(number) = query.message()
+        && !numbers.iter().any(|listed| listed == number)
+    {
+        warnings.push(format!(
+            "W: message {number} is not listed in the logon language and may not exist"
+        ));
+    }
+
+    Ok(())
 }
 
 /// The hits sorted, each (type, name, table) once; of repeats that differ only in the package, the

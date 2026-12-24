@@ -237,7 +237,7 @@ fn the_new_tools_are_read_tools_and_stay_listed_with_writes_off() {
         );
         assert_eq!(
             keys(&tools, "abap_where_used"),
-            ["conn", "max", "name", "type"]
+            ["conn", "max", "message", "name", "type"]
         );
         assert_eq!(
             keys(&tools, "abap_dumps"),
@@ -597,6 +597,33 @@ fn abap_where_used_refuses_what_the_cli_refuses() {
     }
 
     assert_eq!(rig.opened(), 0);
+}
+
+#[test]
+fn abap_where_used_passes_the_message_to_the_search() {
+    let mut rig = rig();
+    let calls = rig.session(vec![
+        ok(r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass"><mc:messages><mc:message mc:msgno="305" mc:msgty="E"/></mc:messages></mc:messageClass>"#),
+        ok(fixture("usage-prog-750.xml")),
+    ]);
+    let result = rig.call(
+        "abap_where_used",
+        json!({"conn": "DEV_100", "type": "MSAG", "name": "zmsg", "message": "305"}),
+    );
+
+    assert!(!result.is_error, "{}", result.text);
+    assert!(result.text.ends_with("WHERE-USED: 1"), "{}", result.text);
+
+    let calls = calls.borrow();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].method, "GET");
+    assert_eq!(calls[0].uri, "/sap/bc/adt/messageclass/zmsg");
+    assert_eq!(calls[1].method, "POST");
+    assert!(
+        calls[1]
+            .uri
+            .ends_with("/sap/bc/adt/messageclass/zmsg/messages/305")
+    );
 }
 
 // ---- SNAP refused by the data preview of 7.50 ------------------------------------------------------
@@ -1929,6 +1956,7 @@ fn every_argument_of_the_new_tools_refuses_a_value_of_another_type() {
         ("abap_search", "type"),
         ("abap_where_used", "type"),
         ("abap_where_used", "name"),
+        ("abap_where_used", "message"),
         ("abap_dumps", "date"),
         ("abap_dumps", "user"),
         ("abap_dump", "id"),

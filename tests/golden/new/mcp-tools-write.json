@@ -220,12 +220,16 @@
           "minimum": 1,
           "type": "integer"
         },
+        "message": {
+          "description": "MSAG only: one message number of 3 digits; on 758 a class-level search mostly lists who names the class, not every message use, so ask for one message",
+          "type": "string"
+        },
         "name": {
           "description": "ABAP object name",
           "type": "string"
         },
         "type": {
-          "description": "Object type, one of PROG, FUNC, FUGR, CLAS, INTF, DTEL, DOMA, TABL, TTYP",
+          "description": "Object type, one of PROG, FUNC, FUGR, CLAS, INTF, DTEL, DOMA, TABL, TTYP, MSAG",
           "type": "string"
         }
       },

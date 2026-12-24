@@ -139,21 +139,29 @@ fn bodies(transport: &ScriptedTransport) -> Vec<String> {
         .collect()
 }
 
+/// A `GET /sap/bc/adt/messageclass/<name>` reply that lists the given message numbers.
+fn message_class_reply(numbers: &[&str]) -> String {
+    let messages: String = numbers
+        .iter()
+        .map(|number| format!(r#"<mc:message mc:msgno="{number}" mc:msgty="E"/>"#))
+        .collect();
+
+    format!(
+        r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass"><mc:messages>{messages}</mc:messages></mc:messageClass>"#
+    )
+}
+
 #[test]
-fn a_type_is_one_of_the_nine_in_any_case_and_msag_and_tran_are_out_of_scope() {
+fn a_type_is_one_of_the_ten_in_any_case_and_tran_is_out_of_scope() {
     for token in [
-        "PROG", "FUNC", "FUGR", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "prog", "Func",
+        "PROG", "FUNC", "FUGR", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "MSAG", "prog",
+        "Func", "msag",
     ] {
         assert!(Query::new(token, "ZNAME", 10).is_ok(), "{token}");
     }
 
-    let msag = Query::new("MSAG", "ZMSG", 10).unwrap_err();
     let tran = Query::new("tran", "SE38", 10).unwrap_err();
 
-    assert!(
-        msag.contains("MSAG") && msag.contains("not available"),
-        "{msag}"
-    );
     assert!(
         tran.contains("TRAN") && tran.contains("not supported"),
         "{tran}"
@@ -164,10 +172,116 @@ fn a_type_is_one_of_the_nine_in_any_case_and_msag_and_tran_are_out_of_scope() {
 
         assert!(error.starts_with("unknown type"), "{token:?}: {error}");
         assert!(
-            error.contains("PROG, FUNC, FUGR, CLAS, INTF, DTEL, DOMA, TABL, TTYP"),
+            error.contains("PROG, FUNC, FUGR, CLAS, INTF, DTEL, DOMA, TABL, TTYP, MSAG"),
             "{error}"
         );
     }
+}
+
+#[test]
+fn a_message_class_name_is_plain_and_at_most_twenty_characters() {
+    assert!(Query::new("MSAG", &"Z".repeat(20), 10).is_ok());
+    assert!(Query::new("MSAG", &"Z".repeat(21), 10).is_err());
+    assert_eq!(query("msag", "zmsg").name(), "ZMSG");
+    for (name, hint) in [("/NS/ZMSG", "namespaced"), ("ZMSG-1", "MSAG")] {
+        let error = Query::new("MSAG", name, 10).unwrap_err();
+        assert!(error.contains(hint), "{error}");
+    }
+}
+
+#[test]
+fn a_message_number_has_three_digits_and_belongs_to_msag_only() {
+    let message = |number: &str| Query::with_message("MSAG", "ZMSG", 10, Some(number));
+
+    assert_eq!(message("001").unwrap().message(), Some("001"));
+    let class_only = Query::with_message("MSAG", "ZMSG", 10, None).unwrap();
+    assert!(class_only.message().is_none());
+    assert!(message("1").unwrap_err().contains("001"));
+    for bad in ["0001", "abc", ""] {
+        assert!(message(bad).is_err(), "{bad:?}");
+    }
+    for token in ["PROG", "CLAS"] {
+        let error = Query::with_message(token, "ZNAME", 10, Some("001")).unwrap_err();
+        assert!(error.contains("MSAG"), "{error}");
+    }
+}
+
+#[test]
+fn where_used_of_a_message_class_reads_it_then_posts_the_lower_case_class_uri() {
+    let replies = vec![
+        ok(message_class_reply(&["001", "002"])),
+        ok(fixture("usage-prog-750.xml")),
+    ];
+    let (stdout, stderr, transport) = succeeded(&query("msag", "ZMSG"), replies);
+
+    assert_eq!((stdout.as_str(), stderr.as_str()), (ONE_USER, ""));
+    assert_eq!(transport.calls.len(), 2);
+
+    let get = &transport.calls[0];
+    assert_eq!(get.method, "GET");
+    assert_eq!(get.uri, "/sap/bc/adt/messageclass/zmsg");
+    assert_eq!(get.headers["Accept"], "*/*");
+    assert!(get.body.is_empty());
+
+    let post = &transport.calls[1];
+    assert_eq!(post.method, "POST");
+    let expected = usage_references_uri("/sap/bc/adt/messageclass/zmsg");
+    assert_eq!(post.uri, expected);
+    assert_eq!(post.body, USAGE_REQUEST_XML.as_bytes());
+    assert_eq!(post.headers["Content-Type"], "application/*");
+    assert_eq!(post.headers["Accept"], "application/*");
+}
+
+#[test]
+fn an_unknown_message_class_of_either_reply_shape_sends_no_usage_request() {
+    for reply in [
+        Ok(Response::text(404, "<exc:exception/>")),
+        Ok(Response::text(200, "")),
+    ] {
+        let (outcome, transport) = execute(&query("MSAG", "ZMSG"), vec![reply]);
+        let message = match outcome {
+            Err(PreviewError::Rejected(message)) => message,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(message, "message class ZMSG does not exist");
+        assert_eq!(transport.calls.len(), 1);
+        assert_eq!(transport.calls[0].method, "GET");
+    }
+}
+
+#[test]
+fn another_message_class_reply_is_an_error_and_not_a_missing_class() {
+    for reply in [
+        Ok(Response::text(500, "<exc/>")),
+        ok("<mc:other xmlns:mc=\"http://www.sap.com/adt/MessageClass\"/>"),
+        ok("<mc:messageClass xmlns:mc=\"urn:other\"/>"),
+    ] {
+        let (outcome, transport) = execute(&query("MSAG", "ZMSG"), vec![reply]);
+        let text = match outcome {
+            Err(PreviewError::Failed { message, .. })
+            | Err(PreviewError::Rejected(message))
+            | Err(PreviewError::Refused(message)) => message,
+            other => panic!("{other:?}"),
+        };
+        assert!(!text.contains("does not exist"), "{text}");
+        assert_eq!(transport.calls.len(), 1);
+    }
+}
+
+#[test]
+fn an_unlisted_message_number_is_searched_with_a_warning() {
+    let query = Query::with_message("MSAG", "ZMSG", 10, Some("305")).unwrap();
+    let replies = vec![
+        ok(message_class_reply(&["001"])),
+        ok(fixture("usage-prog-750.xml")),
+    ];
+    let (stdout, stderr, transport) = succeeded(&query, replies);
+
+    assert_eq!(stdout, ONE_USER);
+    assert!(stderr.contains("message 305 is not listed in the logon language and may not exist"));
+    assert_eq!(transport.calls.len(), 2);
+    let expected = usage_references_uri("/sap/bc/adt/messageclass/zmsg/messages/305");
+    assert_eq!(transport.calls[1].uri, expected);
 }
 
 #[test]
