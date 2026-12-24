@@ -69,6 +69,7 @@ impl Selection {
 pub enum OperationKind {
     Read(ObjectKind),
     ReadMsag,
+    SimulateMsag,
     Deploy(ObjectKind),
     Create(CreateKind),
     ReadTable,
@@ -94,6 +95,7 @@ impl fmt::Display for OperationKind {
         match self {
             Self::Read(kind) => write!(formatter, "read {}", kind.token()),
             Self::ReadMsag => write!(formatter, "read MSAG"),
+            Self::SimulateMsag => write!(formatter, "simulate MSAG"),
             Self::Deploy(kind) => write!(formatter, "deploy {}", kind.token()),
             Self::Create(kind) => write!(formatter, "create {}", kind.token()),
             Self::ReadTable => write!(formatter, "read-table"),

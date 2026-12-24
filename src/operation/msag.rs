@@ -61,19 +61,17 @@ fn master_language(class: &MessageClass) -> Result<String, PreviewError> {
     }
     Ok(code.to_owned())
 }
-/// Checks the language and renders; on 740 `adtcore:language` always reports the master language.
-fn finish(
+/// Checks the two language fields; on 740 `adtcore:language` always reports the master language.
+fn check_language(
     c: &MessageClass,
     master: &str,
     backend: BackendKind,
-    found: &mut Option<MsagFile>,
-) -> Attempt {
-    let bad = |m: String| preview_error_attempt(PreviewError::Rejected(m));
+) -> Result<(), PreviewError> {
     if !c.master_language.trim().eq_ignore_ascii_case(master) {
-        return bad(format!(
+        return Err(PreviewError::Rejected(format!(
             "master language {:?} != {master}",
             c.master_language
-        ));
+        )));
     }
     if !c.language.trim().eq_ignore_ascii_case(master) {
         let message = match backend {
@@ -83,29 +81,28 @@ fn finish(
             ),
             BackendKind::RfcSadt => format!("adtcore:language {:?} != {master}", c.language),
         };
-        return bad(message);
+        return Err(PreviewError::Rejected(message));
     }
-    match render(c) {
-        Ok(file) => {
-            *found = Some(file);
-            done()
-        }
-        Err(message) => bad(format!("cannot render the message class: {message}")),
-    }
+    Ok(())
 }
-pub fn read(
+/// Runs an MSAG operation in the class's master language session and hands the session, the
+/// class, that language and the backend to `work`: the first GET, the second logon in the
+/// master language (or the first RFC logon when it already uses it), the two language checks,
+/// the refused logon note and the session close live here.
+pub(crate) fn master_session(
+    operation: OperationKind,
+    backend: Option<BackendKind>,
+    base_given: bool,
     conn: &Connection,
     factories: &mut dyn Factories,
-    backend: Option<BackendKind>,
     name: &str,
-    found: &mut Option<MsagFile>,
+    mut work: impl FnMut(&mut dyn SadtTransport, &MessageClass, &str, BackendKind) -> Attempt,
 ) -> Exit {
     let (mut chosen, mut master) = (None, None);
-    let mut report_line = None;
-    let mut first = route(
-        OperationKind::ReadMsag,
+    let first = route(
+        operation,
         backend,
-        false,
+        base_given,
         conn,
         factories,
         |t, sel, _, _| {
@@ -126,10 +123,10 @@ pub fn read(
             if sel.backend == BackendKind::RfcSadt
                 && conn.lang.trim().eq_ignore_ascii_case(&language)
             {
-                let attempt = finish(&class, &language, sel.backend, found);
-                if attempt.outcome.exit == 0 {
-                    report_line = Some(report(t, &class, &language, &conn.policies));
-                }
+                let attempt = match check_language(&class, &language, sel.backend) {
+                    Ok(()) => work(t, &class, &language, sel.backend),
+                    Err(error) => preview_error_attempt(error),
+                };
                 let note = end_session(t);
                 return attempt.noted(note);
             }
@@ -142,30 +139,25 @@ pub fn read(
     if first.code != 0 {
         return first;
     }
-    let (Some(backend), Some(language)) = (chosen, master) else {
-        let line = report_line.unwrap_or_else(|| Counts::default().line());
-        crate::app::append_note(&mut first.stderr, Some(line));
+    let (Some(live_backend), Some(language)) = (chosen, master) else {
         return first;
     };
     let mut connection = conn.clone();
-    match backend {
+    match live_backend {
         BackendKind::AdtHttp => connection.http_language = Some(language.clone()),
         BackendKind::RfcSadt => connection.lang = language.clone(),
     }
-    let opened = match backend {
+    let opened = match live_backend {
         BackendKind::AdtHttp => factories.adt(&connection),
         BackendKind::RfcSadt => factories.rfc(&connection),
     };
     let second = match opened {
         Ok(mut t) => {
             let attempt = match fetch(&mut *t, name) {
-                Ok(class) => {
-                    let attempt = finish(&class, &language, backend, found);
-                    if attempt.outcome.exit == 0 {
-                        report_line = Some(report(&mut *t, &class, &language, &conn.policies));
-                    }
-                    attempt
-                }
+                Ok(class) => match check_language(&class, &language, live_backend) {
+                    Ok(()) => work(&mut *t, &class, &language, live_backend),
+                    Err(error) => preview_error_attempt(error),
+                },
                 Err(error) => preview_error_attempt(error),
             };
             attempt.noted(end_session(&mut *t))
@@ -176,16 +168,48 @@ pub fn read(
         }),
     };
     let mut exit = exit_of(vec![first.stderr], second.outcome);
-    if exit.code == 0 {
-        let line = report_line.unwrap_or_else(|| Counts::default().line());
-        crate::app::append_note(&mut exit.stderr, Some(line));
-        return exit;
-    }
-    if matches!(second.failure, Some(Failure::Authorization)) {
+    if exit.code != 0 && matches!(second.failure, Some(Failure::Authorization)) {
         let note = format!("logon in language {language} was refused");
         exit.stderr = exit
             .stderr
             .replacen("ERROR: ", &format!("ERROR: {note}: "), 1);
+    }
+    exit
+}
+pub fn read(
+    conn: &Connection,
+    factories: &mut dyn Factories,
+    backend: Option<BackendKind>,
+    name: &str,
+    found: &mut Option<MsagFile>,
+) -> Exit {
+    let mut report_line = None;
+    let mut exit = master_session(
+        OperationKind::ReadMsag,
+        backend,
+        false,
+        conn,
+        factories,
+        name,
+        |t, class, language, _| {
+            let attempt = match render(class) {
+                Ok(file) => {
+                    *found = Some(file);
+                    done()
+                }
+                Err(message) => preview_error_attempt(PreviewError::Rejected(format!(
+                    "cannot render the message class: {message}"
+                ))),
+            };
+            if attempt.outcome.exit == 0 {
+                report_line = Some(report(t, class, language, &conn.policies));
+            }
+            attempt
+        },
+    );
+    if exit.code == 0 {
+        let line = report_line.unwrap_or_else(|| Counts::default().line());
+        crate::app::append_note(&mut exit.stderr, Some(line));
     }
     exit
 }

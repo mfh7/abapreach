@@ -4,12 +4,15 @@
 mod common;
 
 use abapreach::adt::parse_message_class;
+use abapreach::backend::BackendKind;
 use abapreach::config::{Config, ConfigPaths, Connection};
 use abapreach::mcp::{ToolHandler, ToolResult, holds_slot, tool_list};
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{McpTools, TokenGate};
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::msag::{dokil_select, render};
+use abapreach::operation::msag_plan::{FileMessage, ParsedFile};
+use abapreach::operation::msag_simulate::simulate;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
 use serde_json::{Value, json};
@@ -201,6 +204,81 @@ fn dokil_rows(rows: &[(&str, &str, &str, &str)]) -> Reply {
         ("SELFDEF", &flags),
     ]))
 }
+
+fn flagged(number: &str, text: &str, flag: &str) -> String {
+    format!(
+        r#"<mc:messages mc:msgno="{number}" mc:msgtext="{text}" mc:selfexplainatory="{flag}"/>"#
+    )
+}
+fn parsed(master: &str, description: &str, rows: &[(&str, &str)]) -> ParsedFile {
+    ParsedFile {
+        master_language: master.to_owned(),
+        description: description.to_owned(),
+        messages: rows
+            .iter()
+            .map(|(number, text)| FileMessage((*number).to_owned(), (*text).to_owned()))
+            .collect(),
+    }
+}
+fn connect(rig: &Rig) -> Connection {
+    rig.config().resolve("DEV_100", &rig.env).unwrap()
+}
+fn simulate_http(
+    rig: &mut Rig,
+    live: &str,
+    file: &ParsedFile,
+    replies: Vec<Reply>,
+    base: Option<&str>,
+) -> Exit {
+    rig.adt(ok(&reply_xml("ZMSG", "EN", "DE", "")));
+    let mut all = vec![ok(live)];
+    all.extend(replies);
+    rig.adt_replies(all);
+    let connection = connect(rig);
+    simulate(&connection, &mut rig.fake, None, "ZMSG", file, base)
+}
+fn lookup_ok_for_one() -> Vec<Reply> {
+    let mut replies = Vec::new();
+    replies.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
+    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    replies.extend(statement(
+        "DOKIL",
+        empty(&["OBJECT", "LANGU", "DOKSTATE", "SELFDEF"]),
+    ));
+    replies
+}
+fn many_live(count: usize) -> String {
+    let messages: String = (0..count)
+        .map(|number| flagged(&format!("{number:03}"), &format!("Old {number}"), "false"))
+        .collect();
+    reply_xml("ZMSG", "EN", "EN", &messages)
+}
+fn many_file(count: usize) -> ParsedFile {
+    let messages: Vec<FileMessage> = (0..count)
+        .map(|number| FileMessage(format!("{number:03}"), format!("New {number}")))
+        .collect();
+    ParsedFile {
+        master_language: "E".to_owned(),
+        description: "Text".to_owned(),
+        messages,
+    }
+}
+fn changed_replies(count: usize) -> Vec<Reply> {
+    let chunks = count.div_ceil(100);
+    let mut replies = Vec::new();
+    for _ in 0..chunks {
+        replies.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
+    }
+    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    for _ in 0..chunks {
+        replies.extend(statement(
+            "DOKIL",
+            empty(&["OBJECT", "LANGU", "DOKSTATE", "SELFDEF"]),
+        ));
+    }
+    replies
+}
+
 fn read_cli(rig: &mut Rig) -> (Exit, PathBuf) {
     let out = rig.out();
     let out_arg = out.to_str().unwrap().to_owned();
@@ -819,4 +897,217 @@ fn an_adt_http_reply_in_another_language_names_the_master_language() {
         exit.stderr
     );
     assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN", "PL"]);
+}
+
+#[test]
+fn a_simulate_with_changes_prints_the_report_the_live_hash_and_simulated_ok() {
+    let mut rig = make_rig("{}");
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "false"));
+    let file = parsed("D", "Text", &[("001", "New")]);
+    let exit = simulate_http(&mut rig, &live, &file, lookup_ok_for_one(), None);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(
+        exit.stdout.lines().collect::<Vec<_>>(),
+        vec![
+            r#"changed 001: "Old" -> "New""#,
+            &format!("live hash {}", rendered(&live).hash),
+            "SIMULATED_OK",
+            "deploy for message classes is not available yet",
+        ]
+    );
+    assert!(exit.stderr.is_empty(), "{}", exit.stderr);
+}
+
+#[test]
+fn a_simulate_without_changes_says_so_and_sends_no_select() {
+    let mut rig = make_rig("{}");
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Same", "false"));
+    let file = parsed("D", "Text", &[("001", "Same")]);
+    let exit = simulate_http(&mut rig, &live, &file, Vec::new(), None);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "no changes");
+    assert!(exit.stderr.is_empty(), "{}", exit.stderr);
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .all(|call| !String::from_utf8_lossy(&call.body).contains("SELECT"))
+    );
+}
+
+#[test]
+fn a_refused_number_is_listed_after_the_report_without_simulated_ok() {
+    let mut rig = make_rig("{}");
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "true"));
+    let file = parsed("D", "Text", &[("001", "New")]);
+    let mut replies = Vec::new();
+    replies.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
+    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    replies.extend(statement("DOKIL", dokil_rows(&[("ZMSG001", "E", "A", "")])));
+    let exit = simulate_http(&mut rig, &live, &file, replies, None);
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(
+        exit.stdout.lines().collect::<Vec<_>>(),
+        vec![
+            r#"changed 001: "Old" -> "New""#,
+            "REJECTED: 001: case (a): the change would delete its long texts, change it in SE91",
+        ]
+    );
+    assert!(!exit.stdout.contains("SIMULATED_OK"));
+    assert!(!exit.stdout.contains(&rendered(&live).hash));
+    assert!(exit.stderr.is_empty(), "{}", exit.stderr);
+}
+
+#[test]
+fn a_plan_error_is_one_rejected_line_and_sends_no_select() {
+    let mut rig = make_rig("{}");
+    let live = reply_xml("ZMSG", "DE", "DE", "");
+    let file = parsed("E", "Text", &[]);
+    let exit = simulate_http(&mut rig, &live, &file, Vec::new(), None);
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert!(exit.stdout.is_empty(), "{}", exit.stdout);
+    assert_eq!(
+        exit.stderr,
+        r#"REJECTED: MASTERLANG "E" does not match the live master language "DE" (key D)"#
+    );
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .all(|call| !String::from_utf8_lossy(&call.body).contains("SELECT"))
+    );
+}
+
+#[test]
+fn a_base_that_is_not_the_live_hash_is_refused_before_any_select() {
+    let mut rig = make_rig("{}");
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "false"));
+    let file = parsed("D", "Text", &[("001", "New")]);
+    let base = "0".repeat(64);
+    let exit = simulate_http(&mut rig, &live, &file, Vec::new(), Some(&base));
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert!(exit.stdout.is_empty(), "{}", exit.stdout);
+    assert_eq!(
+        exit.stderr,
+        format!(
+            "STOP: live changed: live hash {} != --base {base}",
+            rendered(&live).hash
+        )
+    );
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .all(|call| !String::from_utf8_lossy(&call.body).contains("SELECT"))
+    );
+}
+
+#[test]
+fn an_unknown_select_shows_no_report() {
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "false"));
+    let file = parsed("D", "Text", &[("001", "New")]);
+
+    let mut rig = make_rig(r#"{"read_table_denied":["T100"]}"#);
+    let exit = simulate_http(&mut rig, &live, &file, Vec::new(), None);
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert!(exit.stdout.is_empty(), "{}", exit.stdout);
+    assert_eq!(
+        exit.stderr,
+        "REJECTED: T100: table T100 is on the read_table_denied list"
+    );
+    assert_eq!(rig.fake.log.calls.borrow().len(), 2);
+
+    let mut rig = make_rig("{}");
+    let replies = statement("T100", Ok(Response::text(500, "<exc/>")));
+    let exit = simulate_http(&mut rig, &live, &file, replies, None);
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert!(exit.stdout.is_empty(), "{}", exit.stdout);
+    assert!(
+        exit.stderr.starts_with("REJECTED: T100: "),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(exit.stderr.lines().count(), 1, "{}", exit.stderr);
+}
+
+#[test]
+fn over_rfc_the_last_preview_count_that_passes_runs_all_selects() {
+    let mut rig = make_rig("{}");
+    let live = many_live(800);
+    let file = many_file(800);
+    let mut replies = vec![ok(&live)];
+    replies.extend(changed_replies(800));
+    rig.rfc_replies(replies);
+    let connection = connect(&rig);
+    let exit = simulate(
+        &connection,
+        &mut rig.fake,
+        Some(BackendKind::RfcSadt),
+        "ZMSG",
+        &file,
+        None,
+    );
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert!(
+        exit.stdout
+            .ends_with("SIMULATED_OK\ndeploy for message classes is not available yet"),
+        "{}",
+        exit.stdout
+    );
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.len(), 35);
+    let selects = calls
+        .iter()
+        .map(|call| String::from_utf8_lossy(&call.body).into_owned())
+        .filter(|body| body.contains("SELECT") && !body.contains("DD02L"))
+        .count();
+    assert_eq!(selects, 17);
+    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN"]);
+    assert_eq!(rig.fake.log.closes.get(), 1);
+}
+
+#[test]
+fn over_rfc_the_first_count_over_the_limit_sends_no_select_also_after_the_http_fallback() {
+    let live = many_live(800);
+    let file = many_file(799);
+    let expected = "REJECTED: the change needs 36 data previews, one RFC connection takes 35: use ADT HTTP, or change fewer messages at a time";
+
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(vec![ok(&live)]);
+    let connection = connect(&rig);
+    let exit = simulate(
+        &connection,
+        &mut rig.fake,
+        Some(BackendKind::RfcSadt),
+        "ZMSG",
+        &file,
+        None,
+    );
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert!(exit.stdout.is_empty(), "{}", exit.stdout);
+    assert_eq!(exit.stderr, expected);
+    assert_eq!(rig.fake.log.calls.borrow().len(), 1);
+
+    let mut rig = make_rig("{}");
+    rig.fake
+        .adt
+        .push_back(Err(TransportError::PreSendConnectivity("down".into())));
+    rig.rfc_replies(vec![ok(&live)]);
+    let connection = connect(&rig);
+    let exit = simulate(&connection, &mut rig.fake, None, "ZMSG", &file, None);
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert!(exit.stdout.is_empty(), "{}", exit.stdout);
+    assert!(exit.stderr.contains(expected), "{}", exit.stderr);
+    assert!(
+        exit.stderr.contains("falling back to RFC SADT"),
+        "{}",
+        exit.stderr
+    );
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.len(), 1);
+    assert!(!String::from_utf8_lossy(&calls[0].body).contains("SELECT"));
+    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN"]);
 }
