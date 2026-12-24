@@ -36,6 +36,7 @@ struct Log {
 struct Session {
     replies: VecDeque<Reply>,
     log: Log,
+    stateful: Option<bool>,
 }
 impl SadtTransport for Session {
     fn request(&mut self, request: Request) -> Reply {
@@ -45,6 +46,9 @@ impl SadtTransport for Session {
     fn close(&mut self) -> Result<(), TransportError> {
         self.log.closes.set(self.log.closes.get() + 1);
         Ok(())
+    }
+    fn stateful_supported(&self) -> Option<bool> {
+        self.stateful
     }
 }
 #[derive(Default)]
@@ -101,9 +105,13 @@ fn make_rig(policies: &str) -> Rig {
 }
 impl Rig {
     fn session(&self, replies: Vec<Reply>) -> Opened {
+        self.session_stateful(replies, None)
+    }
+    fn session_stateful(&self, replies: Vec<Reply>, stateful: Option<bool>) -> Opened {
         Ok(Box::new(Session {
             replies: replies.into(),
             log: self.fake.log.clone(),
+            stateful,
         }))
     }
     fn adt(&mut self, reply: Reply) {
@@ -116,6 +124,10 @@ impl Rig {
     }
     fn adt_replies(&mut self, replies: Vec<Reply>) {
         let s = self.session(replies);
+        self.fake.adt.push_back(s);
+    }
+    fn adt_replies_stateful(&mut self, replies: Vec<Reply>, stateful: Option<bool>) {
+        let s = self.session_stateful(replies, stateful);
         self.fake.adt.push_back(s);
     }
     fn rfc_replies(&mut self, replies: Vec<Reply>) {
@@ -308,6 +320,27 @@ fn changed_replies(count: usize) -> Vec<Reply> {
         ));
     }
     replies
+}
+fn added_replies(count: usize) -> Vec<Reply> {
+    let chunks = count.div_ceil(100);
+    let mut replies = Vec::new();
+    for _ in 0..chunks {
+        replies.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
+    }
+    for _ in 0..chunks {
+        replies.extend(statement(
+            "DOKIL",
+            empty(&["OBJECT", "LANGU", "DOKSTATE", "SELFDEF"]),
+        ));
+    }
+    replies
+}
+fn select_count(calls: &[Request]) -> usize {
+    calls
+        .iter()
+        .map(|call| String::from_utf8_lossy(&call.body).into_owned())
+        .filter(|body| body.contains("SELECT") && !body.contains("DD02L"))
+        .count()
 }
 
 fn read_cli(rig: &mut Rig) -> (Exit, PathBuf) {
@@ -1208,12 +1241,12 @@ fn an_unknown_select_shows_no_report() {
 }
 
 #[test]
-fn over_rfc_the_last_preview_count_that_passes_runs_all_selects() {
+fn over_rfc_twelve_statements_run_every_select() {
     let mut rig = make_rig("{}");
-    let live = many_live(800);
-    let file = many_file(800);
+    let live = many_live(0);
+    let file = many_file(600);
     let mut replies = vec![ok(&live)];
-    replies.extend(changed_replies(800));
+    replies.extend(added_replies(600));
     rig.rfc_replies(replies);
     let connection = connect(&rig);
     let exit = simulate(
@@ -1231,23 +1264,16 @@ fn over_rfc_the_last_preview_count_that_passes_runs_all_selects() {
         "{}",
         exit.stdout
     );
-    let calls = rig.fake.log.calls.borrow();
-    assert_eq!(calls.len(), 35);
-    let selects = calls
-        .iter()
-        .map(|call| String::from_utf8_lossy(&call.body).into_owned())
-        .filter(|body| body.contains("SELECT") && !body.contains("DD02L"))
-        .count();
-    assert_eq!(selects, 17);
+    assert_eq!(select_count(&rig.fake.log.calls.borrow()), 12);
     assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN"]);
     assert_eq!(rig.fake.log.closes.get(), 1);
 }
 
 #[test]
-fn over_rfc_the_first_count_over_the_limit_sends_no_select_also_after_the_http_fallback() {
-    let live = many_live(800);
-    let file = many_file(799);
-    let expected = "REJECTED: the change needs 36 data previews, one RFC connection takes 35: use ADT HTTP, or change fewer messages at a time";
+fn over_rfc_the_thirteenth_statement_stops_before_any_select_also_after_the_http_fallback() {
+    let live = many_live(501);
+    let file = many_file(501);
+    let expected = "REJECTED: the change needs 13 SELECT statements, one SAP session takes 12: change fewer messages at a time";
 
     let mut rig = make_rig("{}");
     rig.rfc_replies(vec![ok(&live)]);
@@ -1284,6 +1310,63 @@ fn over_rfc_the_first_count_over_the_limit_sends_no_select_also_after_the_http_f
     assert_eq!(calls.len(), 1);
     assert!(!String::from_utf8_lossy(&calls[0].body).contains("SELECT"));
     assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN"]);
+}
+
+#[test]
+fn over_stateful_http_the_limit_is_twelve_statements() {
+    let mut rig = make_rig("{}");
+    let live = many_live(0);
+    let file = many_file(600);
+    rig.adt_replies_stateful(vec![ok(&live)], Some(true));
+    let mut replies = vec![ok(&live)];
+    replies.extend(added_replies(600));
+    rig.adt_replies_stateful(replies, Some(true));
+    let connection = connect(&rig);
+    let exit = simulate(&connection, &mut rig.fake, None, "ZMSG", &file, None);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert!(
+        exit.stdout
+            .ends_with("SIMULATED_OK\ndeploy for message classes is not available yet"),
+        "{}",
+        exit.stdout
+    );
+    assert_eq!(select_count(&rig.fake.log.calls.borrow()), 12);
+
+    let expected = "REJECTED: the change needs 13 SELECT statements, one SAP session takes 12: change fewer messages at a time";
+    let mut rig = make_rig("{}");
+    let live = many_live(501);
+    let file = many_file(501);
+    rig.adt_replies_stateful(vec![ok(&live)], Some(true));
+    rig.adt_replies_stateful(vec![ok(&live)], Some(true));
+    let connection = connect(&rig);
+    let exit = simulate(&connection, &mut rig.fake, None, "ZMSG", &file, None);
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert!(exit.stdout.is_empty(), "{}", exit.stdout);
+    assert_eq!(exit.stderr, expected);
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(select_count(&calls), 0);
+}
+
+#[test]
+fn over_stateless_http_thirteen_statements_pass() {
+    let mut rig = make_rig("{}");
+    let live = many_live(501);
+    let file = many_file(501);
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    let mut replies = vec![ok(&live)];
+    replies.extend(changed_replies(501));
+    rig.adt_replies_stateful(replies, Some(false));
+    let connection = connect(&rig);
+    let exit = simulate(&connection, &mut rig.fake, None, "ZMSG", &file, None);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert!(
+        exit.stdout
+            .ends_with("SIMULATED_OK\ndeploy for message classes is not available yet"),
+        "{}",
+        exit.stdout
+    );
+    assert_eq!(select_count(&rig.fake.log.calls.borrow()), 13);
 }
 
 #[test]
@@ -1389,6 +1472,37 @@ fn abap_simulate_msag_status_is_rejected_from_either_stream_and_null_without_cha
         result.structured
     );
     assert_eq!(result.structured["output"], "no changes");
+}
+
+#[test]
+fn abap_simulate_msag_refuses_the_thirteenth_statement() {
+    let live_messages: String = (0..501)
+        .map(|number| flagged(&format!("{number:03}"), &format!("Old {number}"), "false"))
+        .collect();
+    let live = reply_xml("ZMSG", "DE", "DE", &live_messages);
+    let rows: Vec<(String, String)> = (0..501)
+        .map(|number| (format!("{number:03}"), format!("New {number}")))
+        .collect();
+    let row_refs: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|(number, text)| (number.as_str(), text.as_str()))
+        .collect();
+    let source = msag_xml("ZMSG", "DE", &row_refs);
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.adt(ok(&live));
+    rig.adt_replies(vec![ok(&live)]);
+    let result = rig.write(
+        "abap_simulate",
+        json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": source}),
+    );
+    assert!(result.is_error, "{}", result.text);
+    assert_eq!(result.structured["status"], "REJECTED");
+    let expected = "REJECTED: the change needs 13 SELECT statements, one SAP session takes 12: change fewer messages at a time";
+    assert!(result.text.contains(expected), "{}", result.text);
+    assert!(!result.text.contains("use ADT HTTP"), "{}", result.text);
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(select_count(&calls), 0);
 }
 
 #[test]

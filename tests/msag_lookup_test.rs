@@ -2,7 +2,7 @@
 
 mod common;
 
-use abapreach::operation::msag_lookup::{Findings, lookup, previews};
+use abapreach::operation::msag_lookup::{Findings, lookup, statement_count};
 use abapreach::operation::msag_plan::Plan;
 use abapreach::policy::Policies;
 use abapreach::transport::{Response, TransportError};
@@ -292,16 +292,16 @@ fn an_unknown_select_is_an_error_and_sends_nothing_further() {
 }
 
 #[test]
-fn previews_counts_the_requests_lookup_sends() {
-    assert_eq!(previews(&Plan::default()), 0);
+fn the_statement_count_equals_what_lookup_sends() {
+    assert_eq!(statement_count(&Plan::default()), 0);
     let description_only = Plan {
         description: Some(("Old".to_owned(), "New".to_owned())),
         ..Plan::default()
     };
-    assert_eq!(previews(&description_only), 0);
-    assert_eq!(previews(&plan(&["005"], &[], &[])), 4);
-    assert_eq!(previews(&plan(&[], &[("002", "false")], &[])), 6);
-    assert_eq!(previews(&plan(&[], &[], &["004"])), 6);
+    assert_eq!(statement_count(&description_only), 0);
+    assert_eq!(statement_count(&plan(&["005"], &[], &[])), 2);
+    assert_eq!(statement_count(&plan(&[], &[("002", "false")], &[])), 3);
+    assert_eq!(statement_count(&plan(&[], &[], &["004"])), 3);
     let every = plan(&["005"], &[("002", "false")], &["004"]);
     let replies = [
         statement("T100", empty(&["MSGNR", "SPRSL"])),
@@ -315,9 +315,9 @@ fn previews_counts_the_requests_lookup_sends() {
     .concat();
     let (result, bodies) = run_with(&every, "D", &Policies::default(), replies);
     assert!(result.is_ok(), "{result:?}");
-    assert_eq!(previews(&every), bodies.len());
+    assert_eq!(statement_count(&every), statements(&bodies).len());
     let numbers: Vec<String> = (1..=101).map(|number| format!("{number:03}")).collect();
     let listed: Vec<&str> = numbers.iter().map(String::as_str).collect();
-    assert_eq!(previews(&plan(&listed, &[], &[])), 8);
-    assert_eq!(previews(&plan(&[], &[], &listed)), 12);
+    assert_eq!(statement_count(&plan(&listed, &[], &[])), 4);
+    assert_eq!(statement_count(&plan(&[], &[], &listed)), 6);
 }

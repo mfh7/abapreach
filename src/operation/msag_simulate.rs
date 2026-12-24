@@ -1,4 +1,4 @@
-//! Message class deploy simulate: the plan, the live hash and the data previews behind a
+//! Message class deploy simulate: the plan, the live hash and the SELECT statements behind a
 //! message class deploy.
 
 use crate::adt::MessageClass;
@@ -6,10 +6,9 @@ use crate::app::{Attempt, Exit, Factories, preview_error_attempt};
 use crate::backend::{BackendKind, OperationKind};
 use crate::config::Connection;
 use crate::domain::Outcome;
-use crate::operation::delete_remains::SESSION_PREVIEWS;
 use crate::operation::dictionary::PreviewError;
 use crate::operation::msag::{holds_raw_secret, master_session, render};
-use crate::operation::msag_lookup::{lookup, previews};
+use crate::operation::msag_lookup::{SESSION_STATEMENTS, lookup, statement_count};
 use crate::operation::msag_plan::{ParsedFile, Plan, plan};
 use crate::operation::msag_report::report;
 use crate::policy::Policies;
@@ -57,11 +56,10 @@ fn run_operation(
         connection,
         factories,
         name,
-        |transport, class, _master, backend| {
+        |transport, class, _master, _backend| {
             run(
                 transport,
                 class,
-                backend,
                 name,
                 file,
                 base,
@@ -76,7 +74,6 @@ fn run_operation(
 fn run(
     transport: &mut dyn SadtTransport,
     class: &MessageClass,
-    backend: BackendKind,
     name: &str,
     file: &ParsedFile,
     base: Option<&str>,
@@ -119,13 +116,11 @@ fn run(
         Ok(plan) => plan,
         Err(message) => return preview_error_attempt(PreviewError::Rejected(message)),
     };
-    if backend == BackendKind::RfcSadt {
-        let needed = previews(&plan);
-        if needed > SESSION_PREVIEWS {
-            return preview_error_attempt(PreviewError::Rejected(format!(
-                "the change needs {needed} data previews, one RFC connection takes {SESSION_PREVIEWS}: use ADT HTTP, or change fewer messages at a time"
-            )));
-        }
+    let needed = statement_count(&plan);
+    if needed > SESSION_STATEMENTS && transport.stateful_supported() != Some(false) {
+        return preview_error_attempt(PreviewError::Rejected(format!(
+            "the change needs {needed} SELECT statements, one SAP session takes {SESSION_STATEMENTS}: change fewer messages at a time"
+        )));
     }
     let findings = match lookup(transport, name, &file.master_language, &plan, policies) {
         Ok(findings) => findings,

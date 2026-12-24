@@ -21,9 +21,14 @@ fn numbers(plan: &Plan) -> BTreeSet<String> {
         .collect()
 }
 
-/// The data previews `lookup` sends for this plan: two per statement (the `DD02L` check and the
-/// SELECT), none without a message change.
-pub fn previews(plan: &Plan) -> usize {
+/// The most SELECT statements one SAP session takes of the message class simulate: the 13th has
+/// no temporary subroutine pool left (D-1103, D-1104).
+pub const SESSION_STATEMENTS: usize = 12;
+
+/// The SELECT statements `lookup` sends for this plan: one `T100` and one `DOKIL` statement per
+/// chunk of numbers, one `T100U` statement when a message changes, and one unfiltered `DOKIL`
+/// statement per chunk of deleted numbers; none without a message change.
+pub fn statement_count(plan: &Plan) -> usize {
     let all = numbers(plan);
     if all.is_empty() {
         return 0;
@@ -36,7 +41,7 @@ pub fn previews(plan: &Plan) -> usize {
     let chunks = all.len().div_ceil(CHUNK_NUMBERS);
     let deleted_chunks = deleted.len().div_ceil(CHUNK_NUMBERS);
     let t100u = usize::from(!plan.changed.is_empty());
-    2 * (2 * chunks + t100u + deleted_chunks)
+    2 * chunks + t100u + deleted_chunks
 }
 
 /// The other language keys T100 holds per number, and one set of numbers per case.
