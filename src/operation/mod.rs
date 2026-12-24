@@ -21,6 +21,7 @@ pub mod language;
 pub mod msag;
 pub mod msag_lookup;
 pub mod msag_plan;
+pub mod msag_report;
 pub mod payload;
 pub mod ping;
 pub mod quality;

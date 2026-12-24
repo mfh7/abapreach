@@ -10,6 +10,35 @@ use crate::policy::Policies;
 use crate::transport::SadtTransport;
 use std::collections::{BTreeMap, BTreeSet};
 
+const CHUNK_NUMBERS: usize = 100;
+
+fn numbers(plan: &Plan) -> BTreeSet<String> {
+    plan.added
+        .iter()
+        .map(|(number, _)| number.clone())
+        .chain(plan.changed.iter().map(|(number, ..)| number.clone()))
+        .chain(plan.deleted.iter().map(|(number, _)| number.clone()))
+        .collect()
+}
+
+/// The data previews `lookup` sends for this plan: two per statement (the `DD02L` check and the
+/// SELECT), none without a message change.
+pub fn previews(plan: &Plan) -> usize {
+    let all = numbers(plan);
+    if all.is_empty() {
+        return 0;
+    }
+    let deleted: BTreeSet<&str> = plan
+        .deleted
+        .iter()
+        .map(|(number, _)| number.as_str())
+        .collect();
+    let chunks = all.len().div_ceil(CHUNK_NUMBERS);
+    let deleted_chunks = deleted.len().div_ceil(CHUNK_NUMBERS);
+    let t100u = usize::from(!plan.changed.is_empty());
+    2 * (2 * chunks + t100u + deleted_chunks)
+}
+
 /// The other language keys T100 holds per number, and one set of numbers per case.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Findings {
@@ -78,13 +107,7 @@ pub fn lookup(
     plan: &Plan,
     policies: &Policies,
 ) -> Result<Findings, String> {
-    let all: BTreeSet<String> = plan
-        .added
-        .iter()
-        .map(|(number, _)| number.clone())
-        .chain(plan.changed.iter().map(|(number, ..)| number.clone()))
-        .chain(plan.deleted.iter().map(|(number, _)| number.clone()))
-        .collect();
+    let all = numbers(plan);
 
     let mut findings = Findings::default();
     if all.is_empty() {
@@ -95,7 +118,7 @@ pub fn lookup(
     }
     let numbers: Vec<String> = all.iter().cloned().collect();
 
-    for chunk in numbers.chunks(100) {
+    for chunk in numbers.chunks(CHUNK_NUMBERS) {
         let text = t100_statement(name, master_key, chunk);
         let data = run_select(transport, "T100", &text, policies)?;
         let msgnr = column(&data, "T100", "MSGNR")?;
@@ -124,7 +147,7 @@ pub fn lookup(
     let mut long_text = BTreeSet::new();
     let mut english_long_text = BTreeSet::new();
     let mut dokil_flags = BTreeSet::new();
-    for chunk in numbers.chunks(100) {
+    for chunk in numbers.chunks(CHUNK_NUMBERS) {
         let text = dokil_select(name, chunk, false);
         let data = run_select(transport, "DOKIL", &text, policies)?;
         let objects = column(&data, "DOKIL", "OBJECT")?;
@@ -155,7 +178,7 @@ pub fn lookup(
     let deleted: BTreeSet<String> = plan.deleted.iter().map(|(n, _)| n.clone()).collect();
     let deleted_numbers: Vec<String> = deleted.iter().cloned().collect();
     let mut other_ids = BTreeSet::new();
-    for chunk in deleted_numbers.chunks(100) {
+    for chunk in deleted_numbers.chunks(CHUNK_NUMBERS) {
         let text = dokil_select(name, chunk, true);
         let data = run_select(transport, "DOKIL", &text, policies)?;
         let objects = column(&data, "DOKIL", "OBJECT")?;

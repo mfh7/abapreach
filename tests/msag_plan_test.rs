@@ -324,3 +324,60 @@ fn a_live_class_that_does_not_render_stops_the_plan() {
         assert!(error.contains(fragment), "{fragment}: {error}");
     }
 }
+#[test]
+fn plan_errors_name_the_blank_the_flag_and_both_languages() {
+    let live = class("Class text", vec![message("002", "Old", Some("false"))]);
+    let file = parse_file(
+        &rendered("Class text", &[("002", "Old"), ("003", "")]),
+        "ZMSG",
+    )
+    .unwrap();
+    assert_eq!(
+        plan(&file, &live).unwrap_err(),
+        "added 003 has an empty text"
+    );
+    let file = parse_file(&rendered("Class text", &[("002", "")]), "ZMSG").unwrap();
+    assert_eq!(
+        plan(&file, &live).unwrap_err(),
+        "changed 002 has an empty text"
+    );
+    let file = parse_file(
+        &rendered("Class text", &[("002", "Old"), ("003", "New ")]),
+        "ZMSG",
+    )
+    .unwrap();
+    assert_eq!(
+        plan(&file, &live).unwrap_err(),
+        "added 003 has a text that ends with a blank"
+    );
+    let file = parse_file(&rendered("Class text", &[("002", "New ")]), "ZMSG").unwrap();
+    assert_eq!(
+        plan(&file, &live).unwrap_err(),
+        "changed 002 has a text that ends with a blank"
+    );
+    let changed = rendered("Class text", &[("002", "New")]);
+    let file = parse_file(&changed, "ZMSG").unwrap();
+    let live = class("Class text", vec![message("002", "Old", Some("yes"))]);
+    assert_eq!(
+        plan(&file, &live).unwrap_err(),
+        "live message 002: selfexplainatory is \"yes\", not \"true\" or \"false\""
+    );
+    let live = class("Class text", vec![message("002", "Old", None)]);
+    assert_eq!(
+        plan(&file, &live).unwrap_err(),
+        "live message 002: selfexplainatory is missing, not \"true\" or \"false\""
+    );
+    let live = class("Class text", vec![message("002", "Old", Some("false"))]);
+    let file = parse_file(
+        &raw(
+            &head("ZMSG", "D", "Class text"),
+            &row("D", "ZMSG", "002", "Old"),
+        ),
+        "ZMSG",
+    )
+    .unwrap();
+    assert_eq!(
+        plan(&file, &live).unwrap_err(),
+        "MASTERLANG \"D\" does not match the live master language \"EN\" (key E)"
+    );
+}

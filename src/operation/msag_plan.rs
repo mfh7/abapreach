@@ -221,7 +221,10 @@ pub fn plan(file: &ParsedFile, live: &MessageClass) -> Result<Plan, String> {
     let key = sap_language(&live.master_language)
         .ok_or_else(|| format!("live master language {:?} is unknown", live.master_language))?;
     if file.master_language != key.to_string() {
-        return Err(format!("MASTERLANG does not match {key:?}"));
+        return Err(format!(
+            "MASTERLANG {:?} does not match the live master language {:?} (key {key})",
+            file.master_language, live.master_language
+        ));
     }
     let mut file_by_number: BTreeMap<&str, &str> = BTreeMap::new();
     for m in &file.messages {
@@ -245,7 +248,16 @@ pub fn plan(file: &ParsedFile, live: &MessageClass) -> Result<Plan, String> {
         check_new_text("changed", number, text)?;
         let flag = match live_message.self_explainatory.as_deref() {
             Some(flag @ ("true" | "false")) => flag.to_owned(),
-            _ => return Err(format!("live message {number} has no flag")),
+            Some(other) => {
+                return Err(format!(
+                    "live message {number}: selfexplainatory is {other:?}, not \"true\" or \"false\""
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "live message {number}: selfexplainatory is missing, not \"true\" or \"false\""
+                ));
+            }
         };
         let entry = (
             number.to_string(),
@@ -270,8 +282,13 @@ pub fn plan(file: &ParsedFile, live: &MessageClass) -> Result<Plan, String> {
     Ok(plan)
 }
 fn check_new_text(label: &str, number: &str, text: &str) -> Result<(), String> {
-    if text.is_empty() || text.ends_with(' ') {
-        return Err(format!("{label} {number} has an empty or blank text"));
+    if text.is_empty() {
+        return Err(format!("{label} {number} has an empty text"));
+    }
+    if text.ends_with(' ') {
+        return Err(format!(
+            "{label} {number} has a text that ends with a blank"
+        ));
     }
     Ok(())
 }
