@@ -556,11 +556,15 @@ fn the_schemas_name_the_new_types_the_arguments_and_the_footprint() {
     let source = json!([
         "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"
     ]);
+    let read_source = json!([
+        "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT", "MSAG"
+    ]);
     let create = json!([
         "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"
     ]);
 
-    for name in ["abap_read_source", "abap_simulate", "abap_deploy"] {
+    assert_eq!(types("abap_read_source"), read_source);
+    for name in ["abap_simulate", "abap_deploy"] {
         assert_eq!(types(name), source, "{name}");
     }
 

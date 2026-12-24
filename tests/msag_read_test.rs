@@ -1,0 +1,234 @@
+//! `read MSAG` on the command line and in MCP: the master language session, the file and its
+//! hash, the local option rules, and the refusals of every other command and write tool.
+use abapreach::adt::parse_message_class;
+use abapreach::config::{Config, ConfigPaths, Connection};
+use abapreach::mcp::{ToolHandler, ToolResult, holds_slot, tool_list};
+use abapreach::mcp_read::ReadTools;
+use abapreach::mcp_write::{McpTools, TokenGate};
+use abapreach::operation::deploy::CancelFlag;
+use abapreach::operation::msag::{READ_NOTE, render};
+use abapreach::transport::{Request, Response, SadtTransport, TransportError};
+use abapreach::{Exit, Factories, RfcLibraryInfo, run};
+use serde_json::{Value, json};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+type Reply = Result<Response, TransportError>;
+type Opened = Result<Box<dyn SadtTransport>, TransportError>;
+#[derive(Clone, Default)]
+struct Log { calls: Rc<RefCell<Vec<Request>>>, closes: Rc<Cell<usize>>,
+    adt: Rc<RefCell<Vec<Option<String>>>>, rfc: Rc<RefCell<Vec<String>>> }
+struct Session { replies: VecDeque<Reply>, log: Log }
+impl SadtTransport for Session {
+    fn request(&mut self, request: Request) -> Reply { self.log.calls.borrow_mut().push(request); self.replies.pop_front().expect("request without a reply") }
+    fn close(&mut self) -> Result<(), TransportError> { self.log.closes.set(self.log.closes.get() + 1); Ok(()) }
+}
+#[derive(Default)]
+struct Fake { adt: VecDeque<Opened>, rfc: VecDeque<Opened>, log: Log }
+impl Factories for Fake {
+    fn adt(&mut self, c: &Connection) -> Opened { self.log.adt.borrow_mut().push(c.http_language.clone()); self.adt.pop_front().unwrap_or_else(|| Err(TransportError::PreSendConnectivity("unexpected ADT connect".into()))) }
+    fn rfc(&mut self, c: &Connection) -> Opened { self.log.rfc.borrow_mut().push(c.lang.clone()); self.rfc.pop_front().unwrap_or_else(|| Err(TransportError::PreSendConnectivity("unexpected RFC connect".into()))) }
+    fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> { unreachable!("no library") }
+    fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> { unreachable!("no ping") }
+    fn cancel(&self) -> CancelFlag { CancelFlag::new() }
+}
+struct Rig { fake: Fake, env: BTreeMap<String, String>, dir: tempfile::TempDir }
+fn make_rig(policies: &str) -> Rig {
+    let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("connections.json");
+    fs::write(&path, format!(r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{{"ashost":"example.com","sysnr":"00"}},"adt":{{}},"policies":{policies}}}]}}"#)).unwrap();
+    Rig { fake: Fake::default(), dir, env: BTreeMap::from([("ABAP_CONNECTIONS".to_owned(), path.display().to_string()), ("DEV_100_USER".to_owned(), "user".to_owned()), ("DEV_100_PASS".to_owned(), "secret-pw".to_owned())]) }
+}
+impl Rig {
+    fn session(&self, replies: Vec<Reply>) -> Opened { Ok(Box::new(Session { replies: replies.into(), log: self.fake.log.clone() })) }
+    fn adt(&mut self, reply: Reply) { let s = self.session(vec![reply]); self.fake.adt.push_back(s); }
+    fn rfc(&mut self, reply: Reply) { let s = self.session(vec![reply]); self.fake.rfc.push_back(s); }
+    fn cli(&mut self, args: &[&str]) -> Exit {
+        let mut argv = vec!["abapreach".to_owned()];
+        argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+        run(argv, self.env.clone(), &mut self.fake)
+    }
+    fn config(&self) -> Config { Config::load(ConfigPaths::from_env(&self.env).unwrap(), &self.env).unwrap() }
+    fn read(&mut self, arguments: Value) -> ToolResult { let mut tools = ReadTools::new(self.config(), self.env.clone(), &mut self.fake); tools.call("abap_read_source", arguments.as_object().unwrap()) }
+    fn write(&mut self, name: &str, arguments: Value) -> ToolResult { let mut tools = McpTools::new(ReadTools::new(self.config(), self.env.clone(), &mut self.fake), TokenGate::new()); tools.call(name, arguments.as_object().unwrap()) }
+    fn out(&self) -> PathBuf { self.dir.path().join("zmsg.msag.xml") }
+    fn none_opened(&self) -> bool { self.fake.log.adt.borrow().is_empty() && self.fake.log.rfc.borrow().is_empty() }
+}
+fn msg(number: &str, text: &str) -> String { format!(r#"<mc:messages mc:msgno="{number}" mc:msgtext="{text}"/>"#) }
+fn reply_xml(name: &str, language: &str, master: &str, messages: &str) -> String {
+    format!(r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="{name}" adtcore:description="Text" adtcore:language="{language}" adtcore:masterLanguage="{master}">{messages}</mc:messageClass>"#)
+}
+fn ok(body: impl AsRef<str>) -> Reply { Ok(Response::text(200, body)) }
+fn rendered(xml: &str) -> abapreach::operation::msag::MsagFile { render(&parse_message_class(xml).unwrap()).unwrap() }
+fn read_cli(rig: &mut Rig) -> (Exit, PathBuf) {
+    let out = rig.out(); let out_arg = out.to_str().unwrap().to_owned();
+    (rig.cli(&["read", "MSAG", "ZMSG", &out_arg, "--conn", "DEV_100"]), out)
+}
+fn assert_failed(exit: &Exit, out: &Path, fragments: &[&str]) {
+    assert_ne!(exit.code, 0, "{exit:?}"); assert!(!out.exists(), "{} was written", out.display());
+    let text = format!("{}\n{}", exit.stdout, exit.stderr);
+    for f in fragments { assert!(text.contains(f), "{f:?} missing in {text}"); }
+}
+#[test]
+fn read_msag_writes_the_file_from_a_second_session_in_the_master_language() {
+    let mut rig = make_rig("{}");
+    let first = reply_xml("ZMSG", "EN", "DE", &msg("001", "First"));
+    let second = reply_xml("ZMSG", "DE", "DE", &[msg("001", "Erste"), msg("002", "Zweite")].join(""));
+    rig.adt(ok(&first)); rig.adt(ok(&second));
+    let out = rig.out(); let out_arg = out.to_str().unwrap().to_owned();
+    let exit = rig.cli(&["read", "MSAG", "zmsg", &out_arg, "--conn", "DEV_100"]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(rig.fake.log.adt.borrow().as_slice(), &[None, Some("DE".to_owned())]);
+    assert!(rig.fake.log.rfc.borrow().is_empty());
+    let file = rendered(&second);
+    assert_eq!(fs::read_to_string(&out).unwrap(), format!("{}\n", file.lines.join("\n")));
+    assert_eq!(exit.stdout, format!("{} lines -> {out_arg}\nhash {}", file.lines.len(), file.hash));
+    assert_eq!(exit.stderr, READ_NOTE);
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].method, "GET"); assert_eq!(calls[0].uri, "/sap/bc/adt/messageclass/zmsg");
+    assert_eq!(calls[0].headers["Accept"], "*/*"); assert_eq!(calls[1].uri, calls[0].uri);
+    assert_eq!(rig.fake.log.closes.get(), 2);
+}
+#[test]
+fn rfc_uses_one_session_when_the_logon_language_is_the_master_language() {
+    let mut rig = make_rig("{}");
+    rig.rfc(ok(reply_xml("ZMSG", "EN", "EN", &msg("001", "One"))));
+    let out = rig.out(); let out_arg = out.to_str().unwrap().to_owned();
+    let exit = rig.cli(&["read", "MSAG", "ZMSG", &out_arg, "--conn", "DEV_100", "--backend", "rfc"]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN"]);
+    assert!(rig.fake.log.adt.borrow().is_empty());
+    assert_eq!(rig.fake.log.calls.borrow().len(), 1); assert_eq!(rig.fake.log.closes.get(), 1); assert!(out.exists());
+    let mut rig = make_rig("{}");
+    rig.rfc(ok(reply_xml("ZMSG", "EN", "DE", ""))); rig.rfc(ok(reply_xml("ZMSG", "DE", "DE", "")));
+    let out = rig.out(); let out_arg = out.to_str().unwrap().to_owned();
+    let exit = rig.cli(&["read", "MSAG", "ZMSG", &out_arg, "--conn", "DEV_100", "--backend", "rfc"]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN", "DE"]); assert!(out.exists());
+}
+#[test]
+fn a_wrong_reply_language_or_master_language_or_refused_logon_writes_no_file() {
+    let d = || ok(reply_xml("ZMSG", "EN", "DE", ""));
+    let cases: Vec<(Reply, Option<Reply>, Vec<&str>, usize)> = vec![
+        (d(), Some(ok(reply_xml("ZMSG", "EN", "DE", ""))), vec!["adtcore:language"], 2),
+        (d(), Some(ok(reply_xml("ZMSG", "EN", "EN", ""))), vec!["master language"], 2),
+        (ok(reply_xml("ZOTHER", "EN", "DE", "")), None, vec!["adtcore:name", "ZOTHER"], 1),
+        (ok(reply_xml("", "EN", "DE", "")), None, vec!["adtcore:name"], 1),
+        (d(), Some(Ok(Response { status: 200, headers: BTreeMap::new(), body: vec![0xff, 0xfe] })), vec!["UTF-8"], 2),
+        (ok(reply_xml("ZMSG", "EN", "", "")), None, vec!["adtcore:masterLanguage"], 1),
+        (ok(reply_xml("ZMSG", "EN", "XX", "")), None, vec!["XX"], 1),
+        (d(), Some(Ok(Response::text(401, "<exc/>"))), vec!["DE", "refused"], 2),
+    ];
+    for (first, second, fragments, sessions) in cases {
+        let mut rig = make_rig("{}"); rig.adt(first);
+        if let Some(second) = second { rig.adt(second); }
+        let (exit, out) = read_cli(&mut rig);
+        assert_failed(&exit, &out, &fragments); assert_eq!(rig.fake.log.adt.borrow().len(), sessions);
+    }
+    let mut rig = make_rig("{}");
+    rig.adt(ok(reply_xml("ZMSG", "EN", "DE", ""))); rig.fake.adt.push_back(Err(TransportError::Authorization("HTTP 401".into())));
+    let (exit, out) = read_cli(&mut rig);
+    assert_failed(&exit, &out, &["DE", "refused"]);
+    assert_eq!(rig.fake.log.adt.borrow().len(), 2);
+}
+#[test]
+fn an_unknown_message_class_writes_no_file() {
+    for first in [Ok(Response::text(404, "<exc/>")), Ok(Response::text(200, ""))] {
+        let mut rig = make_rig("{}"); rig.adt(first);
+        let (exit, out) = read_cli(&mut rig);
+        assert_failed(&exit, &out, &["does not exist", "ZMSG"]);
+        assert_eq!(rig.fake.log.adt.borrow().len(), 1); assert_eq!(rig.fake.log.closes.get(), 1);
+    }
+}
+#[test]
+fn the_source_options_are_refused_before_connect_for_msag() {
+    let cases: [(&[&str], &str); 8] = [
+        (&["--lines", "1-2"], "--lines does not apply to MSAG"),
+        (&["--include", "CCIMP"], "--include is only valid for CLAS"),
+        (&["--fugr", "ZFG"], "--fugr is only valid for FUNC"),
+        (&["--main", "ZPROG"], "--main is only valid for PROG"),
+        (&["--owner", "PROG"], "--owner applies only to TEXT"),
+        (&["--version", "00001"], "--version applies only to PROG, FUNC, CLAS and INTF"),
+        (&["--version", "00001", "--diff"], "--version applies only to PROG, FUNC, CLAS and INTF"),
+        (&["--diff"], "--version"),
+    ];
+    for (extra, fragment) in cases {
+        let mut rig = make_rig("{}");
+        let out = rig.out(); let out_arg = out.to_str().unwrap().to_owned();
+        let mut args = vec!["read", "MSAG", "ZMSG", &out_arg, "--conn", "DEV_100"];
+        args.extend_from_slice(extra);
+        let exit = rig.cli(&args);
+        assert_eq!(exit.code, 2, "{extra:?}: {exit:?}");
+        assert!(exit.stderr.contains(fragment), "{extra:?}: {}", exit.stderr);
+        assert!(rig.none_opened() && !out.exists());
+    }
+    let mcp_cases = [
+        (json!({"lines": "1-2"}), "--lines does not apply to MSAG"), (json!({"include": "CCIMP"}), "--include is only valid for CLAS"),
+        (json!({"fugr": "ZFG"}), "--fugr is only valid for FUNC"), (json!({"main": "ZPROG"}), "--main is only valid for PROG"),
+        (json!({"owner": "PROG"}), "owner only applies to TEXT"),
+    ];
+    for (extra, fragment) in mcp_cases {
+        let mut rig = make_rig("{}");
+        let mut arguments = json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG"});
+        for (k, v) in extra.as_object().unwrap() { arguments[k] = v.clone(); }
+        let result = rig.read(arguments);
+        assert!(result.is_error && result.text.contains(fragment), "{fragment:?} in {}", result.text);
+        assert!(rig.none_opened());
+    }
+}
+#[test]
+fn msag_is_refused_by_every_other_command_and_write_tool() {
+    let cli_cases: [(&[&str], &str); 5] = [
+        (&["deploy", "MSAG", "ZMSG", "f.abap", "--conn", "DEV_100"], "MSAG"),
+        (&["create", "MSAG", "ZMSG", "--text", "t", "--conn", "DEV_100"], "MSAG"),
+        (&["delete", "MSAG:ZMSG", "--plan", "p", "--conn", "DEV_100"], "MSAG:ZMSG"),
+        (&["versions", "MSAG", "ZMSG", "--conn", "DEV_100"], "MSAG"),
+        (&["activate", "MSAG/N:ZMSG", "--conn", "DEV_100"], "MSAG/N"),
+    ];
+    for (args, fragment) in cli_cases {
+        let mut rig = make_rig("{}");
+        let exit = rig.cli(args);
+        assert_eq!(exit.code, 2, "{args:?}: {exit:?}");
+        assert!(exit.stderr.contains(fragment), "{args:?}: {}", exit.stderr);
+        assert!(rig.none_opened());
+    }
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#); let mut kind = |tool: &str, extra: Value| { let mut a = json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG"}); for (k, v) in extra.as_object().unwrap() { a[k] = v.clone(); } rig.write(tool, a) };
+    for (tool, extra) in [
+        ("abap_simulate", json!({"source": "x"})), ("abap_deploy", json!({"source": "x", "plan_token": "t"})),
+        ("abap_create_simulate", json!({"text": "t"})), ("abap_create", json!({"text": "t", "plan_token": "t"})),
+        ("abap_delete_simulate", json!({"objects": ["MSAG:ZMSG"]})), ("abap_delete", json!({"objects": ["MSAG:ZMSG"], "plan_token": "t"})),
+        ("abap_activate_simulate", json!({"objects": ["MSAG/N:ZMSG"]})), ("abap_activate", json!({"objects": ["MSAG/N:ZMSG"], "plan_token": "t"})),
+    ] {
+        let result = kind(tool, extra);
+        assert!(result.is_error, "{tool}: {}", result.text);
+    }
+    assert!(rig.none_opened());
+}
+#[test]
+fn abap_read_source_reads_msag_without_the_write_tools_with_the_cli_hash() {
+    let first = reply_xml("ZMSG", "EN", "DE", &msg("001", "First"));
+    let second = reply_xml("ZMSG", "DE", "DE", &msg("001", "Erste"));
+    let expected = rendered(&second);
+    let mut mcp_rig = make_rig("{}"); mcp_rig.adt(ok(&first)); mcp_rig.adt(ok(&second));
+    let arguments = json!({"conn": "DEV_100", "type": "MSAG", "name": "zmsg"});
+    let result = mcp_rig.read(arguments.clone());
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.structured["source"], expected.lines.join("\n"));
+    assert_eq!(result.structured["hash"], expected.hash);
+    assert_eq!(result.structured["lines"], expected.lines.len());
+    assert_eq!(result.structured["status"], "ACTIVE"); assert_eq!(result.structured["partial"], false);
+    assert!(result.structured["notes"].as_str().unwrap().contains(READ_NOTE));
+    assert_eq!(mcp_rig.fake.log.adt.borrow().as_slice(), &[None, Some("DE".to_owned())]);
+    assert!(!holds_slot("abap_read_source", arguments.as_object()));
+    let tools = tool_list(false);
+    assert!(tools.iter().any(|tool| tool["name"] == "abap_read_source"));
+    assert!(tools.iter().all(|tool| tool["name"] != "abap_deploy"));
+    let mut cli_rig = make_rig("{}"); cli_rig.adt(ok(&first)); cli_rig.adt(ok(&second));
+    let out = cli_rig.out(); let out_arg = out.to_str().unwrap().to_owned();
+    let exit = cli_rig.cli(&["read", "MSAG", "ZMSG", &out_arg, "--conn", "DEV_100"]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert!(exit.stdout.contains(&expected.hash), "{}", exit.stdout);
+    assert_eq!(fs::read_to_string(&out).unwrap(), format!("{}\n", expected.lines.join("\n")));
+}

@@ -36,10 +36,11 @@ use crate::operation::dictionary::PreviewError;
 use crate::operation::doctor::Doctor;
 use crate::operation::dumps::{self, DumpQuery, ListOptions, ListQuery};
 use crate::operation::inactive;
+use crate::operation::msag;
 use crate::operation::payload::Kind;
 use crate::operation::ping;
 use crate::operation::quality;
-use crate::operation::read::{ReadError, ReadProg, ReadTarget};
+use crate::operation::read::{ReadError, ReadProg, ReadTarget, emit_lines};
 use crate::operation::read_ddic::{self, DdicRead};
 use crate::operation::read_table::{
     CLI_MAX_ROWS, MAX_OUTPUT_BYTES, Query, ReadTable, ReadTableRequest, TableData,
@@ -581,7 +582,7 @@ pub(crate) fn outcome_attempt(result: Result<Outcome, PreviewError>) -> Attempt 
     }
 }
 
-fn preview_error_attempt(error: PreviewError) -> Attempt {
+pub(crate) fn preview_error_attempt(error: PreviewError) -> Attempt {
     match error {
         PreviewError::Refused(message) => stop_attempt(&message),
         PreviewError::Rejected(message) => rejected_attempt(&message),
@@ -1489,6 +1490,38 @@ fn execute(
 
                     return runner_exit(checked);
                 }
+                TypeArg::Msag => {
+                    let name = match msag::prepare(
+                        include,
+                        fugr.as_deref(),
+                        main.as_deref(),
+                        lines,
+                        &name,
+                    ) {
+                        Ok(name) => name,
+                        Err(message) => return stop(message),
+                    };
+                    if out.exists() && !force {
+                        return stop(format!(
+                            "{} already exists; use --force to overwrite",
+                            out.display()
+                        ));
+                    }
+                    let mut found = None;
+                    let exit = msag::read(
+                        connection,
+                        factories,
+                        backend.map(backend_kind),
+                        &name,
+                        &mut found,
+                    );
+                    let Some(file) = found.filter(|_| exit.code == 0) else {
+                        return exit;
+                    };
+                    let written = source_attempt(emit_lines(&file.lines, None, &out, None));
+
+                    return exit_of(vec![exit.stderr], written.outcome);
+                }
                 TypeArg::Extension(kind) => {
                     let request = ReadRequest {
                         name: &name,
@@ -1746,6 +1779,7 @@ fn execute(
 
                     return runner_exit(checked);
                 }
+                TypeArg::Msag => return stop("MSAG is read only"),
                 TypeArg::Extension(kind) => {
                     let text = text.unwrap_or_default();
                     let request = CreateRequest {
@@ -1925,6 +1959,7 @@ fn execute(
 
                     return runner_exit(checked);
                 }
+                TypeArg::Msag => return stop("MSAG is read only"),
                 // `deploy` parses an extension type only so that it can say why it stops.
                 TypeArg::Extension(kind) => {
                     return stop(
@@ -2765,7 +2800,7 @@ fn selection_lines(selection: &Selection, stdout: &str) -> String {
     lines.join("\n")
 }
 
-fn exit_of(mut stderr: Vec<String>, outcome: Outcome) -> Exit {
+pub(crate) fn exit_of(mut stderr: Vec<String>, outcome: Outcome) -> Exit {
     stderr.push(outcome.stderr);
     stderr.retain(|line| !line.is_empty());
 

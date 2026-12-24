@@ -71,7 +71,7 @@ pub enum Command {
     /// Writes a file to one existing object; `--simulate` checks it and saves nothing
     #[command(after_help = "TRAN has no deploy; use create or delete.")]
     Deploy {
-        #[arg(value_parser = read_type::<ObjectKind>())]
+        #[arg(value_parser = extended_type::<ObjectKind>(&READ_RUNNER_KINDS, Vec::new(), &[]))]
         kind: TypeArg<ObjectKind>,
         name: String,
         file: PathBuf,
@@ -542,6 +542,9 @@ pub const READ_RUNNER_KINDS: [Kind; 6] = [
     Kind::Text,
 ];
 
+/// The extra type tokens only `read` takes, after the runner types and before the extension ones.
+const READ_SIDE_TOKENS: [&str; 1] = ["MSAG"];
+
 /// The types `create` takes through the temporary class: [`RUNNER_KINDS`] and the text pool. The
 /// MCP create takes them all as well.
 pub const CREATE_RUNNER_KINDS: [Kind; 6] = READ_RUNNER_KINDS;
@@ -689,11 +692,12 @@ impl FromStr for DeleteTarget {
 }
 
 /// The type argument of `read`, `deploy` and `create`: a standard type, a DDIC or transaction
-/// type, or one of the registered extension.
+/// type, `MSAG` of `read`, or one of the registered extension.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TypeArg<K> {
     Standard(K),
     Runner(Kind),
+    Msag,
     Extension(ExtensionKind),
 }
 
@@ -706,25 +710,27 @@ impl<K: PartialEq> PartialEq<K> for TypeArg<K> {
 /// The standard types plus the types of [`CREATE_RUNNER_KINDS`].
 fn create_type<K: ValueEnum + Clone + Send + Sync + 'static>()
 -> impl TypedValueParser<Value = TypeArg<K>> {
-    extended_type::<K>(&CREATE_RUNNER_KINDS, Vec::new())
+    extended_type::<K>(&CREATE_RUNNER_KINDS, Vec::new(), &[])
 }
 
-/// The standard types plus the types of [`READ_RUNNER_KINDS`], for `read` and `deploy`.
+/// The standard types, [`READ_RUNNER_KINDS`] and [`READ_SIDE_TOKENS`], for `read`.
 fn read_type<K: ValueEnum + Clone + Send + Sync + 'static>()
 -> impl TypedValueParser<Value = TypeArg<K>> {
-    extended_type::<K>(&READ_RUNNER_KINDS, Vec::new())
+    extended_type::<K>(&READ_RUNNER_KINDS, Vec::new(), &READ_SIDE_TOKENS)
 }
 
-/// The standard types, the `runners` types, and `extensions`, for a registered extension. The
-/// help of a type shows in the long `--help`.
+/// The standard types, the `runners` types, the `side` tokens (`read` only) and `extensions`, for
+/// a registered extension. The help of a type shows in the long `--help`.
 fn extended_type<K: ValueEnum + Clone + Send + Sync + 'static>(
     runners: &'static [Kind],
     extensions: Vec<ExtensionKind>,
+    side: &'static [&'static str],
 ) -> impl TypedValueParser<Value = TypeArg<K>> {
     let values = K::value_variants()
         .iter()
         .filter_map(ValueEnum::to_possible_value)
         .chain(runners.iter().map(|kind| PossibleValue::new(kind.token())))
+        .chain(side.iter().map(|token| PossibleValue::new(*token)))
         .chain(extensions.iter().map(|kind| {
             let value = PossibleValue::new(kind.token());
 
@@ -736,6 +742,10 @@ fn extended_type<K: ValueEnum + Clone + Send + Sync + 'static>(
         .collect::<Vec<_>>();
 
     PossibleValuesParser::new(values).map(move |token| {
+        if side.contains(&token.as_str()) {
+            return TypeArg::Msag;
+        }
+
         K::from_str(&token, false).map_or_else(
             |_| {
                 runners
@@ -790,13 +800,21 @@ pub fn command(registry: &Registry) -> clap::Command {
         .mut_subcommand("read", positional(["kind", "name", "out"]))
         .mut_subcommand("read", |sub| {
             sub.mut_arg("kind", |arg| {
-                arg.value_parser(extended_type::<ObjectKind>(&READ_RUNNER_KINDS, reads))
+                arg.value_parser(extended_type::<ObjectKind>(
+                    &READ_RUNNER_KINDS,
+                    reads,
+                    &READ_SIDE_TOKENS,
+                ))
             })
         })
         .mut_subcommand("deploy", positional(["kind", "name", "file"]))
         .mut_subcommand("deploy", |sub| {
             sub.mut_arg("kind", |arg| {
-                arg.value_parser(extended_type::<ObjectKind>(&READ_RUNNER_KINDS, deploys))
+                arg.value_parser(extended_type::<ObjectKind>(
+                    &READ_RUNNER_KINDS,
+                    deploys,
+                    &[],
+                ))
             })
         })
         .mut_subcommand("create", positional(["kind", "name", "file"]))
@@ -805,6 +823,7 @@ pub fn command(registry: &Registry) -> clap::Command {
                 arg.value_parser(extended_type::<CreateKind>(
                     &CREATE_RUNNER_KINDS,
                     creates.clone(),
+                    &[],
                 ))
             })
         })

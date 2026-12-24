@@ -51,8 +51,9 @@ use std::path::Path;
 
 /// The type tokens the standard grammar owns, among them the DDIC and transaction types built in
 /// since 0.16.0 and the transport request `TR`; an extension may not reuse one.
-const STANDARD_TOKENS: [&str; 12] = [
-    "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT", "TR",
+const STANDARD_TOKENS: [&str; 13] = [
+    "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT", "MSAG",
+    "TR",
 ];
 /// The write targets of the standard fault grammar; an extension may not reuse one.
 const STANDARD_FAULT_TARGETS: [&str; 5] = ["PUT", "ACTIVATE", "CREATE", "DELETE", "CLASSRUN"];

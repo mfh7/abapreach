@@ -459,7 +459,8 @@ fn mcp_text(tool: &str, arguments: Value) -> (bool, String) {
 
 #[test]
 fn an_unknown_mcp_type_is_refused_with_the_list_that_names_the_ddic_and_transaction_types() {
-    let source =
+    let source = "STOP: type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG";
+    let write_source =
         "STOP: type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT";
     let create = "STOP: type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT";
 
@@ -482,7 +483,7 @@ fn an_unknown_mcp_type_is_refused_with_the_list_that_names_the_ddic_and_transact
         (
             "abap_simulate",
             json!({"conn": "DEV_100", "type": "BOGUS", "name": "ZT", "source": "x"}),
-            source,
+            write_source,
         ),
     ] {
         let (is_error, message) = mcp_text(tool, arguments);

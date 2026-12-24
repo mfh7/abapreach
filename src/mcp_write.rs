@@ -873,6 +873,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             )?,
             // A DDIC or transaction type took the runner branch above.
             TypeArg::Runner(kind) => unreachable!("{} is handled by the runner", kind.token()),
+            TypeArg::Msag => unreachable!("the create grammar does not list MSAG"),
             TypeArg::Extension(kind) => {
                 let extension = registry.extension().ok_or("no extension is registered")?;
 
@@ -900,6 +901,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
                 Some(match kind {
                     TypeArg::Standard(kind) => kind.token().to_owned(),
                     TypeArg::Runner(kind) => kind.token().to_owned(),
+                    TypeArg::Msag => unreachable!("the create grammar does not list MSAG"),
                     TypeArg::Extension(kind) => kind.token().to_owned(),
                 }),
             ),
@@ -951,6 +953,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         };
         let exit = match kind {
             TypeArg::Runner(kind) => unreachable!("{} is handled by the runner", kind.token()),
+            TypeArg::Msag => unreachable!("the create grammar does not list MSAG"),
             TypeArg::Extension(kind) => {
                 // Over the extension only, never routed; the token's backend is its pin.
                 let extension = registry.extension().ok_or("no extension is registered")?;

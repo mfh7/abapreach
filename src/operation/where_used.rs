@@ -287,7 +287,7 @@ fn check_message(kind: Kind, message: &str) -> Result<String, String> {
     Err(format!("a message number is exactly 3 digits: {message:?}"))
 }
 
-fn check_plain_name(kind: Kind, name: &str) -> Result<(), String> {
+pub(crate) fn check_plain_name(kind: Kind, name: &str) -> Result<(), String> {
     let token = kind.token();
 
     if name.starts_with('/') {

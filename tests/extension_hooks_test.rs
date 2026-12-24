@@ -628,7 +628,7 @@ fn the_unknown_type_texts_list_the_extension_type() {
 
     assert!(
         read.contains(
-            "[possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, XTEST]"
+            "[possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG, XTEST]"
         ),
         "{read}"
     );
@@ -658,7 +658,7 @@ fn without_an_extension_the_type_is_an_unknown_type() {
     assert!(read.contains("invalid value 'XTEST'"), "{read}");
     assert!(
         read.contains(
-            "[possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT]"
+            "[possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG]"
         ),
         "{read}"
     );
@@ -1888,8 +1888,14 @@ fn the_tool_list_offers_the_type_and_the_option_where_the_hook_says() {
         );
     }
 
-    // A read or deploy never lists the type.
-    for name in ["abap_read_source", "abap_simulate", "abap_deploy"] {
+    // A read never lists the extension type; MSAG is built in for the read alone.
+    assert_eq!(
+        find("abap_read_source")["inputSchema"]["properties"]["type"]["enum"],
+        json!([
+            "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT", "MSAG"
+        ])
+    );
+    for name in ["abap_simulate", "abap_deploy"] {
         assert_eq!(
             find(name)["inputSchema"]["properties"]["type"]["enum"],
             json!([
@@ -1943,7 +1949,7 @@ fn the_unknown_type_texts_of_the_tools_list_the_extension_type() {
     );
     assert_eq!(
         unknown.text,
-        "STOP: type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT"
+        "STOP: type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG"
     );
     assert_eq!(rig.fake.opens(), (0, 0, 0, 0));
 }
@@ -2537,11 +2543,13 @@ const fn spec(token: &'static str, label: &'static str) -> KindSpec {
 
 static STANDARD_TOKEN: KindSpec = spec("PROG", "x");
 static TR_TOKEN: KindSpec = spec("TR", "x");
+static MSAG_TOKEN: KindSpec = spec("MSAG", "x");
 static ADT_LABEL: KindSpec = spec("YKIND", "adt");
 static SADT_LABEL: KindSpec = spec("YKIND", "rfc (SADT)");
 static FINE: KindSpec = spec("YKIND", "y (YKIND)");
 static STANDARD_TOKEN_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&STANDARD_TOKEN)];
 static TR_TOKEN_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&TR_TOKEN)];
+static MSAG_TOKEN_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&MSAG_TOKEN)];
 static ADT_LABEL_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&ADT_LABEL)];
 static SADT_LABEL_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&SADT_LABEL)];
 static TWICE_KINDS: [ExtensionKind; 2] = [ExtensionKind::new(&FINE), ExtensionKind::new(&FINE)];
@@ -2561,6 +2569,15 @@ fn a_type_token_that_is_a_standard_token_is_refused() {
 fn the_tr_type_token_is_reserved_against_an_extension() {
     let _ = Registry::new().with(Colliding {
         kinds: &TR_TOKEN_KINDS,
+        faults: &[],
+    });
+}
+
+#[test]
+#[should_panic(expected = "extension type MSAG is a standard type")]
+fn the_msag_type_token_is_reserved_against_an_extension() {
+    let _ = Registry::new().with(Colliding {
+        kinds: &MSAG_TOKEN_KINDS,
         faults: &[],
     });
 }

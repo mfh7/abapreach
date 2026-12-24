@@ -1040,6 +1040,7 @@ fn build_tools(
         .into_iter()
         .chain(runner_tokens.iter().copied())
         .collect();
+    let read_kinds: Vec<&str> = source_kinds.iter().copied().chain(["MSAG"]).collect();
     let with_verb = |verb: Verbs| {
         kinds
             .iter()
@@ -1107,9 +1108,9 @@ fn build_tools(
     let mut tools = vec![
         tool(
             "abap_read_source",
-            "Read live source and its hash. Read-only for PROG, FUNC, CLAS and INTF. For DTEL, DOMA, TABL, TTYP, TRAN and TEXT it creates and deletes a temporary class in $TMP on the SAP system (no definition is written), takes the single in-flight slot, and returns the XML (TRAN: six lines) and its hash.",
+            "Read live source and its hash. Read-only for PROG, FUNC, CLAS, INTF and MSAG; a message class is read in its master language, and translations, self-explanatory flags and long texts are not in the file and not checked. For DTEL, DOMA, TABL, TTYP, TRAN and TEXT it creates and deletes a temporary class in $TMP on the SAP system (no definition is written), takes the single in-flight slot, and returns the XML (TRAN: six lines) and its hash.",
             json!({
-                "conn": conn, "type": object_type(&source_kinds), "name": name,
+                "conn": conn, "type": object_type(&read_kinds), "name": name,
                 "include": include, "fugr": fugr, "main": main, "owner": owner,
                 "lines": property("string", "Line range A-B (one-based, inclusive); returns a partial excerpt and the hash of the whole source"),
             }),

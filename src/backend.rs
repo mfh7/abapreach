@@ -68,6 +68,7 @@ impl Selection {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperationKind {
     Read(ObjectKind),
+    ReadMsag,
     Deploy(ObjectKind),
     Create(CreateKind),
     ReadTable,
@@ -92,6 +93,7 @@ impl fmt::Display for OperationKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read(kind) => write!(formatter, "read {}", kind.token()),
+            Self::ReadMsag => write!(formatter, "read MSAG"),
             Self::Deploy(kind) => write!(formatter, "deploy {}", kind.token()),
             Self::Create(kind) => write!(formatter, "create {}", kind.token()),
             Self::ReadTable => write!(formatter, "read-table"),

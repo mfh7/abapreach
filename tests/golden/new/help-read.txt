@@ -3,7 +3,7 @@ Reads one object (source, XML or text pool) into a file
 Usage: abapreach read [OPTIONS] --conn <CONN> <KIND> <NAME> <OUT>
 
 Arguments:
-  <KIND>  [possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT]
+  <KIND>  [possible values: PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG]
   <NAME>  
   <OUT>   
 

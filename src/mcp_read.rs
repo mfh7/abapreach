@@ -16,6 +16,7 @@ use crate::mcp::{ToolHandler, ToolResult, is_runner_type};
 use crate::object::check_read;
 use crate::operation::deploy::known_lock_handles;
 use crate::operation::inactive::{self, InactiveEntry};
+use crate::operation::msag;
 use crate::operation::quality;
 use crate::operation::read::{ReadProg, ReadTarget, project_lines};
 use crate::operation::read_table::{
@@ -29,9 +30,13 @@ use std::fmt::Write;
 use std::ops::RangeInclusive;
 use std::path::Path;
 
-/// The refusal of a type no read tool knows.
+/// The refusal of a type no read tool knows. The write tools use the same list without `MSAG`.
 pub(crate) const READ_TYPES: &str =
     "type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT";
+
+/// The refusal of a type `abap_read_source` does not know.
+pub(crate) const READ_SOURCE_TYPES: &str =
+    "type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG";
 
 /// The refusal of a connection id that names no configured system and client. It does not quote
 /// the id: an MCP client may have sent anything, a secret included, and a refusal comes back in
@@ -217,12 +222,15 @@ impl<'a> ReadTools<'a> {
         if optional(arguments, "owner")?.is_some() {
             return Err("owner only applies to TEXT".to_owned());
         }
+        if token == "MSAG" {
+            return self.read_msag(arguments);
+        }
 
         let kind = ObjectKind::from_str(token, false).map_err(|_| {
             self.registry
                 .and_then(|registry| registry.kind(token))
                 .and_then(|kind| kind.spec().mcp_read_refusal)
-                .unwrap_or(READ_TYPES)
+                .unwrap_or(READ_SOURCE_TYPES)
                 .to_owned()
         })?;
 
@@ -296,11 +304,10 @@ impl<'a> ReadTools<'a> {
             return Ok(ToolResult::error(SECRET_REJECTED.to_owned()));
         }
 
-        let block = if payload.is_empty() {
-            String::new()
-        } else {
-            format!("{payload}\n")
-        };
+        let mut block = format!("{payload}\n");
+        if payload.is_empty() {
+            block.clear();
+        }
         let (mut text, mut structured) = match range {
             Some(range) => {
                 let mut text = format!(
@@ -347,6 +354,49 @@ impl<'a> ReadTools<'a> {
 
         add_notes(&mut text, &mut structured, &notes);
 
+        Ok(ToolResult {
+            text,
+            structured,
+            is_error: false,
+        })
+    }
+
+    fn read_msag(&mut self, arguments: &Map<String, Value>) -> Result<ToolResult, String> {
+        let name = required(arguments, "name")?;
+        let include = optional(arguments, "include")?
+            .map(|value| IncludeKind::from_str(value, false))
+            .transpose()
+            .map_err(|_| "include must be one of CCIMP, CCDEF, CCMAC, CCAU".to_owned())?;
+        let (fugr, main) = (optional(arguments, "fugr")?, optional(arguments, "main")?);
+        let range = optional(arguments, "lines")?
+            .map(str::parse::<LineRange>)
+            .transpose()?;
+        let name = msag::prepare(include, fugr, main, range, name)?;
+        let connection = self.connection(arguments)?;
+        let mut found = None;
+        let exit = msag::read(&connection, &mut *self.factories, None, &name, &mut found);
+        let notes = diagnostic(&connection, &exit.stderr);
+        let Some(file) = found.filter(|_| exit.code == 0) else {
+            return Ok(ToolResult::error(notes));
+        };
+        let payload = file.lines.join("\n");
+        if holds_secret(&connection, &payload) {
+            return Ok(ToolResult::error(SECRET_REJECTED.to_owned()));
+        }
+        let mut block = format!("{payload}\n");
+        if payload.is_empty() {
+            block.clear();
+        }
+        let hash = source_hash(&file.lines);
+        let mut text = format!("{block}{} lines\nhash {hash}", file.lines.len());
+        let mut structured = json!({
+            "status": status_token(Status::Active),
+            "partial": false,
+            "source": payload,
+            "lines": file.lines.len(),
+            "hash": hash,
+        });
+        add_notes(&mut text, &mut structured, &notes);
         Ok(ToolResult {
             text,
             structured,
@@ -568,7 +618,7 @@ fn scrub_strings(value: &mut Value, secrets: &[String]) {
     }
 }
 
-fn done() -> Attempt {
+pub(crate) fn done() -> Attempt {
     Attempt {
         outcome: Outcome {
             status: Some(Status::Active),
