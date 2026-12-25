@@ -1,12 +1,14 @@
-//! Package drift: one status row per key from the manifest, the live read and the file hash, and
-//! the lines a drift report prints. The statuses are `OK`, `SAP`, `LOCAL`, `BOTH`, `NEW-SAP`,
-//! `MISSING-SAP`, `MISSING-LOCAL`, `ERROR` and `UNCHECKED`. `load` reads the manifest of one
-//! export folder, and `compare` reads the package live and hashes every file the manifest names.
-//! The other functions send no request, read no file and run no command.
+//! Package drift: one status row per key from the manifest, the live read and the file hash, the
+//! lines a drift report prints, and `pull`, which writes the live source of each `SAP` row to its
+//! file and its hash to the manifest. The statuses are `OK`, `SAP`, `LOCAL`, `BOTH`, `NEW-SAP`,
+//! `MISSING-SAP`, `MISSING-LOCAL`, `ERROR`, `UNCHECKED` and `PULLED`. `load` reads the manifest of
+//! one export folder, and `compare` reads the package live and hashes every file the manifest
+//! names. No function here sends a request or runs a command.
 
 use crate::hash::{local_source_lines, source_hash};
 use crate::operation::export::{self, CollectError, Collected, MasterLogon};
 use crate::operation::manifest::{self, Entry, Manifest};
+use crate::operation::mirror;
 use crate::operation::session_renewal::RenewingSession;
 use crate::operation::transport_check::printable;
 use crate::policy::Policies;
@@ -16,7 +18,7 @@ use std::path::Path;
 
 const CLASS_INCLUDES: [&str; 4] = ["CCAU", "CCDEF", "CCIMP", "CCMAC"];
 
-const WORDS: [&str; 9] = [
+const WORDS: [&str; 10] = [
     "OK",
     "SAP",
     "LOCAL",
@@ -26,6 +28,7 @@ const WORDS: [&str; 9] = [
     "MISSING-LOCAL",
     "ERROR",
     "UNCHECKED",
+    "PULLED",
 ];
 
 /// What the manifest, the live read and the file hash say about one key.
@@ -40,6 +43,7 @@ pub enum Status {
     MissingLocal,
     Error,
     Unchecked,
+    Pulled,
 }
 
 impl Status {
@@ -54,6 +58,7 @@ impl Status {
             Self::MissingLocal => 6,
             Self::Error => 7,
             Self::Unchecked => 8,
+            Self::Pulled => 9,
         }
     }
 
@@ -70,7 +75,7 @@ pub struct Row {
     pub detail: Option<String>,
 }
 
-/// The lines a drift report prints and whether every row is `Ok`.
+/// The lines a drift report prints and whether every row is `Ok` or `Pulled`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Report {
     pub lines: Vec<String>,
@@ -94,6 +99,76 @@ pub fn load(folder: &Path) -> Result<Manifest, String> {
         fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
 
     manifest::parse(&content)
+}
+
+/// Writes the live source of every `Sap` row to the file its manifest entry names, through
+/// `mirror::write_file`, and saves the manifest with the new hash. A row that fails becomes
+/// `Error` with the cause and later rows are still pulled. When the manifest save fails, that
+/// row's old hash is put back first. Every other row stays as it is. It sends no request and runs
+/// no command.
+pub fn pull(folder: &Path, compared: &mut Compared) {
+    for index in 0..compared.rows.len() {
+        if compared.rows[index].status != Status::Sap {
+            continue;
+        }
+        let key = compared.rows[index].key.clone();
+        let Some(entry) = compared.manifest.objects.get(&key) else {
+            continue;
+        };
+        let file = entry.file.clone();
+        let previous_hash = entry.hash.clone();
+        let Some(live_entry) = compared.live.objects.get(&key) else {
+            compared.rows[index] = Row {
+                key,
+                status: Status::Error,
+                detail: Some("the live read has no entry for this key".to_owned()),
+            };
+            continue;
+        };
+        let live_file = live_entry.file.clone();
+        let live_hash = live_entry.hash.clone();
+        let Some((_, content)) = compared
+            .live
+            .files
+            .iter()
+            .find(|(name, _)| name == &live_file)
+        else {
+            compared.rows[index] = Row {
+                key,
+                status: Status::Error,
+                detail: Some(format!("the live read has no source for {live_file}")),
+            };
+            continue;
+        };
+
+        if let Err(error) = mirror::write_file(folder, &file, content) {
+            compared.rows[index] = Row {
+                key,
+                status: Status::Error,
+                detail: Some(format!("cannot write {file}: {error}")),
+            };
+            continue;
+        }
+        if let Some(entry) = compared.manifest.objects.get_mut(&key) {
+            entry.hash = live_hash;
+        }
+        if let Err(error) = manifest::save(folder, &compared.manifest) {
+            if let Some(entry) = compared.manifest.objects.get_mut(&key) {
+                entry.hash = previous_hash;
+            }
+            compared.rows[index] = Row {
+                key,
+                status: Status::Error,
+                detail: Some(error),
+            };
+            continue;
+        }
+        compared.rows[index] = Row {
+            key,
+            status: Status::Pulled,
+            detail: None,
+        };
+    }
 }
 
 /// Reads `manifest.package` live as an export does and hashes the files below `folder` that
@@ -158,8 +233,8 @@ pub fn classify(
 
 /// The lines a drift report prints for `rows`, the manifest's skipped entries, the live listing's
 /// unread types (`other`) and its function group count (`groups`). `passed` is true exactly when
-/// every row is `Ok`. Every line passes through `printable`, so no control character from SAP
-/// reaches the terminal.
+/// every row is `Ok` or `Pulled`. Every line passes through `printable`, so no control character
+/// from SAP reaches the terminal.
 pub fn report(
     manifest: &Manifest,
     rows: &[Row],
@@ -197,7 +272,9 @@ pub fn report(
 
     Report {
         lines: lines.iter().map(|line| printable(line)).collect(),
-        passed: rows.iter().all(|row| row.status == Status::Ok),
+        passed: rows
+            .iter()
+            .all(|row| matches!(row.status, Status::Ok | Status::Pulled)),
     }
 }
 
@@ -295,7 +372,7 @@ fn row_line(row: &Row) -> String {
 }
 
 fn summary(rows: &[Row]) -> String {
-    let mut counts = [0usize; 9];
+    let mut counts = [0usize; 10];
     for row in rows {
         counts[row.status.index()] += 1;
     }

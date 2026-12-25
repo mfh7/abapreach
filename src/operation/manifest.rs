@@ -1,5 +1,5 @@
-//! The export manifest `.abapreach-export.json`, its parser and the order in which the files of
-//! one export are written.
+//! The export manifest `.abapreach-export.json`, its parser, `save`, which writes one manifest,
+//! and the order in which the files of one export are written.
 
 use crate::operation::mirror;
 use crate::operation::transport_check::printable;
@@ -104,13 +104,21 @@ pub fn write(
             .map_err(|error| format!("cannot write {name}: {error}"))?;
     }
 
+    save(folder, manifest)?;
+
+    Ok(lines)
+}
+
+/// Writes `manifest` as JSON with a trailing newline to `FILE` below `folder`, through
+/// `mirror::write_file`.
+pub fn save(folder: &Path, manifest: &Manifest) -> Result<(), String> {
     let mut content = serde_json::to_vec_pretty(manifest)
         .map_err(|error| format!("cannot serialize manifest: {error}"))?;
     content.push(b'\n');
     mirror::write_file(folder, FILE, &content)
         .map_err(|error| format!("cannot write {FILE}: {error}"))?;
 
-    Ok(lines)
+    Ok(())
 }
 
 fn plain_file_name(name: &str) -> bool {
