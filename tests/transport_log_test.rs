@@ -139,10 +139,10 @@ fn plain(req: &str, reply: &str) -> Done {
 }
 #[test]
 fn transport_log_prints_the_request_line_and_one_line_per_step() {
-    let reply = "L|0|2024-01-15|10:20:30|DEV|E\nL|8|2024-01-16|09:15:00|QAS|H\nL|-1|2024-01-15|10:20:32|QAS|I\nL|4|2024-01-16|09:15:01|QAS||\nL|8998|2024-01-16|10:00:00|PRD|I\nEND|5";
+    let reply = "L|0|2024-01-15|10:20:30|DEV|100|E\nL|8|2024-01-16|09:15:00|QAS|100|H\nL|-1|2024-01-15|10:20:32|QAS|100|I\nL|4|2024-01-16|09:15:01|QAS|100||\nL|8998|2024-01-16|10:00:00|PRD|100|I\nEND|5";
     let d = plain("DEVK000001", reply);
     assert_eq!(d.0.code, 0, "{}", d.0.stderr);
-    let expected = "REQUEST DEVK000001 status D target QAS owner USER\nDEV E Export 2024-01-15 10:20:30 rc=0\nQAS H Import of Dictionary Objects 2024-01-16 09:15:00 rc=8\nQAS I Import NOT DONE\nQAS | Import not Approved 2024-01-16 09:15:01 rc=4\nPRD I Import 2024-01-16 10:00:00 RUNNING";
+    let expected = "REQUEST DEVK000001 status D target QAS owner USER\nDEV E Export 2024-01-15 10:20:30 rc=0\nQAS H Import of Dictionary Objects 2024-01-16 09:15:00 rc=8\nQAS I Import NOT DONE\nQAS | Import not Approved 2024-01-16 09:15:01 rc=4\nPRD I Import 2024-01-16 10:00:00 RUNNING\nSUMMARY: DEV EXPORTED rc=0\nSUMMARY: QAS FAILED rc=8\nSUMMARY: PRD RUNNING rc=-";
     assert_eq!(d.0.stdout, expected);
     assert!(!d.0.stderr.contains("ERROR:"), "{}", d.0.stderr);
     assert_eq!(d.1.borrow().posts, 1);
@@ -154,6 +154,7 @@ fn transport_log_prints_the_request_line_and_one_line_per_step() {
     assert!(p.contains("detailed_depiction = 'X'."), "{p}");
     assert!(p.contains("iv_trkorr = 'DEVK000001'"), "{p}");
     assert!(p.contains("print( |L\\|"), "{p}");
+    assert!(p.contains("ls_step-clientid"), "{p}");
     assert!(p.contains("print( |END\\|"), "{p}");
 }
 #[test]
@@ -188,9 +189,13 @@ fn transport_log_stops_before_any_class_for_a_bad_missing_or_task_request() {
 #[test]
 fn transport_log_fails_on_cut_or_malformed_output() {
     let cases = [
-        ("cut", "L|0|2024-01-15|10:20:30|DEV|E", 0),
-        ("malformed", "L|notanrc|2024-01-15|10:20:30|DEV|E\nEND|1", 0),
-        ("leftover", "L|0|2024-01-15|10:20:30|DEV|E", 100),
+        ("cut", "L|0|2024-01-15|10:20:30|DEV|100|E", 0),
+        (
+            "malformed",
+            "L|notanrc|2024-01-15|10:20:30|DEV|100|E\nEND|1",
+            0,
+        ),
+        ("leftover", "L|0|2024-01-15|10:20:30|DEV|100|E", 100),
     ];
     for (name, reply, failing) in cases {
         let d = run_log(row("DEVK000005"), reply, false, failing, "DEVK000005");
@@ -211,15 +216,82 @@ fn transport_log_fails_on_cut_or_malformed_output() {
 #[test]
 fn transport_log_falls_back_to_rfc_when_adt_cannot_be_reached() {
     let r = row("DEVK000006");
-    let reply = "L|0|2024-01-15|10:20:30|DEV|E\nEND|1";
+    let reply = "L|0|2024-01-15|10:20:30|DEV|100|E\nEND|1";
     let d = run_log(r, reply, true, 0, "DEVK000006");
     assert_eq!(d.0.code, 0, "{}", d.0.stderr);
-    let expected =
-        "REQUEST DEVK000006 status D target QAS owner USER\nDEV E Export 2024-01-15 10:20:30 rc=0";
+    let expected = "REQUEST DEVK000006 status D target QAS owner USER\nDEV E Export 2024-01-15 10:20:30 rc=0\nSUMMARY: DEV EXPORTED rc=0";
     assert_eq!(d.0.stdout, expected);
     let note = "NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT";
     assert!(d.0.stderr.contains(note), "{}", d.0.stderr);
     assert_eq!((d.2, d.1.borrow().posts), (1, 1));
     assert!(d.3 >= 1);
     assert!(d.1.borrow().classes.is_empty());
+}
+
+#[test]
+fn transport_log_summarises_each_system_with_its_status() {
+    let reply = "L|0|2024-01-15|10:00:00|DEV|100|E\n\
+L|4|2024-01-15|10:01:00|IMP|100|I\n\
+L|5|2024-01-15|10:02:00|BAD|100|I\n\
+L|-1|2024-01-15|10:03:00|NEX|100|E\n\
+L|0|2024-01-15|10:04:00|SEL|100|<\n\
+L|8|2024-01-15|10:05:00|RUN|100|I\n\
+L|8998|2024-01-15|10:06:00|RUN|100|H\nEND|7";
+    let d = plain("DEVK000007", reply);
+    assert_eq!(d.0.code, 0, "{}", d.0.stderr);
+    let summaries: Vec<&str> =
+        d.0.stdout
+            .lines()
+            .filter(|line| line.starts_with("SUMMARY:"))
+            .collect();
+    assert_eq!(
+        summaries,
+        [
+            "SUMMARY: DEV EXPORTED rc=0",
+            "SUMMARY: IMP IMPORTED rc=4",
+            "SUMMARY: BAD FAILED rc=5",
+            "SUMMARY: NEX NOT EXPORTED rc=-",
+            "SUMMARY: SEL NOT IMPORTED rc=-",
+            "SUMMARY: RUN RUNNING rc=8",
+        ]
+    );
+}
+#[test]
+fn transport_log_summary_takes_the_last_action_per_step_and_client() {
+    let reply = "L|8|2024-01-15|10:00:00|ONE|100|I\n\
+L|0|2024-01-15|10:01:00|ONE|100|I\n\
+L|8|2024-01-15|10:02:00|TWO|100|I\n\
+L|0|2024-01-15|10:03:00|TWO|200|I\nEND|4";
+    let d = plain("DEVK000008", reply);
+    assert_eq!(d.0.code, 0, "{}", d.0.stderr);
+    let summaries: Vec<&str> =
+        d.0.stdout
+            .lines()
+            .filter(|line| line.starts_with("SUMMARY:"))
+            .collect();
+    assert_eq!(
+        summaries,
+        ["SUMMARY: ONE IMPORTED rc=0", "SUMMARY: TWO FAILED rc=8",]
+    );
+}
+#[test]
+fn transport_log_summary_leaves_out_states_and_uncounted_steps() {
+    let reply = "L|8|2024-01-15|10:00:00|SEL|100|<\n\
+L|8|2024-01-15|10:01:00|TST|100|P\n\
+L|0|2024-01-15|10:02:00|TST|100|I\n\
+L|-1|2024-01-15|10:03:00|TST|100|H\nEND|4";
+    let d = plain("DEVK000009", reply);
+    assert_eq!(d.0.code, 0, "{}", d.0.stderr);
+    let summaries: Vec<&str> =
+        d.0.stdout
+            .lines()
+            .filter(|line| line.starts_with("SUMMARY:"))
+            .collect();
+    assert_eq!(
+        summaries,
+        [
+            "SUMMARY: SEL NOT IMPORTED rc=-",
+            "SUMMARY: TST IMPORTED rc=0",
+        ]
+    );
 }
