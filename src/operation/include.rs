@@ -3,7 +3,10 @@
 //! nothing is guessed. Read, deploy and the later create, delete and MCP tasks share this unit.
 
 use crate::adt::{parse_inactive_feed_refs, prog_uri, versions_uri};
-use crate::object::{include_uri, mainprograms_uri};
+use crate::object::{
+    function_group_of_main, function_group_uri, function_module_include_prefix, include_uri,
+    mainprograms_uri,
+};
 use crate::transport::{Request, Response, SadtTransport, TransportError};
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
@@ -156,24 +159,28 @@ pub fn choose_main(
     }
 }
 
-/// The program names of a `GET <include>/mainprograms` answer, upper case and each once. A
-/// reference that is not the URI of a program of that name is an error: a main program that is
-/// not a program cannot be used as the context.
+/// The main programs of a `GET <include>/mainprograms` answer, upper case and each once: a
+/// program reference lists that program, a function group reference its function pool
+/// `SAPL<G>` or `/NS/SAPL<G>` from the URI and not the XML name. Any other reference is an error.
 pub fn parse_main_programs(xml: &str) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = Vec::new();
 
     for reference in parse_inactive_feed_refs(xml)? {
         let name = reference.name.to_ascii_uppercase();
 
-        if name.is_empty() || !reference.uri.eq_ignore_ascii_case(&prog_uri(&name)) {
+        let main = if !name.is_empty() && reference.uri.eq_ignore_ascii_case(&prog_uri(&name)) {
+            name
+        } else if let Some(main) = function_pool_reference(&reference.uri) {
+            main
+        } else {
             return Err(format!(
                 "unsupported main program reference {}",
                 reference.uri
             ));
-        }
+        };
 
-        if !names.contains(&name) {
-            names.push(name);
+        if !names.contains(&main) {
+            names.push(main);
         }
     }
 
@@ -254,10 +261,37 @@ pub(crate) fn check_context(
     })
 }
 
-/// The upper-cased group of a usable group reference URI: `/sap/bc/adt/functions/groups/<fg>`
-/// or that plus `/source/main`, `<fg>` of only A-Z, 0-9 and `_`, any case. The XML name of the
-/// reference is not read, and a namespaced group is not usable.
+/// The upper-cased group of a plain group reference URI (`/sap/bc/adt/functions/groups/<fg>` or
+/// plus `/source/main`, any case); `check` relies on a namespaced group being refused here.
 fn group_reference(uri: &str) -> Option<String> {
+    let group = group_segment(uri)?.to_ascii_uppercase();
+
+    plain_group_name(&group).then_some(group)
+}
+
+/// The upper-cased group of a namespaced group reference URI, `%2f<ns>%2f<g>` (any case, with
+/// or without `/source/main`). The XML name of the reference is not read.
+fn namespaced_group_reference(uri: &str) -> Option<String> {
+    let segment = group_segment(uri)?.to_ascii_uppercase();
+    let (namespace, group) = segment.strip_prefix("%2F")?.split_once("%2F")?;
+
+    (plain_group_name(namespace) && plain_group_name(group))
+        .then(|| format!("/{namespace}/{group}"))
+}
+
+/// The function pool program of a group reference URI: `SAPL<G>` or `/NS/SAPL<G>`.
+fn function_pool_reference(uri: &str) -> Option<String> {
+    let group = group_reference(uri).or_else(|| namespaced_group_reference(uri))?;
+
+    Some(match group.rsplit_once('/') {
+        Some((namespace, name)) => format!("{namespace}/SAPL{name}"),
+        None => format!("SAPL{group}"),
+    })
+}
+
+/// The segment below `/sap/bc/adt/functions/groups/` of a group reference URI, without a
+/// trailing `/source/main`, any case of prefix and suffix.
+fn group_segment(uri: &str) -> Option<&str> {
     const PREFIX: &str = "/sap/bc/adt/functions/groups/";
     const SUFFIX: &str = "/source/main";
 
@@ -265,23 +299,24 @@ fn group_reference(uri: &str) -> Option<String> {
         .get(..PREFIX.len())
         .filter(|head| head.eq_ignore_ascii_case(PREFIX))
         .and_then(|_| uri.get(PREFIX.len()..))?;
-    let segment = match rest.len().checked_sub(SUFFIX.len()) {
+
+    match rest.len().checked_sub(SUFFIX.len()) {
         Some(cut)
             if rest
                 .get(cut..)
                 .is_some_and(|tail| tail.eq_ignore_ascii_case(SUFFIX)) =>
         {
-            rest.get(..cut)?
+            rest.get(..cut)
         }
-        _ => rest,
-    };
-    let group = segment.to_ascii_uppercase();
-    let plain = !group.is_empty()
-        && group
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+        _ => Some(rest),
+    }
+}
 
-    plain.then_some(group)
+fn plain_group_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
 /// The `name` and `uri` of every `objectReference` element of `xml`; nested `object/ref` entries
@@ -391,7 +426,8 @@ fn flush(word: &mut String, tokens: &mut Vec<String>) {
 
 /// The main program of `include`: the listed ones from the server, then the checks of a
 /// `--main`: it must be a program that exists (resolved through `programs/programs`, never as an
-/// include) whose active source holds the `INCLUDE` statement.
+/// include) or a function pool (`SAPL<g>`, `/NS/SAPL<g>`), and the active source of that program
+/// or function group must hold the `INCLUDE` statement.
 pub fn resolve_main(
     transport: &mut dyn SadtTransport,
     include: &str,
@@ -422,12 +458,17 @@ pub fn resolve_main(
     Ok(main)
 }
 
-/// The `--main` program exists as a program and its active source includes `include`.
+/// The `--main` program exists and its active source includes `include`; a function pool main
+/// program (`SAPL<g>`, `/NS/SAPL<g>`) is verified in the active source of its function group.
 fn verify_main(
     transport: &mut dyn SadtTransport,
     include: &str,
     main: &str,
 ) -> Result<(), ResolveError> {
+    if let Some(group) = function_group_of_main(main) {
+        return verify_function_pool_main(transport, include, main, &group);
+    }
+
     let program = ProgTarget::program(main);
     let properties = get(transport, &program.uri, "application/*")?;
 
@@ -463,6 +504,50 @@ fn verify_main(
     let lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
 
     if includes_statement(&lines, include) {
+        Ok(())
+    } else {
+        Err(ResolveError::Stop(format!(
+            "main program {main} does not contain the statement INCLUDE {}.",
+            include.to_ascii_uppercase()
+        )))
+    }
+}
+
+/// The `--main` function pool exists as a function group and its active source includes
+/// `include`, directly or for `L<g>U..` through the group's `L<g>UXX` statement.
+fn verify_function_pool_main(
+    transport: &mut dyn SadtTransport,
+    include: &str,
+    main: &str,
+    group: &str,
+) -> Result<(), ResolveError> {
+    let source = get(
+        transport,
+        &format!("{}/source/main?version=active", function_group_uri(group)),
+        "text/plain",
+    )?;
+
+    if source.status == 404 {
+        return Err(ResolveError::Stop(format!(
+            "main program {main} does not exist as a function group"
+        )));
+    }
+
+    if source.status != 200 {
+        return Err(ResolveError::Status {
+            what: format!("cannot read main program {main}"),
+            status: source.status,
+        });
+    }
+
+    let text = String::from_utf8_lossy(&source.body);
+    let lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    let statement = match function_module_include_prefix(main, include) {
+        Some(prefix) => format!("{prefix}XX"),
+        None => include.to_ascii_uppercase(),
+    };
+
+    if includes_statement(&lines, &statement) {
         Ok(())
     } else {
         Err(ResolveError::Stop(format!(

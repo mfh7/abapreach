@@ -154,7 +154,7 @@ fn nothing_else_of_the_function_group_opens() {
         Request::post(format!("{group}?_action=UNLOCK&lockHandle="), Vec::new()),
         Request::post(format!("{group}?_action=UNLOCK&lockHandle=a+b"), Vec::new()),
         Request::put(format!("{group}?lockHandle={HANDLE}"), b"x".to_vec()),
-        Request::get(format!("{group}/source/main?version=active")),
+        Request::get(format!("{group}/source/main?version=inactive")),
         Request::get(format!("{group}?version=active")),
     ]);
 }

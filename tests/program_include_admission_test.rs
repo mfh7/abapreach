@@ -512,10 +512,58 @@ fn a_checkrun_admits_a_function_group_context() {
 }
 
 #[test]
-fn an_activation_refuses_a_function_group_context() {
+fn an_activation_admits_a_function_group_context() {
     let group = group_context_uri("zincl_a", "zfg");
 
-    assert_refused(&[activation(&group)]);
+    assert_admitted(&[activation(&group)]);
+    assert_refused(&[activation(&format!(
+        "{INCLUDE}?context=%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2Fsfes%2Fsource%2Fmain"
+    ))]);
+}
+
+#[test]
+fn a_namespaced_function_pool_main_gives_the_encoded_group_context() {
+    let plain = context_uri("zincl_a", "SAPLZFG");
+    let namespaced = context_uri("zincl_a", "/NS/SAPLZFG");
+
+    assert_eq!(
+        plain,
+        format!("{INCLUDE}?context=%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2Fzfg")
+    );
+    assert_eq!(
+        namespaced,
+        format!("{INCLUDE}?context=%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2F%252fns%252fzfg")
+    );
+    assert_eq!(group_context_uri("zincl_a", "/NS/ZFG"), namespaced);
+}
+
+#[test]
+fn only_the_active_source_read_of_a_function_group_is_admitted() {
+    let group = "/sap/bc/adt/functions/groups/zfg";
+    let source = format!("{group}/source/main");
+    let handle = handle();
+
+    assert_admitted(&[Request::get(format!("{source}?version=active"))]);
+    assert_refused(&[
+        Request::get(&source),
+        Request::get(format!("{source}?version=inactive")),
+        Request::get(format!("{source}?version=active&x=1")),
+        Request::get(format!("{source}/")),
+        Request::get(format!("{source}/versions")),
+        Request::get(format!("{group}/mainprograms")),
+        Request::get("/sap/bc/adt/functions/groups/%2fns%2ffg/source/main?version=active"),
+        Request::get("/sap/bc/adt/functions/groups/../source/main?version=active"),
+        with_type(
+            Request::put(
+                format!("{source}?lockHandle={handle}"),
+                b"WRITE 1.".to_vec(),
+            ),
+            "text/plain; charset=utf-8",
+        ),
+        Request::post(format!("{source}?version=active"), Vec::new()),
+        Request::delete(format!("{source}?lockHandle={handle}")),
+        Request::new("HEAD", format!("{source}?version=active"), Vec::new()),
+    ]);
 }
 
 #[test]

@@ -6,10 +6,12 @@
 
 mod common;
 
+use abapreach::adt::prog_uri;
 use abapreach::cli::ObjectKind;
 use abapreach::config::Connection;
 use abapreach::domain::Status;
 use abapreach::hash::source_hash;
+use abapreach::object::{include_uri, mainprograms_uri};
 use abapreach::operation::deploy::{
     CancelFlag, DeployInput, DeployProg, DeployResult, DeployScope, DeploySource,
     encode_lock_handle,
@@ -207,6 +209,22 @@ fn main_programs(names: &[&str]) -> String {
     )
 }
 
+/// A `mainprograms` answer whose references are function group URIs; the XML name is ignored.
+fn function_group_programs(uris: &[&str]) -> String {
+    let references: String = uris
+        .iter()
+        .map(|uri| {
+            format!(
+                r#"<adtcore:objectReference adtcore:uri="{uri}" adtcore:type="FUGR/F" adtcore:name="IGNORED"/>"#
+            )
+        })
+        .collect();
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core">{references}</adtcore:objectReferences>"#
+    )
+}
+
 fn not_found(name: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?><exc:exception xmlns:exc="http://www.sap.com/abapxml/types/communicationframework"><type id="ExceptionResourceNotFound"/><message lang="EN">Resource PROGRAM {name} does not exist.</message></exc:exception>"#
@@ -337,6 +355,18 @@ fn is_include(live: &str) -> Fake {
         .get(INCL_AS_PROG, 404, &not_found("ZINCL_A"))
         .get(INCL, 200, "<include:abapInclude/>")
         .get(&active(INCL), 200, live)
+}
+
+/// The locate and read requests of a named include that is not a program.
+fn located_include(name: &str, live: &str) -> Fake {
+    let as_prog = prog_uri(name);
+    let incl = include_uri(name);
+
+    Fake::new()
+        .get(&active(&as_prog), 404, &not_found(name))
+        .get(&as_prog, 404, &not_found(name))
+        .get(&incl, 200, "<include:abapInclude/>")
+        .get(&active(&incl), 200, live)
 }
 
 /// `GET <include>/mainprograms` and, for a `--main`, the checks of that program.
@@ -579,11 +609,34 @@ fn the_main_program_answer_lists_names_once_in_upper_case() {
 }
 
 #[test]
-fn a_main_program_reference_that_is_not_a_program_is_refused() {
-    let function_group = r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core"><adtcore:objectReference adtcore:uri="/sap/bc/adt/functions/groups/zfg_demos" adtcore:type="FUGR/F" adtcore:name="ZFG_DEMOS"/></adtcore:objectReferences>"#;
+fn a_main_program_reference_of_another_kind_is_refused() {
+    let class = r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core"><adtcore:objectReference adtcore:uri="/sap/bc/adt/oo/classes/zcl_a" adtcore:type="CLAS/OC" adtcore:name="ZCL_A"/></adtcore:objectReferences>"#;
 
-    assert!(parse_main_programs(function_group).is_err());
+    assert_eq!(
+        parse_main_programs(class).unwrap_err(),
+        "unsupported main program reference /sap/bc/adt/oo/classes/zcl_a"
+    );
     assert!(parse_main_programs("<broken").is_err());
+}
+
+#[test]
+fn a_function_group_reference_lists_the_function_pool_as_the_main_program() {
+    let references = [
+        r#"<adtcore:objectReference adtcore:uri="/sap/bc/adt/programs/programs/zprog_a" adtcore:type="PROG/P" adtcore:name="ZPROG_A"/>"#.to_owned(),
+        r#"<adtcore:objectReference adtcore:uri="/sap/bc/adt/functions/groups/zfg_demos" adtcore:type="FUGR/F" adtcore:name="IGNORED"/>"#.to_owned(),
+        r#"<adtcore:objectReference adtcore:uri="/sap/bc/adt/functions/groups/zfg_demos/source/main" adtcore:type="FUGR/F" adtcore:name="ZFG_DEMOS"/>"#.to_owned(),
+        r#"<adtcore:objectReference adtcore:uri="/sap/bc/adt/functions/groups/%2fns%2ffg" adtcore:type="FUGR/F" adtcore:name="IGNORED"/>"#.to_owned(),
+        r#"<adtcore:objectReference adtcore:uri="/sap/bc/adt/functions/groups/%2Fns%2Ffg/source/main" adtcore:type="FUGR/F" adtcore:name="/NS/FG"/>"#.to_owned(),
+    ];
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core">{}</adtcore:objectReferences>"#,
+        references.concat()
+    );
+
+    assert_eq!(
+        parse_main_programs(&xml).unwrap(),
+        ["ZPROG_A", "SAPLZFG_DEMOS", "/NS/SAPLFG"]
+    );
 }
 
 // ---- The INCLUDE statement -----------------------------------------------------------------
@@ -707,6 +760,91 @@ fn a_listed_main_needs_no_extra_request() {
         fake.calls[0].headers.get("Accept").map(String::as_str),
         Some("application/*")
     );
+}
+
+#[test]
+fn a_given_function_pool_main_is_verified_in_the_group_source() {
+    let zfg = "/sap/bc/adt/functions/groups/zfg";
+    let fed = "/sap/bc/adt/functions/groups/zfg/source/main";
+    let ns = "/sap/bc/adt/functions/groups/%2fns%2fzfg";
+    let plain_source = "/sap/bc/adt/functions/groups/zfg/source/main?version=active";
+    let namespaced_source = "/sap/bc/adt/functions/groups/%2fns%2fzfg/source/main?version=active";
+    let cases = [
+        (
+            "LZFGTOP",
+            zfg,
+            "saplzfg",
+            "SAPLZFG",
+            plain_source,
+            "INCLUDE lzfgtop.\n",
+        ),
+        (
+            "LZFGU01",
+            fed,
+            "SAPLZFG",
+            "SAPLZFG",
+            plain_source,
+            "INCLUDE lzfguxx.\n",
+        ),
+        (
+            "/NS/LZFGU01",
+            ns,
+            "/ns/saplzfg",
+            "/NS/SAPLZFG",
+            namespaced_source,
+            "INCLUDE /ns/lzfguxx.\n",
+        ),
+    ];
+
+    for (include, listed, given, expected, source_uri, text) in cases {
+        let mut fake = Fake::new()
+            .get(
+                &mainprograms_uri(include),
+                200,
+                &function_group_programs(&[listed]),
+            )
+            .get(source_uri, 200, text);
+        let main = resolve_main(&mut fake, include, Some(given)).unwrap();
+
+        assert_eq!(main.name, expected);
+        // One GET of the group source, never the programs/programs GET.
+        assert_eq!(
+            fake.uris(),
+            [
+                format!("GET {}", mainprograms_uri(include)),
+                format!("GET {source_uri}"),
+            ]
+        );
+        fake.assert_finished();
+    }
+
+    let stops = [
+        (
+            404,
+            "",
+            "main program SAPLZFG does not exist as a function group",
+        ),
+        (
+            200,
+            "REPORT saplzfg.\n* INCLUDE lzfgtop.\n",
+            "main program SAPLZFG does not contain the statement INCLUDE LZFGTOP.",
+        ),
+    ];
+
+    for (status, text, expected) in stops {
+        let mut fake = Fake::new()
+            .get(
+                &mainprograms_uri("LZFGTOP"),
+                200,
+                &function_group_programs(&[zfg]),
+            )
+            .get(plain_source, status, text);
+        match resolve_main(&mut fake, "LZFGTOP", Some("SAPLZFG")) {
+            Err(ResolveError::Stop(message)) => assert_eq!(message, expected),
+            other => panic!("{other:?}"),
+        }
+        fake.assert_finished();
+    }
 }
 
 // ---- Read ----------------------------------------------------------------------------------
@@ -939,6 +1077,79 @@ fn every_request_of_the_include_deploy_is_admitted_by_the_sadt_boundary() {
 }
 
 #[test]
+fn a_function_group_include_is_simulated_and_deployed_under_its_group_context() {
+    let include = "LZFGF01";
+    let as_prog = prog_uri(include);
+    let incl = include_uri(include);
+    let mainprograms = mainprograms_uri(include);
+    let listed = function_group_programs(&["/sap/bc/adt/functions/groups/zfg"]);
+    let context = "?context=%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2Fzfg";
+    let base = || {
+        Fake::new()
+            .get(&active(&as_prog), 404, &not_found(include))
+            .get(&as_prog, 404, &not_found(include))
+            .get(&incl, 200, "<include:abapInclude/>")
+            .get(&active(&incl), 200, live_text())
+            .get(&mainprograms, 200, &listed)
+            .get(&versions(&incl), 200, &no_inactive())
+            .post(&lock(&incl), 200, &lock_body("", true))
+            .get(&active(&incl), 200, live_text())
+            .get(&versions(&incl), 200, &no_inactive())
+            .post(CHECKRUNS, 200, &processed())
+    };
+    let mut fake = base().post(&unlock(&incl), 200, "");
+    let result = run_with(
+        &mut fake,
+        include,
+        None,
+        deploy_input(file_text(), true, None),
+        ForeignInactive::Reject,
+    );
+
+    assert_eq!(
+        result.outcome.status,
+        Some(Status::SimulatedOk),
+        "{result:?}"
+    );
+    assert!(result.outcome.stdout.contains("main SAPLZFG"));
+    assert!(
+        fake.body_of("POST", "checkruns")
+            .contains(&format!("{incl}{context}"))
+    );
+    assert_eq!(fake.count("PUT", ""), 0);
+    assert_eq!(fake.count("POST", "activation"), 0);
+    fake.assert_clean();
+
+    let mut fake = base()
+        .put(&format!("{}?{HANDLE_QUERY}", source(&incl)), 200, "")
+        .post(&unlock(&incl), 200, "")
+        .post(ACTIVATE, 200, "")
+        .get(&active(&incl), 200, file_text());
+    let result = run_with(
+        &mut fake,
+        include,
+        None,
+        deploy_input(file_text(), false, None),
+        ForeignInactive::Reject,
+    );
+
+    assert_eq!(result.outcome.status, Some(Status::Active), "{result:?}");
+    assert!(
+        fake.body_of("POST", "checkruns")
+            .contains(&format!("{incl}{context}"))
+    );
+    assert!(
+        fake.body_of("POST", "activation")
+            .contains(&format!("{incl}{context}"))
+    );
+    assert!(
+        fake.calls.iter().all(|call| !call.uri.contains("context=")),
+        "the context travels only in a body"
+    );
+    fake.assert_clean();
+}
+
+#[test]
 fn a_deploy_with_a_listed_main_given_checks_the_main_source_before_the_lock() {
     let fake = with_main(
         is_include(live_text()),
@@ -1058,6 +1269,49 @@ fn a_main_that_does_not_exist_stops_before_the_lock() {
         &result,
         "main program ZPROG_A does not exist as a program",
     );
+}
+
+#[test]
+fn a_function_module_include_or_uxx_of_a_group_is_refused_before_any_lock() {
+    let function_module = "the include LZFGU01 holds a function module; deploy it as FUNC";
+    let generated = "the include LZFGUXX is generated by SAP";
+    let namespaced = "the include /NS/LZFGU01 holds a function module; deploy it as FUNC";
+    let cases = [
+        ("LZFGU01", Some("saplzfg"), None, function_module),
+        ("LZFGUXX", Some("saplzfg"), None, generated),
+        (
+            "LZFGU01",
+            None,
+            Some("/sap/bc/adt/functions/groups/zfg"),
+            function_module,
+        ),
+        ("/NS/LZFGU01", Some("/ns/saplzfg"), None, namespaced),
+    ];
+
+    for (include, given, listed, expected) in cases {
+        for simulate in [false, true] {
+            let mut fake = located_include(include, live_text());
+
+            if let Some(group) = listed {
+                fake = fake.get(
+                    &mainprograms_uri(include),
+                    200,
+                    &function_group_programs(&[group]),
+                );
+            }
+
+            let result = run_with(
+                &mut fake,
+                include,
+                given,
+                deploy_input(file_text(), simulate, None),
+                ForeignInactive::Reject,
+            );
+
+            assert_stop_before_the_lock(&fake, &result, expected);
+            assert_eq!(fake.count("POST", "checkruns"), 0, "{:?}", fake.uris());
+        }
+    }
 }
 
 #[test]

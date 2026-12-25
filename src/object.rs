@@ -324,26 +324,73 @@ pub fn mainprograms_uri(name: &str) -> String {
     format!("{}/mainprograms", include_uri(name))
 }
 
-/// The URI an include is checked or activated under: the include itself with its main program
-/// as the only query, `?context=<encoded URI of the program>`. Nothing else may carry it.
-pub fn context_uri(include: &str, main: &str) -> String {
+/// The ADT URI of a function group: lower case, a namespace `/` as `%2f` like a program.
+pub(crate) fn function_group_uri(group: &str) -> String {
     format!(
-        "{}?context={}",
-        include_uri(include),
-        query_value(&prog_uri(main))
+        "/sap/bc/adt/functions/groups/{}",
+        group.to_ascii_lowercase().replace('/', "%2f")
     )
 }
 
-/// The URI an include is checked under when its context is a function group: the include itself
-/// with `?context=<encoded URI of the group>`, the group in lower case.
+/// The function group a function pool main program names: `SAPL<g>` gives `<g>` and
+/// `/NS/SAPL<g>` gives `/NS/<g>`, any case; `None` for any other name.
+pub(crate) fn function_group_of_main(main: &str) -> Option<String> {
+    let upper = main.to_ascii_uppercase();
+    let (namespace, local) = match upper.strip_prefix('/') {
+        Some(rest) => rest.split_once('/').map(|(ns, local)| (Some(ns), local))?,
+        None => (None, upper.as_str()),
+    };
+    let group = local.strip_prefix("SAPL")?;
+    let plain = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+    };
+    if !plain(group) || !namespace.is_none_or(plain) {
+        return None;
+    }
+    Some(match namespace {
+        Some(namespace) => format!("/{namespace}/{group}"),
+        None => group.to_owned(),
+    })
+}
+
+/// The `L<g>U` prefix (or `/NS/L<g>U`) of `include`, upper case, when it is a function module
+/// include of the group whose function pool `main` names: exactly two characters follow the `U`.
+pub(crate) fn function_module_include_prefix(main: &str, include: &str) -> Option<String> {
+    let group = function_group_of_main(main)?;
+    let include = include.to_ascii_uppercase();
+    let prefix = match group.rsplit_once('/') {
+        Some((namespace, name)) => format!("{namespace}/L{name}U"),
+        None => format!("L{group}U"),
+    };
+    let rest = include.strip_prefix(&prefix)?;
+
+    (rest.chars().count() == 2).then_some(prefix)
+}
+
+/// The URI an include is checked or activated under: the include with its main program or
+/// function group as the only query, `?context=<encoded URI>`. Nothing else may carry it.
+pub fn context_uri(include: &str, main: &str) -> String {
+    match function_group_of_main(main) {
+        Some(group) => group_context_uri(include, &group),
+        None => format!(
+            "{}?context={}",
+            include_uri(include),
+            query_value(&prog_uri(main))
+        ),
+    }
+}
+
+/// The URI an include is checked or activated under when its context is a function group: the
+/// include with `?context=<encoded URI>`, the group lower case and a namespace `%2f` inside the
+/// URI before the query encoding.
 pub fn group_context_uri(include: &str, group: &str) -> String {
     format!(
         "{}?context={}",
         include_uri(include),
-        query_value(&format!(
-            "/sap/bc/adt/functions/groups/{}",
-            group.to_ascii_lowercase()
-        ))
+        query_value(&function_group_uri(group))
     )
 }
 

@@ -963,7 +963,6 @@ fn wrong_object_kind_uris_are_refused() {
         )),
         // A function module needs its group; collections are not lockable (the group lock for
         // a delete is covered by the delete admission tests).
-        Request::get("/sap/bc/adt/functions/groups/zfg/source/main?version=active"),
         Request::get("/sap/bc/adt/functions/fmodules/zfm/source/main?version=active"),
         Request::post(
             "/sap/bc/adt/oo/classes?_action=LOCK&accessMode=MODIFY",
@@ -1024,6 +1023,7 @@ fn traversal_empty_and_namespaced_paths_are_refused() {
     // The evidenced PROG namespace form is retained, and a class is read in the form of probe #37.
     assert_admitted(&[
         Request::get("/sap/bc/adt/programs/programs/%2fns%2fprog/source/main?version=active"),
+        Request::get("/sap/bc/adt/functions/groups/zfg/source/main?version=active"),
         Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/source/main?version=active"),
         Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/includes/testclasses?version=active"),
         Request::get(

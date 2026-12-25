@@ -36,10 +36,11 @@ const PROGRAMS: &str = "/sap/bc/adt/programs/programs";
 const PROGRAM_INCLUDES: &str = "/sap/bc/adt/programs/includes";
 const PROGRAM_VALIDATION: &str = "/sap/bc/adt/programs/validation";
 const MESSAGE_CLASS: &str = "/sap/bc/adt/messageclass";
-/// The `context` of an include request: the encoded URI prefix of a main program, or of a
-/// function group in a checkrun only. Activation stays program-only.
+/// The `context` of an include request: the encoded URI prefix of a main program or a plain
+/// function group. A checkrun and an activation carry one of the two.
 const CONTEXT_PREFIX: &str = "context=%2Fsap%2Fbc%2Fadt%2Fprograms%2Fprograms%2F";
-/// The encoded URI prefix of a function group, the other context a checkrun body may carry.
+/// The encoded URI prefix of a function group, the other context a checkrun or activation body
+/// may carry.
 const GROUP_CONTEXT_PREFIX: &str = "context=%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2F";
 const DATA_PREVIEW: &str = "/sap/bc/adt/datapreview/ddic";
 /// The row limit of the 740 data preview.
@@ -67,7 +68,7 @@ enum Kind {
     Func,
     Clas,
     Intf,
-    /// A program include; its activation always names a main program.
+    /// A program include; its activation always names a main program or a plain function group.
     Incl,
     /// A function group: readable as metadata, locked only for a delete, never written.
     Group,
@@ -565,8 +566,8 @@ fn attribute_of(element: &BytesStart<'_>, local_name: &str) -> Option<String> {
 }
 
 /// The object an activation reference names. An include is only ever activated with its main
-/// program as context, so its reference carries `?context=` and nothing else; every other kind
-/// has no query and no `context` anywhere in its reference.
+/// program or its plain function group as context, so its reference carries `?context=` and
+/// nothing else; every other kind has no query and no `context` anywhere in its reference.
 fn activation_target(reference: &ObjectRef) -> Option<Path> {
     if reference
         .parent_uri
@@ -583,23 +584,23 @@ fn activation_target(reference: &ObjectRef) -> Option<Path> {
             (parsed.kind == Kind::Incl
                 && parsed.part == Part::Object
                 && reference.parent_uri.is_none()
-                && is_context(query))
+                && (is_context(query) || is_group_context(query)))
             .then_some(parsed)
         }
         (path, None) => parse_path(path).filter(|parsed| parsed.kind != Kind::Incl),
     }
 }
 
-/// `context=<encoded /sap/bc/adt/programs/programs/<name>>`, the only query an activation
-/// reference may carry.
+/// `context=<encoded /sap/bc/adt/programs/programs/<name>>`, one of the two queries a checkrun
+/// or activation reference may carry.
 fn is_context(query: &str) -> bool {
     query
         .strip_prefix(CONTEXT_PREFIX)
         .is_some_and(|name| is_name(name, false))
 }
 
-/// `context=<encoded /sap/bc/adt/functions/groups/<fg>>`, the other context a checkrun body may
-/// carry.
+/// `context=<encoded /sap/bc/adt/functions/groups/<fg>>`, the other context a checkrun or
+/// activation body may carry.
 fn is_group_context(query: &str) -> bool {
     query
         .strip_prefix(GROUP_CONTEXT_PREFIX)
@@ -620,10 +621,10 @@ fn mentions_context(text: &str) -> bool {
     text.to_ascii_lowercase().contains("context")
 }
 
-/// A checkrun body names objects by URI. Its `checkObject` of an include may carry the main
-/// program, or the function group in a checkrun only, as `?context=`; no other URI of the body
-/// may carry a query, a fragment or a context, whichever element holds it. A body without any
-/// such URI is judged as before.
+/// A checkrun body names objects by URI. Its `checkObject` of an include may carry its main
+/// program or its plain function group as `?context=`; no other URI of the body may carry a
+/// query, a fragment or a context, whichever element holds it. A body without any such URI is
+/// judged as before.
 fn is_checkrun_body(body: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(body) else {
         return !mentions_context(&String::from_utf8_lossy(body));
@@ -795,7 +796,7 @@ fn is_read(uri: &str, path: &str, query: Option<&str>) -> bool {
                 (Part::Source | Part::IncludeSource, Some("version=active"))
                     | (Part::Structure, Some(OBJECT_STRUCTURE))
             )
-        });
+        }) || is_group_source_read(path, query);
     };
 
     match (parsed.part, query) {
@@ -813,6 +814,17 @@ fn is_read(uri: &str, path: &str, query: Option<&str>) -> bool {
         (Part::Object, None) => true,
         _ => false,
     }
+}
+
+/// `GET /sap/bc/adt/functions/groups/<plain>/source/main?version=active`: the read that verifies
+/// a function pool main program. A group has no `parse_path` part, so no write path sees it.
+fn is_group_source_read(path: &str, query: Option<&str>) -> bool {
+    query == Some("version=active")
+        && path
+            .strip_prefix(GROUPS)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.strip_suffix("/source/main"))
+            .is_some_and(|group| is_name(group, false))
 }
 
 /// `GET /sap/bc/adt/messageclass/<plain name>` with no query and no body: the existence read of
