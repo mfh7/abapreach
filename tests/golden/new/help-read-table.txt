@@ -9,5 +9,6 @@ Options:
       --fields <FIELDS>       
       --where <WHERE_CLAUSE>  
       --rows <ROWS>           1 to 5000; the data preview of the 740 release stops there [default: 100]
+      --backend <BACKEND>     [possible values: adt, rfc]
       --conn <CONN>           
   -h, --help                  Print help

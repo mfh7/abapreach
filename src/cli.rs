@@ -210,6 +210,9 @@ pub enum Command {
         rows: u32,
 
         #[arg(long)]
+        backend: Option<Backend>,
+
+        #[arg(long)]
         conn: String,
     },
     /// Runs one read-only SELECT with joins through the ADT freestyle data preview.
@@ -225,6 +228,9 @@ pub enum Command {
         /// 1 to 5000; the data preview of the 740 release stops there.
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=5000))]
         rows: u32,
+
+        #[arg(long)]
+        backend: Option<Backend>,
 
         #[arg(long)]
         conn: String,
@@ -243,6 +249,9 @@ pub enum Command {
         /// 1 to 1000 results
         #[arg(long, default_value_t = DEFAULT_MAX, value_parser = clap::value_parser!(u32).range(i64::from(*MAX_RESULTS.start())..=i64::from(*MAX_RESULTS.end())))]
         max: u32,
+
+        #[arg(long)]
+        backend: Option<Backend>,
 
         #[arg(long)]
         conn: String,
@@ -323,6 +332,9 @@ pub enum Command {
         /// 1 to 5000 objects
         #[arg(long, default_value_t = WHERE_USED_MAX, value_parser = clap::value_parser!(u32).range(i64::from(*WHERE_USED_RESULTS.start())..=i64::from(*WHERE_USED_RESULTS.end())))]
         max: u32,
+
+        #[arg(long)]
+        backend: Option<Backend>,
 
         #[arg(long)]
         conn: String,

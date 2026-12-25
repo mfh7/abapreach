@@ -28,7 +28,7 @@ impl ReadTools<'_> {
         let connection = self.connection(arguments)?;
         let query = SqlQuery::new(text, rows, MCP_MAX_ROWS, &connection.policies)?;
         let mut found = None;
-        let exit = run_sql(&connection, &mut *self.factories, &query, &mut found);
+        let exit = run_sql(&connection, None, &mut *self.factories, &query, &mut found);
         let notes = diagnostic(&connection, &exit.stderr);
 
         match found.filter(|_| exit.code == 0) {
@@ -44,7 +44,7 @@ impl ReadTools<'_> {
         let connection = self.connection(arguments)?;
         let query = SearchQuery::new(pattern, object_type, max)?;
         let mut found = None;
-        let exit = run_search(&connection, &mut *self.factories, &query, &mut found);
+        let exit = run_search(&connection, None, &mut *self.factories, &query, &mut found);
 
         Ok(typed_result(&connection, exit, found, search_view))
     }
@@ -61,7 +61,7 @@ impl ReadTools<'_> {
         let connection = self.connection(arguments)?;
         let query = WhereUsedQuery::with_message(object_type, name, max, message)?;
         let mut found = None;
-        let exit = run_where_used(&connection, &mut *self.factories, &query, &mut found);
+        let exit = run_where_used(&connection, None, &mut *self.factories, &query, &mut found);
 
         Ok(typed_result(&connection, exit, found, where_used_view))
     }

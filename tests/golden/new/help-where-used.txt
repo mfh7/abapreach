@@ -9,5 +9,6 @@ Arguments:
 Options:
       --message <MESSAGE>  MSAG only, 3 digits: on 758 a class-level search mostly lists who names the class, not every message use; use --message for one message
       --max <MAX>          1 to 5000 objects [default: 200]
+      --backend <BACKEND>  [possible values: adt, rfc]
       --conn <CONN>        
   -h, --help               Print help

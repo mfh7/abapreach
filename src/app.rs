@@ -774,13 +774,14 @@ fn snap_attempt(read: Result<String, PreviewError>, may_fall_back: bool) -> Atte
 /// that answered, so a caller that wants the data reads them there and not from the text.
 pub(crate) fn run_sql(
     connection: &Connection,
+    backend: Option<BackendKind>,
     factories: &mut dyn Factories,
     query: &SqlQuery,
     found: &mut Option<TableData>,
 ) -> Exit {
     route(
         OperationKind::Sql,
-        None,
+        backend,
         false,
         connection,
         factories,
@@ -808,13 +809,14 @@ pub(crate) fn run_sql(
 /// `search`: the objects whose name matches. `found` receives them.
 pub(crate) fn run_search(
     connection: &Connection,
+    backend: Option<BackendKind>,
     factories: &mut dyn Factories,
     query: &SearchQuery,
     found: &mut Option<search::Found>,
 ) -> Exit {
     route(
         OperationKind::Search,
-        None,
+        backend,
         false,
         connection,
         factories,
@@ -836,13 +838,14 @@ pub(crate) fn run_search(
 /// `where-used`: the objects that use one object. `found` receives them.
 pub(crate) fn run_where_used(
     connection: &Connection,
+    backend: Option<BackendKind>,
     factories: &mut dyn Factories,
     query: &WhereUsedQuery,
     found: &mut Option<where_used::Listing>,
 ) -> Exit {
     route(
         OperationKind::WhereUsed,
-        None,
+        backend,
         false,
         connection,
         factories,
@@ -1276,6 +1279,7 @@ fn execute(
             fields,
             where_clause,
             rows,
+            backend,
             ..
         } => {
             let request = ReadTableRequest {
@@ -1291,7 +1295,7 @@ fn execute(
 
             route(
                 OperationKind::ReadTable,
-                None,
+                backend.map(backend_kind),
                 false,
                 connection,
                 factories,
@@ -1307,7 +1311,11 @@ fn execute(
             )
         }
         Command::Sql {
-            query, file, rows, ..
+            query,
+            file,
+            rows,
+            backend,
+            ..
         } => {
             let text = match (query, file) {
                 (Some(text), None) => text,
@@ -1322,12 +1330,19 @@ fn execute(
                 Err(message) => return stop(message),
             };
 
-            run_sql(connection, factories, &query, &mut None)
+            run_sql(
+                connection,
+                backend.map(backend_kind),
+                factories,
+                &query,
+                &mut None,
+            )
         }
         Command::Search {
             pattern,
             object_type,
             max,
+            backend,
             ..
         } => {
             let query = match SearchQuery::new(&pattern, object_type.as_deref(), max) {
@@ -1335,7 +1350,13 @@ fn execute(
                 Err(message) => return stop(message),
             };
 
-            run_search(connection, factories, &query, &mut None)
+            run_search(
+                connection,
+                backend.map(backend_kind),
+                factories,
+                &query,
+                &mut None,
+            )
         }
         Command::Versions {
             kind,
@@ -1418,6 +1439,7 @@ fn execute(
             name,
             max,
             message,
+            backend,
             ..
         } => {
             let query =
@@ -1426,7 +1448,13 @@ fn execute(
                     Err(message) => return stop(message),
                 };
 
-            run_where_used(connection, factories, &query, &mut None)
+            run_where_used(
+                connection,
+                backend.map(backend_kind),
+                factories,
+                &query,
+                &mut None,
+            )
         }
         Command::TransportLog {
             trkorr, backend, ..

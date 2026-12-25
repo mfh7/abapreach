@@ -2941,11 +2941,13 @@ fn search_takes_a_pattern_an_optional_type_and_a_maximum_of_one_to_a_thousand() 
             pattern,
             object_type,
             max,
+            backend,
             conn,
         } => {
             assert_eq!(pattern, "ZCL_*");
             assert!(object_type.is_none());
             assert_eq!(max, 50);
+            assert!(backend.is_none());
             assert_eq!(conn, "dev_100");
         }
         other => panic!("{other:?}"),
@@ -3368,12 +3370,14 @@ fn where_used_takes_a_type_a_name_and_an_optional_maximum_of_one_to_five_thousan
             name,
             max,
             message,
+            backend,
             conn,
         } => {
             assert_eq!(object_type, "CLAS");
             assert_eq!(name, "CL_ABAP_ZIP");
             assert_eq!(max, 200);
             assert_eq!(message, None);
+            assert!(backend.is_none());
             assert_eq!(conn, "dev_100");
         }
         other => panic!("{other:?}"),
@@ -3704,6 +3708,83 @@ fn a_where_used_the_system_refuses_or_cannot_read_is_an_error_without_fallback()
         exit.stderr
     );
     assert_eq!(fake.rfc_opened, 0);
+}
+
+// ---- pinned --backend of the read commands ---------------------------------------------------
+
+/// The four read commands that take `--backend`, with the command token the router prints and
+/// the arguments each one needs on `dev_100`.
+const PINNED_READ_COMMANDS: [(&str, &[&str]); 4] = [
+    ("read-table", &["read-table", "T001"]),
+    ("sql", &["sql", "SELECT * FROM T001"]),
+    ("search", &["search", "ZCL_*"]),
+    ("where-used", &["where-used", "CLAS", "CL_ABAP_ZIP"]),
+];
+
+/// Runs one command on `dev_100` with the backend option `extra` appended.
+fn read_command(extra: &[&str], args: &[&str], fake: &mut Fake) -> Exit {
+    let directory = tempfile::tempdir().unwrap();
+    let mut full = vec!["abapreach"];
+
+    full.extend_from_slice(args);
+    full.extend_from_slice(extra);
+    full.extend_from_slice(&["--conn", "dev_100"]);
+
+    go(&full, directory.path(), fake)
+}
+
+#[test]
+fn read_commands_pinned_to_rfc_open_only_rfc() {
+    for (_, args) in PINNED_READ_COMMANDS {
+        let mut fake = Fake::default();
+
+        fake.rfc.push_back(scripted(vec![pre_send()]));
+
+        let exit = read_command(&["--backend", "rfc"], args, &mut fake);
+
+        assert_eq!((fake.adt_opened, fake.rfc_opened), (0, 1), "{args:?}");
+        assert_eq!(exit.code, 1, "{args:?}: {}", exit.stderr);
+    }
+}
+
+#[test]
+fn read_commands_pinned_to_adt_do_not_fall_back_after_a_pre_send_failure() {
+    for (command, args) in PINNED_READ_COMMANDS {
+        let mut fake = Fake::default();
+
+        fake.adt.push_back(scripted(vec![pre_send()]));
+
+        let exit = read_command(&["--backend", "adt"], args, &mut fake);
+
+        assert_eq!((fake.adt_opened, fake.rfc_opened), (1, 0), "{command}");
+        assert_eq!(exit.code, 1, "{command}: {}", exit.stderr);
+        assert!(
+            exit.stderr.ends_with(&format!(
+                "{command} cannot fall back after pre-send connectivity: --backend pins the backend"
+            )),
+            "{command}: {}",
+            exit.stderr
+        );
+    }
+}
+
+#[test]
+fn read_commands_without_backend_still_fall_back_after_a_pre_send_failure() {
+    for (_, args) in PINNED_READ_COMMANDS {
+        let mut fake = Fake::default();
+
+        fake.adt.push_back(scripted(vec![pre_send()]));
+        fake.rfc.push_back(scripted(vec![pre_send()]));
+
+        let exit = read_command(&[], args, &mut fake);
+
+        assert_eq!((fake.adt_opened, fake.rfc_opened), (1, 1), "{args:?}");
+        assert!(
+            exit.stderr.contains("falling back to RFC SADT"),
+            "{args:?}: {}",
+            exit.stderr
+        );
+    }
 }
 
 // ---- delete ----------------------------------------------------------------------------------
