@@ -1274,7 +1274,8 @@ fn an_object_with_an_unchecked_or_duplicate_file_is_not_checked_in_part() {
     let dir = tempfile::tempdir().unwrap();
 
     write(dir.path(), "a/zcl_b.clas.abap", "CLASS zcl_b DEFINITION.\n");
-    write(dir.path(), "a/zcl_b.clas.locals_def.abap", "");
+    let too_long = "x".repeat(256);
+    write(dir.path(), "a/zcl_b.clas.locals_def.abap", &too_long);
     write(dir.path(), "a/zcl_c.clas.abap", "CLASS zcl_c DEFINITION.\n");
     write(dir.path(), "a/zcl_c.clas.macros.abap", "* macros\n");
     write(dir.path(), "b/zcl_c.clas.abap", "CLASS zcl_c DEFINITION.\n");
@@ -1286,7 +1287,8 @@ fn an_object_with_an_unchecked_or_duplicate_file_is_not_checked_in_part() {
     assert!(plan.objects.is_empty());
     assert_eq!(
         line(&plan, "a/zcl_b.clas.locals_def.abap").1,
-        "UNCHECKED a/zcl_b.clas.locals_def.abap: source file is empty"
+        "UNCHECKED a/zcl_b.clas.locals_def.abap: line 1 length 256 > 255 characters (no \
+         automatic wrap)"
     );
     assert_eq!(
         line(&plan, "a/zcl_b.clas.abap").1,
@@ -1314,6 +1316,91 @@ fn an_object_with_an_unchecked_or_duplicate_file_is_not_checked_in_part() {
         "UNCHECKED d/zcl_d.clas.abap: same object file as c/zcl_d.clas.abap"
     );
     assert_eq!(plan.settled.len(), 7);
+}
+
+#[test]
+fn an_empty_class_include_is_checked_as_one_comment_line() {
+    let by_name = tempfile::tempdir().unwrap();
+    write(
+        by_name.path(),
+        "zcl_n.clas.abap",
+        "CLASS zcl_n DEFINITION.\n",
+    );
+    write(by_name.path(), "zcl_n.clas.locals_def.abap", "");
+
+    let by_map = tempfile::tempdir().unwrap();
+    write(
+        by_map.path(),
+        "zcl_m.clas.abap",
+        "CLASS zcl_m DEFINITION.\n",
+    );
+    write(by_map.path(), "zcl_m.clas.locals_def.abap", "");
+    let map = by_map.path().join("map.txt");
+    fs::write(&map, "zcl_m.clas.locals_def.abap CLAS ZCL_M CCDEF\n").unwrap();
+
+    let cases = [
+        (
+            check::plan(by_name.path()).unwrap(),
+            by_name.path().join("zcl_n.clas.locals_def.abap"),
+        ),
+        (
+            check::plan_with_map(by_map.path(), &map).unwrap(),
+            by_map.path().join("zcl_m.clas.locals_def.abap"),
+        ),
+    ];
+
+    for (plan, include_file) in cases {
+        assert_eq!(plan.objects.len(), 1);
+        let include = plan.objects[0]
+            .files
+            .iter()
+            .find(|file| file.include.is_some())
+            .unwrap();
+
+        assert_eq!(include.lines, vec!["*".to_owned()]);
+        assert_eq!(fs::read_to_string(&include_file).unwrap(), "");
+
+        let mut transport = ScriptedTransport::replies(vec![reply(report("processed", "", ""))]);
+        let outcome = check::run(&mut transport, &plan).unwrap();
+
+        transport.assert_finished();
+        assert_eq!(transport.calls.len(), 1);
+        let body = String::from_utf8(transport.calls[0].body.clone()).unwrap();
+        assert!(
+            body.contains("<chkrun:content>Kgo=</chkrun:content>"),
+            "{body}"
+        );
+        assert_eq!(outcome.exit, 0);
+        assert!(
+            outcome
+                .stdout
+                .contains("SUMMARY: 2 files, 0 with errors, 0 unchecked"),
+            "{}",
+            outcome.stdout
+        );
+    }
+}
+
+#[test]
+fn an_empty_class_main_source_stays_unchecked() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "zcl_a.clas.abap", "");
+
+    let plan = check::plan(dir.path()).unwrap();
+    let mut transport = ScriptedTransport::replies(Vec::new());
+    let outcome = check::run(&mut transport, &plan).unwrap();
+
+    transport.assert_finished();
+    assert!(plan.objects.is_empty());
+    assert_eq!(
+        line(&plan, "zcl_a.clas.abap"),
+        (
+            Verdict::Unchecked,
+            "UNCHECKED zcl_a.clas.abap: source file is empty".to_owned()
+        )
+    );
+    assert!(transport.calls.is_empty());
+    assert_eq!(outcome.exit, 2);
 }
 
 /// Linux file systems take names that are not UTF-8; APFS and NTFS refuse them.

@@ -8,7 +8,7 @@ use crate::adt::check_reply;
 use crate::backend::Failure;
 use crate::cli::{IncludeKind, ObjectKind};
 use crate::domain::Outcome;
-use crate::hash::{local_source_lines, validate_name_within};
+use crate::hash::{local_source_lines, normalize, validate_name_within};
 use crate::object::{check_deploy_source, context_uri, group_context_uri};
 use crate::operation::deploy::checkrun_xml_artifacts;
 use crate::operation::func_source::adt_spelling;
@@ -165,10 +165,21 @@ fn read_lines(os: &Path) -> Result<Vec<String>, String> {
 }
 
 /// Checks source lines for the object `kind` and `name`: the lines, or the reason the file is
-/// unchecked.
-fn checked_source(kind: ObjectKind, name: &str, lines: Vec<String>) -> Result<Vec<String>, String> {
+/// unchecked. An empty class include is checked as the one comment line `*`, and the file on disk
+/// stays empty.
+fn checked_source(
+    kind: ObjectKind,
+    name: &str,
+    include: Option<IncludeKind>,
+    lines: Vec<String>,
+) -> Result<Vec<String>, String> {
     let lines = if kind == ObjectKind::Func {
         adt_spelling(&lines)
+    } else {
+        lines
+    };
+    let lines = if include.is_some() && normalize(lines.clone()).is_empty() {
+        vec!["*".to_owned()]
     } else {
         lines
     };
@@ -294,16 +305,16 @@ fn plan_dir(dir: &Path, map: Option<&Path>) -> Result<Plan, String> {
 
     for (path, os) in files {
         let (kind, name, include, source) = if let Some(entry) = mapped.get(&path) {
-            let source =
-                read_lines(&os).and_then(|lines| checked_source(entry.kind, &entry.name, lines));
+            let source = read_lines(&os)
+                .and_then(|lines| checked_source(entry.kind, &entry.name, entry.include, lines));
 
             (entry.kind, entry.name.clone(), entry.include, source)
         } else {
             let file_name = path.rsplit('/').next().unwrap_or(&path);
             match object_of(file_name) {
                 Ok((kind, name, include)) => {
-                    let source =
-                        read_lines(&os).and_then(|lines| checked_source(kind, &name, lines));
+                    let source = read_lines(&os)
+                        .and_then(|lines| checked_source(kind, &name, include, lines));
                     (kind, name, include, source)
                 }
                 Err(reason) if reason == UNKNOWN_NAME => {
@@ -318,7 +329,7 @@ fn plan_dir(dir: &Path, map: Option<&Path>) -> Result<Plan, String> {
                         Ok((kind, name))
                             if kind == ObjectKind::Func || file_group(&path).is_none() =>
                         {
-                            let source = checked_source(kind, &name, lines);
+                            let source = checked_source(kind, &name, None, lines);
                             (kind, name, None, source)
                         }
                         Ok(_) => {
