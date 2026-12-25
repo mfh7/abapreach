@@ -3,7 +3,7 @@ use abapreach::config::{
     Config, ConfigPaths, Connection, LocalCredentialsPermission, RfcConfig, SaprouterSource,
     classify_credentials_mode, local_credentials_permission, scrub, tls_warning,
 };
-use abapreach::policy::{McpRun, McpRunSnippet};
+use abapreach::policy::{McpRun, McpRunSnippet, WritePolicy};
 use clap::Parser;
 use std::collections::BTreeMap;
 use std::fs;
@@ -1367,6 +1367,52 @@ fn an_mcp_run_allow_name_that_is_a_pattern_or_malformed_stops_the_load() {
 
     assert_eq!(good.mcp_run_allow.len(), 3);
     assert_eq!(good.mcp_run_allow[1], "PROG:/NS/ZREP");
+}
+
+#[test]
+fn write_is_on_by_default_inherits_and_reaches_the_mcp_snapshot() {
+    assert_eq!(effective("", "").unwrap().write, WritePolicy::On);
+    assert_eq!(
+        effective(r#","policies":{"write":"on"}"#, "")
+            .unwrap()
+            .write,
+        WritePolicy::On
+    );
+
+    let overridden = effective(
+        r#","policies":{"write":"on"}"#,
+        r#","policies":{"write":"off"}"#,
+    )
+    .unwrap();
+    assert_eq!(overridden.write, WritePolicy::Off);
+    assert_eq!(
+        effective("", r#","policies":{"write":"off"}"#)
+            .unwrap()
+            .write,
+        WritePolicy::Off
+    );
+
+    let error = effective(r#","policies":{"write":true}"#, "").unwrap_err();
+    assert!(error.starts_with("cannot parse"), "{error}");
+
+    let directory = tempfile::tempdir().unwrap();
+    let connections = directory.path().join("connections.json");
+    fs::write(
+        &connections,
+        r#"{"policies":{"write":"on"},"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"},"policies":{"write":"off"}}]}"#,
+    )
+    .unwrap();
+    let snapshot = Config::load(
+        ConfigPaths {
+            connections,
+            local: directory.path().join("connections.local.json"),
+        },
+        &BTreeMap::new(),
+    )
+    .unwrap()
+    .mcp_policies();
+
+    assert_eq!(snapshot.get("DEV").unwrap().write, WritePolicy::Off);
 }
 
 #[test]

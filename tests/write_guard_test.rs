@@ -3,11 +3,16 @@
 
 use abapreach::backend::{Failure, OperationKind, Router};
 use abapreach::cli::ObjectKind;
+use abapreach::config::Connection;
+use abapreach::operation::deploy::CancelFlag;
+use abapreach::policy::{Policies, WritePolicy};
 use abapreach::transport::{
     Request, Response, SadtTransport, TransportError,
     http::HttpTransport,
     rfc::{FakeRfcApi, RfcTransport},
 };
+use abapreach::{Factories, RealFactories};
+use std::net::TcpListener;
 use std::time::Duration;
 
 const PREFIX: &str = "ZCL_RUNX_";
@@ -366,4 +371,55 @@ fn write_off_keeps_the_rfc_admission_check() {
         .request(Request::get("/sap/bc/adt/discovery"))
         .expect("discovery is admitted with the guard on");
     assert_eq!(transport.api().counts(), (1, 0, 1));
+}
+
+#[test]
+fn a_write_off_connection_sends_no_write_over_http() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut connection = Connection::test_insecure();
+    let adt = connection.adt.as_mut().unwrap();
+    adt.host = "127.0.0.1".to_owned();
+    adt.port = address.port();
+    adt.scheme = "http".to_owned();
+    adt.insecure = false;
+    connection.policies = Policies {
+        write: WritePolicy::Off,
+        ..Policies::default()
+    };
+    connection.runner_prefix = PREFIX.to_owned();
+    let mut factories = RealFactories::new(CancelFlag::new());
+    let mut transport = factories.adt(&connection).expect("open HTTP transport");
+
+    for request in [
+        lock("/sap/bc/adt/oo/classes/zcl_a"),
+        post(&format!("{CLASSRUN}/{PREFIX}AB12CD34")),
+    ] {
+        let result = transport.request(request);
+
+        assert!(
+            matches!(result, Err(TransportError::RequestNotAllowed(_))),
+            "{result:?}"
+        );
+    }
+
+    assert!(
+        listener.accept().is_err(),
+        "a write: off connection connected to the listener"
+    );
+    drop(listener);
+
+    connection.policies = Policies::default();
+    let mut transport = factories
+        .adt(&connection)
+        .expect("open unguarded HTTP transport");
+    let error = transport
+        .request(lock("/sap/bc/adt/oo/classes/zcl_a"))
+        .expect_err("the closed listener refuses the connection");
+
+    assert!(
+        !matches!(error, TransportError::RequestNotAllowed(_)),
+        "{error:?}"
+    );
 }

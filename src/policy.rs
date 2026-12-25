@@ -94,6 +94,32 @@ impl Display for RunPolicy {
     }
 }
 
+/// Whether the connection may send repository writes: the setting of the `write` policy.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum WritePolicy {
+    /// Every repository write is refused before it leaves the transport.
+    Off,
+    /// Repository writes go as before.
+    #[default]
+    On,
+}
+
+impl WritePolicy {
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+}
+
+impl Display for WritePolicy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.token())
+    }
+}
+
 /// Whether the MCP server may run code, and how it is confirmed.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -163,6 +189,8 @@ pub struct Policies {
     /// Upper-case table names `read-table` refuses; an empty list denies nothing.
     pub read_table_denied: Vec<String>,
     pub mcp_write: McpWrite,
+    /// Whether the connection may send repository writes.
+    pub write: WritePolicy,
     /// The `run` policy of the CLI; `off` also refuses `run` and `aunit` in MCP.
     pub run: RunPolicy,
     pub mcp_run: McpRun,
@@ -181,6 +209,7 @@ impl Default for Policies {
                 .map(|table| (*table).to_owned())
                 .collect(),
             mcp_write: McpWrite::Off,
+            write: WritePolicy::On,
             run: RunPolicy::Plan,
             mcp_run: McpRun::Off,
             mcp_run_allow: Vec::new(),
@@ -244,6 +273,8 @@ pub struct PolicyDocument {
     read_table_denied: Option<Vec<String>>,
     #[serde(default)]
     mcp_write: Option<McpWrite>,
+    #[serde(default)]
+    write: Option<WritePolicy>,
     #[serde(default)]
     run: Option<RunPolicy>,
     #[serde(default)]
@@ -359,6 +390,7 @@ impl PolicyDocument {
                 },
             ),
             mcp_write: self.mcp_write.unwrap_or(outer.mcp_write),
+            write: self.write.unwrap_or(outer.write),
             run: self.run.unwrap_or(outer.run),
             mcp_run: self.mcp_run.unwrap_or(outer.mcp_run),
             mcp_run_allow: self.mcp_run_allow.as_ref().map_or_else(

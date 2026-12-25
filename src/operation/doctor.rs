@@ -82,6 +82,7 @@ impl Doctor {
                 denied_label(&connection.policies.read_table_denied)
             ),
             format!("policy mcp_write: {}", connection.policies.mcp_write),
+            format!("policy write: {}", connection.policies.write),
         ];
         let missing = connection.policies.missing_default_denied();
 

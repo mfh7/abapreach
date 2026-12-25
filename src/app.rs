@@ -62,7 +62,7 @@ use crate::operation::transport_check::CheckError;
 use crate::operation::transport_log;
 use crate::operation::versions::{self, VersionRead};
 use crate::operation::where_used::{self, Query as WhereUsedQuery};
-use crate::policy::{RunPolicy, Terminal};
+use crate::policy::{RunPolicy, Terminal, WritePolicy};
 use crate::runner_cli::{self, CreateOptions, SourceOptions};
 use crate::transport::http::{HttpConfig, HttpTransport};
 use crate::transport::rfc::{
@@ -177,6 +177,16 @@ impl RealFactories {
             .and_then(|library| DynamicRfcApi::load(library, parameters))
             .map_err(TransportError::PreSendConnectivity)
     }
+
+    fn rfc_transport<A: RfcApi>(api: A, connection: &Connection) -> RfcTransport<A> {
+        let mut transport = RfcTransport::new(api);
+
+        if connection.policies.write == WritePolicy::Off {
+            transport.set_write_off(&connection.runner_prefix);
+        }
+
+        transport
+    }
 }
 
 impl Factories for RealFactories {
@@ -187,7 +197,7 @@ impl Factories for RealFactories {
                 connection.id
             ))
         })?;
-        let transport = HttpTransport::connect(HttpConfig {
+        let mut transport = HttpTransport::connect(HttpConfig {
             base_url: format!("{}://{}:{}", adt.scheme, adt.host, adt.port),
             client: connection.client.clone(),
             username: connection.user.clone(),
@@ -198,13 +208,17 @@ impl Factories for RealFactories {
             timeout: HTTP_TIMEOUT,
         })?;
 
+        if connection.policies.write == WritePolicy::Off {
+            transport.set_write_off(&connection.runner_prefix);
+        }
+
         Ok(Box::new(transport))
     }
 
     fn rfc(&mut self, connection: &Connection) -> Opened {
         let api = Self::rfc_api(connection)?;
 
-        Ok(Box::new(RfcTransport::new(api)))
+        Ok(Box::new(Self::rfc_transport(api, connection)))
     }
 
     fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
@@ -3306,8 +3320,11 @@ fn as_note(block: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{StatelessGate, runner_exit};
+    use super::{RealFactories, StatelessGate, runner_exit};
+    use crate::config::Connection;
     use crate::operation::quality;
+    use crate::policy::{Policies, WritePolicy};
+    use crate::transport::rfc::FakeRfcApi;
     use crate::transport::{Request, Response, SadtTransport, TransportError};
     use std::time::Duration;
 
@@ -3467,5 +3484,29 @@ mod tests {
             "{}",
             exit.stderr
         );
+    }
+
+    #[test]
+    fn a_write_off_connection_guards_the_rfc_transport() {
+        let mut connection = Connection::test_insecure();
+        connection.policies = Policies {
+            write: WritePolicy::Off,
+            ..Policies::default()
+        };
+        connection.runner_prefix = "ZCL_RUNX_".to_owned();
+        let mut transport = RealFactories::rfc_transport(FakeRfcApi::ok(), &connection);
+        let request = Request::post(
+            "/sap/bc/adt/oo/classes/zcl_a?_action=LOCK&accessMode=MODIFY",
+            Vec::new(),
+        );
+        let error = transport
+            .request(request)
+            .expect_err("LOCK must be refused with write: off");
+
+        assert!(
+            matches!(error, TransportError::RequestNotAllowed(_)),
+            "{error:?}"
+        );
+        assert_eq!(transport.api().counts(), (0, 0, 0));
     }
 }

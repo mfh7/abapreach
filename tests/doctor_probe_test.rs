@@ -387,6 +387,7 @@ fn doctor_probes_both_backends_with_one_logon_each() {
             "policy foreign inactive: reject",
             DENIED_LINE,
             "policy mcp_write: off",
+            "policy write: on",
             "ADT HTTP configured: https://***:443",
             "RFC SADT configured: *** system 00",
             "ADT HTTP probe: ok (HTTP 200)",
@@ -493,6 +494,7 @@ fn an_rfc_only_connection_skips_the_adt_probe_and_reports_it() {
             "policy foreign inactive: reject",
             DENIED_LINE,
             "policy mcp_write: off",
+            "policy write: on",
             "ADT HTTP: not configured",
             "RFC SADT configured: *** system 02",
             "ADT HTTP probe: not run (ADT not configured)",
@@ -1218,8 +1220,9 @@ fn doctor_with_policies(policies: &str) -> Exit {
 
 #[test]
 fn doctor_prints_the_effective_policy_lines() {
-    let exit =
-        doctor_with_policies(r#"{"read_table_denied":["usr02","Custom_T"],"mcp_write":"token"}"#);
+    let exit = doctor_with_policies(
+        r#"{"read_table_denied":["usr02","Custom_T"],"mcp_write":"token","write":"off"}"#,
+    );
     let lines = exit.stdout.lines().collect::<Vec<_>>();
 
     assert!(
@@ -1232,6 +1235,7 @@ fn doctor_prints_the_effective_policy_lines() {
         "{}",
         exit.stdout
     );
+    assert!(lines.contains(&"policy write: off"), "{}", exit.stdout);
     assert!(!exit.stdout.contains("secret-pw"));
 }
 
