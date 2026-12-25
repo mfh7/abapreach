@@ -9,13 +9,14 @@ use crate::operation::deploy::{
 };
 use crate::operation::dictionary::PreviewError;
 use crate::operation::msag::{check_language, open_language_session, read_message_class, render};
-use crate::operation::msag_lookup::{Findings, lookup};
+use crate::operation::msag_lookup::{Findings, long_text_rows, lookup};
 use crate::operation::msag_plan::{ParsedFile, Plan, plan};
 use crate::operation::msag_put::put_body;
 use crate::operation::msag_simulate::{Pass, first_session};
 use crate::operation::text::squeeze;
 use crate::operation::transport_request::check_open_request;
 use crate::transport::{Request, Response, SadtTransport, TransportError};
+use std::collections::{BTreeMap, BTreeSet};
 const CHANGED: &str = "STOP: the message class, its translations or its long texts changed since the first read: nothing was written";
 const BEFORE: &str = "CANCELED: interrupted before the lock was taken";
 const HELD: &str = "CANCELED: interrupted while the lock was held";
@@ -160,15 +161,31 @@ pub fn deploy(
                 if let Some(line) = transport_line {
                     report.push(line);
                 }
+                let proof = match &written.back {
+                    Ok(back) => Some(prove_after_put(
+                        &class,
+                        &back.class,
+                        &pass.plan,
+                        name,
+                        pass.backend,
+                        &pass.master,
+                        conn,
+                        factories,
+                        &findings.long_text_rows,
+                    )),
+                    Err(_) => None,
+                };
                 let code = result_lines(
                     &mut report,
                     written.sent.as_ref(),
                     &written.back,
                     &pass.live_hash,
+                    proof.as_ref(),
                 );
                 let mut end = stop(String::new(), code);
                 append_note(&mut end.stderr, close_note);
                 append_note(&mut end.stderr, written.extra_note);
+                append_note(&mut end.stderr, proof.and_then(|p| p.note));
                 Ok(end)
             };
             let mut end = check().unwrap_or_else(|e| e);
@@ -197,9 +214,15 @@ fn preview_reason(error: PreviewError) -> String {
         PreviewError::Failed { message, .. } => message,
     }
 }
+struct Back {
+    class: MessageClass,
+    plan: Plan,
+    hash: String,
+}
+
 struct Written {
     sent: Option<Response>,
-    back: Result<(Plan, String), String>,
+    back: Result<Back, String>,
     extra_note: Option<String>,
 }
 fn send_and_read_back(
@@ -236,11 +259,21 @@ fn send_and_read_back(
         extra_note,
     })
 }
+struct Proof {
+    flags: Vec<String>,
+    long_texts: Vec<String>,
+    warning: Option<String>,
+    note: Option<String>,
+}
+
+const PARTIAL_HEADER: &str = "PARTIAL: the message class still differs from the file after the PUT as listed below (flag and long text lines: before -> after); check with read before retrying";
+
 fn result_lines(
     report: &mut Vec<String>,
     sent: Option<&Response>,
-    back: &Result<(Plan, String), String>,
+    back: &Result<Back, String>,
     live_hash: &str,
+    proof: Option<&Proof>,
 ) -> i32 {
     match back {
         Err(reason) => {
@@ -249,17 +282,21 @@ fn result_lines(
             ));
             1
         }
-        Ok((back_plan, hash)) => {
-            if *back_plan == Plan::default() {
-                report.push(if sent.is_some_and(|response| (200..300).contains(&response.status)) {
+        Ok(back) => {
+            let proof = proof.expect("a readable read back has its proof");
+            let differs = !proof.flags.is_empty() || !proof.long_texts.is_empty();
+            let ok = sent.is_some_and(|response| (200..300).contains(&response.status));
+            let mut lines = Vec::new();
+            let code = if back.plan == Plan::default() && !differs {
+                lines.push(if ok {
                     "ACTIVE".to_owned()
                 } else {
                     "ACTIVE (reconciled): the message class equals the file; check with read before retrying".to_owned()
                 });
-                report.push(format!("hash {hash}"));
-                i32::from(!sent.is_some_and(|response| (200..300).contains(&response.status)))
-            } else if hash == live_hash {
-                let line = match sent {
+                lines.push(format!("hash {}", back.hash));
+                i32::from(!ok)
+            } else if back.plan != Plan::default() && back.hash == live_hash && !differs {
+                lines.push(match sent {
                     Some(response) if !(200..300).contains(&response.status) => {
                         match sap_text(response) {
                             Some(text) => format!(
@@ -270,18 +307,180 @@ fn result_lines(
                         }
                     }
                     _ => "REJECTED: the message class is unchanged after the PUT; check with read before retrying".to_owned(),
-                };
-                report.push(line);
+                });
                 1
             } else {
-                report.push("PARTIAL: the message class equals neither the file nor the first read; check with read before retrying".to_owned());
-                report.extend(
-                    crate::operation::msag_report::report(back_plan, &Findings::default()).lines,
-                );
+                lines.push(PARTIAL_HEADER.to_owned());
+                if back.plan != Plan::default() {
+                    lines.extend(
+                        crate::operation::msag_report::report(&back.plan, &Findings::default())
+                            .lines,
+                    );
+                }
+                lines.extend(proof.flags.iter().cloned());
+                lines.extend(proof.long_texts.iter().cloned());
                 1
+            };
+            if let Some(warning) = &proof.warning {
+                lines.push(warning.clone());
+                report.extend(lines);
+                return 1;
             }
+            report.extend(lines);
+            code
         }
     }
+}
+#[allow(clippy::too_many_arguments)]
+fn prove_after_put(
+    locked: &MessageClass,
+    back: &MessageClass,
+    plan: &Plan,
+    name: &str,
+    backend: BackendKind,
+    master: &str,
+    conn: &Connection,
+    factories: &mut dyn Factories,
+    before: &BTreeMap<String, BTreeSet<(String, String)>>,
+) -> Proof {
+    let flags = flag_differences(locked, back, plan);
+    let mut proof = Proof {
+        flags,
+        long_texts: Vec::new(),
+        warning: None,
+        note: None,
+    };
+    if plan.added.is_empty() && plan.changed.is_empty() && plan.deleted.is_empty() {
+        return proof;
+    }
+    let after = match open_language_session(backend, master, conn, factories) {
+        Ok(mut c) => {
+            let rows = long_text_rows(&mut *c, name, plan, &conn.policies);
+            proof.note = end_session(&mut *c);
+            rows
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    match after {
+        Ok(after) => proof.long_texts = long_text_differences(plan, back, before, &after),
+        Err(reason) => proof.warning = Some(format!("W: long texts not checked ({reason})")),
+    }
+    proof
+}
+fn flag_text(flag: Option<&str>) -> String {
+    match flag {
+        Some(value) => format!("\"{value}\""),
+        None => "none".to_owned(),
+    }
+}
+fn flag_differences(locked: &MessageClass, back: &MessageClass, plan: &Plan) -> Vec<String> {
+    let back_by_number: BTreeMap<&str, &crate::adt::MessageClassMessage> = back
+        .messages
+        .iter()
+        .map(|message| (message.number.as_str(), message))
+        .collect();
+    let added: BTreeSet<&str> = plan
+        .added
+        .iter()
+        .map(|(number, _)| number.as_str())
+        .collect();
+    let numbers: BTreeSet<&str> = locked
+        .messages
+        .iter()
+        .map(|message| message.number.as_str())
+        .filter(|number| back_by_number.contains_key(number))
+        .chain(
+            added
+                .iter()
+                .copied()
+                .filter(|number| back_by_number.contains_key(number)),
+        )
+        .collect();
+    let mut lines = Vec::new();
+    for number in numbers {
+        let before = locked.messages.iter().find(|m| m.number == number);
+        let after = back_by_number[number];
+        let before_flag = before.and_then(|m| m.self_explainatory.as_deref());
+        let after_flag = after.self_explainatory.as_deref();
+        let differs = if added.contains(number) {
+            after_flag != Some("false")
+        } else {
+            before_flag != after_flag
+        };
+        if differs {
+            lines.push(format!(
+                "flag {number}: selfexplainatory {} -> {}",
+                flag_text(before_flag),
+                flag_text(after_flag)
+            ));
+        }
+    }
+    lines
+}
+fn clean_rows(rows: Option<&BTreeSet<(String, String)>>) -> BTreeSet<(String, String)> {
+    rows.map(|rows| {
+        rows.iter()
+            .filter(|(_, state)| !state.eq_ignore_ascii_case("N"))
+            .cloned()
+            .collect()
+    })
+    .unwrap_or_default()
+}
+fn rows_text(rows: &BTreeSet<(String, String)>) -> String {
+    if rows.is_empty() {
+        return "none".to_owned();
+    }
+    rows.iter()
+        .map(|(language, state)| format!("{language} {state}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+fn long_text_differences(
+    plan: &Plan,
+    back: &MessageClass,
+    before: &BTreeMap<String, BTreeSet<(String, String)>>,
+    after: &BTreeMap<String, BTreeSet<(String, String)>>,
+) -> Vec<String> {
+    let deleted: BTreeSet<&str> = plan
+        .deleted
+        .iter()
+        .map(|(number, _)| number.as_str())
+        .collect();
+    let added: BTreeSet<&str> = plan
+        .added
+        .iter()
+        .map(|(number, _)| number.as_str())
+        .collect();
+    let present: BTreeSet<&str> = back
+        .messages
+        .iter()
+        .map(|message| message.number.as_str())
+        .collect();
+    let numbers: BTreeSet<String> = plan
+        .added
+        .iter()
+        .map(|(number, _)| number.clone())
+        .chain(plan.changed.iter().map(|(number, ..)| number.clone()))
+        .chain(plan.deleted.iter().map(|(number, _)| number.clone()))
+        .collect();
+    let mut lines = Vec::new();
+    for number in numbers {
+        let gone = deleted.contains(number.as_str()) && !present.contains(number.as_str());
+        let there = added.contains(number.as_str()) && present.contains(number.as_str());
+        if gone || there {
+            continue;
+        }
+        let before = clean_rows(before.get(&number));
+        let after = clean_rows(after.get(&number));
+        if before != after {
+            lines.push(format!(
+                "long text {number}: {} -> {}",
+                rows_text(&before),
+                rows_text(&after)
+            ));
+        }
+    }
+    lines
 }
 fn read_back(
     transport: &mut dyn SadtTransport,
@@ -289,13 +488,17 @@ fn read_back(
     file: &ParsedFile,
     backend: BackendKind,
     master: &str,
-) -> Result<(Plan, String), String> {
+) -> Result<Back, String> {
     let class = read_class(transport, name).map_err(preview_reason)?;
     check_language(&class, master, backend).map_err(preview_reason)?;
     let back = plan(file, &class)?;
     let hash = render(&class)?;
 
-    Ok((back, hash.hash))
+    Ok(Back {
+        class,
+        plan: back,
+        hash: hash.hash,
+    })
 }
 fn choose_request(lock: &LockInfo, tr: Option<&str>) -> Result<Option<String>, End> {
     let corrnr = lock.corrnr.as_str();

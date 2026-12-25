@@ -63,6 +63,9 @@ pub struct Findings {
     pub deleted_other_id: BTreeSet<String>,
     /// Case (g): changed, no T100U row.
     pub changed_without_t100u: BTreeSet<String>,
+    /// Each added, changed and deleted number with the `DOKIL` long-text header rows
+    /// `(LANGU, DOKSTATE)` read for it, including `N` rows.
+    pub long_text_rows: BTreeMap<String, BTreeSet<(String, String)>>,
 }
 
 fn t100_statement(name: &str, master_key: &str, numbers: &[String]) -> String {
@@ -120,6 +123,9 @@ pub fn lookup(
     }
     for number in &all {
         findings.languages.insert(number.clone(), BTreeSet::new());
+        findings
+            .long_text_rows
+            .insert(number.clone(), BTreeSet::new());
     }
     let numbers: Vec<String> = all.iter().cloned().collect();
 
@@ -177,6 +183,11 @@ pub fn lookup(
             if matches!(flag.as_str(), "1" | "2") {
                 dokil_flags.insert(number.to_owned());
             }
+            findings
+                .long_text_rows
+                .entry(number.to_owned())
+                .or_default()
+                .insert((language, state));
         }
     }
 
@@ -232,4 +243,37 @@ pub fn lookup(
         }
     }
     Ok(findings)
+}
+
+/// Reads the filtered `DOKIL` rows of every number of `plan` in `name` and returns the
+/// `(LANGU, DOKSTATE)` rows per number, including `N` rows. A refused, failed or incomplete
+/// statement returns its reason; no later statement runs.
+pub fn long_text_rows(
+    transport: &mut dyn SadtTransport,
+    name: &str,
+    plan: &Plan,
+    policies: &Policies,
+) -> Result<BTreeMap<String, BTreeSet<(String, String)>>, String> {
+    let all = numbers(plan);
+    let mut rows: BTreeMap<String, BTreeSet<(String, String)>> = all
+        .iter()
+        .map(|number| (number.clone(), BTreeSet::new()))
+        .collect();
+    let numbers: Vec<String> = all.into_iter().collect();
+    for chunk in numbers.chunks(CHUNK_NUMBERS) {
+        let text = dokil_select(name, chunk, false);
+        let data = run_select(transport, "DOKIL", &text, policies)?;
+        let objects = column(&data, "DOKIL", "OBJECT")?;
+        let languages = column(&data, "DOKIL", "LANGU")?;
+        let states = column(&data, "DOKIL", "DOKSTATE")?;
+        for ((object, language), state) in objects.into_iter().zip(languages).zip(states) {
+            let Some(number) = object.strip_prefix(name) else {
+                continue;
+            };
+            if let Some(entry) = rows.get_mut(number) {
+                entry.insert((language, state));
+            }
+        }
+    }
+    Ok(rows)
 }

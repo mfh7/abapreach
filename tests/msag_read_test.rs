@@ -224,6 +224,18 @@ fn class_with_package(text: &str) -> String {
         r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:description="Text" adtcore:language="EN" adtcore:masterLanguage="EN"><adtcore:packageRef adtcore:name="ZPKG"/>{messages}</mc:messageClass>"#
     )
 }
+fn class_of(rows: &[(&str, &str, &str)]) -> String {
+    class_named("Text", rows)
+}
+fn class_named(description: &str, rows: &[(&str, &str, &str)]) -> String {
+    let messages: String = rows
+        .iter()
+        .map(|(number, text, flag)| flagged(number, text, flag))
+        .collect();
+    format!(
+        r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:description="{description}" adtcore:language="EN" adtcore:masterLanguage="EN"><adtcore:packageRef adtcore:name="ZPKG"/>{messages}</mc:messageClass>"#
+    )
+}
 fn reply_with_package(package: &str) -> String {
     format!(
         r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:description="Text" adtcore:language="EN" adtcore:masterLanguage="EN">{package}</mc:messageClass>"#
@@ -394,6 +406,26 @@ fn b_write_replies(lock: Reply, live: &str, put: Reply, back: Reply) -> Vec<Repl
     r.push(put);
     r.push(back);
     r.push(ok(""));
+    r
+}
+fn long_texts(rows: &[(&str, &str, &str, &str)]) -> Vec<Reply> {
+    statement("DOKIL", dokil_rows(rows))
+}
+fn lookup_with(changed: bool, rows: &[(&str, &str, &str, &str)]) -> Vec<Reply> {
+    let mut r = Vec::new();
+    r.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
+    if changed {
+        r.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    }
+    r.extend(long_texts(rows));
+    r
+}
+fn deleted_lookup(rows: &[(&str, &str, &str, &str)]) -> Vec<Reply> {
+    let mut r = lookup_with(false, rows);
+    r.extend(statement(
+        "DOKIL",
+        empty(&["OBJECT", "ID", "LANGU", "DOKSTATE", "SELFDEF"]),
+    ));
     r
 }
 fn deploy_call(
@@ -1977,13 +2009,13 @@ fn msag_deploy_writes_one_put_under_the_lock_and_reads_it_back() {
     let old_hash = rendered(&live).hash;
     let new_hash = rendered(&updated).hash;
     for (local, corrnr, c, transport, sessions) in [
-        (true, "", None, None, 2),
+        (true, "", None, None, 3),
         (
             false,
             TR,
             Some(open_request(TR, "D", "user")),
             Some(format!("transport request {TR}")),
-            3,
+            4,
         ),
     ] {
         let mut rig = make_rig("{}");
@@ -1997,6 +2029,7 @@ fn msag_deploy_writes_one_put_under_the_lock_and_reads_it_back() {
         if let Some(c) = c {
             rig.rfc_replies(vec![c]);
         }
+        rig.rfc_replies(long_texts(&[]));
         let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
         let mut want = vec![CHANGED_LINE.to_owned(), format!("live hash {old_hash}")];
         if let Some(line) = transport {
@@ -2042,7 +2075,7 @@ fn msag_deploy_writes_one_put_under_the_lock_and_reads_it_back() {
         assert_eq!(gets.len(), 2, "{calls:?}");
         assert!(gets[0] < put && put < gets[1] && gets[1] < unlock);
         assert!(select_count(&calls[lock..put]) > 0);
-        assert_eq!(select_count(&calls[put..unlock]), 0);
+        assert_eq!(select_count(&calls[put..unlock]), 1);
         assert_eq!(calls.iter().filter(|call| call.method == "PUT").count(), 1);
         assert!(calls[unlock].uri.ends_with("lockHandle=h%2B1%2F%3D"));
     }
@@ -2108,6 +2141,7 @@ fn msag_deploy_reports_rejected_when_the_read_back_equals_the_first_read() {
             put,
             ok(&live),
         ));
+        rig.rfc_replies(long_texts(&[]));
         let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
         let want = format!("{CHANGED_LINE}\nlive hash {}\n{line}", rendered(&live).hash);
         assert_exit(&exit, 1, "");
@@ -2135,11 +2169,12 @@ fn msag_deploy_reconciles_a_refused_or_lost_put_that_applied() {
         Ok(Response::text(403, "<exc/>")),
         ok(&updated),
     ));
+    rig.rfc_replies(long_texts(&[]));
     let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
     assert_exit(&exit, 1, "");
     assert_eq!(exit.stdout, want);
-    assert_eq!(rig.fake.log.rfc.borrow().len(), 2);
-    assert_eq!(rig.fake.log.closes.get(), 2);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 3);
+    assert_eq!(rig.fake.log.closes.get(), 3);
 
     let mut rig = make_rig("{}");
     rig.rfc_replies(a_replies(&live));
@@ -2149,11 +2184,15 @@ fn msag_deploy_reconciles_a_refused_or_lost_put_that_applied() {
     b.push(ok(""));
     rig.rfc_replies(b);
     rig.rfc_replies(vec![ok(&updated)]);
+    rig.rfc_replies(long_texts(&[]));
     let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
     assert_exit(&exit, 1, "");
     assert_eq!(exit.stdout, want);
-    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN", "EN", "EN"]);
-    assert_eq!(rig.fake.log.closes.get(), 3);
+    assert_eq!(
+        rig.fake.log.rfc.borrow().as_slice(),
+        &["EN", "EN", "EN", "EN"]
+    );
+    assert_eq!(rig.fake.log.closes.get(), 4);
     let calls = logged(&rig);
     let put = calls.iter().position(|call| call.method == "PUT").unwrap();
     let unlock = calls
@@ -2181,9 +2220,10 @@ fn msag_deploy_reports_partial_when_the_read_back_differs_or_fails() {
         ok(""),
         ok(&other),
     ));
+    rig.rfc_replies(long_texts(&[]));
     let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
     let want = format!(
-        "{CHANGED_LINE}\nlive hash {}\nPARTIAL: the message class equals neither the file nor the first read; check with read before retrying\nchanged 001: \"Other\" -> \"New\"",
+        "{CHANGED_LINE}\nlive hash {}\nPARTIAL: the message class still differs from the file after the PUT as listed below (flag and long text lines: before -> after); check with read before retrying\nchanged 001: \"Other\" -> \"New\"",
         rendered(&live).hash
     );
     assert_exit(&exit, 1, "");
@@ -2273,6 +2313,7 @@ fn msag_deploy_finishes_the_read_back_when_cancelled_after_the_put() {
     b.push(ok(""));
     rig.rfc_replies(b);
     rig.rfc_replies(vec![ok(&updated)]);
+    rig.rfc_replies(long_texts(&[]));
     let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
     let want = format!(
         "{CHANGED_LINE}\nlive hash {}\nACTIVE (reconciled): the message class equals the file; check with read before retrying\nhash {}",
@@ -2281,8 +2322,8 @@ fn msag_deploy_finishes_the_read_back_when_cancelled_after_the_put() {
     );
     assert_exit(&exit, 1, "");
     assert_eq!(exit.stdout, want);
-    assert_eq!(rig.fake.log.rfc.borrow().len(), 3);
-    assert_eq!(rig.fake.log.closes.get(), 3);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 4);
+    assert_eq!(rig.fake.log.closes.get(), 4);
     assert!(logged(&rig).last().unwrap().uri.contains("_action=UNLOCK"));
 }
 #[test]
@@ -2299,6 +2340,7 @@ fn msag_deploy_over_stateless_http_goes_to_rfc_and_locks_there() {
         ok(""),
         ok(&updated),
     ));
+    rig.rfc_replies(long_texts(&[]));
     let file = parsed("E", "Text", &[("001", "New")]);
     let exit = deploy_call(&mut rig, &file, None, None);
     assert_exit(&exit, 0, NOTE_RFC_SWITCH);
@@ -2308,7 +2350,7 @@ fn msag_deploy_over_stateless_http_goes_to_rfc_and_locks_there() {
         "{}",
         exit.stdout
     );
-    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN", "EN"]);
+    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN", "EN", "EN"]);
     let calls = logged(&rig);
     assert!(calls[..2].iter().all(|c| c.method == "GET") && has(&calls[2..], "_action=LOCK"));
     assert_eq!(calls.iter().filter(|call| call.method == "PUT").count(), 1);
@@ -2435,6 +2477,7 @@ fn msag_deploy_reports_a_lock_not_taken_or_not_released() {
     b.push(Ok(Response::text(500, "<exc/>")));
     rig.rfc_replies(b);
     rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    rig.rfc_replies(long_texts(&[]));
     let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
     let want = format!(
         "{CHANGED_LINE}\nlive hash {}\ntransport request {TR}\nACTIVE\nhash {}",
@@ -2488,6 +2531,7 @@ fn msag_deploy_checks_the_request_of_the_lock_or_tr_in_a_third_session() {
             ok(&updated),
         ));
         rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+        rig.rfc_replies(long_texts(&[]));
         let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), tr);
         let want = format!(
             "{CHANGED_LINE}\nlive hash {}\n{line}\nACTIVE\nhash {}",
@@ -2496,8 +2540,8 @@ fn msag_deploy_checks_the_request_of_the_lock_or_tr_in_a_third_session() {
         );
         assert_exit(&exit, 0, "");
         assert_eq!(exit.stdout, want);
-        assert_eq!(rig.fake.log.rfc.borrow().len(), 3);
-        assert_eq!(rig.fake.log.closes.get(), 3);
+        assert_eq!(rig.fake.log.rfc.borrow().len(), 4);
+        assert_eq!(rig.fake.log.closes.get(), 4);
         let calls = logged(&rig);
         let body = format!("FROM E070 WHERE TRKORR IN ( '{TR}' )");
         let reads: Vec<String> = calls
@@ -2691,4 +2735,227 @@ fn msag_deploy_stops_on_an_unreadable_lock_reply() {
     );
     assert!(!has(&logged(&rig), "_action=UNLOCK"));
     assert_eq!(rig.fake.log.closes.get(), 2);
+}
+
+const PARTIAL: &str = "PARTIAL: the message class still differs from the file after the PUT as listed below (flag and long text lines: before -> after); check with read before retrying";
+
+#[test]
+fn msag_deploy_reports_partial_when_a_flag_differs_after_the_put() {
+    let live = class_of(&[("001", "Old", "true")]);
+    let back = class_of(&[("001", "New", "false")]);
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h1", true, ""),
+        &live,
+        ok(""),
+        ok(&back),
+    ));
+    rig.rfc_replies(long_texts(&[]));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "{CHANGED_LINE}\nlive hash {}\n{PARTIAL}\nflag 001: selfexplainatory \"true\" -> \"false\"",
+        rendered(&live).hash
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+
+    let live = class_of(&[]);
+    let back = class_of(&[("001", "New", "true")]);
+    let mut rig = make_rig("{}");
+    let mut a = vec![ok(&live)];
+    a.extend(lookup_with(false, &[]));
+    rig.rfc_replies(a);
+    let mut b = vec![lock_reply("h2", true, ""), ok(&live)];
+    b.extend(lookup_with(false, &[]));
+    b.extend([ok(""), ok(&back), ok("")]);
+    rig.rfc_replies(b);
+    rig.rfc_replies(long_texts(&[]));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "added 001: \"New\"\nlive hash {}\n{PARTIAL}\nflag 001: selfexplainatory none -> \"true\"",
+        rendered(&live).hash
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+}
+
+#[test]
+fn msag_deploy_reports_partial_when_a_long_text_differs_after_the_put() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let before = [("ZMSG001", "E", "A", ""), ("ZMSG001", "D", "A", "")];
+    let mut rig = make_rig("{}");
+    let mut a = vec![ok(&live)];
+    a.extend(lookup_with(true, &before));
+    rig.rfc_replies(a);
+    let mut b = vec![lock_reply("h1", true, ""), ok(&live)];
+    b.extend(lookup_with(true, &before));
+    b.extend([ok(""), ok(&updated), ok("")]);
+    rig.rfc_replies(b);
+    rig.rfc_replies(long_texts(&[]));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "{CHANGED_LINE}\nlive hash {}\n{PARTIAL}\nlong text 001: D A, E A -> none",
+        rendered(&live).hash
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+
+    let file = parsed("E", "Text", &[]);
+    let before = [("ZMSG001", "E", "A", "")];
+    let mut rig = make_rig("{}");
+    let mut a = vec![ok(&live)];
+    a.extend(deleted_lookup(&before));
+    rig.rfc_replies(a);
+    let mut b = vec![lock_reply("h2", true, ""), ok(&live)];
+    b.extend(deleted_lookup(&before));
+    b.extend([Ok(Response::text(403, "<exc/>")), ok(&live), ok("")]);
+    rig.rfc_replies(b);
+    rig.rfc_replies(long_texts(&[]));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "deleted 001: \"Old\"\nW: 001: deleted, it has a long text: release 758 removes it, 740 keeps the rows\nlive hash {}\n{PARTIAL}\ndeleted 001: \"Old\"\nlong text 001: E A -> none",
+        rendered(&live).hash
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+}
+
+#[test]
+fn msag_deploy_passes_long_text_changes_of_a_gone_or_added_number() {
+    let live = class_of(&[("001", "Old", "false"), ("003", "Gone", "false")]);
+    let updated = class_of(&[("001", "New", "false"), ("004", "New4", "false")]);
+    let file = parsed("E", "Text", &[("001", "New"), ("004", "New4")]);
+    let before = [("ZMSG001", "D", "N", ""), ("ZMSG003", "E", "A", "")];
+    let after = [("ZMSG001", "D", "N", ""), ("ZMSG004", "E", "A", "")];
+    let deletion = statement(
+        "DOKIL",
+        empty(&["OBJECT", "ID", "LANGU", "DOKSTATE", "SELFDEF"]),
+    );
+    let mut rig = make_rig("{}");
+    let mut a = vec![ok(&live)];
+    a.extend(lookup_with(true, &before));
+    a.extend(deletion.clone());
+    rig.rfc_replies(a);
+    let mut b = vec![lock_reply("h1", true, ""), ok(&live)];
+    b.extend(lookup_with(true, &before));
+    b.extend(deletion);
+    b.extend([ok(""), ok(&updated), ok("")]);
+    rig.rfc_replies(b);
+    rig.rfc_replies(long_texts(&after));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    assert_exit(&exit, 0, "");
+    assert!(
+        exit.stdout
+            .ends_with(&format!("ACTIVE\nhash {}", rendered(&updated).hash)),
+        "{}",
+        exit.stdout
+    );
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 3);
+    assert_eq!(rig.fake.log.closes.get(), 3);
+}
+
+#[test]
+fn msag_deploy_reports_long_texts_not_checked() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let base = format!(
+        "{CHANGED_LINE}\nlive hash {}\nACTIVE\nhash {}",
+        rendered(&live).hash,
+        rendered(&updated).hash
+    );
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h1", true, ""),
+        &live,
+        ok(""),
+        ok(&updated),
+    ));
+    rig.fake
+        .rfc
+        .push_back(Err(TransportError::PreSendConnectivity(
+            "long text logon failed".into(),
+        )));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    assert_exit(&exit, 1, "");
+    assert_eq!(
+        exit.stdout,
+        format!(
+            "{base}\nW: long texts not checked (pre-send connectivity failure: long text logon failed)"
+        )
+    );
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 3);
+    assert_eq!(rig.fake.log.closes.get(), 2);
+
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h2", true, ""),
+        &live,
+        ok(""),
+        ok(&updated),
+    ));
+    rig.rfc_replies(statement("DOKIL", Ok(Response::text(500, "<exc/>"))));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    assert_exit(&exit, 1, "");
+    assert_eq!(
+        exit.stdout,
+        format!("{base}\nW: long texts not checked (DOKIL: HTTP 500)")
+    );
+    assert_eq!(rig.fake.log.closes.get(), 3);
+}
+
+#[test]
+fn msag_deploy_sends_no_statement_after_a_put_without_message_changes() {
+    let live = class_named("Old", &[("001", "Old", "false")]);
+    let updated = class_named("New", &[("001", "Old", "false")]);
+    let file = parsed("E", "New", &[("001", "Old")]);
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(vec![ok(&live)]);
+    rig.rfc_replies(vec![
+        lock_reply("h1", true, ""),
+        ok(&live),
+        ok(""),
+        ok(&updated),
+        ok(""),
+    ]);
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "description: \"Old\" -> \"New\"\nlive hash {}\nACTIVE\nhash {}",
+        rendered(&live).hash,
+        rendered(&updated).hash
+    );
+    assert_exit(&exit, 0, "");
+    assert_eq!(exit.stdout, want);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 2);
+    assert_eq!(rig.fake.log.closes.get(), 2);
+    assert_eq!(select_count(&logged(&rig)), 0);
+}
+
+#[test]
+fn msag_deploy_stops_when_a_long_text_row_changes_under_the_lock() {
+    let live = class_with_package("Old");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let before = [("ZMSG001", "E", "A", "")];
+    let after = [("ZMSG001", "E", "N", "")];
+    let mut rig = make_rig("{}");
+    let mut a = vec![ok(&live)];
+    a.extend(lookup_with(true, &before));
+    rig.rfc_replies(a);
+    let mut b = vec![lock_reply("h1", true, ""), ok(&live)];
+    b.extend(lookup_with(true, &after));
+    b.push(ok(""));
+    rig.rfc_replies(b);
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    assert_exit(&exit, 2, STOP_CHANGED);
+    assert_eq!(exit.stdout, CHANGED_LINE);
+    let calls = logged(&rig);
+    assert!(!calls.iter().any(|call| call.method == "PUT"));
+    assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 2);
 }
