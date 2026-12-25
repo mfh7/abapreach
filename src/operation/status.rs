@@ -1,4 +1,4 @@
-//! Object state for `status`: the inactive entry of one object.
+//! Object state for `status`: the inactive entry and the last change of one object.
 
 use crate::backend::Failure;
 use crate::operation::dictionary::PreviewError;
@@ -10,12 +10,14 @@ use crate::operation::transport_check::{
 use crate::operation::transport_inactive::inactive_objects;
 use crate::policy::Policies;
 use crate::transport::SadtTransport;
+use std::collections::BTreeMap;
 
 const LISTED: &str = "INACTIVE: listed in SAP's list of inactive objects (DWINACTIV)";
 const NONE: &str = "INACTIVE: no entry in SAP's list of inactive objects (DWINACTIV)";
 const TOKENS: [&str; 8] = [
     "PROG", "FUNC", "CLAS", "INTF", "DOMA", "DTEL", "TABL", "TTYP",
 ];
+const SRC: &str = "SELECT PROGNAME, R3STATE, UNAM, UDAT, UTIME FROM REPOSRC WHERE PROGNAME";
 
 /// The object types `status` reads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,10 +32,11 @@ pub enum Kind {
     Ttyp,
 }
 
-/// The inactive entry of one object.
+/// The inactive entry and the last-change lines of one object.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObjectState {
     pub inactive: Vec<String>,
+    pub last_change: Vec<String>,
 }
 
 fn checked(error: CheckError) -> PreviewError {
@@ -60,11 +63,23 @@ fn reason(error: &PreviewError) -> String {
     }
 }
 
-fn unknown(reason: &str) -> String {
-    printable(&format!("INACTIVE: UNKNOWN: {reason}"))
+fn unknown(label: &str, reason: &str) -> String {
+    printable(&format!("{label}: UNKNOWN: {reason}"))
 }
 
-/// Reads the inactive entry of `kind` `name`.
+/// Turns a failed read into one `UNKNOWN` line for its part; a connectivity or logon failure
+/// stays an error.
+fn part(
+    result: Result<Vec<String>, PreviewError>,
+    label: &str,
+) -> Result<Vec<String>, PreviewError> {
+    match result {
+        Err(error) if !fatal(&error) => Ok(vec![unknown(label, &reason(&error))]),
+        other => other,
+    }
+}
+
+/// Reads the inactive entry and the last change of `kind` `name`.
 pub fn object_state(
     transport: &mut dyn SadtTransport,
     kind: Kind,
@@ -79,35 +94,44 @@ pub fn object_state(
             TOKENS[kind as usize]
         )));
     }
-    let group = match kind {
+    let (group, include) = match kind {
         Kind::Func => match tfdir(transport, &name, policies) {
-            Ok(Some(group)) => Some(group),
+            Ok(Some((group, include))) => (Some(group), include),
             Ok(None) => {
                 return Ok(ObjectState {
                     inactive: vec![NONE.to_owned()],
+                    last_change: vec![no_row("active"), no_row("inactive")],
                 });
             }
             Err(error) if fatal(&error) => return Err(error),
             Err(error) => {
                 return Ok(ObjectState {
-                    inactive: vec![unknown(&reason(&error))],
+                    inactive: vec![unknown("INACTIVE", &reason(&error))],
+                    last_change: vec![unknown("LAST CHANGE", &reason(&error))],
                 });
             }
         },
-        _ => None,
+        _ => (None, String::new()),
     };
-    let inactive = match inactive_part(transport, kind, &name, group.as_deref(), policies) {
-        Err(error) if !fatal(&error) => vec![unknown(&reason(&error))],
-        other => other?,
-    };
-    Ok(ObjectState { inactive })
+    let inactive = part(
+        inactive_part(transport, kind, &name, group.as_deref(), policies),
+        "INACTIVE",
+    )?;
+    let last_change = part(
+        change_part(transport, kind, &name, &include, policies),
+        "LAST CHANGE",
+    )?;
+    Ok(ObjectState {
+        inactive,
+        last_change,
+    })
 }
 
 fn tfdir(
     transport: &mut dyn SadtTransport,
     name: &str,
     policies: &Policies,
-) -> Result<Option<String>, PreviewError> {
+) -> Result<Option<(String, String)>, PreviewError> {
     let text = format!("SELECT FUNCNAME, PNAME, INCLUDE FROM TFDIR WHERE FUNCNAME = '{name}'");
     let data = read(transport, "TFDIR", &text, policies)?;
     let pnames = values(&data, "PNAME").map_err(checked)?;
@@ -137,7 +161,11 @@ fn tfdir(
     {
         return bad(format!("TFDIR INCLUDE {suffix} is not 2 letters or digits"));
     }
-    Ok(Some(group))
+    let prefix = match group.strip_prefix('/').and_then(|r| r.split_once('/')) {
+        Some((space, local)) => format!("/{space}/L{local}"),
+        None => format!("L{group}"),
+    };
+    Ok(Some((group, format!("{prefix}U{suffix}"))))
 }
 
 fn inactive_part(
@@ -172,6 +200,80 @@ fn inactive_part(
     Ok(lines.iter().map(|line| printable(line)).collect())
 }
 
+fn change_part(
+    transport: &mut dyn SadtTransport,
+    kind: Kind,
+    name: &str,
+    include: &str,
+    policies: &Policies,
+) -> Result<Vec<String>, PreviewError> {
+    let ddic = matches!(kind, Kind::Doma | Kind::Dtel | Kind::Tabl | Kind::Ttyp);
+    let (table, key) = match kind {
+        Kind::Doma => ("DD01L", "DOMNAME"),
+        Kind::Dtel => ("DD04L", "ROLLNAME"),
+        Kind::Tabl => ("DD02L", "TABNAME"),
+        Kind::Ttyp => ("DD40L", "TYPENAME"),
+        _ => ("REPOSRC", ""),
+    };
+    let pool = matches!(kind, Kind::Clas | Kind::Intf).then(|| format!("{name:=<30}"));
+    let text = if ddic {
+        format!("SELECT AS4LOCAL, AS4USER, AS4DATE, AS4TIME FROM {table} WHERE {key} = '{name}'")
+    } else if let Some(pool) = &pool {
+        format!("{SRC} LIKE '{pool}%'")
+    } else {
+        let target = if kind == Kind::Func { include } else { name };
+        format!("{SRC} = '{target}'")
+    };
+    let data = read(transport, table, &text, policies)?;
+    let (state_column, user_column, date_column, time_column) = if ddic {
+        ("AS4LOCAL", "AS4USER", "AS4DATE", "AS4TIME")
+    } else {
+        ("R3STATE", "UNAM", "UDAT", "UTIME")
+    };
+    let states = values(&data, state_column).map_err(checked)?;
+    let users = values(&data, user_column).map_err(checked)?;
+    let dates = values(&data, date_column).map_err(checked)?;
+    let times = values(&data, time_column).map_err(checked)?;
+    let prog_names = match &pool {
+        Some(_) => Some(values(&data, "PROGNAME").map_err(checked)?),
+        None => None,
+    };
+    let inactive_state = if ddic { "N" } else { "I" };
+    let mut newest: BTreeMap<String, usize> = BTreeMap::new();
+    for index in 0..states.len() {
+        if let (Some(pool), Some(prog_names)) = (&pool, &prog_names)
+            && !prog_names[index].starts_with(pool)
+        {
+            continue;
+        }
+        let state = states[index].clone();
+        let is_newer = match newest.get(&state) {
+            Some(&old) => (&dates[index], &times[index]) > (&dates[old], &times[old]),
+            None => true,
+        };
+        if is_newer {
+            newest.insert(state, index);
+        }
+    }
+    let line = |label: &str, state: &str| match newest.get(state) {
+        Some(&index) => {
+            let user = users[index].as_str();
+            let user = if user.is_empty() { "-" } else { user };
+            format!(
+                "LAST CHANGE {label}: {} {} by {user}",
+                stamp(&dates[index], 8, '-'),
+                stamp(&times[index], 6, ':')
+            )
+        }
+        None => no_row(label),
+    };
+    let mut lines = vec![line("active", "A"), line("inactive", inactive_state)];
+    for state in newest.keys().filter(|x| *x != "A" && *x != inactive_state) {
+        lines.push(line(&format!("state {state}"), state));
+    }
+    Ok(lines.iter().map(|line| printable(line)).collect())
+}
+
 fn read(
     transport: &mut dyn SadtTransport,
     table: &str,
@@ -184,4 +286,22 @@ fn read(
         return Err(PreviewError::Rejected(incomplete.join("; ")));
     }
     Ok(data)
+}
+
+fn no_row(label: &str) -> String {
+    format!("LAST CHANGE {label}: no row")
+}
+
+/// `YYYYMMDD` becomes `YYYY-MM-DD` and `HHMMSS` becomes `HH:MM:SS`; other text prints as received.
+fn stamp(value: &str, digits: usize, separator: char) -> String {
+    if value.len() != digits || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.to_owned();
+    }
+    let (first, second) = if digits == 8 { (4, 6) } else { (2, 4) };
+    format!(
+        "{}{separator}{}{separator}{}",
+        &value[..first],
+        &value[first..second],
+        &value[second..]
+    )
 }
