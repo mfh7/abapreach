@@ -279,7 +279,7 @@ fn first_word(name: &str) -> Option<&str> {
 }
 
 /// The function group behind a function pool program `SAPL<FG>`, including a namespace.
-fn sapl_group(program: &str) -> Option<String> {
+pub(crate) fn sapl_group(program: &str) -> Option<String> {
     let local = match program.strip_prefix('/') {
         Some(rest) => rest.split_once('/')?.1,
         None => program,
@@ -555,7 +555,7 @@ pub(crate) fn owner_of(object: &str, name: &str) -> Owner {
     }
 }
 
-fn sapl_program(group: &str) -> String {
+pub(crate) fn sapl_program(group: &str) -> String {
     let split = group.strip_prefix('/').and_then(|r| r.split_once('/'));
     match split {
         Some((space, local)) => format!("/{space}/SAPL{local}"),

@@ -29,6 +29,7 @@ pub mod msag_plan;
 pub mod msag_put;
 pub mod msag_report;
 pub mod msag_simulate;
+pub mod package;
 pub mod payload;
 pub mod ping;
 pub mod quality;
