@@ -6,9 +6,9 @@
 use abapreach::transport::TransportError;
 use abapreach::transport::rfc::{
     AbapType, Cell, CellKind, ColumnRead, Direction, DynamicRfcApi, Env, FieldType, FunctionApi,
-    FunctionCall, FunctionInfo, FunctionResult, MAX_TYPED_STRING, ParameterType, RfcApi,
-    RfcEndpointRequest, RfcLibrary, RfcSymbols, TableRead, TableWrite, TypedCall, TypedFunction,
-    TypedParameter, TypedValue,
+    FunctionCall, FunctionInfo, FunctionResult, MAX_CALL_ROWS, MAX_TYPED_STRING, ParameterType,
+    RfcApi, RfcEndpointRequest, RfcLibrary, RfcSymbols, TableRead, TableWrite, TypedCall,
+    TypedFunction, TypedParameter, TypedValue,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -236,8 +236,13 @@ pub unsafe extern "C" fn RfcGetStructure(container: *mut c_void, name: *const c_
             None => return fail(info, 20, "structure read before the invoke"),
         }
     }
-    if typed_function(parent.function) { if parent.kind != 0 { return fail(info, 20, "bad structure"); }
-        return match parent.children.get(&name) { Some(child) => { *out = *child as *mut c_void; 0 }, None => fail(info, 20, "structure read before the invoke") }; }
+    if typed_function(parent.function) {
+        if parent.kind != 0 { return fail(info, 20, "bad structure"); }
+        let function = parent.function;
+        let child = *parent.children.entry(name).or_insert_with(|| node(1, function) as *mut Node);
+        *out = child as *mut c_void;
+        return 0;
+    }
     if parent.kind > 1 || strict(parent.function) {
         return fail(info, 20, "bad structure");
     }
@@ -251,8 +256,13 @@ pub unsafe extern "C" fn RfcGetStructure(container: *mut c_void, name: *const c_
 pub unsafe extern "C" fn RfcGetTable(container: *mut c_void, name: *const c_void, out: *mut *mut c_void, info: *mut c_void) -> c_int {
     let parent = at(container);
     let name = read(name);
-    if typed_function(parent.function) { if parent.kind != 0 { return fail(info, 20, "bad table"); }
-        return match parent.children.get(&name) { Some(child) => { *out = *child as *mut c_void; 0 }, None => fail(info, 20, "table read before the invoke") }; }
+    if typed_function(parent.function) {
+        if parent.kind != 0 { return fail(info, 20, "bad table"); }
+        let function = parent.function;
+        let child = *parent.children.entry(name).or_insert_with(|| node(2, function) as *mut Node);
+        *out = child as *mut c_void;
+        return 0;
+    }
     let allowed = if parent.function == FN_READ_TABLE {
         parent.kind == 0 && matches!(name.as_str(), "FIELDS" | "OPTIONS" | "DATA")
     } else if strict(parent.function) {
@@ -288,13 +298,14 @@ pub unsafe extern "C" fn RfcSetString(container: *mut c_void, name: *const c_voi
     let target = at(container);
     if typed_function(target.function) {
         SET_STRINGS.fetch_add(1, Ordering::SeqCst);
-        if target.kind != 0 { return fail(info, 20, "wrong type"); }
-        if matches!(name.as_str(), "IV_INT1" | "IV_INT2" | "IV_INT4") {
+        if !matches!(target.kind, 0 | 1 | 3) { return fail(info, 20, "wrong type"); }
+        if matches!(name.as_str(), "IV_INT1" | "IV_INT2" | "IV_INT4" | "I1" | "I2" | "I4" | "QTY") {
             let Ok(number) = value.parse::<i32>() else {
                 return fail_key(info, 22, "CONVERSION_FAILURE", &format!("{name} of type RFCTYPE_CHAR value={value} cannot be converted to type RFCTYPE_INT"));
             };
             target.fields.insert(name, Value::Int(number));
-        } else if matches!(name.as_str(), "IV_INT8" | "IV_PACKED" | "IV_FLOAT" | "IV_DEC16" | "IV_DEC34" | "IV_STRING") {
+        } else if matches!(name.as_str(), "IV_INT8" | "IV_PACKED" | "IV_FLOAT" | "IV_DEC16" | "IV_DEC34" | "IV_STRING"
+            | "I8" | "PACK" | "FLT" | "D16" | "D34" | "STR" | "NAME" | "AMOUNT") {
             target.fields.insert(name, Value::Text(value));
         } else {
             return fail(info, 20, "wrong type");
@@ -313,9 +324,13 @@ pub unsafe extern "C" fn RfcSetXString(container: *mut c_void, name: *const c_vo
     let target = at(container);
     if typed_function(target.function) {
         SET_XSTRINGS.fetch_add(1, Ordering::SeqCst);
-        if target.kind != 0 { return fail(info, 20, "wrong type"); }
         let name = read(name);
-        if name != "IV_XSTRING" { return fail(info, 20, "wrong type"); }
+        let allowed = match target.kind {
+            0 => name == "IV_XSTRING",
+            1 | 3 => matches!(name.as_str(), "XSTR" | "BLOB"),
+            _ => false,
+        };
+        if !allowed { return fail(info, 20, "wrong type"); }
         target.fields.insert(name, Value::Bytes(bytes));
         return 0;
     }
@@ -534,23 +549,67 @@ pub unsafe extern "C" fn RfcInvoke(_: *mut c_void, function: *mut c_void, info: 
         FN_REFUSED => { function.fields.insert("EV_GOOD".into(), Value::Text("ok".into())); 0 }
         FN_LIMITS => { let table = node(2, FN_LIMITS) as *mut Node; at(table as *mut c_void).huge = true; function.children.insert("ET_HUGE".into(), table); 0 }
         FN_INPUTS => {
-            let matched = text_is(function, "IV_TEXT", "abcd")
-                && text_is(function, "IV_NUMC", "00042")
-                && text_is(function, "IV_DATE", "20261225")
-                && text_is(function, "IV_TIME", "123456")
-                && int_is(function, "IV_INT1", 7)
-                && int_is(function, "IV_INT2", 300)
-                && int_is(function, "IV_INT4", -12345)
-                && text_is(function, "IV_INT8", "1234567890123")
-                && text_is(function, "IV_PACKED", "1234.56")
-                && text_is(function, "IV_FLOAT", "1.5E+02")
-                && text_is(function, "IV_DEC16", "0.123456789")
-                && text_is(function, "IV_DEC34", "1234567890.12345678901234")
-                && text_is(function, "IV_STRING", "a string longer than one char field")
-                && bytes_is(function, "IV_XSTRING", &[0, 1, 254, 255])
-                && bytes_is(function, "IV_RAW", &[0xde, 0xad, 0xbe, 0xef])
-                && text_is(function, "CV_CHANGE", "changed");
-            if !matched { return fail(info, 20, "typed input mismatch"); }
+            if function.fields.contains_key("IV_TEXT") {
+                let matched = text_is(function, "IV_TEXT", "abcd")
+                    && text_is(function, "IV_NUMC", "00042")
+                    && text_is(function, "IV_DATE", "20261225")
+                    && text_is(function, "IV_TIME", "123456")
+                    && int_is(function, "IV_INT1", 7)
+                    && int_is(function, "IV_INT2", 300)
+                    && int_is(function, "IV_INT4", -12345)
+                    && text_is(function, "IV_INT8", "1234567890123")
+                    && text_is(function, "IV_PACKED", "1234.56")
+                    && text_is(function, "IV_FLOAT", "1.5E+02")
+                    && text_is(function, "IV_DEC16", "0.123456789")
+                    && text_is(function, "IV_DEC34", "1234567890.12345678901234")
+                    && text_is(function, "IV_STRING", "a string longer than one char field")
+                    && bytes_is(function, "IV_XSTRING", &[0, 1, 254, 255])
+                    && bytes_is(function, "IV_RAW", &[0xde, 0xad, 0xbe, 0xef])
+                    && text_is(function, "CV_CHANGE", "changed");
+                if !matched { return fail(info, 20, "typed input mismatch"); }
+            }
+            if let Some(&child) = function.children.get("IV_STRUCT") {
+                let shape = at(child as *mut c_void);
+                let ok = shape.kind == 1 && shape.fields.len() == 5
+                    && text_is(shape, "CH", "head")
+                    && int_is(shape, "I4", -12)
+                    && text_is(shape, "STR", "string")
+                    && bytes_is(shape, "XSTR", &[9, 8])
+                    && bytes_is(shape, "RAW", &[1, 2, 3]);
+                if !ok { return fail(info, 20, "typed input mismatch"); }
+            }
+            if let Some(&child) = function.children.get("CV_STRUCT") {
+                let shape = at(child as *mut c_void);
+                let ok = shape.kind == 1 && shape.fields.len() == 1 && text_is(shape, "CH", "x");
+                if !ok { return fail(info, 20, "typed input mismatch"); }
+            }
+            if let Some(&child) = function.children.get("IT_ROWS") {
+                let table = at(child as *mut c_void);
+                let mut ok = table.kind == 2 && table.rows.len() == 2;
+                if ok {
+                    let first = at(table.rows[0] as *mut c_void);
+                    let second = at(table.rows[1] as *mut c_void);
+                    ok = first.fields.len() == 3
+                        && text_is(first, "LINE", "first")
+                        && int_is(first, "QTY", 2)
+                        && bytes_is(first, "BIN", &[1, 2])
+                        && second.fields.len() == 5
+                        && text_is(second, "LINE", "second")
+                        && int_is(second, "QTY", 300)
+                        && text_is(second, "NAME", "row name")
+                        && bytes_is(second, "BLOB", &[7])
+                        && text_is(second, "AMOUNT", "9.50");
+                }
+                if !ok { return fail(info, 20, "typed input mismatch"); }
+            }
+            if let Some(&child) = function.children.get("CT_ROWS") {
+                let table = at(child as *mut c_void);
+                let ok = table.kind == 2 && table.rows.len() == 1 && {
+                    let row = at(table.rows[0] as *mut c_void);
+                    row.fields.len() == 1 && text_is(row, "LINE", "kept")
+                };
+                if !ok { return fail(info, 20, "typed input mismatch"); }
+            }
             function.fields.insert("EV_OUT".into(), Value::Text("ok".into()));
             0
         }
@@ -668,6 +727,7 @@ pub unsafe extern "C" fn RfcSetChars(container: *mut c_void, name: *const c_void
         0 => matches!(name.as_str(), "IV_OBJECT_TYPE" | "IV_OBJECT_NAME" | "IV_MODE" | "IV_PACKAGE" | "IV_TEXT")
             || typed
             || (target.function == FN_READ_TABLE && matches!(name.as_str(), "QUERY_TABLE" | "ROWCOUNT")),
+        1 | 3 if typed => true,
         3 => name == "LINE"
             || (target.function == FN_READ_TABLE && matches!(name.as_str(), "FIELDNAME" | "TEXT")),
         _ => false,
@@ -691,7 +751,7 @@ pub unsafe extern "C" fn RfcSetChars(container: *mut c_void, name: *const c_void
         r#"
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetParameterCount(descriptor: *mut c_void, count: *mut c_uint, info: *mut c_void) -> c_int {
-    *count = match descriptor as usize { FN_TYPED => 3, FN_TYPED_MANY => 1, FN_SCALARS => 17, FN_COMPOSITE => 3, FN_REFUSED => 8, FN_LIMITS => 3, FN_INPUTS => 20, FN_YFM => 4, _ => return fail(info, 20, "bad descriptor") };
+    *count = match descriptor as usize { FN_TYPED => 3, FN_TYPED_MANY => 1, FN_SCALARS => 17, FN_COMPOSITE => 3, FN_REFUSED => 8, FN_LIMITS => 3, FN_INPUTS => 22, FN_YFM => 4, _ => return fail(info, 20, "bad descriptor") };
     0
 }
 "#,
@@ -719,7 +779,8 @@ pub unsafe extern "C" fn RfcGetParameterDescByIndex(descriptor: *mut c_void, ind
                 ("IV_INT1", 10, 1, 1, 2, 0, 0, 0), ("IV_INT2", 9, 1, 2, 4, 0, 0, 0), ("IV_INT4", 8, 1, 4, 8, 0, 0, 0), ("IV_INT8", 31, 1, 8, 16, 0, 0, 0),
                 ("IV_PACKED", 2, 1, 8, 16, 0, 2, 0), ("IV_FLOAT", 7, 1, 8, 16, 0, 0, 0), ("IV_DEC16", 23, 1, 16, 32, 0, 0, 0), ("IV_DEC34", 24, 1, 34, 68, 0, 0, 0),
                 ("IV_STRING", 29, 1, 0, 0, 0, 0, 0), ("IV_XSTRING", 30, 1, 0, 0, 0, 0, 0), ("IV_RAW", 4, 1, 4, 8, 0, 0, 0), ("CV_CHANGE", 0, 3, 10, 20, 0, 0, 0),
-                ("IV_STRUCT", 17, 1, 40, 80, 0, 0, 0x500), ("IT_ROWS", 5, 7, 30, 60, 0, 0, 0x510), ("IV_ODD", 99, 1, 4, 8, 0, 0, 0), ("EV_OUT", 0, 2, 4, 8, 0, 0, 0),
+                ("IV_STRUCT", 17, 1, 40, 80, 0, 0, 0x500), ("CV_STRUCT", 17, 3, 40, 80, 0, 0, 0x510), ("IT_ROWS", 5, 7, 30, 60, 0, 0, 0x520),
+                ("CT_ROWS", 5, 7, 30, 60, 0, 0, 0x530), ("IV_ODD", 99, 1, 4, 8, 0, 0, 0), ("EV_OUT", 0, 2, 4, 8, 0, 0, 0),
             ],
             FN_REFUSED => &[
                 ("IV_CHAR", 0, 1, 4, 8, 0, 0, 0), ("IV_NUM", 8, 1, 4, 8, 0, 0, 0), ("EV_GOOD", 0, 2, 4, 8, 0, 0, 0), ("EV_OTHER", 99, 2, 4, 8, 0, 0, 0),
@@ -774,7 +835,7 @@ pub unsafe extern "C" fn RfcGetParameterDescByIndex(descriptor: *mut c_void, ind
         r#"
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetFieldCount(handle: *mut c_void, count: *mut c_uint, info: *mut c_void) -> c_int {
-    *count = match handle as usize { 0x100 => 4, 0x200 => 5, 0x210 => 3, 0x220 => 1, 0x230 => 1, 0x240 => 1, 0x300 => 1, 0x400 => 1025, 0x500 => 1, 0x510 => 1, _ => return fail(info, 20, "bad field handle") };
+    *count = match handle as usize { 0x100 => 4, 0x200 => 5, 0x210 => 3, 0x220 => 1, 0x230 => 1, 0x240 => 1, 0x300 => 1, 0x400 => 1025, 0x500 => 17, 0x510 => 3, 0x520 => 8, 0x530 => 2, _ => return fail(info, 20, "bad field handle") };
     0
 }
 "#,
@@ -795,7 +856,14 @@ pub unsafe extern "C" fn RfcGetFieldDescByIndex(handle: *mut c_void, index: c_ui
         0x200 => &[("NAME", 0, 10, 0), ("CREATED", 1, 8, 0), ("AMOUNT", 2, 9, 2), ("BLOB", 30, 0, 0), ("COUNT", 8, 4, 0)],
         0x210 => &[("LINE", 0, 12, 0), ("QTY", 9, 2, 0), ("BIN", 4, 2, 0)],
         0x220 => &[("ROWS", 5, 4, 0)], 0x230 => &[("ODD", 99, 4, 0)], 0x240 => &[("LINE", 0, 10, 0)], 0x300 => &[("", 0, 10, 0)],
-        0x500 => &[("CH", 0, 4, 0)], 0x510 => &[("LINE", 0, 10, 0)],
+        0x500 => &[
+            ("CH", 0, 4, 0), ("NUM", 6, 3, 0), ("DAY", 1, 8, 0), ("TIM", 3, 6, 0), ("I1", 10, 1, 0), ("I2", 9, 2, 0), ("I4", 8, 4, 0), ("I8", 31, 8, 0),
+            ("PACK", 2, 5, 2), ("FLT", 7, 8, 0), ("D16", 23, 16, 0), ("D34", 24, 34, 0), ("STR", 29, 0, 0), ("XSTR", 30, 0, 0), ("RAW", 4, 4, 0),
+            ("NESTED", 17, 8, 0), ("ODD", 99, 4, 0),
+        ],
+        0x510 => &[("CH", 0, 4, 0), ("NAME", 0, 4, 0), ("NUM", 6, 3, 0)],
+        0x520 => &[("LINE", 0, 10, 0), ("QTY", 9, 2, 0), ("BIN", 4, 2, 0), ("NAME", 29, 0, 0), ("BLOB", 30, 0, 0), ("AMOUNT", 2, 5, 2), ("NESTED", 17, 4, 0), ("ODD", 99, 4, 0)],
+        0x530 => &[("LINE", 0, 8, 0), ("TEXT", 0, 4, 0)],
         _ => return fail(info, 20, "bad field handle"),
     };
     let Some(&(name, kind, nuc, decimals)) = rows.get(index as usize) else {
@@ -833,9 +901,14 @@ pub unsafe extern "C" fn RfcGetBytes(container: *mut c_void, name: *const c_void
 pub unsafe extern "C" fn RfcSetBytes(container: *mut c_void, name: *const c_void, value: *const c_void, length: c_uint, info: *mut c_void) -> c_int {
     SET_BYTES.fetch_add(1, Ordering::SeqCst);
     let target = at(container);
-    if !typed_function(target.function) || target.kind != 0 { return fail(info, 20, "wrong type"); }
+    if !typed_function(target.function) || !matches!(target.kind, 0 | 1 | 3) { return fail(info, 20, "wrong type"); }
     let name = read(name);
-    if name != "IV_RAW" { return fail(info, 20, "wrong type"); }
+    let allowed = match target.kind {
+        0 => name == "IV_RAW",
+        1 | 3 => matches!(name.as_str(), "RAW" | "BIN"),
+        _ => false,
+    };
+    if !allowed { return fail(info, 20, "wrong type"); }
     target.fields.insert(name, Value::Bytes(std::slice::from_raw_parts(value as *const u8, length as usize).to_vec()));
     0
 }
@@ -2207,6 +2280,87 @@ fn a_typed_call_sends_each_scalar_type_with_its_setter() {
 }
 
 #[test]
+fn a_typed_call_sends_structure_fields_and_table_rows_by_name() {
+    for wide in WIDTHS {
+        let mut fixture = Fixture::new(wide, &[]);
+        let call = tcall(
+            "YTEST_INPUTS",
+            &[
+                (
+                    "IV_STRUCT",
+                    TypedValue::Structure(vec![
+                        pair("CH", tv_text("head")),
+                        pair("I4", tv_text("-12")),
+                        pair("STR", tv_text("string")),
+                        pair("XSTR", tv_bytes(&[9, 8])),
+                        pair("RAW", tv_bytes(&[1, 2, 3])),
+                    ]),
+                ),
+                (
+                    "CV_STRUCT",
+                    TypedValue::Structure(vec![pair("CH", tv_text("x"))]),
+                ),
+                (
+                    "IT_ROWS",
+                    TypedValue::Table(vec![
+                        vec![
+                            pair("LINE", tv_text("first")),
+                            pair("QTY", tv_text("2")),
+                            pair("BIN", tv_bytes(&[1, 2])),
+                        ],
+                        vec![
+                            pair("LINE", tv_text("second")),
+                            pair("QTY", tv_text("300")),
+                            pair("NAME", tv_text("row name")),
+                            pair("BLOB", tv_bytes(&[7])),
+                            pair("AMOUNT", tv_text("9.50")),
+                        ],
+                    ]),
+                ),
+                (
+                    "CT_ROWS",
+                    TypedValue::Table(vec![vec![pair("LINE", tv_text("kept"))]]),
+                ),
+            ],
+            &["CV_STRUCT", "CT_ROWS"],
+        );
+        let result = fixture
+            .api
+            .call_function_typed(&call)
+            .unwrap_or_else(|error| panic!("wide {wide}: {error}"));
+
+        assert_eq!(
+            result.outputs,
+            vec![
+                pair(
+                    "CV_STRUCT",
+                    TypedValue::Structure(vec![
+                        pair("CH", tv_text("x")),
+                        pair("NAME", tv_text("")),
+                        pair("NUM", tv_text("")),
+                    ])
+                ),
+                pair(
+                    "CT_ROWS",
+                    TypedValue::Table(vec![vec![
+                        pair("LINE", tv_text("kept")),
+                        pair("TEXT", tv_text("")),
+                    ]])
+                ),
+            ],
+            "wide: {wide}"
+        );
+        // Fields that were not given stay initial and only the matching setter is called.
+        assert_eq!(fixture.counter(b"fake_sets\0"), 5, "wide: {wide}");
+        assert_eq!(fixture.counter(b"fake_set_strings\0"), 6, "wide: {wide}");
+        assert_eq!(fixture.counter(b"fake_set_bytes\0"), 2, "wide: {wide}");
+        assert_eq!(fixture.counter(b"fake_set_xstrings\0"), 2, "wide: {wide}");
+        assert_eq!(fixture.counter(b"fake_creates\0"), 1, "wide: {wide}");
+        assert_eq!(fixture.counter(b"fake_destroys\0"), 1, "wide: {wide}");
+    }
+}
+
+#[test]
 fn a_typed_input_that_does_not_fit_its_parameter_is_refused_before_anything_is_created() {
     let mut fixture = Fixture::new(true, &[]);
     let long_text = "x".repeat(65);
@@ -2220,25 +2374,123 @@ fn a_typed_input_that_does_not_fit_its_parameter_is_refused_before_anything_is_c
         (r(&[("IV_INT4", tv_bytes(&[1]))], &[]), vec!["IV_INT4"]),
         (r(&[("IV_STRING", tv_bytes(&[1]))], &[]), vec!["IV_STRING"]),
         (r(&[("IV_XSTRING", tv_text("x"))], &[]), vec!["IV_XSTRING"]),
+        (r(&[("IV_STRUCT", tv_text("x"))], &[]), vec!["IV_STRUCT"]),
+        (
+            r(&[("IT_ROWS", TypedValue::Structure(Vec::new()))], &[]),
+            vec!["IT_ROWS"],
+        ),
         (
             r(
                 &[(
                     "IV_STRUCT",
-                    TypedValue::Structure(vec![pair("CH", tv_text("head"))]),
+                    TypedValue::Structure(vec![pair("CH", tv_bytes(&[1]))]),
                 )],
                 &[],
             ),
-            vec!["IV_STRUCT"],
+            vec!["IV_STRUCT", "CH"],
+        ),
+        (
+            r(
+                &[(
+                    "IV_STRUCT",
+                    TypedValue::Structure(vec![pair("NO_SUCH", tv_text("x"))]),
+                )],
+                &[],
+            ),
+            vec!["IV_STRUCT", "NO_SUCH"],
         ),
         (
             r(
                 &[(
                     "IT_ROWS",
-                    TypedValue::Table(vec![vec![pair("LINE", tv_text("row"))]]),
+                    TypedValue::Table(vec![vec![pair("NO_SUCH", tv_text("x"))]]),
                 )],
                 &[],
             ),
-            vec!["IT_ROWS"],
+            vec!["IT_ROWS", "NO_SUCH"],
+        ),
+        (
+            r(
+                &[(
+                    "IV_STRUCT",
+                    TypedValue::Structure(vec![pair("NESTED", TypedValue::Structure(Vec::new()))]),
+                )],
+                &[],
+            ),
+            vec!["IV_STRUCT", "NESTED"],
+        ),
+        (
+            r(
+                &[(
+                    "IV_STRUCT",
+                    TypedValue::Structure(vec![pair("ODD", tv_text("1"))]),
+                )],
+                &[],
+            ),
+            vec!["IV_STRUCT", "ODD"],
+        ),
+        (
+            r(
+                &[(
+                    "IT_ROWS",
+                    TypedValue::Table(vec![vec![pair(
+                        "NESTED",
+                        TypedValue::Structure(Vec::new()),
+                    )]]),
+                )],
+                &[],
+            ),
+            vec!["IT_ROWS", "NESTED"],
+        ),
+        (
+            r(
+                &[(
+                    "IT_ROWS",
+                    TypedValue::Table(vec![vec![pair("ODD", tv_text("1"))]]),
+                )],
+                &[],
+            ),
+            vec!["IT_ROWS", "ODD"],
+        ),
+        (
+            r(
+                &[(
+                    "IV_STRUCT",
+                    TypedValue::Structure(vec![pair("I4", tv_text(&long_text))]),
+                )],
+                &[],
+            ),
+            vec!["IV_STRUCT", "I4", "65", "64"],
+        ),
+        (
+            r(
+                &[(
+                    "IV_STRUCT",
+                    TypedValue::Structure(vec![pair("NUM", tv_text("123456"))]),
+                )],
+                &[],
+            ),
+            vec!["IV_STRUCT", "NUM", "6", "3"],
+        ),
+        (
+            r(
+                &[(
+                    "IT_ROWS",
+                    TypedValue::Table(vec![vec![pair("BIN", tv_bytes(&[0; 3]))]]),
+                )],
+                &[],
+            ),
+            vec!["IT_ROWS", "BIN", "3", "2"],
+        ),
+        (
+            r(
+                &[(
+                    "IT_ROWS",
+                    TypedValue::Table(vec![Vec::new(); MAX_CALL_ROWS + 1]),
+                )],
+                &[],
+            ),
+            vec!["IT_ROWS", "100001", "100000"],
         ),
         (r(&[("IV_ODD", tv_text("1"))], &[]), vec!["IV_ODD"]),
         (
@@ -2277,6 +2529,50 @@ fn a_typed_input_that_does_not_fit_its_parameter_is_refused_before_anything_is_c
     }
     assert_eq!(fixture.counter(b"fake_creates\0"), 0);
     assert_eq!(fixture.counter(b"fake_invokes\0"), 0);
+}
+
+#[test]
+fn a_field_setter_error_names_the_field_and_hides_the_library_message() {
+    let cases = [
+        (
+            TypedValue::Structure(vec![pair("I4", tv_text("SECRETVAL"))]),
+            "IV_STRUCT",
+            "I4",
+        ),
+        (
+            TypedValue::Table(vec![vec![pair("QTY", tv_text("SECRETVAL"))]]),
+            "IT_ROWS",
+            "QTY",
+        ),
+    ];
+
+    for wide in WIDTHS {
+        for (value, parameter, field) in &cases {
+            let mut fixture = Fixture::new(wide, &[]);
+            let call = tcall("YTEST_INPUTS", &[(*parameter, value.clone())], &[]);
+            let error = fixture.api.call_function_typed(&call).unwrap_err();
+            let TransportError::Protocol(protocol) = &error else {
+                panic!("{error:?}");
+            };
+
+            for needle in [
+                "YTEST_INPUTS",
+                *parameter,
+                *field,
+                "RfcSetString",
+                "CONVERSION_FAILURE",
+                "RFC code 22",
+            ] {
+                assert!(protocol.contains(needle), "{needle}: {protocol}");
+            }
+            assert!(!protocol.contains("SECRETVAL"), "{protocol}");
+            assert!(!protocol.contains("cannot be converted"), "{protocol}");
+            assert!(!error.was_sent(), "{protocol}");
+            assert_eq!(fixture.counter(b"fake_invokes\0"), 0, "wide: {wide}");
+            assert_eq!(fixture.counter(b"fake_creates\0"), 1, "wide: {wide}");
+            assert_eq!(fixture.counter(b"fake_destroys\0"), 1, "wide: {wide}");
+        }
+    }
 }
 
 #[test]

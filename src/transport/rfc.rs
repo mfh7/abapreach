@@ -1719,7 +1719,7 @@ impl TypedSymbols {
 }
 
 #[derive(Clone, Copy)]
-struct TypedRead<'a> {
+struct TypedCallSymbols<'a> {
     symbols: &'a FunctionSymbols,
     typed: &'a TypedSymbols,
 }
@@ -2003,20 +2003,32 @@ impl DynamicRfcApi {
         )
     }
 
-    /// Sets one typed scalar input with the setter of its type: one call and one error path for
-    /// every type. The error names the call site, the setter, the RFC code and key, and never the
-    /// library message, which puts the value in it.
+    /// Sets one typed scalar input, parameter or field, with the setter of its type: one call and
+    /// one error path for every type. The error names the call site, the setter, the RFC code and
+    /// key, and never the library message, which puts the value in it.
     fn set_typed_input(
         &self,
-        symbols: &FunctionSymbols,
-        typed: &TypedSymbols,
+        symbols: TypedCallSymbols<'_>,
         function: &str,
         parameter: &TypedParameter,
+        field: Option<&FieldType>,
         container: RfcHandle,
         value: &TypedValue,
     ) -> Result<(), TransportError> {
-        let name = parameter.name.as_str();
-        let (setter_name, setter, text): (&str, RfcSetInput, bool) = match parameter.abap_type {
+        let TypedCallSymbols { symbols, typed } = symbols;
+        let (name, label, abap_type) = match field {
+            Some(field) => (
+                field.name.as_str(),
+                format!("{}.{}", parameter.name, field.name),
+                field.abap_type,
+            ),
+            None => (
+                parameter.name.as_str(),
+                parameter.name.clone(),
+                parameter.abap_type,
+            ),
+        };
+        let (setter_name, setter, text): (&str, RfcSetInput, bool) = match abap_type {
             AbapType::Char | AbapType::Numc | AbapType::Date | AbapType::Time => {
                 ("RfcSetChars", symbols.set_chars, true)
             }
@@ -2034,7 +2046,7 @@ impl DynamicRfcApi {
             _ => {
                 return Err(typed_refusal(
                     function,
-                    &format!("{name} is not a scalar input"),
+                    &format!("{label} is not a scalar input"),
                 ));
             }
         };
@@ -2043,7 +2055,7 @@ impl DynamicRfcApi {
                 classify_rfc_error(
                     RfcPhase::Prepare,
                     RFC_NOT_REPRESENTABLE,
-                    &format!("{setter_name} {function}.{name}: {reason}"),
+                    &format!("{setter_name} {function}.{label}: {reason}"),
                 )
             })
         };
@@ -2058,13 +2070,14 @@ impl DynamicRfcApi {
             _ => {
                 return Err(typed_refusal(
                     function,
-                    &format!("{name} does not take this value"),
+                    &format!("{label} does not take this value"),
                 ));
             }
         };
         let mut error = RfcErrorInfo::default();
-        // SAFETY: `container` is the live function handle of this call, `encoded_name` is its
-        // parameter name, and `payload` with `length` is the value buffer; all outlive the call.
+        // SAFETY: `container` is the live function, structure or row handle of this call,
+        // `encoded_name` is its parameter or field name, and `payload` with `length` is the value
+        // buffer; all outlive the call.
         let result = unsafe {
             setter(
                 container,
@@ -2078,7 +2091,7 @@ impl DynamicRfcApi {
             return Ok(());
         }
         let key = error.key(self.width);
-        let call_site = format!("{setter_name} {function}.{name}");
+        let call_site = format!("{setter_name} {function}.{label}");
         let operation = if key.is_empty() {
             call_site
         } else {
@@ -2090,6 +2103,67 @@ impl DynamicRfcApi {
             error.code,
             &format!("{operation}: the library refused the value"),
         ))
+    }
+
+    fn write_typed_input(
+        &self,
+        symbols: &FunctionSymbols,
+        typed: &TypedSymbols,
+        function: &str,
+        function_handle: RfcHandle,
+        parameter: &TypedParameter,
+        value: &TypedValue,
+    ) -> Result<(), TransportError> {
+        match (&parameter.abap_type, value) {
+            (AbapType::Structure, TypedValue::Structure(entries)) => {
+                let handle = self.structure(RfcPhase::Prepare, function_handle, &parameter.name)?;
+                self.write_typed_fields(symbols, typed, function, handle, parameter, entries)
+            }
+            (AbapType::Table, TypedValue::Table(rows)) => {
+                let table = self.table(RfcPhase::Prepare, function_handle, &parameter.name)?;
+                for row in rows {
+                    let handle = self.append_row(table)?;
+                    self.write_typed_fields(symbols, typed, function, handle, parameter, row)?;
+                }
+                Ok(())
+            }
+            (_, value) => self.set_typed_input(
+                TypedCallSymbols { symbols, typed },
+                function,
+                parameter,
+                None,
+                function_handle,
+                value,
+            ),
+        }
+    }
+
+    fn write_typed_fields(
+        &self,
+        symbols: &FunctionSymbols,
+        typed: &TypedSymbols,
+        function: &str,
+        container: RfcHandle,
+        parameter: &TypedParameter,
+        entries: &[(String, TypedValue)],
+    ) -> Result<(), TransportError> {
+        for (name, value) in entries {
+            let Some(field) = parameter.fields.iter().find(|field| &field.name == name) else {
+                return Err(typed_refusal(
+                    function,
+                    &format!("{} has no field {name}", parameter.name),
+                ));
+            };
+            self.set_typed_input(
+                TypedCallSymbols { symbols, typed },
+                function,
+                parameter,
+                Some(field),
+                container,
+                value,
+            )?;
+        }
+        Ok(())
     }
 
     fn string_length(
@@ -2803,18 +2877,78 @@ fn validate_typed_call<'a>(
     Ok(CheckedTypedCall { inputs, outputs })
 }
 
-/// Checks one scalar input against its parameter type and limit before the function is created:
-/// the type gives the limit and shape, the value gives size and unit, then one comparison.
+/// Checks one typed input against its parameter description before the function is created.
 fn validate_typed_input(
     function: &str,
     parameter: &TypedParameter,
     value: &TypedValue,
 ) -> Result<(), TransportError> {
     let name = &parameter.name;
+    match parameter.abap_type {
+        AbapType::Structure => {
+            let TypedValue::Structure(entries) = value else {
+                return Err(typed_refusal(
+                    function,
+                    &format!("{name} takes a structure input"),
+                ));
+            };
+            validate_typed_fields(function, parameter, entries)
+        }
+        AbapType::Table => {
+            let TypedValue::Table(rows) = value else {
+                return Err(typed_refusal(
+                    function,
+                    &format!("{name} takes a table input"),
+                ));
+            };
+            if rows.len() > MAX_CALL_ROWS {
+                return Err(typed_refusal(
+                    function,
+                    &format!(
+                        "{name} has {} rows; the limit is {MAX_CALL_ROWS}",
+                        rows.len()
+                    ),
+                ));
+            }
+            for row in rows {
+                validate_typed_fields(function, parameter, row)?;
+            }
+            Ok(())
+        }
+        abap_type => validate_typed_leaf(function, name, abap_type, parameter.length, value),
+    }
+}
+
+fn validate_typed_fields(
+    function: &str,
+    parameter: &TypedParameter,
+    entries: &[(String, TypedValue)],
+) -> Result<(), TransportError> {
+    for (name, value) in entries {
+        let Some(field) = parameter.fields.iter().find(|field| &field.name == name) else {
+            return Err(typed_refusal(
+                function,
+                &format!("{} has no field {name}", parameter.name),
+            ));
+        };
+        let label = format!("{} field {}", parameter.name, field.name);
+        validate_typed_leaf(function, &label, field.abap_type, field.length, value)?;
+    }
+    Ok(())
+}
+
+/// Checks one scalar value against the type and limit of its parameter or field.
+fn validate_typed_leaf(
+    function: &str,
+    label: &str,
+    abap_type: AbapType,
+    length: u32,
+    value: &TypedValue,
+) -> Result<(), TransportError> {
     let refuse = |detail: String| Err(typed_refusal(function, &detail));
-    let (limit, text) = match parameter.abap_type {
+    let (limit, text) = match abap_type {
         AbapType::Char | AbapType::Numc | AbapType::Date | AbapType::Time => {
-            (parameter.length as usize, true)
+            (length as usize, true)
         }
         AbapType::Int1
         | AbapType::Int2
@@ -2825,26 +2959,20 @@ fn validate_typed_input(
         | AbapType::Decf16
         | AbapType::Decf34 => (MAX_TYPED_NUMERIC, true),
         AbapType::String => (MAX_TYPED_STRING, true),
-        AbapType::Raw => (parameter.length as usize, false),
+        AbapType::Raw => (length as usize, false),
         AbapType::XString => (MAX_TYPED_STRING, false),
-        AbapType::Structure => {
-            return refuse(format!(
-                "{name} is a structure input, which is not served yet"
-            ));
+        AbapType::Structure | AbapType::Table | AbapType::Other(_) => {
+            return refuse(format!("{label} has an unsupported type"));
         }
-        AbapType::Table => {
-            return refuse(format!("{name} is a table input, which is not served yet"));
-        }
-        AbapType::Other(_) => return refuse(format!("{name} has an unsupported type")),
     };
     let (size, unit) = match (value, text) {
         (TypedValue::Text(value), true) => (value.chars().count(), "characters"),
         (TypedValue::Bytes(value), false) => (value.len(), "bytes"),
-        (_, true) => return refuse(format!("{name} takes a text input")),
-        (_, false) => return refuse(format!("{name} takes a bytes input")),
+        (_, true) => return refuse(format!("{label} takes a text input")),
+        (_, false) => return refuse(format!("{label} takes a bytes input")),
     };
     if size > limit {
-        return refuse(format!("{name} has {size} {unit}; the limit is {limit}"));
+        return refuse(format!("{label} has {size} {unit}; the limit is {limit}"));
     }
     Ok(())
 }
@@ -3109,7 +3237,7 @@ impl DynamicRfcApi {
     }
     fn typed_field(
         &self,
-        read: &TypedRead<'_>,
+        read: &TypedCallSymbols<'_>,
         container: RfcHandle,
         field: &str,
         abap_type: AbapType,
@@ -3167,7 +3295,7 @@ impl DynamicRfcApi {
     }
     fn typed_fields(
         &self,
-        read: &TypedRead<'_>,
+        read: &TypedCallSymbols<'_>,
         container: RfcHandle,
         fields: &[FieldType],
     ) -> Result<Vec<(String, TypedValue)>, TransportError> {
@@ -3181,7 +3309,7 @@ impl DynamicRfcApi {
     }
     fn typed_value(
         &self,
-        read: &TypedRead<'_>,
+        read: &TypedCallSymbols<'_>,
         function: RfcHandle,
         parameter: &TypedParameter,
     ) -> Result<TypedValue, TransportError> {
@@ -3243,14 +3371,14 @@ impl DynamicRfcApi {
         checked: &CheckedTypedCall<'_>,
     ) -> Result<TypedResult, TransportError> {
         for &(parameter, value) in &checked.inputs {
-            self.set_typed_input(symbols, typed, function_name, parameter, function, value)?;
+            self.write_typed_input(symbols, typed, function_name, function, parameter, value)?;
         }
         let mut error = RfcErrorInfo::default();
         // SAFETY: `function` was created by `create_function` on `connection`, both are live,
         // and `error` outlives the call.
         let result = unsafe { (self.symbols.invoke)(connection, function, &mut error) };
         self.invoke_check("RfcInvoke", result, &error)?;
-        let read = TypedRead { symbols, typed };
+        let read = TypedCallSymbols { symbols, typed };
         let outputs = checked
             .outputs
             .iter()
