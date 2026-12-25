@@ -284,15 +284,26 @@ impl ReadProg {
             )));
         }
 
-        let (lines, source) = fetch_target(transport, target)?;
+        let (lines, package) = fetch_and_package(transport, target)?;
         let outcome = emit_lines(&lines, target.lines, output, connection)?;
-        let package = match source {
-            PackageSource::Known(package) => package,
-            PackageSource::Tadir { object, name } => tadir_package(transport, object, &name),
-        };
 
         Ok(with_package(outcome, package))
     }
+}
+
+/// The normalized source and its package, read on the same transport; a package failure is a
+/// value for the caller to report, never a failed read.
+pub(crate) fn fetch_and_package(
+    transport: &mut dyn SadtTransport,
+    target: ReadTarget<'_>,
+) -> Result<(Vec<String>, PackageResult), ReadError> {
+    let (lines, source) = fetch_target(transport, target)?;
+    let package = match source {
+        PackageSource::Known(package) => package,
+        PackageSource::Tadir { object, name } => tadir_package(transport, object, &name),
+    };
+
+    Ok((lines, package))
 }
 
 /// Where the package of a fetched source comes from: a value already known, or a TADIR lookup.

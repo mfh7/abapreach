@@ -144,6 +144,13 @@ fn source(text: &str) -> Result<Response, TransportError> {
     Ok(Response::text(200, text))
 }
 
+fn package_reply(package: &str) -> Result<Response, TransportError> {
+    Ok(Response::text(
+        200,
+        preview(&[("DEVCLASS", &[Some(package)])]),
+    ))
+}
+
 fn lines_of(text: &str) -> Vec<String> {
     text.lines().map(str::to_owned).collect()
 }
@@ -176,7 +183,7 @@ const PROGRAM: &str = "REPORT ytest.\nWRITE 'a'.\nWRITE 'b'.";
 fn a_source_read_carries_the_same_data_in_text_and_structured_fields() {
     let mut rig = rig();
 
-    rig.adt(vec![source(PROGRAM)]);
+    rig.adt(vec![source(PROGRAM), package_reply("$TMP")]);
 
     let result = rig.call(
         "abap_read_source",
@@ -199,7 +206,7 @@ fn a_source_read_carries_the_same_data_in_text_and_structured_fields() {
 fn a_lines_read_is_a_partial_excerpt_with_the_whole_source_hash_and_no_source() {
     let mut rig = rig();
 
-    rig.adt(vec![source(PROGRAM)]);
+    rig.adt(vec![source(PROGRAM), package_reply("$TMP")]);
 
     let result = rig.call(
         "abap_read_source",
@@ -236,8 +243,8 @@ fn the_partial_hash_equals_the_full_read_hash_for_every_range() {
         let mut rig = rig();
 
         // Each call opens its own connection.
-        rig.adt(vec![source(PROGRAM)]);
-        rig.adt(vec![source(PROGRAM)]);
+        rig.adt(vec![source(PROGRAM), package_reply("$TMP")]);
+        rig.adt(vec![source(PROGRAM), package_reply("$TMP")]);
 
         let full = rig.call(
             "abap_read_source",
@@ -260,9 +267,10 @@ fn a_partial_read_gives_no_hash_when_the_whole_source_holds_a_secret() {
     let mut rig = rig();
 
     // The secret is on line 3; the excerpt of lines 1-2 does not show it.
-    rig.adt(vec![source(&format!(
-        "REPORT y.\nWRITE 'a'.\n\" {PASSWORD}"
-    ))]);
+    rig.adt(vec![
+        source(&format!("REPORT y.\nWRITE 'a'.\n\" {PASSWORD}")),
+        package_reply("$TMP"),
+    ]);
 
     let result = rig.call(
         "abap_read_source",
@@ -274,6 +282,52 @@ fn a_partial_read_gives_no_hash_when_the_whole_source_holds_a_secret() {
     assert!(result.structured.get("hash").is_none());
     assert!(!result.text.contains("hash"), "{}", result.text);
     assert!(!result.text.contains(PASSWORD));
+}
+
+#[test]
+fn an_mcp_source_read_prints_the_package_before_the_hash() {
+    let mut rig = rig();
+    rig.adt(vec![source(PROGRAM), package_reply("ZPKG")]);
+    let full = rig.call(
+        "abap_read_source",
+        json!({"conn": "DEV_100", "type": "PROG", "name": "YTEST"}),
+    );
+    let lines: Vec<&str> = full.text.lines().collect();
+    let hash = lines
+        .iter()
+        .position(|line| line.starts_with("hash "))
+        .unwrap();
+    assert!(!full.is_error, "{}", full.text);
+    assert_eq!(lines[hash - 1], "package ZPKG", "{}", full.text);
+    assert!(full.structured.get("package").is_none());
+
+    let mut rig = self::rig();
+    rig.adt(vec![
+        source(&format!("REPORT y.\nWRITE 'a'.\n\" {PASSWORD}")),
+        package_reply("ZPKG"),
+    ]);
+    let partial = rig.call(
+        "abap_read_source",
+        json!({"conn": "DEV_100", "type": "PROG", "name": "YTEST", "lines": "1-2"}),
+    );
+    let lines: Vec<&str> = partial.text.lines().collect();
+    assert!(!partial.is_error, "{}", partial.text);
+    assert!(partial.structured.get("hash").is_none());
+    assert!(!partial.text.contains("hash"));
+    assert_eq!(
+        &lines[lines.len() - 2..],
+        ["2 lines (lines 1-2, partial excerpt)", "package ZPKG"]
+    );
+
+    let mut rig = self::rig();
+    rig.adt(vec![source(PROGRAM), package_reply(PASSWORD)]);
+    let secret = rig.call(
+        "abap_read_source",
+        json!({"conn": "DEV_100", "type": "PROG", "name": "YTEST"}),
+    );
+    assert!(!secret.is_error, "{}", secret.text);
+    assert!(!secret.text.contains(PASSWORD));
+    assert!(!secret.text.lines().any(|line| line.starts_with("package ")));
 }
 
 #[test]
@@ -464,7 +518,10 @@ fn a_dictionary_refusal_is_a_stop_result_without_rows() {
 fn a_payload_with_a_configured_secret_is_rejected_unaltered_in_no_field() {
     let mut rig = rig();
 
-    rig.adt(vec![source(&format!("REPORT y.\n\" {PASSWORD}"))]);
+    rig.adt(vec![
+        source(&format!("REPORT y.\n\" {PASSWORD}")),
+        package_reply("$TMP"),
+    ]);
 
     let source = rig.call(
         "abap_read_source",
@@ -517,8 +574,8 @@ fn diagnostics_hide_the_secret_and_the_host() {
 fn every_read_uses_its_own_connection() {
     let mut rig = rig();
 
-    rig.adt(vec![source(PROGRAM)]);
-    rig.adt(vec![source(PROGRAM)]);
+    rig.adt(vec![source(PROGRAM), package_reply("$TMP")]);
+    rig.adt(vec![source(PROGRAM), package_reply("$TMP")]);
 
     for _ in 0..2 {
         let result = rig.call(
@@ -557,7 +614,7 @@ fn the_read_tools_say_their_results_are_untrusted_and_are_read_only() {
 fn a_tools_call_over_the_wire_returns_content_structured_content_and_is_error() {
     let mut rig = rig();
 
-    rig.adt(vec![source(PROGRAM)]);
+    rig.adt(vec![source(PROGRAM), package_reply("$TMP")]);
 
     let config = Config::load(ConfigPaths::from_env(&rig.env).unwrap(), &rig.env).unwrap();
     let mut server = Server::new(
@@ -682,9 +739,10 @@ fn a_note_of_a_fallback_reaches_a_successful_result_in_text_and_structure() {
         .push_back(Err(TransportError::PreSendConnectivity("down".to_owned())));
     rig.fake
         .rfc
-        .push_back(Ok(Box::new(ScriptedTransport::replies(vec![source(
-            PROGRAM,
-        )]))));
+        .push_back(Ok(Box::new(ScriptedTransport::replies(vec![
+            source(PROGRAM),
+            package_reply("$TMP"),
+        ]))));
 
     let read = rig.call(
         "abap_read_source",

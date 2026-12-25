@@ -148,11 +148,14 @@ fn call(
 }
 
 fn source(text: &str) -> Opened {
-    Ok(Box::new(ScriptedTransport::replies(vec![Ok(
-        Response::text(200, text),
-    )])))
+    Ok(Box::new(ScriptedTransport::replies(vec![
+        Ok(Response::text(200, text)),
+        Ok(Response::text(
+            200,
+            common::preview(&[("DEVCLASS", &[Some("$TMP")])]),
+        )),
+    ])))
 }
-
 const PROGRAM: &str = "REPORT ytest.\nWRITE 'a'.";
 
 #[test]

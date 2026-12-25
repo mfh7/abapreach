@@ -18,7 +18,7 @@ use crate::operation::deploy::known_lock_handles;
 use crate::operation::inactive::{self, InactiveEntry};
 use crate::operation::msag;
 use crate::operation::quality;
-use crate::operation::read::{ReadProg, ReadTarget, project_lines};
+use crate::operation::read::{ReadTarget, fetch_and_package, package_warning, project_lines};
 use crate::operation::read_table::{
     MAX_OUTPUT_BYTES, MCP_MAX_ROWS, Query, ReadTable, ReadTableRequest, TableData, mcp_rows,
 };
@@ -266,13 +266,13 @@ impl<'a> ReadTools<'a> {
             &connection,
             &mut *self.factories,
             |transport, _, _, _| {
-                let read = ReadProg::fetch_lines(transport, target);
+                let read = fetch_and_package(transport, target);
 
                 // A read holds no lock, so a failed session end is only a note.
                 let note = end_session(transport);
                 let attempt = match read {
-                    Ok(lines) => {
-                        found = Some(lines);
+                    Ok(found_read) => {
+                        found = Some(found_read);
 
                         done()
                     }
@@ -293,11 +293,22 @@ impl<'a> ReadTools<'a> {
                 attempt.noted(note)
             },
         );
-        let notes = diagnostic(&connection, &exit.stderr);
+        let mut notes = diagnostic(&connection, &exit.stderr);
 
-        let Some(lines) = found.filter(|_| exit.code == 0) else {
+        let Some((lines, package)) = found.filter(|_| exit.code == 0) else {
             return Ok(ToolResult::error(notes));
         };
+
+        if let Some(warning) = package.as_ref().err().map(|reason| package_warning(reason)) {
+            let warning = diagnostic(&connection, &warning);
+
+            notes = if notes.is_empty() {
+                warning
+            } else {
+                format!("{notes}\n{warning}")
+            };
+        }
+
         let shown = project_lines(&lines, range);
         let payload = shown.join("\n");
 
@@ -305,6 +316,13 @@ impl<'a> ReadTools<'a> {
             return Ok(ToolResult::error(SECRET_REJECTED.to_owned()));
         }
 
+        let package = match package {
+            Ok(value) if !holds_secret(&connection, &value) => Some(value),
+            _ => None,
+        };
+        let package_line = package
+            .as_ref()
+            .map_or(String::new(), |value| format!("\npackage {value}"));
         let mut block = format!("{payload}\n");
         if payload.is_empty() {
             block.clear();
@@ -312,7 +330,7 @@ impl<'a> ReadTools<'a> {
         let (mut text, mut structured) = match range {
             Some(range) => {
                 let mut text = format!(
-                    "{block}{} lines (lines {}-{}, partial excerpt)",
+                    "{block}{} lines (lines {}-{}, partial excerpt){package_line}",
                     shown.len(),
                     range.start,
                     range.end
@@ -339,9 +357,12 @@ impl<'a> ReadTools<'a> {
             }
             None => {
                 let hash = source_hash(&lines);
+                let mut text = format!("{block}{} lines{package_line}", shown.len());
+
+                write!(text, "\nhash {hash}").expect("writing to a String");
 
                 (
-                    format!("{block}{} lines\nhash {hash}", shown.len()),
+                    text,
                     json!({
                         "status": status_token(Status::Active),
                         "partial": false,

@@ -723,6 +723,11 @@ fn include_reads_over(
         .get(INCL_AS_PROG, 404, not_found())
         .get(INCL_A, 200, "<include:abapInclude/>")
         .get(&active(INCL_A), 200, live)
+        .post(
+            TADIR_ONE,
+            200,
+            &common::preview(&[("DEVCLASS", &[Some("$TMP")])]),
+        )
         .get(
             &format!("{INCL_A}/mainprograms"),
             200,

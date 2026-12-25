@@ -576,6 +576,11 @@ fn an_mcp_read_ends_its_session_with_one_logoff() {
                 200,
                 "REPORT zprog.",
             )
+            .post(
+                "/sap/bc/adt/datapreview/ddic?rowNumber=1&ddicEntityName=TADIR",
+                200,
+                &common::preview(&[("DEVCLASS", &[Some("$TMP")])]),
+            )
             .get(LOGOFF_URI, 200, ""),
     ));
 

@@ -996,7 +996,16 @@ fn the_hash_of_a_partial_read_is_a_valid_base_for_edits() {
     let mut rig = rig(TOKEN);
     let mut session = FakeSession::new(false);
 
-    rig.adt(replay(FIXTURE, vec![fx(6)]));
+    rig.adt(replay(
+        FIXTURE,
+        vec![
+            fx(6),
+            Step::Any(Ok(abapreach::transport::Response::text(
+                200,
+                common::preview(&[("DEVCLASS", &[Some("$TMP")])]),
+            ))),
+        ],
+    ));
 
     let partial = rig.call(
         &mut session,
