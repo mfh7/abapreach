@@ -1280,6 +1280,12 @@ pub(crate) fn append_note(stderr: &mut String, note: Option<String>) {
     }
 }
 
+/// The refusal text of a connection with `write: off` for `command`: one wording for the command
+/// line and MCP.
+pub(crate) fn write_off_refusal_text(connection: &str, command: &str) -> String {
+    format!("{command} is refused for {connection} (policy write: off)")
+}
+
 /// The command name a connection with `write: off` refuses before any connection, or `None`
 /// when the command sends no repository write. The match names every `Command` variant: a new
 /// command must be classified here to compile.
@@ -1368,10 +1374,7 @@ fn execute(
     if connection.policies.write == WritePolicy::Off
         && let Some(refused) = write_off_refusal(&command)
     {
-        return stop(format!(
-            "{refused} is refused for {} (policy write: off)",
-            connection.id
-        ));
+        return stop(write_off_refusal_text(&connection.id, &refused));
     }
 
     // A TR target is the whole command: checked here, before the `--remains` and extension

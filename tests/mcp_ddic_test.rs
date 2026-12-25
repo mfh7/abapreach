@@ -61,6 +61,7 @@ const WRITE_TOOLS_LISTED: [&str; 8] = [
 const TOKEN: &str = r#"{"mcp_write":"token"}"#;
 const CONFIRM: &str = r#"{"mcp_write":"confirm"}"#;
 const OFF: &str = r#"{"mcp_write":"off"}"#;
+const WRITE_OFF: &str = r#"{"mcp_write":"token","write":"off"}"#;
 const LIVE: &str = include_str!("fixtures/m6/read_dtel.xml");
 const POOL: &str = include_str!("fixtures/m6/text_pool.xml");
 const PREFIX: &str = "YCL_ABAPREACH_RUN_";
@@ -898,6 +899,77 @@ fn a_tran_read_under_off_reads_without_a_class() {
         result.text
     );
     assert_eq!((lab.posts(), lab.classes()), (0, 0));
+}
+
+#[test]
+fn mcp_ddic_reads_and_the_transport_log_are_refused_with_write_off() {
+    let mut lab = lab(WRITE_OFF, present());
+    let dtel = lab.plain(
+        "abap_read_source",
+        json!({"conn": "DEV_100", "type": "DTEL", "name": "ZDTEL"}),
+    );
+
+    assert!(dtel.is_error, "{}", dtel.text);
+    assert_eq!(
+        dtel.text,
+        "STOP: read DTEL is refused for DEV_100 (policy write: off)"
+    );
+    assert_eq!(
+        (
+            lab.opened(),
+            lab.posts(),
+            lab.classes(),
+            lab.sessions.sap.borrow().log.len()
+        ),
+        ((0, 0), 0, 0, 0)
+    );
+
+    let log = lab.plain(
+        "abap_transport_log",
+        json!({"conn": "DEV_100", "tr": "DEVK900001"}),
+    );
+
+    assert!(log.is_error, "{}", log.text);
+    assert_eq!(
+        log.text,
+        "STOP: transport-log is refused for DEV_100 (policy write: off)"
+    );
+    assert_eq!(
+        (
+            lab.opened(),
+            lab.posts(),
+            lab.classes(),
+            lab.sessions.sap.borrow().log.len()
+        ),
+        ((0, 0), 0, 0, 0)
+    );
+
+    lab.sessions.sap.borrow_mut().preview_refusal = Some(("FROM TSTC".to_owned(), 403));
+
+    let tran = lab.plain(
+        "abap_read_source",
+        json!({"conn": "DEV_100", "type": "TRAN", "name": TCODE}),
+    );
+
+    assert!(tran.is_error, "{}", tran.text);
+    assert_eq!(
+        tran.text,
+        "NOTE: read TRAN by data preview failed (HTTP 403); using the temporary class\n\
+         STOP: read TRAN needs a temporary class in $TMP, which policy write: off refuses for \
+         DEV_100"
+    );
+    assert_eq!(lab.posts(), 0);
+    assert_eq!(lab.classes(), 0);
+    assert!(
+        lab.sessions
+            .sap
+            .borrow()
+            .log
+            .iter()
+            .all(|(_, line)| { !line.contains("/oo/classes") && !line.contains("/classrun/") }),
+        "{:?}",
+        lab.sessions.sap.borrow().log
+    );
 }
 
 #[test]

@@ -8,7 +8,7 @@
 
 use crate::app::{
     Attempt, Exit, Factories, Opened, RfcLibraryInfo, RfcProbe, end_session, exit_of_outcome,
-    option_misuse, pin_of, route,
+    option_misuse, pin_of, route, write_off_refusal_text,
 };
 use crate::backend::{BackendKind, Failure, OperationKind, Selection, SelectionReason};
 use crate::cli::{CreateKind, DeleteKind, DeleteTarget, IncludeKind, ObjectKind, Subc, TypeArg};
@@ -42,7 +42,7 @@ use crate::operation::msag_plan;
 use crate::operation::msag_simulate;
 use crate::operation::runner_reconcile::Clock as WaitClock;
 use crate::operation::simulate_ddic::SECRET_STOP;
-use crate::policy::{Confirmer, McpWrite, RunPolicy};
+use crate::policy::{Confirmer, McpWrite, RunPolicy, WritePolicy};
 use crate::transport::rfc::FunctionApi;
 use crate::transport::{SadtTransport, TransportError};
 use clap::ValueEnum;
@@ -578,6 +578,10 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
     ) -> Result<ToolResult, String> {
         let mut deadline = Deadline::start(self.limits.call);
         let connection = self.writer(arguments)?;
+        let msag_simulate =
+            !execute && arguments.get("type").and_then(Value::as_str) == Some("MSAG");
+
+        refuse_write_off(&connection, (!msag_simulate).then_some("deploy"))?;
 
         if let Some(kind) = runner::runner_read_type_of(arguments) {
             return self.runner_deploy(connection, kind, arguments, execute, session, deadline);
@@ -870,6 +874,14 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         }
 
         let connection = self.writer(arguments)?;
+        let writes = execute
+            || runner::runner_type_of(arguments).is_some()
+            || self
+                .extension_kinds(Verbs::CREATE)
+                .iter()
+                .any(|kind| kind.token() == type_text);
+
+        refuse_write_off(&connection, writes.then_some("create"))?;
 
         if let Some(kind) = runner::runner_type_of(arguments) {
             return self.runner_create(connection, kind, arguments, execute, session, deadline);
@@ -1121,8 +1133,20 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             return Err(format!("run is off for {} (policy run)", connection.id));
         }
 
+        refuse_write_off(&connection, (remains || execute).then_some("delete"))?;
+
         let extension_kinds = self.extension_kinds(Verbs::DELETE);
         let targets = targets(arguments, &extension_kinds)?;
+
+        if targets.iter().any(|target| {
+            matches!(
+                target.kind,
+                DeleteKind::Runner(_) | DeleteKind::Extension(_)
+            )
+        }) {
+            refuse_write_off(&connection, Some("delete"))?;
+        }
+
         let tr = optional(arguments, "tr")?;
         let registry = self.registry;
         let empty = Registry::new();
@@ -2223,6 +2247,21 @@ fn msag_status(exit: &Exit) -> Option<Status> {
     } else {
         None
     }
+}
+
+/// Refuses a call that would send a repository write on a connection with `write: off`, before
+/// its plan_token, form, extension or transport. The command name is the one the CLI uses.
+pub(super) fn refuse_write_off(
+    connection: &Connection,
+    command: Option<&str>,
+) -> Result<(), String> {
+    if connection.policies.write == WritePolicy::Off
+        && let Some(command) = command
+    {
+        return Err(write_off_refusal_text(&connection.id, command));
+    }
+
+    Ok(())
 }
 
 fn parse<T: ValueEnum>(text: &str, message: &str) -> Result<T, String> {

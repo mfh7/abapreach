@@ -3,13 +3,13 @@
 //!
 //! These types run through a temporary class in `$TMP` (see `operation/runner.rs`), so every
 //! operation, `read` and the simulations included, is more than a read: it takes the single
-//! in-flight slot, and it is refused when the connection forbids MCP writes. The tools call the
-//! same operations as the command line; this module only adapts arguments and results and binds
-//! the plan token.
+//! in-flight slot, and it is refused when the connection forbids MCP writes or has `write: off`.
+//! The tools call the same operations as the command line; this module only adapts arguments and
+//! results and binds the plan token.
 
 use super::{
     DdicPreview, Deadline, McpTools, Operation, Settled, Ticket, WithCancel, WriteGate, ask, bind,
-    parse,
+    parse, refuse_write_off,
 };
 use crate::app::{Exit, run_transport_log};
 use crate::cli::{CREATE_RUNNER_KINDS, DeleteKind, DeleteTarget, Owner, READ_RUNNER_KINDS, Subc};
@@ -28,7 +28,7 @@ use crate::operation::runner_tran::{self, TranCreate, TranRead};
 use crate::operation::simulate_ddic::{self, DdicSimulate, SECRET_STOP, Simulation};
 use crate::operation::tran_preview;
 use crate::operation::transport_log;
-use crate::policy::McpWrite;
+use crate::policy::{McpWrite, WritePolicy};
 use crate::runner_cli::{self, CreateOptions, SourceOptions};
 use serde_json::{Map, Value, json};
 use std::fs;
@@ -201,8 +201,10 @@ impl Drop for Scratch {
 
 impl<G: WriteGate> McpTools<'_, G> {
     /// `abap_read_source` of a DDIC, transaction or text pool type. It creates and deletes a
-    /// temporary class, so it is refused where MCP writes are off; under `confirm` and `token` it
-    /// runs without a question and without a token, because nothing outlives it.
+    /// temporary class, so it is refused where MCP writes are off or the connection has
+    /// `write: off`; a `TRAN` still reads by data preview and uses the class only if refused.
+    /// Under `confirm` and `token` it runs without a question and without a token, because
+    /// nothing outlives it.
     pub(super) fn runner_read(
         &mut self,
         arguments: &Map<String, Value>,
@@ -219,6 +221,10 @@ impl<G: WriteGate> McpTools<'_, G> {
                 connection.id
             ));
         }
+
+        let command = (kind != Kind::Tran).then(|| format!("read {}", kind.token()));
+
+        refuse_write_off(&connection, command.as_deref())?;
 
         let name = required(arguments, "name")?;
         let owner = owner_of(arguments, Some(kind))?;
@@ -238,6 +244,8 @@ impl<G: WriteGate> McpTools<'_, G> {
         let exit = if kind == Kind::Tran {
             let fallback = if connection.policies.mcp_write == McpWrite::Off {
                 tran_preview::Fallback::Off(&connection.id)
+            } else if connection.policies.write == WritePolicy::Off {
+                tran_preview::Fallback::WriteOff(&connection.id)
             } else {
                 tran_preview::Fallback::Class
             };
@@ -328,9 +336,9 @@ impl<G: WriteGate> McpTools<'_, G> {
     }
 
     /// `abap_transport_log`: the REQUEST line and the log action lines of one transport request.
-    /// It creates and deletes a temporary class, so it is refused where MCP writes are off; under
-    /// `confirm` and `token` it runs without a question and without a token, because nothing
-    /// outlives it.
+    /// It creates and deletes a temporary class, so it is refused where MCP writes are off or the
+    /// connection has `write: off`; under `confirm` and `token` it runs without a question and
+    /// without a token, because nothing outlives it.
     pub(super) fn transport_log(
         &mut self,
         arguments: &Map<String, Value>,
@@ -346,6 +354,8 @@ impl<G: WriteGate> McpTools<'_, G> {
                 connection.id
             ));
         }
+
+        refuse_write_off(&connection, Some("transport-log"))?;
 
         let mut factories = WithCancel {
             inner: self.read.factories(),

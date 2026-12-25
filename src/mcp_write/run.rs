@@ -2,13 +2,15 @@
 //! the logon user.
 //!
 //! Running code is not a write the connection's `mcp_write` decides: the tool has its own opt-in
-//! (`mcp_run`), and it always asks the human, whatever `mcp_write` says. There is no plan token:
+//! (`mcp_run`), and it always asks the human, whatever `mcp_write` says. A report or snippet run
+//! sends a repository write, so a connection with `write: off` refuses it like the command line,
+//! while a class run writes nothing and stays available. There is no plan token:
 //! the call reads the facts first (the simulate of the command line), shows them with everything
 //! that runs in a form, and runs only what the human confirmed, against the same facts. The full
 //! content must fit the form; a summary that would be cut is refused. The call takes the single
 //! in-flight slot and returns when the run returns or its timeout ends it.
 
-use super::{McpTools, Settled, WithCancel, WriteGate, ask_form, flag, sanitize};
+use super::{McpTools, Settled, WithCancel, WriteGate, ask_form, flag, refuse_write_off, sanitize};
 use crate::app::{Attempt, append_note, end_session, route};
 use crate::backend::{BackendKind, OperationKind};
 use crate::cli::{AlvMode, RunKind};
@@ -49,6 +51,13 @@ impl<G: WriteGate> McpTools<'_, G> {
         let args = parse_arguments(arguments)?;
 
         mcp_gate(&connection.policies, &connection.id, &args)?;
+
+        let command = match args.kind {
+            RunKind::Clas => None,
+            RunKind::Prog | RunKind::Snippet => Some(format!("run {}", args.kind.token())),
+        };
+
+        refuse_write_off(&connection, command.as_deref())?;
         args.check_not_runner(&connection.runner_prefix)?;
 
         let simulate = flag(arguments, "simulate")?;

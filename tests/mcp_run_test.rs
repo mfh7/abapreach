@@ -388,6 +388,45 @@ fn a_bad_argument_is_a_refusal_not_a_run() {
 }
 
 #[test]
+fn mcp_run_refuses_prog_and_snippet_but_not_clas_with_write_off() {
+    const POLICIES: &str = r#"{"write":"off","mcp_run":"confirm","mcp_run_allow":["CLAS:ZCL_A","PROG:ZREPORT"],"mcp_run_snippet":"on"}"#;
+    let mut rig = rig(POLICIES);
+
+    for (arguments, kind) in [
+        (
+            json!({"conn": "DEV_100", "type": "PROG", "name": "ZREPORT", "simulate": true}),
+            "PROG",
+        ),
+        (
+            json!({"conn": "DEV_100", "type": "SNIPPET", "source": "WRITE 1.", "simulate": true}),
+            "SNIPPET",
+        ),
+    ] {
+        let result = rig.call(&mut Human::blind(), arguments);
+
+        assert!(result.is_error, "{kind}");
+        assert_eq!(
+            result.text,
+            format!("STOP: run {kind} is refused for DEV_100 (policy write: off)")
+        );
+    }
+
+    assert_eq!(rig.sap.opened, 0);
+
+    rig.sap.adt.push_back(reads());
+
+    let mut simulate = args();
+
+    simulate["simulate"] = json!(true);
+
+    let result = rig.call(&mut Human::blind(), simulate);
+
+    assert!(!result.is_error, "{}", result.text);
+    assert!(rig.sap.opened > 0, "{}", result.text);
+    assert!(rig.posts().is_empty());
+}
+
+#[test]
 fn a_client_that_cannot_ask_gets_no_run_but_a_simulate_works() {
     let mut rig = rig(OPEN);
     let result = rig.call(&mut Human::blind(), args());

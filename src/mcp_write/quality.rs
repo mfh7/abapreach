@@ -1,13 +1,13 @@
 //! The MCP tools `abap_activate_simulate`, `abap_activate` and `abap_aunit`.
 //!
-//! Activation is a write: it needs `mcp_write`, a plan token from a passed simulation and, under
-//! `confirm`, the human. `abap_aunit` runs test code on the server, so it sits behind `mcp_run`
+//! Activation is a write: it needs `mcp_write`, a connection with `write: on`, a plan token from
+//! a passed simulation and, under `confirm`, the human. `abap_aunit` runs test code on the server, so it sits behind `mcp_run`
 //! instead: it has no token, and the human always confirms, whatever `mcp_write` says. Both call
 //! the operations of the command line; this module adapts arguments and results.
 
 use super::{
     Deadline, McpTools, Operation, SUMMARY_OBJECT_LINES, Seen, Settled, Ticket, WithCancel,
-    WriteGate, ask, bind,
+    WriteGate, ask, bind, refuse_write_off,
 };
 use crate::app::end_session;
 use crate::backend::{BackendKind, Failure, OperationKind, Router, SelectionReason};
@@ -54,6 +54,9 @@ impl<G: WriteGate> McpTools<'_, G> {
     ) -> Result<ToolResult, String> {
         let mut deadline = Deadline::start(self.limits.call);
         let connection = self.writer(arguments)?;
+
+        refuse_write_off(&connection, execute.then_some("activate"))?;
+
         let targets = activate_targets(arguments)?;
 
         activate::check_targets(&targets)?;

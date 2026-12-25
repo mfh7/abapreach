@@ -526,6 +526,97 @@ fn an_off_connection_refuses_every_write_tool_before_any_sap_activity() {
     assert!(!rig.gate.touched());
 }
 
+const MSAG_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<abapGit version="v1.0.0" serializer="LCL_OBJECT_MSAG" serializer_version="v1.0.0">
+ <asx:abap xmlns:asx="http://www.sap.com/abapxml" version="1.0">
+  <asx:values>
+   <T100A>
+    <ARBGB>ZMSG</ARBGB>
+    <MASTERLANG>E</MASTERLANG>
+    <STEXT>Class text</STEXT>
+   </T100A>
+  </asx:values>
+ </asx:abap>
+</abapGit>
+"#;
+
+#[test]
+fn an_mcp_write_off_connection_refuses_every_writing_tool_before_any_connection() {
+    let mut rig = rig_with(&servers(
+        r#"{"mcp_write":"token","write":"off"}"#,
+        r#"{"mcp_write":"token"}"#,
+    ));
+    let cases = [
+        ("abap_simulate", deploy_arguments(), "deploy"),
+        (
+            "abap_activate",
+            json!({"conn": "DEV_100", "objects": ["PROG/P:ZP"], "plan_token": "unknown"}),
+            "activate",
+        ),
+        (
+            "abap_delete_simulate",
+            json!({"conn": "DEV_100", "objects": ["TABL:ZT"]}),
+            "delete",
+        ),
+    ];
+
+    for (tool, arguments, command) in cases {
+        let result = rig.call(tool, arguments);
+
+        assert!(result.is_error, "{tool}");
+        assert_eq!(
+            result.text,
+            format!("STOP: {command} is refused for DEV_100 (policy write: off)"),
+            "{tool}"
+        );
+        assert_eq!(result.structured["message"], result.text, "{tool}");
+    }
+
+    assert_eq!(rig.opened(), (0, 0));
+    assert!(!rig.gate.touched());
+}
+
+#[test]
+fn an_mcp_write_off_connection_still_simulates_what_writes_nothing() {
+    let cases = [
+        (
+            "abap_delete_simulate",
+            json!({"conn": "DEV_100", "objects": ["PROG:ZPROG"]}),
+        ),
+        (
+            "abap_activate_simulate",
+            json!({"conn": "DEV_100", "objects": ["PROG/P:ZP"]}),
+        ),
+        (
+            "abap_simulate",
+            json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": MSAG_XML}),
+        ),
+    ];
+
+    for (tool, arguments) in cases {
+        let mut rig = rig_with(&servers(
+            r#"{"mcp_write":"token","write":"off"}"#,
+            r#"{"mcp_write":"token"}"#,
+        ));
+        let requests = log();
+
+        rig.adt(Script::always(&requests, 404));
+
+        let result = rig.call(tool, arguments);
+
+        assert!(
+            rig.opened().0 + rig.opened().1 > 0,
+            "{tool}: never opened a transport: {}",
+            result.text
+        );
+        assert!(
+            !result.text.contains("policy write"),
+            "{tool}: {}",
+            result.text
+        );
+    }
+}
+
 #[test]
 fn a_bad_argument_stops_before_any_connection_or_token() {
     let mut rig = rig();

@@ -2290,6 +2290,53 @@ fn a_delete_of_the_type_is_simulated_and_deleted_with_the_typed_confirmation() {
     let _ = rig.directory();
 }
 
+#[test]
+fn mcp_does_not_call_the_extension_for_a_write_off_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let rfc = r#""rfc":{"ashost":"example.com","sysnr":"00"}"#;
+    let adt = r#""adt":{"insecure":true}"#;
+    let env = write_config(
+        directory.path(),
+        &format!(
+            r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],{rfc},{adt},"policies":{{"mcp_write":"token","write":"off"}}}}]}}"#
+        ),
+    );
+    let (registry, state) = registry();
+    let mut rig = Rig2 {
+        directory,
+        env,
+        registry,
+        state,
+        fake: Fake::default(),
+        gate: TokenGate::new(),
+    };
+    let created = rig.call("abap_create_simulate", create_arguments());
+    let deleted = rig.call(
+        "abap_delete_simulate",
+        json!({"conn": "DEV_100", "objects": ["XTEST:ZX"]}),
+    );
+
+    for (result, command) in [(&created, "create"), (&deleted, "delete")] {
+        assert!(result.is_error, "{command}");
+        assert_eq!(
+            result.text,
+            format!("STOP: {command} is refused for DEV_100 (policy write: off)"),
+            "{command}"
+        );
+        assert_eq!(result.structured["message"], result.text, "{command}");
+    }
+
+    assert_eq!(rig.fake.opens(), (0, 0, 0, 0));
+    let state = rig.state.borrow();
+
+    assert!(state.checks.is_empty(), "{:?}", state.checks);
+    assert!(state.preflights.is_empty(), "{:?}", state.preflights);
+    assert!(state.runs.is_empty(), "{:?}", state.runs);
+    assert!(state.begun.is_empty(), "{:?}", state.begun);
+    assert!(state.deleted.is_empty(), "{:?}", state.deleted);
+    assert!(state.inspected.is_empty(), "{:?}", state.inspected);
+}
+
 // ---- hook d: the doctor line -----------------------------------------------------------------
 
 fn doctor(registry: &Registry, fake: &mut Fake) -> Exit {
