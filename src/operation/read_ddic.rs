@@ -15,20 +15,29 @@
 //! Differences from the Python tool, on purpose: the read creates and deletes a temporary class
 //! in `$TMP` (Python calls one function module), a status other than `OK` is exit 1 (Python stops
 //! with exit 2), a hash that differs from the runner hash is exit 1, and `--lines` is refused.
+//!
+//! A caller that reads many objects uses [`RunnerReader`]: one temporary class for all its reads,
+//! rewritten for each following object and removed in [`RunnerReader::close`]. Each read applies
+//! the row checks of `read` and no new-session evidence, because the class stays until the close.
 
 use crate::app::{Exit, Factories, Opened, stop};
 use crate::backend::{BackendKind, Failure};
 use crate::cli::Owner;
 use crate::config::Connection;
 use crate::hash::{normalize, source_hash};
+use crate::operation::delete_adt::Opener;
 use crate::operation::deploy::CancelFlag;
 use crate::operation::payload::{Kind, Mode, Request, encode};
 use crate::operation::read::{
-    PackageResult, emit_lines, package_value, stamp_package, tadir_package, tadir_text_package,
+    PackageResult, ReadError, emit_lines, package_value, stamp_package, tadir_package,
+    tadir_text_package,
 };
-use crate::operation::runner::{CycleInput, PostRoute, RunnerEnd, RunnerRun, run_cycle};
+use crate::operation::runner::{
+    ClassScope, CycleExtras, CycleInput, PostRoute, RunnerEnd, RunnerRun, STATELESS, ScopeClose,
+    run_cycle, run_cycle_in,
+};
 use crate::operation::runner_evidence::{Evidence, Expect, Proof, judge, read_evidence};
-use crate::operation::runner_reconcile::{Cause, uncertainty};
+use crate::operation::runner_reconcile::{Cause, settle, uncertainty};
 use crate::operation::runner_route::{random_nonce, route};
 use crate::operation::runner_template::{
     DOMA_TEMPLATE, DTEL_TEMPLATE, OutType, TABL_TEMPLATE, TTYP_TEMPLATE, TypeTemplate, generate_for,
@@ -336,6 +345,52 @@ fn report_done(attempt: &Attempt<'_>, run: &RunnerRun, report: &Report, mut prin
     }
 }
 
+/// The rows of a report whose status is `OK`: no control character, `normalize`, not empty, and a
+/// hash that agrees with the runner hash. The `Err` text names the read and the rule that failed,
+/// without the `ERROR: ` prefix that `read` prints and the reader leaves to its caller.
+fn checked_rows(report: &Report, label: &str) -> Result<(Vec<String>, String), String> {
+    let lines: Vec<String> = report
+        .lines
+        .iter()
+        .map(|line| line.as_str().to_owned())
+        .collect();
+    // The same rule as a file read back by `deploy`: the XML must be deployable again.
+    let bad = lines
+        .iter()
+        .position(|line| line.chars().any(|c| c.is_control() && c != '\t'));
+
+    if let Some(index) = bad {
+        return Err(format!(
+            "read {label}: XML row {} has a control character; nothing was written",
+            index + 1
+        ));
+    }
+
+    let rows = normalize(lines);
+
+    if rows.is_empty() {
+        return Err(format!(
+            "read {label}: the runner returned no XML rows; nothing was written"
+        ));
+    }
+
+    let hash = source_hash(&rows);
+    let reported = report
+        .facts
+        .iter()
+        .find(|fact| fact.key == "HASH")
+        .map(|fact| fact.value.as_str());
+
+    if !reported.is_some_and(|value| value.eq_ignore_ascii_case(&hash)) {
+        return Err(format!(
+            "read {label}: the client hash differs from the runner hash \
+             (normalization rules out of sync); nothing was written"
+        ));
+    }
+
+    Ok((rows, hash))
+}
+
 fn evidence_package_of(evidence: &Evidence) -> PackageResult {
     match &evidence.directory {
         Ok(Some(row)) => row.get("DEVCLASS").map_or_else(
@@ -371,51 +426,10 @@ fn ok_done(attempt: &Attempt<'_>, run: &RunnerRun, report: &Report, mut print: P
 
         print.finish(run, 1)
     };
-    let lines: Vec<String> = report
-        .lines
-        .iter()
-        .map(|line| line.as_str().to_owned())
-        .collect();
-    // The same rule as a file read back by `deploy`: the XML must be deployable again.
-    let bad = lines
-        .iter()
-        .position(|line| line.chars().any(|c| c.is_control() && c != '\t'));
-
-    if let Some(index) = bad {
-        return fail(
-            print,
-            format!(
-                "ERROR: read {label}: XML row {} has a control character; nothing was written",
-                index + 1
-            ),
-        );
-    }
-
-    let rows = normalize(lines);
-
-    if rows.is_empty() {
-        return fail(
-            print,
-            format!("ERROR: read {label}: the runner returned no XML rows; nothing was written"),
-        );
-    }
-
-    let hash = source_hash(&rows);
-    let reported = report
-        .facts
-        .iter()
-        .find(|fact| fact.key == "HASH")
-        .map(|fact| fact.value.as_str());
-
-    if !reported.is_some_and(|value| value.eq_ignore_ascii_case(&hash)) {
-        return fail(
-            print,
-            format!(
-                "ERROR: read {label}: the client hash differs from the runner hash \
-                 (normalization rules out of sync); nothing was written"
-            ),
-        );
-    }
+    let rows = match checked_rows(report, &label) {
+        Ok((rows, _)) => rows,
+        Err(message) => return fail(print, format!("ERROR: {message}")),
+    };
 
     // A class that stays would make the evidence disagree for a reason that is not the read. A
     // text pool has no definition table to confirm.
@@ -475,5 +489,231 @@ fn ok_done(attempt: &Attempt<'_>, run: &RunnerRun, report: &Report, mut print: P
             print.finish(run, 0)
         }
         Err(error) => fail(print, format!("ERROR: {}", error.message)),
+    }
+}
+
+// --- the reader ----------------------------------------------------------------------------------
+/// What one read of a [`RunnerReader`] gives back.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RunnerRead {
+    /// A run that ended `OK` and passed the row checks of `read`.
+    Read { lines: Vec<String>, hash: String },
+    /// This object could not be read; the next read runs.
+    Failed(String),
+    /// The run stopped the whole export.
+    End(ReadError),
+}
+/// One temporary runner class shared by many reads of one export: the first read creates it, later
+/// reads rewrite it, a rejected run removes it so the next read creates another, and `close`
+/// removes it at the end. Each read calls `settle` and `retire_if_uncertain`, but not the new-session
+/// evidence of `read`: the class of the reader stays, so `judge` would report its row as left.
+pub struct RunnerReader<'a> {
+    connection: &'a Connection,
+    backend: BackendKind,
+    open: &'a mut Opener<'a>,
+    cancel: &'a CancelFlag,
+    scope: ClassScope,
+    /// `W:` notes and report warnings of all runs so far, for the stderr.
+    notes: Vec<String>,
+    /// `RUNNER_LEFTOVER` reports of the runs so far, printed by `close`.
+    leftover: Vec<String>,
+    /// `<TYPE> <NAME>` of the run that stopped the reads.
+    stopped_at: Option<String>,
+}
+/// The cycle input of one read or of the close, from the connection and backend of the reader.
+fn reader_input<'b>(
+    connection: &'b Connection,
+    backend: BackendKind,
+    operation: &'b str,
+    build: &'b dyn Fn(&str, OutType) -> Result<String, String>,
+) -> CycleInput<'b> {
+    CycleInput {
+        operation,
+        sid: &connection.system_id,
+        client: &connection.client,
+        conn: &connection.id,
+        prefix: &connection.runner_prefix,
+        user: &connection.user,
+        language: &connection.lang,
+        backend,
+        rfc_available: connection.rfc.is_some(),
+        build,
+    }
+}
+impl<'a> RunnerReader<'a> {
+    /// Builds a reader over one connection and backend. `announce` gets the class name before the
+    /// create and every `RUNNER_LEFTOVER` report when `close` prints them.
+    pub fn new(
+        connection: &'a Connection,
+        backend: BackendKind,
+        open: &'a mut Opener<'a>,
+        cancel: &'a CancelFlag,
+        announce: fn(&str),
+    ) -> Self {
+        Self {
+            connection,
+            backend,
+            open,
+            cancel,
+            scope: ClassScope::announcing(announce),
+            notes: Vec::new(),
+            leftover: Vec::new(),
+            stopped_at: None,
+        }
+    }
+    /// Reads one object through the shared runner class. `Failed` is this object only, so the next
+    /// read runs, unless the run halted the reads (`class left, uncertain, Stop`); `End` stops the
+    /// whole export.
+    pub fn read(&mut self, kind: Kind, name: &str, owner: Option<Owner>) -> RunnerRead {
+        let name = name.to_ascii_uppercase();
+        if let Some(at) = &self.stopped_at {
+            return RunnerRead::Failed(format!("not read: the runner reads stopped at {at}"));
+        }
+        let Some(template) = template_of(kind) else {
+            return RunnerRead::Failed(format!("STOP: {} is not a DDIC type", kind.token()));
+        };
+        let nonce_text = random_nonce();
+        let nonce = match Nonce::parse(&nonce_text) {
+            Ok(nonce) => nonce,
+            Err(message) => return RunnerRead::Failed(format!("STOP: {message}")),
+        };
+        let lines = match payload(kind, &name, owner, &nonce_text) {
+            Ok(lines) => lines,
+            Err(message) => return RunnerRead::Failed(format!("STOP: {message}")),
+        };
+        let operation = format!("read {}", kind.token());
+        let build = |runner: &str, out: OutType| generate_for(template, runner, &lines, out);
+        let input = reader_input(self.connection, self.backend, &operation, &build);
+        let mut run = run_cycle_in(
+            &mut self.scope,
+            &input,
+            &mut *self.open,
+            PostRoute::Cycle,
+            self.cancel,
+            &CycleExtras::default(),
+        );
+        settle(&mut run, &nonce, RunMode::Read);
+        self.scope.retire_if_uncertain(&mut run);
+        self.absorb(&run);
+        let label = format!("{} {name}", kind.token());
+        let result = self.verdict(kind, &label, &run, &nonce);
+        if run.halts_batch() {
+            self.stopped_at.get_or_insert(label);
+        }
+        result
+    }
+    /// Removes the class the reader kept, then prints every `RUNNER_LEFTOVER` report through the
+    /// announcer while the write guard is held: those of the runs, then that of the close. Answers
+    /// the `W:` notes and report warnings without the leftover texts, and whether a class stayed.
+    pub fn close(mut self) -> (Vec<String>, bool) {
+        let _write = self.cancel.hold_write();
+        // The close never builds a source, so this build is never called.
+        let unused = |_: &str, _: OutType| Ok(String::new());
+        let input = reader_input(self.connection, self.backend, "read", &unused);
+        let ScopeClose { notes, leftover } = self.scope.close(&input, &mut *self.open, self.cancel);
+        self.notes.extend(notes);
+        let mut reports = std::mem::take(&mut self.leftover);
+        reports.extend(leftover);
+        if !self.scope.publish(&mut reports) {
+            self.notes.extend(reports);
+        }
+        let left = self.scope.left_a_class();
+        (self.notes, left)
+    }
+    /// Adds the notes and the leftover report of a finished run to what `close` answers and prints.
+    fn absorb(&mut self, run: &RunnerRun) {
+        self.notes.extend(run.notes.iter().cloned());
+        if let Some(text) = run.leftover_text() {
+            self.leftover.push(text);
+        }
+    }
+    /// Adds the warning messages and report warnings of a report to the notes.
+    fn keep_warnings(&mut self, report: &Report) {
+        self.notes.extend(
+            texts(report, Level::Warning)
+                .into_iter()
+                .map(|text| format!("W: {text}")),
+        );
+        self.notes.extend(report.warnings.iter().cloned());
+    }
+    /// The outcome of a run, as the reader reports it.
+    fn verdict(&mut self, kind: Kind, label: &str, run: &RunnerRun, nonce: &Nonce) -> RunnerRead {
+        let stage = stage(run, nonce);
+        let interrupted = |early: bool| {
+            RunnerRead::End(ReadError {
+                failure: Failure::Validation,
+                message: if early {
+                    "CANCELED: interrupted before the classrun POST; nothing ran".to_owned()
+                } else {
+                    format!("CANCELED: interrupted during read {label}")
+                },
+                stop: false,
+            })
+        };
+        // A signal ends the whole export, also when the run itself answered or stopped.
+        if run.interrupted {
+            return interrupted(matches!(&stage, Stage::Interrupted));
+        }
+        match stage {
+            Stage::Report(report) => {
+                self.keep_warnings(&report);
+                report_read(label, &report)
+            }
+            Stage::Uncertain(cause) => RunnerRead::Failed(format!(
+                "read {label}: the runner status is uncertain ({cause}); nothing was written; run \
+                 the read again"
+            )),
+            Stage::Rejected(text) => RunnerRead::Failed(format!("REJECTED: {text}")),
+            Stage::NotStarted(text, failure) => RunnerRead::End(ReadError {
+                failure,
+                message: text,
+                stop: false,
+            }),
+            Stage::Stop(text) => {
+                let stateless = text == STATELESS
+                    || text
+                        == format!(
+                            "read {} needs a stateful ADT session or the RFC path",
+                            kind.token()
+                        );
+                if stateless {
+                    RunnerRead::End(ReadError {
+                        failure: Failure::CapabilityUnavailable,
+                        message: text,
+                        stop: true,
+                    })
+                } else {
+                    RunnerRead::Failed(format!("STOP: {text}"))
+                }
+            }
+            Stage::Interrupted => interrupted(true),
+        }
+    }
+}
+/// The outcome of a whole report, with the texts of `read` without the `ERROR: ` prefix. An `OK`
+/// report answers `Read` only after the row checks of `read` pass.
+fn report_read(label: &str, report: &Report) -> RunnerRead {
+    let errors = texts(report, Level::Error);
+    let reason = |fallback: &str| {
+        if errors.is_empty() {
+            fallback.to_owned()
+        } else {
+            errors.join("; ")
+        }
+    };
+    match report.status {
+        RunStatus::Ok => match checked_rows(report, label) {
+            Ok((lines, hash)) => RunnerRead::Read { lines, hash },
+            Err(message) => RunnerRead::Failed(message),
+        },
+        RunStatus::NotFound => RunnerRead::Failed(format!(
+            "read {label}: NOT_FOUND ({})",
+            reason("no active version")
+        )),
+        RunStatus::Rejected => RunnerRead::Failed(format!(
+            "REJECTED: {}",
+            reason("the runner rejected the request")
+        )),
+        other => RunnerRead::Failed(format!("read {label}: the run ended {}", other.token())),
     }
 }

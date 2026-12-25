@@ -22,9 +22,14 @@
 
 mod common;
 
+use abapreach::backend::{BackendKind, Failure};
+use abapreach::cli::Owner;
 use abapreach::config::Connection;
 use abapreach::hash::source_hash;
 use abapreach::operation::deploy::CancelFlag;
+use abapreach::operation::payload::Kind;
+use abapreach::operation::read_ddic::{RunnerRead, RunnerReader};
+use abapreach::operation::runner::STATELESS;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
 use common::preview;
@@ -44,6 +49,9 @@ const RUNNER_DONE: &str = "(temporary, $TMP, post via";
 const WRONG_HASH: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 const PREFLIGHT: &str =
     "RUNNER: preflight T000 CCCATEGORY=C CCCORACTIV=1 CCNOCLIIND=- TRNSPACE /0CUST/ EDITFLAG=X";
+/// The text pool fixture of a program, its literal hash and the row debris the client rule cuts.
+const TEXT_XML: &str = include_str!("fixtures/m6/text_pool.xml");
+const TEXT_HASH: &str = "b9b0c87dc25bbeb1a333ef02b8a96808814cad07f361f214300b2a4a5278d9c8";
 
 /// `(token, fixture, name in the fixture, hash of the normalized rows)`; the hash is the SHA-256
 /// of the rows joined by line feeds, computed outside the product.
@@ -1242,4 +1250,258 @@ fn the_directory_of_the_output_is_not_touched_by_a_failed_read() {
         .collect();
 
     assert_eq!(entries, ["connections.json"]);
+}
+
+// ---- one reader over one class ------------------------------------------------------------------
+thread_local! {
+    static READER_ANNOUNCED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+fn record_announcement(line: &str) {
+    READER_ANNOUNCED.with(|seen| seen.borrow_mut().push(line.to_owned()));
+}
+fn quiet_announcement(_: &str) {}
+fn reader_opener(sap: Shared, script: Script) -> impl FnMut() -> Opened {
+    move || {
+        Ok(Box::new(Responder {
+            inner: http_session(&sap)?,
+            sap: sap.clone(),
+            script: script.clone(),
+            namespace: None,
+        }))
+    }
+}
+/// A script that hands every POST its index and nonce.
+fn counted_script(build: impl Fn(usize, &str) -> PostReply + 'static) -> Script {
+    let count = Cell::new(0usize);
+    Rc::new(move |nonce| {
+        let index = count.get();
+        count.set(index + 1);
+        build(index, nonce)
+    })
+}
+fn reader_creates(sap: &Shared) -> usize {
+    sap.borrow()
+        .log
+        .iter()
+        .filter(|(_, line)| line == "POST /sap/bc/adt/oo/classes")
+        .count()
+}
+fn with_reader<T>(
+    open: impl FnMut() -> Opened,
+    announce: fn(&str),
+    body: impl FnOnce(&mut RunnerReader<'_>) -> T,
+) -> (T, Vec<String>, bool) {
+    let connection = Connection::test_insecure();
+    let cancel = CancelFlag::new();
+    let mut open = open;
+    let mut reader = RunnerReader::new(
+        &connection,
+        BackendKind::AdtHttp,
+        &mut open,
+        &cancel,
+        announce,
+    );
+    let outcome = body(&mut reader);
+    let (notes, left) = reader.close();
+    (outcome, notes, left)
+}
+#[test]
+fn runner_reader_reads_several_objects_with_one_class_and_removes_it() {
+    let sap = sap(true, PRESENT);
+    let replies = [
+        fixture_reply(FIXTURES[0].1, FIXTURES[0].3),
+        fixture_reply(FIXTURES[2].1, FIXTURES[2].3),
+        fixture_reply(TEXT_XML, TEXT_HASH),
+    ];
+    let script = counted_script(move |index, nonce| replies[index](nonce));
+    let reads = [
+        (Kind::Dtel, "ZDTEL", None, FIXTURES[0].1, FIXTURES[0].3),
+        (Kind::Tabl, "ZTABL", None, FIXTURES[2].1, FIXTURES[2].3),
+        (Kind::Text, "ZPROG", Some(Owner::Prog), TEXT_XML, TEXT_HASH),
+    ];
+    let (results, notes, left) = with_reader(
+        reader_opener(sap.clone(), script),
+        quiet_announcement,
+        |reader| {
+            reads.map(|(kind, name, owner, xml, hash)| {
+                (kind, name, xml, hash, reader.read(kind, name, owner))
+            })
+        },
+    );
+    for (kind, name, xml, hash, result) in results {
+        assert_eq!(
+            result,
+            RunnerRead::Read {
+                lines: rows_of(xml),
+                hash: hash.to_owned(),
+            },
+            "{kind:?} {name}"
+        );
+    }
+    assert_eq!(
+        reader_creates(&sap),
+        1,
+        "one temporary class for every read"
+    );
+    assert_eq!(sap.borrow().posts, 3);
+    assert!(!left, "the close removed the class: {notes:?}");
+    assert!(sap.borrow().classes.is_empty(), "no class after close");
+}
+#[test]
+fn runner_reader_records_a_failed_object_and_reads_the_next() {
+    let sap = sap(true, PRESENT);
+    let dtel = FIXTURES[0].1;
+    let script = counted_script(move |index, nonce| {
+        PostReply::Output(match index {
+            0 => run_output(
+                nonce,
+                &[message("E", "DTEL ZMISS active version not found")],
+                "NOT_FOUND",
+            ),
+            1 => ok_run(nonce, &rows_of(dtel), WRONG_HASH),
+            _ => ok_run(nonce, &dirty(&rows_of(dtel)), FIXTURES[0].3),
+        })
+    });
+    let (results, _, left) = with_reader(
+        reader_opener(sap.clone(), script),
+        quiet_announcement,
+        |reader| {
+            [
+                reader.read(Kind::Dtel, "ZMISS", None),
+                reader.read(Kind::Dtel, "ZDTEL", None),
+                reader.read(Kind::Dtel, "ZDTEL", None),
+            ]
+        },
+    );
+    assert_eq!(
+        results[0],
+        RunnerRead::Failed(
+            "read DTEL ZMISS: NOT_FOUND (DTEL ZMISS active version not found)".to_owned()
+        )
+    );
+    assert_eq!(
+        results[1],
+        RunnerRead::Failed(
+            "read DTEL ZDTEL: the client hash differs from the runner hash \
+             (normalization rules out of sync); nothing was written"
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        results[2],
+        RunnerRead::Read {
+            lines: rows_of(dtel),
+            hash: FIXTURES[0].3.to_owned(),
+        }
+    );
+    assert_eq!(reader_creates(&sap), 1, "one class for all three reads");
+    assert!(!left);
+    assert!(sap.borrow().classes.is_empty());
+}
+#[test]
+fn runner_reader_sends_nothing_after_an_uncertain_run() {
+    let sap = sap(true, PRESENT);
+    let script: Script = Rc::new(|_| PostReply::Lost);
+    READER_ANNOUNCED.with(|seen| seen.borrow_mut().clear());
+    let (outcome, notes, left) = with_reader(
+        reader_opener(sap.clone(), script),
+        record_announcement,
+        |reader| {
+            let first = reader.read(Kind::Dtel, "ZDTEL", None);
+            let requests = sap.borrow().log.len();
+            let posts = sap.borrow().posts;
+            let next = reader.read(Kind::Tabl, "ZTABL", None);
+            (
+                first,
+                next,
+                requests,
+                posts,
+                sap.borrow().posts,
+                sap.borrow().log.len(),
+            )
+        },
+    );
+    let (first, next, requests, posts, posts_after, requests_after) = outcome;
+    assert!(
+        matches!(&first, RunnerRead::Failed(text) if text.starts_with(
+            "read DTEL ZDTEL: the runner status is uncertain ("
+        ) && text.ends_with("; nothing was written; run the read again")),
+        "{first:?}"
+    );
+    assert_eq!(
+        next,
+        RunnerRead::Failed("not read: the runner reads stopped at DTEL ZDTEL".to_owned())
+    );
+    assert_eq!(posts_after, posts, "the stopped reader sends no POST");
+    assert_eq!(requests_after, requests, "the stopped reader sends nothing");
+    let announced: Vec<String> = READER_ANNOUNCED.with(|seen| seen.borrow().clone());
+    let reports: Vec<&String> = announced
+        .iter()
+        .filter(|line| line.starts_with("RUNNER_LEFTOVER: "))
+        .collect();
+    let name = sap
+        .borrow()
+        .classes
+        .keys()
+        .next()
+        .expect("the retired class stays")
+        .clone();
+    assert!(left, "the close answers that a class stayed");
+    assert_eq!(sap.borrow().classes.len(), 1);
+    assert!(
+        notes.iter().all(|line| !line.contains("RUNNER_LEFTOVER")),
+        "no leftover text in the returned lines: {notes:?}"
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(
+        reports[0].starts_with(&format!("RUNNER_LEFTOVER: {name}")),
+        "{reports:?}"
+    );
+}
+#[test]
+fn runner_reader_ends_when_no_session_opens() {
+    for (error, class) in [
+        (
+            TransportError::Authorization("HTTP 401".to_owned()),
+            Failure::Authorization,
+        ),
+        (
+            TransportError::PreSendConnectivity("no route".to_owned()),
+            Failure::PreSendConnectivity,
+        ),
+    ] {
+        let message = error.to_string();
+        let (result, _, left) = with_reader(
+            move || -> Opened { Err(error.clone()) },
+            quiet_announcement,
+            |reader| reader.read(Kind::Dtel, "ZDTEL", None),
+        );
+        match result {
+            RunnerRead::End(error) => {
+                assert_eq!(error.failure, class);
+                assert_eq!(error.message, message);
+                assert!(!error.stop);
+            }
+            other => panic!("expected End with {class:?}, got {other:?}"),
+        }
+        assert!(!left);
+    }
+    let sap = sap(false, PRESENT);
+    let script: Script = Rc::new(|_| PostReply::Lost);
+    let (result, _, left) = with_reader(
+        reader_opener(sap.clone(), script),
+        quiet_announcement,
+        |reader| reader.read(Kind::Dtel, "ZDTEL", None),
+    );
+    match result {
+        RunnerRead::End(error) => {
+            assert_eq!(error.failure, Failure::CapabilityUnavailable);
+            assert_eq!(error.message, STATELESS);
+            assert!(error.stop);
+        }
+        other => panic!("expected the stateless End, got {other:?}"),
+    }
+    assert_eq!(reader_creates(&sap), 0, "no class for a stateless session");
+    assert!(!left);
+    assert!(sap.borrow().classes.is_empty());
 }
