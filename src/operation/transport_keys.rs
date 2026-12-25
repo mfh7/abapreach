@@ -1,6 +1,7 @@
 //! Key conflicts of a transport request: its `E071K` keys against other open requests and tasks.
 //!
-//! Whole-table entries (`R3TR TABU` without keys) and long keys (`E071K_STR`) are not covered yet.
+//! A `R3TR TABU` entry without keys matches every key of the table, and an `E071K_STR` long key is
+//! reported as not checked.
 
 use crate::operation::aunit::TRDIR_CHUNK;
 use crate::operation::read_table::CLI_MAX_ROWS;
@@ -14,7 +15,13 @@ const KEY_WIDTH: usize = 120;
 const MAX_LINES: usize = 200;
 const OWN_KEY: &str =
     "SELECT TRKORR, OBJECT, OBJNAME, MASTERTYPE, MASTERNAME, TABKEY FROM E071K WHERE TRKORR IN (";
+const OWN_TABU: &str =
+    "SELECT TRKORR, OBJ_NAME FROM E071 WHERE PGMID = 'R3TR' AND OBJECT = 'TABU' AND TRKORR IN (";
+const OWN_LONG: &str =
+    "SELECT TRKORR, OBJECT, OBJNAME, MASTERTYPE, MASTERNAME FROM E071K_STR WHERE TRKORR IN (";
 const OTHER_KEY: &str = "SELECT E071K~TRKORR, E071K~OBJNAME, E071K~TABKEY, E070~AS4USER, E070~TRSTATUS, E070~STRKORR FROM E071K INNER JOIN E070 ON E071K~TRKORR = E070~TRKORR WHERE E070~TRSTATUS IN ( 'D', 'L' ) AND E071K~OBJNAME IN (";
+const OTHER_TABU: &str = "SELECT E071~TRKORR, E071~OBJ_NAME, E070~AS4USER, E070~TRSTATUS, E070~STRKORR FROM E071 INNER JOIN E070 ON E071~TRKORR = E070~TRKORR WHERE E070~TRSTATUS IN ( 'D', 'L' ) AND E071~PGMID = 'R3TR' AND E071~OBJECT = 'TABU' AND E071~OBJ_NAME IN (";
+const OTHER_LONG: &str = "SELECT E071K_STR~TRKORR, E071K_STR~OBJNAME, E070~AS4USER, E070~TRSTATUS, E070~STRKORR FROM E071K_STR INNER JOIN E070 ON E071K_STR~TRKORR = E070~TRKORR WHERE E070~TRSTATUS IN ( 'D', 'L' ) AND E071K_STR~OBJNAME IN (";
 const OWN_COLUMNS: [&str; 6] = [
     "TRKORR",
     "OBJECT",
@@ -36,6 +43,8 @@ pub struct KeyConflicts {
     pub count: usize,
     /// Sorted `NOT-CHECKED KEY` lines.
     pub not_checked: Vec<String>,
+    /// `(MASTERTYPE, MASTERNAME)` pairs of the covered own entries.
+    pub covered: BTreeSet<(String, String)>,
     /// Statements whose reply reached the row limit.
     pub incomplete: Vec<String>,
 }
@@ -176,35 +185,114 @@ pub fn key_conflicts(
     let own = &request.own;
     let mut inc = Vec::new();
     let keys = read(t, p, &mut inc, "E071K", OWN_KEY, &OWN_COLUMNS, own)?;
+    let tabu = read(
+        t,
+        p,
+        &mut inc,
+        "E071",
+        OWN_TABU,
+        &["TRKORR", "OBJ_NAME"],
+        own,
+    )?;
+    let long = read(
+        t,
+        p,
+        &mut inc,
+        "E071K_STR",
+        OWN_LONG,
+        &["TRKORR", "OBJECT", "OBJNAME", "MASTERTYPE", "MASTERNAME"],
+        own,
+    )?;
     let mut own_keys: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     let mut tables: BTreeSet<String> = BTreeSet::new();
     let mut unchecked: BTreeSet<String> = BTreeSet::new();
+    let mut marks: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut long_tables: BTreeSet<String> = BTreeSet::new();
+    let mut excluded: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut candidates: BTreeSet<(String, String)> = BTreeSet::new();
+    for row in &long {
+        let (trkorr, object, table) = (&row[0], &row[1], &row[2]);
+        marks.insert((trkorr.to_ascii_uppercase(), table.clone()));
+        long_tables.insert(table.clone());
+        excluded.insert((row[3].clone(), row[4].clone()));
+        unchecked.insert(note(object, table, trkorr, "long-key"));
+    }
     for row in &keys {
         let (trkorr, object, table) = (&row[0], &row[1], &row[2]);
+        let pair = (row[3].clone(), row[4].clone());
+        if !sendable(table) || !sendable(&row[4]) || long_tables.contains(table) {
+            excluded.insert(pair.clone());
+        }
         if !sendable(table) {
             unchecked.insert(note(object, table, trkorr, "table-name"));
             continue;
         }
         tables.insert(table.clone());
+        marks.insert((trkorr.to_ascii_uppercase(), table.clone()));
         own_keys
             .entry(table.clone())
             .or_default()
             .insert((object.clone(), row[5].clone()));
+        candidates.insert(pair);
     }
+    for row in &tabu {
+        let (trkorr, table) = (&row[0], &row[1]);
+        let pair = ("TABU".to_owned(), table.clone());
+        if !sendable(table) {
+            excluded.insert(pair);
+            unchecked.insert(note("TABU", table, trkorr, "table-name"));
+            continue;
+        }
+        tables.insert(table.clone());
+        if marks.contains(&(trkorr.to_ascii_uppercase(), table.clone())) {
+            continue;
+        }
+        own_keys
+            .entry(table.clone())
+            .or_default()
+            .insert(("TABU".to_owned(), "*".to_owned()));
+        if long_tables.contains(table) {
+            excluded.insert(pair);
+        } else {
+            candidates.insert(pair);
+        }
+    }
+    let covered: BTreeSet<(String, String)> = candidates.difference(&excluded).cloned().collect();
     if tables.is_empty() {
         return Ok(KeyConflicts {
             lines: Vec::new(),
             count: 0,
             not_checked: unchecked.into_iter().collect(),
+            covered,
             incomplete: inc,
         });
     }
     let tables: Vec<String> = tables.into_iter().collect();
     let keys = read(t, p, &mut inc, "E071K", OTHER_KEY, &OTHER_COLUMNS, &tables)?;
+    let tabu = read(
+        t,
+        p,
+        &mut inc,
+        "E071",
+        OTHER_TABU,
+        &["TRKORR", "OBJ_NAME", "AS4USER", "TRSTATUS", "STRKORR"],
+        &tables,
+    )?;
+    let long = read(
+        t,
+        p,
+        &mut inc,
+        "E071K_STR",
+        OTHER_LONG,
+        &["TRKORR", "OBJNAME", "AS4USER", "TRSTATUS", "STRKORR"],
+        &tables,
+    )?;
     let mut other_keys: BTreeMap<String, Vec<OtherKey>> = BTreeMap::new();
+    let mut presence: BTreeSet<(String, String)> = BTreeSet::new();
     for row in &keys {
         let holder = &row[0];
         let table = &row[1];
+        presence.insert((holder.to_ascii_uppercase(), table.clone()));
         if is_own(own, holder) {
             continue;
         }
@@ -217,6 +305,28 @@ pub fn key_conflicts(
             request: number(&row[5], holder).to_owned(),
             owner: row[3].clone(),
             status: row[4].clone(),
+        };
+        other_keys.entry(table.clone()).or_default().push(e);
+    }
+    for row in &long {
+        let (holder, table) = (&row[0], &row[1]);
+        presence.insert((holder.to_ascii_uppercase(), table.clone()));
+        if !is_own(own, holder) {
+            unchecked.insert(note("TABU", table, number(&row[4], holder), "long-key"));
+        }
+    }
+    for row in &tabu {
+        let (holder, table) = (&row[0], &row[1]);
+        if is_own(own, holder) || presence.contains(&(holder.to_ascii_uppercase(), table.clone())) {
+            continue;
+        }
+        let e = OtherKey {
+            key: "*".to_owned(),
+            padded: padded("*"),
+            holder: holder.clone(),
+            request: number(&row[4], holder).to_owned(),
+            owner: row[2].clone(),
+            status: row[3].clone(),
         };
         other_keys.entry(table.clone()).or_default().push(e);
     }
@@ -248,6 +358,7 @@ pub fn key_conflicts(
         lines,
         count,
         not_checked: unchecked.into_iter().collect(),
+        covered,
         incomplete: inc,
     })
 }
