@@ -1499,6 +1499,61 @@ fn a_snippet_exception_is_run_failed_with_the_text_of_the_exception() {
 }
 
 #[test]
+fn run_snippet_that_ends_run_unknown_names_status_of_its_runner_class() {
+    let mut rig = rig();
+    let file = rig.snippet_file(SNIPPET);
+    let plan = rig.plan();
+    let simulated = rig.run(
+        "",
+        false,
+        &["SNIPPET", &file, "--simulate", "--plan", &plan],
+    );
+
+    assert_eq!(simulated.code, 0, "{}", simulated.stderr);
+
+    rig.sap.borrow_mut().post_replies.push_back(PostReply::Lost);
+
+    let exit = rig.run("", false, &["SNIPPET", &file, "--plan", &plan]);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert!(
+        exit.stderr
+            .contains("RUN_UNKNOWN: the reply was lost; the code may have run"),
+        "{}",
+        exit.stderr
+    );
+
+    let runner = exit
+        .stderr
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix("RUNNER: ")?;
+            let (name, tail) = rest.split_once(' ')?;
+
+            (tail.starts_with("(temporary, $TMP, post via ") && !name.is_empty())
+                .then_some(name.to_owned())
+        })
+        .expect("a RUNNER line naming the temporary class");
+    let hint = format!(
+        "I: check with abapreach status CLAS {runner} --conn DEV_100, abapreach locks \
+         --conn DEV_100 and abapreach dumps --conn DEV_100"
+    );
+
+    assert!(runner.starts_with("YTEST_ABAPREACH_RUN_"), "{runner}");
+    assert_eq!(
+        exit.stderr
+            .lines()
+            .filter(|line| line.starts_with("I: check with abapreach"))
+            .collect::<Vec<_>>(),
+        [hint.as_str()],
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(rig.posts(), 1);
+    assert_eq!(rig.classes(), 0);
+}
+
+#[test]
 fn a_direct_policy_runs_without_a_plan_and_off_refuses() {
     let mut rig = rig();
     let file = rig.snippet_file(SNIPPET);

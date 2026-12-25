@@ -39,6 +39,7 @@ use crate::operation::simulate_ddic::{
     Attempt, CHECK_NONCE, DdicSimulate, Done, Print, Simulation, Stage, reason, refusal, run_lines,
     stage, texts, warnings,
 };
+use crate::operation::status::check_hint;
 use crate::runner_protocol::{Level, Nonce, Report, RunMode, RunStatus};
 
 /// `create <TYPE> <NAME> <FILE>` of a DDIC type. The name and option rules are checked by
@@ -139,6 +140,14 @@ fn payload(request: &DdicCreate<'_>, name: &str, nonce: &str) -> Result<Vec<Stri
     encode(&run)
 }
 
+/// The `status` target of a DDIC create: `None` for `TEXT`.
+fn status_target(kind: Kind, name: &str) -> Option<(&'static str, &str)> {
+    match kind {
+        Kind::Doma | Kind::Dtel | Kind::Tabl | Kind::Ttyp => Some((kind.token(), name)),
+        Kind::Tran | Kind::Text => None,
+    }
+}
+
 /// The payload of the extra `READ` run of a reconciliation.
 fn read_payload(request: &DdicCreate<'_>, name: &str, nonce: &str) -> Result<Vec<String>, String> {
     encode(&Request::new(Mode::Read, request.kind, name, nonce))
@@ -183,6 +192,10 @@ fn attempt_create(
             print
                 .stdout
                 .push(Verdict::Incomplete(lost.to_owned()).line());
+            print.stderr.push(check_hint(
+                &attempt.connection.id,
+                status_target(create.kind, attempt.name),
+            ));
 
             print.finish(&run, 1)
         }
@@ -354,6 +367,13 @@ fn reconcile_create(
     }
 
     print.stderr.extend(settled.notes.clone());
+
+    if settled.verdict.unsettled() {
+        print.stderr.push(check_hint(
+            &attempt.connection.id,
+            status_target(kind, attempt.name),
+        ));
+    }
 
     // A Ctrl-C during the reconciliation sets the flag after `run.interrupted` was taken.
     let exit = settled.exit_code(run.interrupted || attempt.cancel.is_set());

@@ -9,7 +9,7 @@
 //! in-flight slot and returns when the run returns or its timeout ends it.
 
 use super::{McpTools, Settled, WithCancel, WriteGate, ask_form, flag, sanitize};
-use crate::app::{Attempt, end_session, route};
+use crate::app::{Attempt, append_note, end_session, route};
 use crate::backend::{BackendKind, OperationKind};
 use crate::cli::{AlvMode, RunKind};
 use crate::config::Connection;
@@ -178,10 +178,15 @@ impl<G: WriteGate> McpTools<'_, G> {
                 });
                 let result = call.execute(transport, Some(&plan), fresh);
                 let note = end_session(transport);
+                let hint = result.unknown_hint(&connection, &args);
 
                 verdict = result.verdict;
 
-                attempt_of(result).noted(note)
+                let mut attempt = attempt_of(result).noted(note);
+
+                append_note(&mut attempt.outcome.stderr, hint);
+
+                attempt
             },
         );
 

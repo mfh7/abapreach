@@ -614,6 +614,60 @@ fn a_failed_run_is_an_error_with_its_token() {
 }
 
 #[test]
+fn abap_run_that_ends_run_unknown_carries_the_same_line() {
+    let hint = "I: check with abapreach status CLAS ZCL_A --conn DEV_100, abapreach locks \
+                --conn DEV_100 and abapreach dumps --conn DEV_100";
+
+    let mut unknown = rig(OPEN);
+
+    unknown.sap.adt.push_back(reads());
+    unknown.sap.adt.push_back(reads());
+    unknown.sap.adt.push_back(vec![Ok(Response::text(504, ""))]);
+
+    let result = unknown.call(&mut Human::typing("ZCL_A"), args());
+
+    assert!(result.is_error);
+    assert_eq!(result.structured["outcome"], "RUN_UNKNOWN");
+    assert!(
+        result.text.lines().any(|line| line == hint),
+        "{}",
+        result.text
+    );
+    assert_eq!(
+        result
+            .text
+            .lines()
+            .filter(|line| line.starts_with("I: check with abapreach"))
+            .count(),
+        1,
+        "{}",
+        result.text
+    );
+
+    let mut failed = rig(OPEN);
+
+    failed.sap.adt.push_back(reads());
+    failed.sap.adt.push_back(reads());
+    failed.sap.adt.push_back(vec![Ok(Response::text(
+        500,
+        "<html>ABAP runtime error</html>",
+    ))]);
+
+    let result = failed.call(&mut Human::typing("ZCL_A"), args());
+
+    assert!(result.is_error);
+    assert_eq!(result.structured["outcome"], "RUN_FAILED");
+    assert!(
+        !result
+            .text
+            .lines()
+            .any(|line| line.starts_with("I: check with abapreach")),
+        "{}",
+        result.text
+    );
+}
+
+#[test]
 fn output_that_holds_a_configured_secret_is_withheld_but_the_run_is_reported() {
     let mut rig = rig(OPEN);
 

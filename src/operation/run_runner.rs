@@ -484,6 +484,16 @@ pub fn subc_query(name: &str) -> String {
     format!("SELECT SUBC FROM TRDIR WHERE NAME = '{name}'")
 }
 
+/// The runner class named by the `RUNNER:` line of a run's stderr, if there is one.
+pub(crate) fn runner_class(stderr: &str) -> Option<&str> {
+    stderr.lines().find_map(|line| {
+        let rest = line.strip_prefix("RUNNER: ")?;
+        let (name, tail) = rest.split_once(' ')?;
+
+        (tail.starts_with("(temporary, $TMP, post via ") && !name.is_empty()).then_some(name)
+    })
+}
+
 /// What a finished cycle means for the user: the outcome token, the output, and the exit code.
 pub fn map_run(run: &RunnerRun, nonce: &Nonce, mode: RunMode, columns: AlvColumns) -> RunResult {
     let mut stderr: Vec<String> = Vec::new();

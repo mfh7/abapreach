@@ -1,6 +1,7 @@
 //! Object state for `status`: the inactive entry and the last change of one object.
 
 use crate::backend::Failure;
+use crate::config::conn_arg;
 use crate::operation::dictionary::PreviewError;
 use crate::operation::locks::UserLock;
 use crate::operation::read_table::TableData;
@@ -75,6 +76,19 @@ pub fn lock_lines(locks: &[UserLock]) -> Vec<String> {
 /// The `LOCK: UNKNOWN:` line of a lock read that could not answer.
 pub fn lock_unknown(reason: &str) -> String {
     printable(&format!("LOCK: UNKNOWN: {reason}"))
+}
+
+/// The `I:` hint after an unsettled run or write: the commands that show what is left.
+pub(crate) fn check_hint(connection: &str, target: Option<(&str, &str)>) -> String {
+    let conn = conn_arg(connection);
+
+    match target {
+        Some((kind, name)) => format!(
+            "I: check with abapreach status {kind} {name} {conn}, abapreach locks {conn} and \
+             abapreach dumps {conn}"
+        ),
+        None => format!("I: check with abapreach locks {conn} and abapreach dumps {conn}"),
+    }
 }
 
 /// The report lines: the lock lines first, then the inactive and last-change lines of `state`.

@@ -10,7 +10,7 @@ use abapreach::operation::deploy::CancelFlag;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, Opened, RfcLibraryInfo, run};
 use common::preview;
-use common::runner_fake::{Shared, World, new_sap, session};
+use common::runner_fake::{PostReply, Shared, World, new_sap, session};
 use serde_json::{Map, Value, json};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -144,6 +144,45 @@ fn run_log(row: String, reply: &str, fail: bool, failing: usize, req: &str) -> D
 fn plain(req: &str, reply: &str) -> Done {
     run_log(row(req), reply, false, 0, req)
 }
+fn run_log_lost(req: &str) -> Done {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    let sap = new_sap(true, &now, Box::new(|_| World::default()));
+
+    sap.borrow_mut().post_replies.push_back(PostReply::Lost);
+
+    let mut fake = Fake(sap.clone(), row(req), false, 0, 0);
+    let mut args = vec!["abapreach".to_owned(), "transport-log".to_owned()];
+
+    args.extend([req, "--conn", "DEV_100"].map(str::to_owned));
+
+    let exit = run(args, env_in(dir.path()), &mut fake);
+
+    Done(exit, sap, fake.3, fake.4)
+}
+
+#[test]
+fn transport_log_with_a_lost_run_reply_prints_no_run_hint() {
+    let d = run_log_lost("DEVK000001");
+
+    assert_eq!(d.0.code, 1, "{}", d.0.stderr);
+    assert!(
+        d.0.stderr
+            .contains("RUN_UNKNOWN: the reply was lost; the code may have run"),
+        "{}",
+        d.0.stderr
+    );
+    assert!(
+        !d.0.stderr
+            .lines()
+            .any(|line| line.starts_with("I: check with abapreach")),
+        "{}",
+        d.0.stderr
+    );
+    assert_eq!(d.1.borrow().posts, 1);
+    assert!(d.1.borrow().classes.is_empty());
+}
+
 #[test]
 fn transport_log_prints_the_request_line_and_one_line_per_step() {
     let reply = "L|0|2024-01-15|10:20:30|DEV|100|E\nL|8|2024-01-16|09:15:00|QAS|100|H\nL|-1|2024-01-15|10:20:32|QAS|100|I\nL|4|2024-01-16|09:15:01|QAS|100||\nL|8998|2024-01-16|10:00:00|PRD|100|I\nEND|5";

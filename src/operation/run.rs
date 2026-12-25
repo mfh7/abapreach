@@ -8,7 +8,7 @@
 
 use crate::adt::{package_of, responsible_of};
 use crate::backend::{BackendKind, Failure};
-use crate::cli::ObjectKind;
+use crate::cli::{ObjectKind, RunKind};
 use crate::config::Connection;
 use crate::domain::{Outcome, Status};
 use crate::hash::{local_source_lines, source_hash};
@@ -148,6 +148,23 @@ impl RunResult {
             },
             None,
         )
+    }
+
+    /// The `I:` hint of a run that ended `RUN_UNKNOWN`; `None` for every other verdict.
+    pub(crate) fn unknown_hint(&self, connection: &Connection, args: &RunArgs) -> Option<String> {
+        if self.verdict != Some(Verdict::Unknown) {
+            return None;
+        }
+
+        let target = match args.kind {
+            RunKind::Clas => Some(("CLAS", args.name.as_str())),
+            RunKind::Prog | RunKind::Snippet => {
+                crate::operation::run_runner::runner_class(&self.outcome.stderr)
+                    .map(|name| ("CLAS", name))
+            }
+        };
+
+        Some(crate::operation::status::check_hint(&connection.id, target))
     }
 
     pub(crate) fn from_stop(stop: Stop) -> Self {

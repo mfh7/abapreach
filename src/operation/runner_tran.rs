@@ -28,6 +28,7 @@ use crate::operation::runner_reconcile::{
 use crate::operation::runner_route::{Routed, random_nonce, route};
 use crate::operation::runner_template::{OutType, TRAN_TEMPLATE, generate_for};
 use crate::operation::simulate_ddic::{CHECK_NONCE, texts};
+use crate::operation::status::check_hint;
 use crate::runner_protocol::{Level, Nonce, Parsed, Report, RunMode, RunStatus, parse_post_reply};
 use std::path::Path;
 
@@ -771,6 +772,12 @@ fn reconcile_create(
     }
 
     print.stderr.extend(settled.notes.clone());
+
+    if settled.verdict.unsettled() {
+        print
+            .stderr
+            .push(check_hint(&runtime.cycler.connection.id, None));
+    }
 
     // A Ctrl-C during the reconciliation sets the flag after `run.interrupted` was taken.
     let exit = settled.exit_code(run.interrupted || runtime.cancel.is_set());

@@ -47,6 +47,7 @@ use crate::operation::simulate_ddic::{
     close_scope, first_run, guard_ended, join, reason, refusal, rows_of, run_lines, run_lines_in,
     stage, texts, unified_between, warnings,
 };
+use crate::operation::status::check_hint;
 use crate::runner_protocol::{Level, Nonce, Report, RunMode, RunStatus, hex_text};
 
 /// A valid base for the checks that run before any connection.
@@ -55,6 +56,14 @@ const CHECK_BASE: &str = "000000000000000000000000000000000000000000000000000000
 const BASE_CHANGED: &str = "Base changed since the diff was shown; run deploy again";
 const DIFFERS_FROM_FILE: &str = "W: active definition differs from the file (SAP canonical); run read \
                                  again before the next edit";
+
+/// The `status` target of a DDIC write: `None` for `TEXT`.
+fn status_target(kind: Kind, name: &str) -> Option<(&'static str, &str)> {
+    match kind {
+        Kind::Doma | Kind::Dtel | Kind::Tabl | Kind::Ttyp => Some((kind.token(), name)),
+        Kind::Tran | Kind::Text => None,
+    }
+}
 
 /// `deploy <TYPE> <NAME> <FILE>` of a DDIC type. The name and option rules are checked by
 /// `runner_cli` before this runs.
@@ -385,6 +394,10 @@ fn write(
             print
                 .stdout
                 .push(Verdict::Incomplete(lost.to_owned()).line());
+            print.stderr.push(check_hint(
+                &attempt.connection.id,
+                status_target(deploy.kind, attempt.name),
+            ));
 
             print.finish(&second, 1)
         }
@@ -746,6 +759,13 @@ fn reconcile_deploy(
     }
 
     print.stderr.extend(settled.notes.clone());
+
+    if settled.verdict.unsettled() {
+        print.stderr.push(check_hint(
+            &attempt.connection.id,
+            status_target(kind, attempt.name),
+        ));
+    }
 
     // A Ctrl-C during the reconciliation sets the flag after `run.interrupted` was taken.
     let exit = settled.exit_code(run.interrupted || attempt.cancel.is_set());

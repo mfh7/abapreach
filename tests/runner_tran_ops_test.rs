@@ -1192,6 +1192,40 @@ fn a_read_run_that_fails_leaves_the_create_incomplete() {
 }
 
 #[test]
+fn tran_create_with_reconciliation_incomplete_names_only_locks_and_dumps() {
+    let rig = rig(World {
+        broken: true,
+        ..World::default()
+    });
+
+    rig.reply(vec![PostReply::Lost, PostReply::Lost]);
+
+    let exit = run_create(&rig, HTTP, &spec(false));
+    let hint = "I: check with abapreach locks --conn DEV_100 and abapreach dumps --conn DEV_100";
+
+    assert_eq!(exit.code, 1);
+    assert!(
+        exit.stdout.contains("PARTIAL: reconciliation incomplete"),
+        "{}",
+        exit.stdout
+    );
+    assert!(
+        exit.stderr.lines().any(|line| line == hint),
+        "{}",
+        exit.stderr
+    );
+    assert!(
+        !exit
+            .stderr
+            .lines()
+            .any(|line| line.contains("abapreach status")),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(rig.posts(), 2, "no third POST");
+}
+
+#[test]
 fn read_refuses_a_line_that_could_forge_another_one() {
     let rig = rig(present());
     let directory = tempfile::tempdir().unwrap();

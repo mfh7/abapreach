@@ -1038,7 +1038,7 @@ fn the_outcome_of_the_post_maps_to_the_documented_tokens_and_exit_codes() {
             Ok(Response::text(504, "gateway timeout")),
             1,
             "",
-            "RUN_UNKNOWN: the reply was lost; the code may have run\nW: the classrun reply was HTTP 504",
+            "RUN_UNKNOWN: the reply was lost; the code may have run\nW: the classrun reply was HTTP 504\nI: check with abapreach status CLAS ZCL_A --conn DEV_100, abapreach locks --conn DEV_100 and abapreach dumps --conn DEV_100",
         ),
         (
             Err(TransportError::PostSendUncertain(
@@ -1046,7 +1046,7 @@ fn the_outcome_of_the_post_maps_to_the_documented_tokens_and_exit_codes() {
             )),
             1,
             "",
-            "RUN_UNKNOWN: the reply was lost; the code may have run\nW: post-send outcome uncertain: HTTP timeout after request send",
+            "RUN_UNKNOWN: the reply was lost; the code may have run\nW: post-send outcome uncertain: HTTP timeout after request send\nI: check with abapreach status CLAS ZCL_A --conn DEV_100, abapreach locks --conn DEV_100 and abapreach dumps --conn DEV_100",
         ),
     ];
 
@@ -1066,6 +1066,71 @@ fn the_outcome_of_the_post_maps_to_the_documented_tokens_and_exit_codes() {
         // Never a second POST, whatever happened to the first.
         assert_eq!(sap.posts().len(), 1, "{stderr}");
     }
+}
+
+#[test]
+fn run_class_that_ends_run_unknown_names_status_locks_and_dumps() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = simulated(directory.path());
+    let hint = "I: check with abapreach status CLAS ZCL_A --conn DEV_100, abapreach locks \
+                --conn DEV_100 and abapreach dumps --conn DEV_100";
+
+    let mut unknown = Sap::new()
+        .adt_session(reads())
+        .adt_session(vec![Ok(Response::text(504, "gateway timeout"))]);
+    let exit = run_with(
+        &mut unknown,
+        directory.path(),
+        "",
+        false,
+        &["CLAS", "ZCL_A", "--plan", &plan],
+    );
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert!(
+        exit.stderr.lines().any(|line| line == hint),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(
+        exit.stderr
+            .lines()
+            .filter(|line| line.starts_with("I: check with abapreach"))
+            .count(),
+        1,
+        "{}",
+        exit.stderr
+    );
+
+    let mut failed = Sap::new()
+        .adt_session(reads())
+        .adt_session(vec![Ok(Response::text(
+            500,
+            "<html>ABAP runtime error ... ST22</html>",
+        ))]);
+    let exit = run_with(
+        &mut failed,
+        directory.path(),
+        "",
+        false,
+        &["CLAS", "ZCL_A", "--plan", &plan],
+    );
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert!(
+        exit.stderr
+            .ends_with("RUN_FAILED: runtime error; see ST22 (dumps)"),
+        "{}",
+        exit.stderr
+    );
+    assert!(
+        !exit
+            .stderr
+            .lines()
+            .any(|line| line.starts_with("I: check with abapreach")),
+        "{}",
+        exit.stderr
+    );
 }
 
 #[test]

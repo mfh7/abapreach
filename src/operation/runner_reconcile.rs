@@ -173,6 +173,11 @@ impl Verdict {
         }
     }
 
+    /// True when the outcome stays unsettled: unknown or not reconciled.
+    pub(crate) fn unsettled(&self) -> bool {
+        matches!(self, Self::PartialUnknown | Self::Incomplete(_))
+    }
+
     /// The status line with the advice to read before trying again.
     pub fn line(&self) -> String {
         let token = self.token();

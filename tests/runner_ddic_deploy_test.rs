@@ -1916,6 +1916,55 @@ fn a_lost_reply_of_run_2_is_reconciled_from_a_new_session_and_never_resent() {
     }
 }
 
+#[test]
+fn ddic_deploy_with_outcome_unknown_names_status_of_the_written_object() {
+    let (_, xml, name, _, _) = FIXTURES[0];
+    let hint = format!(
+        "I: check with abapreach status DTEL {name} --conn DEV_100, abapreach locks --conn \
+         DEV_100 and abapreach dumps --conn DEV_100"
+    );
+
+    let unknown = uncertain(PRESENT, Some(live_hash(xml)), lost()).go_virtual(None, None);
+
+    assert_eq!(unknown.exit.code, 1, "{}", unknown.exit.stderr);
+    assert!(
+        unknown.exit.stdout.contains("\nPARTIAL: outcome unknown"),
+        "{}",
+        unknown.exit.stdout
+    );
+    assert!(
+        unknown.exit.stderr.lines().any(|line| line == hint),
+        "{}",
+        unknown.exit.stderr
+    );
+
+    let inactive = uncertain(
+        World {
+            inactive: true,
+            ..PRESENT
+        },
+        Some(live_hash(xml)),
+        lost(),
+    )
+    .go_virtual(None, None);
+
+    assert_eq!(inactive.exit.code, 1, "{}", inactive.exit.stderr);
+    assert!(
+        inactive.exit.stdout.contains("\nINACTIVE:"),
+        "{}",
+        inactive.exit.stdout
+    );
+    assert!(
+        !inactive
+            .exit
+            .stderr
+            .lines()
+            .any(|line| line.starts_with("I: check with abapreach")),
+        "{}",
+        inactive.exit.stderr
+    );
+}
+
 /// The first Ctrl-C that arrives in the extra `READ` run of the reconciliation is deferred, so the
 /// verdict is still printed, and it ends the command with 130 (the run itself ended without it).
 #[test]

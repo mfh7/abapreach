@@ -162,6 +162,7 @@ pub fn execute(
             }
 
             let ran = result.verdict == Some(Verdict::Ran);
+            let hint = result.unknown_hint(connection, &args);
             let write_line = if command.simulate
                 && command.kind == RunKind::Snippet
                 && result.outcome.exit == 0
@@ -198,6 +199,8 @@ pub fn execute(
                     )),
                 );
             }
+
+            append_note(&mut attempt.outcome.stderr, hint);
 
             attempt
         },

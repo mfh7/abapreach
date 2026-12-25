@@ -1302,6 +1302,40 @@ fn a_reconciliation_that_cannot_settle_is_partial_and_incomplete() {
     assert_eq!(done.modes(), ["CREATE", "READ"]);
 }
 
+#[test]
+fn ddic_create_with_reconciliation_incomplete_names_status_of_the_written_object() {
+    let broken = World {
+        broken: true,
+        ..PRESENT
+    };
+    let mut case = uncertain(broken, false, lost());
+
+    case.script = Replies {
+        create: lost(),
+        read: lost(),
+    }
+    .script();
+
+    let done = case.go_virtual();
+    let hint = "I: check with abapreach status DTEL ZDTEL --conn DEV_100, abapreach locks \
+                --conn DEV_100 and abapreach dumps --conn DEV_100";
+
+    assert_eq!(done.exit.code, 1, "{}", done.exit.stderr);
+    assert!(
+        done.exit
+            .stdout
+            .contains("PARTIAL: reconciliation incomplete"),
+        "{}",
+        done.exit.stdout
+    );
+    assert!(
+        done.exit.stderr.lines().any(|line| line == hint),
+        "{}",
+        done.exit.stderr
+    );
+    assert_eq!(done.modes(), ["CREATE", "READ"]);
+}
+
 /// A dropped reply of the classrun POST (the fault feature) is an uncertain status: the create is
 /// settled from a new session and never resent.
 #[cfg(feature = "fault-injection")]

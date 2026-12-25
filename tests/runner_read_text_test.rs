@@ -1081,7 +1081,8 @@ fn a_lost_reply_of_the_text_write_is_reported_and_never_resent() {
     // value.
     assert_eq!(
         done.exit.stderr,
-        "W: runner POST failed: post-send outcome uncertain: reply lost"
+        "W: runner POST failed: post-send outcome uncertain: reply lost\nI: check with \
+         abapreach locks --conn DEV_100 and abapreach dumps --conn DEV_100"
     );
 }
 
@@ -1318,7 +1319,8 @@ fn a_text_create_whose_reply_does_not_come_back_is_reported_and_never_resent() {
         (
             "lost",
             || PostReply::Lost,
-            "W: runner POST failed: post-send outcome uncertain: reply lost",
+            "W: runner POST failed: post-send outcome uncertain: reply lost\nI: check with \
+             abapreach locks --conn DEV_100 and abapreach dumps --conn DEV_100",
         ),
         (
             "timeout after the send",
@@ -1327,15 +1329,23 @@ fn a_text_create_whose_reply_does_not_come_back_is_reported_and_never_resent() {
                     "HTTP timeout after request send".to_owned(),
                 ))
             },
-            "W: runner POST failed: post-send outcome uncertain: HTTP timeout after request send",
+            "W: runner POST failed: post-send outcome uncertain: HTTP timeout after request send\nI: check with abapreach locks --conn DEV_100 and abapreach dumps --conn DEV_100",
         ),
         (
             "broken body",
             || PostReply::Output("this is not a runner reply".to_owned()),
-            "",
+            "I: check with abapreach locks --conn DEV_100 and abapreach dumps --conn DEV_100",
         ),
-        ("empty body", || PostReply::Output(String::new()), ""),
-        ("HTTP 500", || PostReply::Status(500, "boom".to_owned()), ""),
+        (
+            "empty body",
+            || PostReply::Output(String::new()),
+            "I: check with abapreach locks --conn DEV_100 and abapreach dumps --conn DEV_100",
+        ),
+        (
+            "HTTP 500",
+            || PostReply::Status(500, "boom".to_owned()),
+            "I: check with abapreach locks --conn DEV_100 and abapreach dumps --conn DEV_100",
+        ),
     ];
 
     for (cause, reply, stderr) in causes {
