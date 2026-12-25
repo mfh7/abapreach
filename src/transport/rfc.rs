@@ -2623,8 +2623,9 @@ pub struct FunctionResult {
 }
 
 /// The generic function-module primitive: metadata lookup and one invoke. The public CLI and MCP
-/// paths never call it: only the transport, the extension module and the factory forwarders name
-/// it, and `tests/public_boundary_test.rs` fails when any other source file does.
+/// paths never call it: only the transport, the extension module, the `locks` operation and the
+/// factory forwarders name it, and `tests/public_boundary_test.rs` fails when any other source
+/// file does.
 pub trait FunctionApi {
     /// `None` when the function module does not exist (`FU_NOT_FOUND`); any other failure is an error.
     fn describe_function(&mut self, name: &str) -> Result<Option<FunctionInfo>, TransportError>;

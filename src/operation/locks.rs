@@ -1,0 +1,135 @@
+//! The logon user's enqueue (SM12) entries, read with the standard `ENQUEUE_READ` function module.
+//!
+//! The call sends no `GUNAME` and no `GCLIENT`, so SAP keeps the logon user and the own client.
+//! Each entry prints as one plain line; no user, host or owner id is ever read into it.
+
+use crate::transport::TransportError;
+use crate::transport::rfc::{FunctionApi, TypedCall, TypedResult, TypedValue};
+
+/// The standard function module that lists enqueue entries.
+pub const ENQUEUE_READ: &str = "ENQUEUE_READ";
+/// Its exporting table.
+const ENQ: &str = "ENQ";
+
+/// One enqueue entry of the logon user.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LockEntry {
+    pub object: String,
+    pub argument: String,
+    pub mode: String,
+    pub transaction: String,
+    pub date: String,
+    pub time: String,
+}
+
+impl LockEntry {
+    /// `<GNAME> <GARG> mode <GMODE> transaction <GTCODE or -> since <YYYY-MM-DD> <HH:MM:SS>`.
+    /// A control character in any value prints as `?`; a date or time of an unexpected length
+    /// prints as received.
+    pub fn line(&self) -> String {
+        let object = printable(&self.object);
+        let argument = printable(&self.argument);
+        let mode = printable(&self.mode);
+        let transaction = printable(&self.transaction);
+        let transaction = if transaction.is_empty() {
+            "-".to_owned()
+        } else {
+            transaction
+        };
+        let date = date_text(&printable(&self.date));
+        let time = time_text(&printable(&self.time));
+
+        format!("{object} {argument} mode {mode} transaction {transaction} since {date} {time}")
+    }
+}
+
+fn protocol(detail: &str) -> TransportError {
+    TransportError::Protocol(format!("{ENQUEUE_READ}: {detail}"))
+}
+
+/// The text of one field of an `ENQ` row, or `Protocol` when the field is absent or not text.
+fn field(row: &[(String, TypedValue)], index: usize, name: &str) -> Result<String, TransportError> {
+    let Some((_, value)) = row.iter().find(|(field, _)| field == name) else {
+        return Err(protocol(&format!("row {index} has no {name}")));
+    };
+
+    match value {
+        TypedValue::Text(text) => Ok(text.clone()),
+        _ => Err(protocol(&format!("row {index} field {name} is not text"))),
+    }
+}
+
+fn printable(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                '?'
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+fn date_text(value: &str) -> String {
+    if value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        format!("{}-{}-{}", &value[0..4], &value[4..6], &value[6..8])
+    } else {
+        value.to_owned()
+    }
+}
+
+fn time_text(value: &str) -> String {
+    if value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        format!("{}:{}:{}", &value[0..2], &value[2..4], &value[4..6])
+    } else {
+        value.to_owned()
+    }
+}
+
+/// The logon user's enqueue entries, in SAP's order. A `name` keeps the entries whose argument
+/// contains it, ASCII case-insensitively; no mapping per object type is applied.
+pub fn list(
+    api: &mut dyn FunctionApi,
+    name: Option<&str>,
+) -> Result<Vec<LockEntry>, TransportError> {
+    let call = TypedCall {
+        function: ENQUEUE_READ.to_owned(),
+        inputs: Vec::new(),
+        outputs: vec![ENQ.to_owned()],
+    };
+    let result = api.call_function_typed(&call)?;
+    let rows = table_rows(&result)?;
+    let mut entries = Vec::with_capacity(rows.len());
+
+    for (index, row) in rows.iter().enumerate() {
+        entries.push(LockEntry {
+            object: field(row, index, "GNAME")?,
+            argument: field(row, index, "GARG")?,
+            mode: field(row, index, "GMODE")?,
+            transaction: field(row, index, "GTCODE")?,
+            date: field(row, index, "GTDATE")?,
+            time: field(row, index, "GTTIME")?,
+        });
+    }
+
+    if let Some(name) = name {
+        let needle = name.to_ascii_lowercase();
+
+        entries.retain(|entry| entry.argument.to_ascii_lowercase().contains(&needle));
+    }
+
+    Ok(entries)
+}
+
+fn table_rows(result: &TypedResult) -> Result<&Vec<Vec<(String, TypedValue)>>, TransportError> {
+    let Some((_, value)) = result.outputs.iter().find(|(name, _)| name == ENQ) else {
+        return Err(protocol("the reply has no ENQ table"));
+    };
+
+    match value {
+        TypedValue::Table(rows) => Ok(rows),
+        _ => Err(protocol("ENQ is not a table")),
+    }
+}
