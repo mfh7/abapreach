@@ -55,7 +55,7 @@ pub struct Request {
     pub incomplete: Vec<String>,
 }
 
-fn values(data: &TableData, name: &str) -> Result<Vec<String>, CheckError> {
+pub(crate) fn values(data: &TableData, name: &str) -> Result<Vec<String>, CheckError> {
     let index = data
         .column(name)
         .ok_or_else(|| CheckError::Unusable(format!("the reply has no {name} column")))?;
@@ -67,13 +67,13 @@ fn values(data: &TableData, name: &str) -> Result<Vec<String>, CheckError> {
         .collect())
 }
 
-fn printable(line: &str) -> String {
+pub(crate) fn printable(line: &str) -> String {
     line.chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
 }
 
-fn statement(
+pub(crate) fn statement(
     transport: &mut dyn SadtTransport,
     table: &str,
     text: &str,
@@ -257,7 +257,7 @@ pub fn read_request(
     })
 }
 
-fn literal_ok(name: &str) -> bool {
+pub(crate) fn literal_ok(name: &str) -> bool {
     !name.is_empty() && !name.chars().any(|c| c == '\'' || c.is_control())
 }
 
@@ -266,7 +266,7 @@ fn r3tr_name(name: &str) -> bool {
     literal_ok(name) && name.chars().count() <= 40
 }
 
-fn in_list(names: &[String]) -> String {
+pub(crate) fn in_list(names: &[String]) -> String {
     names
         .iter()
         .map(|name| format!("'{name}'"))
@@ -548,7 +548,7 @@ pub struct Conflicts {
     pub incomplete: Vec<String>,
 }
 
-fn owner_of(object: &str, name: &str) -> Owner {
+pub(crate) fn owner_of(object: &str, name: &str) -> Owner {
     Owner {
         object: object.to_owned(),
         name: name.to_owned(),
@@ -563,7 +563,7 @@ fn sapl_program(group: &str) -> String {
     }
 }
 
-fn owner_patterns(owner: &Owner) -> Vec<String> {
+pub(crate) fn owner_patterns(owner: &Owner) -> Vec<String> {
     let mut p = vec![format!("{}%", owner.name)];
     if owner.object == "FUGR" {
         let (pre, local) = match owner.name.rsplit_once('/') {
@@ -576,7 +576,7 @@ fn owner_patterns(owner: &Owner) -> Vec<String> {
     p
 }
 
-fn mapped_owner(
+pub(crate) fn mapped_owner(
     pgmid: &str,
     object: &str,
     name: &str,
