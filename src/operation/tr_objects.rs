@@ -1,13 +1,12 @@
 //! Maps the `E071` rows of a transport request to the objects a check can run, and names every
 //! entry it cannot place as a `NOT-CHECKED` line.
 
-use crate::operation::aunit::{AunitKind, AunitTarget, columns, preview};
+use crate::operation::aunit::{AunitKind, AunitTarget, TRDIR_CHUNK, columns, preview};
 use crate::operation::quality::QualityError;
 use crate::operation::read_table::TableData;
 use crate::transport::SadtTransport;
 use std::collections::{BTreeMap, BTreeSet};
 
-const CHUNK: usize = 30;
 const POOL_NAME_WIDTH: usize = 30;
 const CLASS_SUFFIXES: [&str; 10] = [
     "CP", "CU", "CO", "CI", "CT", "CS", "CCDEF", "CCIMP", "CCMAC", "CCAU",
@@ -95,7 +94,7 @@ fn lookup_functions(
     not_checked: &mut BTreeSet<String>,
 ) -> Result<(), QualityError> {
     let mut programs = BTreeMap::new();
-    for chunk in unique(functions.iter().cloned()).chunks(CHUNK) {
+    for chunk in unique(functions.iter().cloned()).chunks(TRDIR_CHUNK) {
         for row in read(transport, "TFDIR", &["FUNCNAME", "PNAME"], chunk)? {
             programs.insert(row[0].to_ascii_uppercase(), row[1].to_ascii_uppercase());
         }
@@ -126,7 +125,7 @@ fn lookup_sources(
 ) -> Result<(), QualityError> {
     let candidates = unique(sources.iter().filter_map(|(_, name)| group_candidate(name)));
     let mut groups = BTreeSet::new();
-    for chunk in candidates.chunks(CHUNK) {
+    for chunk in candidates.chunks(TRDIR_CHUNK) {
         for row in read(transport, "TLIBG", &["AREA"], chunk)? {
             groups.insert(row[0].to_ascii_uppercase());
         }
@@ -139,7 +138,7 @@ fn lookup_sources(
             .map(|(_, name)| name.clone()),
     );
     let mut subtypes = BTreeMap::new();
-    for chunk in programs.chunks(CHUNK) {
+    for chunk in programs.chunks(TRDIR_CHUNK) {
         for row in read(transport, "TRDIR", &["NAME", "SUBC"], chunk)? {
             subtypes.insert(row[0].to_ascii_uppercase(), row[1].to_ascii_uppercase());
         }
@@ -250,7 +249,7 @@ fn read(
         table,
         fields,
         &format!("{} IN ({})", fields[0], in_list(values)),
-        CHUNK as u32 + 1,
+        TRDIR_CHUNK as u32 + 1,
     )?;
     columns(&data, fields)
 }

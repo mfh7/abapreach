@@ -28,7 +28,7 @@ const EXISTS_ACCEPT: &str = "*/*";
 /// The most objects a `--package` or `--tr` batch runs.
 pub const MAX_BATCH: usize = 100;
 const TADIR_ROWS: u32 = 5000;
-const TRDIR_CHUNK: usize = 30;
+pub(crate) const TRDIR_CHUNK: usize = 30;
 const TASK_LIMIT: usize = 50;
 const TEXT_LIMIT: usize = 400;
 
