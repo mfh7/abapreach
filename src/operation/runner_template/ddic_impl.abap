@@ -969,6 +969,23 @@
   ENDMETHOD.
 
 
+  METHOD emit_active_rows.
+    " The active rows after the proof of a table deploy. A row wider than the protocol allows
+    " sends no rows; the write already happened, so nothing here may reject it.
+    DATA:
+      lv_row TYPE string.
+
+    LOOP AT mt_rows INTO lv_row.
+      IF strlen( lv_row ) > 255.
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+    LOOP AT mt_rows INTO lv_row.
+      data_line( lv_row ).
+    ENDLOOP.
+  ENDMETHOD.
+
+
   METHOD parse_file.
     " Only the asx:abap subtree is a valid input for the ID transformation. The file must
     " describe exactly this object.
@@ -1925,6 +1942,9 @@
       RETURN.
     ENDIF.
     fact( iv_key = `RESULT_HASH` iv_text = mv_live_hash ).
+    IF mv_type = `TABL` AND iv_create = abap_false.
+      emit_active_rows( ).
+    ENDIF.
     finish( `ACTIVE` ).
   ENDMETHOD.
 

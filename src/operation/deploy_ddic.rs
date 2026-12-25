@@ -44,8 +44,8 @@ use crate::operation::runner_reconcile::{
 use crate::operation::runner_route::{random_nonce, route};
 use crate::operation::simulate_ddic::{
     Attempt, CHECK_NONCE, DdicSimulate, Done, Print, Simulation, Stage, Step, Verified, check,
-    close_scope, first_run, guard_ended, reason, refusal, run_lines, run_lines_in, stage, texts,
-    warnings,
+    close_scope, first_run, guard_ended, join, reason, refusal, rows_of, run_lines, run_lines_in,
+    stage, texts, unified_between, warnings,
 };
 use crate::runner_protocol::{Level, Nonce, Report, RunMode, RunStatus, hex_text};
 
@@ -369,9 +369,15 @@ fn write(
     let file_hash = source_hash(&normalize(local_source_lines(deploy.xml)));
 
     match stage(&second, &second_nonce, RunMode::Deploy) {
-        Stage::Report(report) => {
-            written(attempt, &second, &second_nonce, &report, &file_hash, print)
-        }
+        Stage::Report(report) => written(
+            attempt,
+            &second,
+            &second_nonce,
+            &report,
+            &file_hash,
+            deploy.origin,
+            print,
+        ),
         // A text pool has no definition table for a new session to settle the lost reply from.
         Stage::Uncertain(_) if deploy.kind == Kind::Text => {
             let lost = "the reply of the write was lost and a text pool cannot be settled";
@@ -419,12 +425,13 @@ fn written(
     nonce: &Nonce,
     report: &Report,
     file_hash: &str,
+    origin: Origin,
     mut print: Print,
 ) -> Done {
     warnings(report, &mut print);
 
     match report.status {
-        RunStatus::Active => active(attempt, run, nonce, report, file_hash, print),
+        RunStatus::Active => active(attempt, run, nonce, report, file_hash, origin, print),
         RunStatus::Inactive => {
             print.stdout.extend(texts(report, Level::Info));
             print.stdout.push(format!(
@@ -479,6 +486,7 @@ fn active(
     nonce: &Nonce,
     report: &Report,
     file_hash: &str,
+    origin: Origin,
     mut print: Print,
 ) -> Done {
     if attempt.request.kind == Kind::Text {
@@ -506,11 +514,46 @@ fn active(
     // SAP may normalize the definition: the file is then not the active canonical form.
     if !result.eq_ignore_ascii_case(file_hash) {
         print.stderr.push(DIFFERS_FROM_FILE.to_owned());
+
+        if attempt.request.kind == Kind::Tabl {
+            active_diff(attempt, report, &result, origin, &mut print);
+        }
     }
 
     print.stdout.push("ACTIVE".to_owned());
 
     print.finish(run, 0)
+}
+
+/// The diff from the file to the active rows and the active hash, when the rows hash to the result
+/// hash and an MCP deploy may show them. Missing, bad, or mismatched rows add nothing.
+fn active_diff(
+    attempt: &Attempt<'_>,
+    report: &Report,
+    result: &str,
+    origin: Origin,
+    print: &mut Print,
+) {
+    let Ok(Some(live)) = rows_of(report) else {
+        return;
+    };
+
+    if !live.hash.eq_ignore_ascii_case(result) {
+        return;
+    }
+
+    if origin == Origin::Mcp && attempt.connection.holds_secret(&join(&live.rows)) {
+        return;
+    }
+
+    let file = normalize(local_source_lines(attempt.request.xml));
+    let diff = unified_between(&file, &live.rows, "file", "active");
+
+    if !diff.is_empty() {
+        print.stdout.push(diff);
+    }
+
+    print.stdout.push(format!("active hash {result}"));
 }
 
 /// A text pool has no definition table: the run read the pool back and reports the hash of the

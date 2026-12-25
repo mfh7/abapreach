@@ -644,10 +644,10 @@ fn confirm(
 
 // --- deploy ------------------------------------------------------------------------------------
 
-/// The live definition of a deploy run: the XML rows after the client rule and their hash.
-struct Live {
-    rows: Vec<String>,
-    hash: String,
+/// The definition rows a report carries after the client rule, and their hash.
+pub(crate) struct Live {
+    pub(crate) rows: Vec<String>,
+    pub(crate) hash: String,
 }
 
 /// The `HASH` fact of a run, when it reported one.
@@ -659,11 +659,9 @@ fn reported_hash(report: &Report) -> Option<&str> {
         .map(|fact| fact.value.as_str())
 }
 
-/// The rows and the hash of the live definition. A run that rejected before it read the definition
-/// has neither. The rows are data from a remote system: they must be deployable XML, and their
-/// hash must be the hash the run reported.
-fn live_of(report: &Report) -> Result<Option<Live>, String> {
-    let reported = reported_hash(report);
+/// The rows of a report after the client rule and their hash. A report with no rows has none; a
+/// row with a control character is an error.
+pub(crate) fn rows_of(report: &Report) -> Result<Option<Live>, String> {
     let lines: Vec<String> = report
         .lines
         .iter()
@@ -671,11 +669,7 @@ fn live_of(report: &Report) -> Result<Option<Live>, String> {
         .collect();
 
     if lines.is_empty() {
-        // A row wider than the protocol allows ends the run after the hash; no rows come back.
-        return match (reported, report.status) {
-            (None, _) | (Some(_), RunStatus::Rejected) => Ok(None),
-            (Some(_), _) => Err("the runner returned a hash without XML rows".to_owned()),
-        };
+        return Ok(None);
     }
 
     if let Some(index) = lines
@@ -691,14 +685,31 @@ fn live_of(report: &Report) -> Result<Option<Live>, String> {
     let rows = normalize(lines);
     let hash = source_hash(&rows);
 
-    if !reported.is_some_and(|value| value.eq_ignore_ascii_case(&hash)) {
+    Ok(Some(Live { rows, hash }))
+}
+
+/// The rows and the hash of the live definition. A run that rejected before it read the definition
+/// has neither. The rows are data from a remote system: they must be deployable XML, and their
+/// hash must be the hash the run reported.
+fn live_of(report: &Report) -> Result<Option<Live>, String> {
+    let reported = reported_hash(report);
+
+    let Some(live) = rows_of(report)? else {
+        // A row wider than the protocol allows ends the run after the hash; no rows come back.
+        return match (reported, report.status) {
+            (None, _) | (Some(_), RunStatus::Rejected) => Ok(None),
+            (Some(_), _) => Err("the runner returned a hash without XML rows".to_owned()),
+        };
+    };
+
+    if !reported.is_some_and(|value| value.eq_ignore_ascii_case(&live.hash)) {
         return Err(
             "the client hash differs from the runner hash (normalization rules out of sync)"
                 .to_owned(),
         );
     }
 
-    Ok(Some(Live { rows, hash }))
+    Ok(Some(live))
 }
 
 /// A `TEXT` run that did not reject has read the live pool, an empty one included, and reports
@@ -718,7 +729,7 @@ fn text_live(
     live
 }
 
-fn join(lines: &[String]) -> String {
+pub(crate) fn join(lines: &[String]) -> String {
     let mut text = lines.join("\n");
 
     if !text.is_empty() {
@@ -836,19 +847,29 @@ fn deploy_report(
     }
 }
 
-/// The unified diff of the live rows against the rows of the file, without its last line feed. Only
-/// that line feed goes: a trailing tab of the last row belongs to the row.
-fn unified(live: &[String], file: &[String]) -> String {
-    let diff = TextDiff::from_lines(join(live), join(file))
+/// The unified diff of two row sets, with the headers the output names.
+pub(crate) fn unified_between(
+    old: &[String],
+    new: &[String],
+    old_name: &str,
+    new_name: &str,
+) -> String {
+    let diff = TextDiff::from_lines(join(old), join(new))
         .unified_diff()
         .context_radius(3)
-        .header("live", "file")
+        .header(old_name, new_name)
         .to_string();
 
     match diff.strip_suffix('\n') {
         Some(stripped) => stripped.to_owned(),
         None => diff,
     }
+}
+
+/// The unified diff of the live rows against the rows of the file, without its last line feed. Only
+/// that line feed goes: a trailing tab of the last row belongs to the row.
+fn unified(live: &[String], file: &[String]) -> String {
+    unified_between(live, file, "live", "file")
 }
 
 fn partial_deploy(run: &RunnerRun, reported: &str, why: &str, mut print: Print) -> Done {

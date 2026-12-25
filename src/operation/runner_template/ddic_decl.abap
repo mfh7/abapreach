@@ -138,6 +138,8 @@
       RETURNING
         VALUE(rv_ok) TYPE abap_bool.
 
+    METHODS emit_active_rows.
+
     METHODS parse_file
       RETURNING
         VALUE(rv_ok) TYPE abap_bool.

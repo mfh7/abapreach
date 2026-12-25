@@ -30,19 +30,19 @@ const PINNED: [(&str, &str); 8] = [
     ),
     (
         "DTEL",
-        "42cb0d36a34799ae6c90077520963096077331c37c4db181d705562ea065a44f",
+        "9a079f2a85fcf72fdfab2ef4c6ae6d9844890e0b5f5a5a9e7f0d8cd69974dc24",
     ),
     (
         "DOMA",
-        "42cb0d36a34799ae6c90077520963096077331c37c4db181d705562ea065a44f",
+        "9a079f2a85fcf72fdfab2ef4c6ae6d9844890e0b5f5a5a9e7f0d8cd69974dc24",
     ),
     (
         "TABL",
-        "42cb0d36a34799ae6c90077520963096077331c37c4db181d705562ea065a44f",
+        "9a079f2a85fcf72fdfab2ef4c6ae6d9844890e0b5f5a5a9e7f0d8cd69974dc24",
     ),
     (
         "TTYP",
-        "42cb0d36a34799ae6c90077520963096077331c37c4db181d705562ea065a44f",
+        "9a079f2a85fcf72fdfab2ef4c6ae6d9844890e0b5f5a5a9e7f0d8cd69974dc24",
     ),
     (
         "RUN_PROG",
@@ -67,19 +67,19 @@ const GENERATED: [(&str, &str); 8] = [
     ),
     (
         "DTEL",
-        "faef90d44b6bf496b5f233805ad8d181df694f7db924f5c89c869340a3324dee",
+        "8de34014569e861f9ab12d7865cc5c85a77e40a081216656c8d813d972a55076",
     ),
     (
         "DOMA",
-        "faef90d44b6bf496b5f233805ad8d181df694f7db924f5c89c869340a3324dee",
+        "8de34014569e861f9ab12d7865cc5c85a77e40a081216656c8d813d972a55076",
     ),
     (
         "TABL",
-        "faef90d44b6bf496b5f233805ad8d181df694f7db924f5c89c869340a3324dee",
+        "8de34014569e861f9ab12d7865cc5c85a77e40a081216656c8d813d972a55076",
     ),
     (
         "TTYP",
-        "faef90d44b6bf496b5f233805ad8d181df694f7db924f5c89c869340a3324dee",
+        "8de34014569e861f9ab12d7865cc5c85a77e40a081216656c8d813d972a55076",
     ),
     (
         "RUN_PROG",

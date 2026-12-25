@@ -53,6 +53,8 @@ const PREFLIGHT: &str =
     "RUNNER: preflight T000 CCCATEGORY=C CCCORACTIV=1 CCNOCLIIND=- TRNSPACE /0CUST/ EDITFLAG=X";
 const OTHER_BASE: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 const BASE_CHANGED: &str = "Base changed since the diff was shown; run deploy again";
+const DIFFERS_FROM_FILE: &str = "W: active definition differs from the file (SAP canonical); \
+                                 run read again before the next edit";
 
 const DEPLOY_GUARDS: [&str; 5] = [
     "Customer names only (Z or Y)",
@@ -786,6 +788,24 @@ fn passing_case(index: usize) -> Case {
     )
 }
 
+/// A `TABL` deploy whose second run returns `active` as its rows and `result` as RESULT_HASH.
+fn table_deploy_with_active_rows(active: Vec<String>, result: String) -> Case {
+    let (_, xml, name, ..) = FIXTURES[TABL];
+    let live = live_hash(xml);
+    let rows: Vec<String> = active.iter().map(|text| row(text)).collect();
+
+    Case::deploy(
+        TABL,
+        Replies {
+            simulate: reply(move |nonce| simulate_run(nonce, xml, &passing(name), "SIMULATED_OK")),
+            deploy: reply(move |nonce| {
+                deploy_run(nonce, &live, "$TMP", Some(&result), &rows, "ACTIVE")
+            }),
+            read: read_reply(None),
+        },
+    )
+}
+
 #[track_caller]
 fn assert_clean(done: &Done) {
     assert!(
@@ -1479,6 +1499,148 @@ fn an_active_definition_equal_to_the_file_has_no_warning() {
 
     assert_eq!(done.exit.code, 0);
     assert_eq!(done.exit.stderr, "");
+}
+
+#[test]
+fn a_table_deploy_that_differs_prints_the_diff_from_the_file_to_the_active_version_and_its_hash() {
+    let (_, xml, ..) = FIXTURES[TABL];
+    let active_xml = xml.replace("Test table", "Active table");
+    let mut active = rows_of(&active_xml);
+
+    active[2].push_str("  ");
+    active.push(String::new());
+
+    let result = source_hash(&active);
+    let done = table_deploy_with_active_rows(active, result.clone()).go();
+    let lines = lines_of(&done.exit.stdout);
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert_eq!(done.exit.stderr, DIFFERS_FROM_FILE);
+    assert_eq!(lines.last(), Some(&"ACTIVE"));
+
+    let hash_line = format!("active hash {result}");
+
+    assert_eq!(lines[lines.len() - 2], hash_line.as_str());
+
+    let diff_at = lines
+        .iter()
+        .position(|line| *line == "--- file")
+        .expect("the active diff starts with --- file");
+    let diff = &lines[diff_at..lines.len() - 2];
+
+    assert_eq!(lines[diff_at + 1], "+++ active");
+    assert!(
+        diff.contains(&"-    <DDTEXT>Changed table</DDTEXT>"),
+        "{}",
+        done.exit.stdout
+    );
+    assert!(
+        diff.contains(&"+    <DDTEXT>Active table</DDTEXT>"),
+        "{}",
+        done.exit.stdout
+    );
+    assert!(done.exit.stdout.contains("--- live"));
+    assert_clean(&done);
+}
+
+#[test]
+fn a_table_deploy_prints_no_diff_when_the_active_rows_do_not_match_the_result_hash() {
+    let (_, xml, ..) = FIXTURES[TABL];
+    let active_xml = xml.replace("Test table", "Active table");
+    let mut control = rows_of(&active_xml);
+
+    control[2].push('\u{7}');
+
+    let cases: [(&str, Vec<String>); 3] = [
+        ("hash mismatch", rows_of(&active_xml)),
+        ("no rows", Vec::new()),
+        ("control character", control),
+    ];
+
+    for (label, rows) in cases {
+        let done = table_deploy_with_active_rows(rows, OTHER_BASE.to_owned()).go();
+        let lines = lines_of(&done.exit.stdout);
+
+        assert_eq!(done.exit.code, 0, "{label}: {}", done.exit.stderr);
+        assert_eq!(done.exit.stderr, DIFFERS_FROM_FILE, "{label}");
+        assert_eq!(lines.last(), Some(&"ACTIVE"), "{label}");
+        assert!(
+            lines[lines.len() - 2].starts_with("RUNNER: "),
+            "{label}: {}",
+            done.exit.stdout
+        );
+        assert!(!done.exit.stdout.contains("--- file"), "{label}");
+        assert!(!done.exit.stdout.contains("+++ active"), "{label}");
+        assert!(!done.exit.stdout.contains("active hash"), "{label}");
+    }
+}
+
+#[test]
+fn an_mcp_table_deploy_prints_no_active_diff_that_holds_a_secret() {
+    let (_, xml, name, ..) = FIXTURES[TABL];
+    let active_xml = xml.replace("Test table", "secret-pw");
+    let active = rows_of(&active_xml);
+    let result = source_hash(&active);
+    let live = live_hash(xml);
+    let rows: Vec<String> = active.iter().map(|text| row(text)).collect();
+    let case = Case::deploy(
+        TABL,
+        Replies {
+            simulate: reply(move |nonce| simulate_run(nonce, xml, &passing(name), "SIMULATED_OK")),
+            deploy: reply(move |nonce| {
+                deploy_run(nonce, &live, "$TMP", Some(&result), &rows, "ACTIVE")
+            }),
+            read: read_reply(None),
+        },
+    );
+    let mut connection = Connection::test_insecure();
+
+    connection.password = "secret-pw".to_owned();
+
+    let done = case.go_via(None, None, Origin::Mcp, |request, fake, clock| {
+        deploy_with(
+            &connection,
+            Some(BackendKind::AdtHttp),
+            request,
+            fake,
+            &mut random_nonce,
+            clock,
+        )
+    });
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert_eq!(done.exit.stderr, DIFFERS_FROM_FILE);
+    assert!(
+        done.exit.stdout.ends_with("\nACTIVE"),
+        "{}",
+        done.exit.stdout
+    );
+    assert!(
+        !done.exit.stdout.contains("--- file"),
+        "{}",
+        done.exit.stdout
+    );
+    assert!(
+        !done.exit.stdout.contains("+++ active"),
+        "{}",
+        done.exit.stdout
+    );
+    assert!(
+        !done.exit.stdout.contains("active hash"),
+        "{}",
+        done.exit.stdout
+    );
+    assert!(
+        !done.exit.stdout.contains("secret-pw"),
+        "{}",
+        done.exit.stdout
+    );
+    assert!(
+        !done.exit.stderr.contains("secret-pw"),
+        "{}",
+        done.exit.stderr
+    );
+    assert_clean(&done);
 }
 
 #[test]

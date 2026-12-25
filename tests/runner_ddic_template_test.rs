@@ -878,6 +878,32 @@ fn the_write_records_puts_activates_and_proves_in_that_order() {
 }
 
 #[test]
+fn a_table_deploy_returns_the_active_rows_after_the_proof_and_a_wide_row_never_rejects() {
+    let all = text("TABL");
+    let write = body(&all, "write_definition");
+
+    assert_order(
+        &write,
+        &[
+            "verify_definition( )",
+            "iv_key = `RESULT_HASH`",
+            "IF mv_type = `TABL` AND iv_create = abap_false.",
+            "emit_active_rows( )",
+            "finish( `ACTIVE` )",
+        ],
+    );
+
+    let rows = body(&all, "emit_active_rows");
+
+    assert_order(
+        &rows,
+        &["strlen( lv_row ) > 255", "RETURN.", "data_line( lv_row )"],
+    );
+    assert!(!rows.contains("reject("));
+    assert!(body(&all, "emit_rows").contains("reject("));
+}
+
+#[test]
 fn the_proof_compares_every_part_of_the_definition_like_the_python_subset() {
     let all = text("TABL");
     let verify = body(&all, "verify_definition");
