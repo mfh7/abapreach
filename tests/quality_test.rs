@@ -1269,7 +1269,7 @@ fn a_request_batch_maps_class_parts_and_reports_what_it_cannot_map() {
                 Some("PROG"),
                 Some("METH"),
                 Some("CPUB"),
-                Some("REPS"),
+                Some("DYNP"),
                 Some("TABL"),
             ],
         ),
@@ -1430,6 +1430,264 @@ fn a_class_part_of_a_request_names_its_class_up_to_the_padding() {
             "== CLAS ZCL_SPACE =="
         ]
     );
+}
+
+/// A data preview reply with string columns.
+fn reply(columns: &[(&str, &[&str])]) -> Reply {
+    let values: Vec<Vec<Option<&str>>> = columns
+        .iter()
+        .map(|(_, list)| list.iter().map(|value| Some(*value)).collect())
+        .collect();
+    let pairs: Vec<(&str, &[Option<&str>])> = columns
+        .iter()
+        .zip(values.iter())
+        .map(|((name, _), cells)| (*name, cells.as_slice()))
+        .collect();
+    ok(preview(&pairs))
+}
+/// The `E071` reply for `(PGMID, OBJECT, OBJ_NAME)` rows.
+fn entries(rows: &[(&str, &str, &str)]) -> Reply {
+    let pgmid: Vec<&str> = rows.iter().map(|row| row.0).collect();
+    let object: Vec<&str> = rows.iter().map(|row| row.1).collect();
+    let name: Vec<&str> = rows.iter().map(|row| row.2).collect();
+    reply(&[("PGMID", &pgmid), ("OBJECT", &object), ("OBJ_NAME", &name)])
+}
+#[test]
+fn a_request_maps_a_function_module_part_to_its_function_group() {
+    let rows = entries(&[
+        ("LIMU", "FUNC", "Z_FUNC_OK"),
+        ("LIMU", "FUNC", "Z_FUNC_GONE"),
+        ("LIMU", "FUNC", "Z_FUNC_NS"),
+    ]);
+    let tfdir = reply(&[
+        ("FUNCNAME", &["Z_FUNC_NS", "Z_FUNC_OK"]),
+        ("PNAME", &["/NS/SAPLZFG", "SAPLZFG"]),
+    ]);
+    let mut sap = transport(vec![
+        client("T"),
+        task_numbers("DEVK900001", 0),
+        rows,
+        tfdir,
+        ok("<fugr/>"),
+        ok(CLEAN),
+    ]);
+    let outcome = aunit_run(&mut sap, &Scope::Request("DEVK900001".to_owned()), "100").unwrap();
+    assert_eq!(
+        body(&sap.calls[3]),
+        "SELECT FUNCNAME, PNAME FROM TFDIR WHERE FUNCNAME IN ( 'Z_FUNC_GONE', 'Z_FUNC_NS', 'Z_FUNC_OK' )"
+    );
+    assert_eq!(outcome.exit, 0, "{}", outcome.stdout);
+    assert_eq!(
+        outcome.stdout.lines().take(3).collect::<Vec<_>>(),
+        [
+            "NOT-CHECKED LIMU FUNC Z_FUNC_GONE",
+            "NOT-CHECKED LIMU FUNC Z_FUNC_NS",
+            "== FUGR ZFG =="
+        ]
+    );
+    assert!(!outcome.stdout.contains("NOT-CHECKED LIMU FUNC Z_FUNC_OK"));
+}
+#[test]
+fn a_request_maps_source_and_text_parts_to_their_class_group_or_program() {
+    let class_include = format!("{:=<30}CP", "ZCL_TEST");
+    let rows = entries(&[
+        ("LIMU", "REPS", class_include.as_str()),
+        ("LIMU", "REPT", "SAPLZFG"),
+        ("LIMU", "REPS", "LZGRP001"),
+        ("LIMU", "REPT", "ZPROG_X"),
+    ]);
+    let tlibg = reply(&[("AREA", &["ZFG", "ZGRP"])]);
+    let trdir = || reply(&[("NAME", &["ZPROG_X"]), ("SUBC", &["1"])]);
+    let mut sap = transport(vec![
+        client("T"),
+        task_numbers("DEVK900001", 0),
+        rows,
+        tlibg,
+        trdir(),
+        trdir(),
+        ok("<class/>"),
+        ok(CLEAN),
+        ok("<fugr/>"),
+        ok(CLEAN),
+        ok("<fugr/>"),
+        ok(CLEAN),
+        ok("<prog/>"),
+        ok(CLEAN),
+    ]);
+    let outcome = aunit_run(&mut sap, &Scope::Request("DEVK900001".to_owned()), "100").unwrap();
+    assert_eq!(
+        body(&sap.calls[3]),
+        "SELECT AREA FROM TLIBG WHERE AREA IN ( 'ZFG', 'ZGRP' )"
+    );
+    assert_eq!(
+        body(&sap.calls[4]),
+        "SELECT NAME, SUBC FROM TRDIR WHERE NAME IN ( 'ZPROG_X' )"
+    );
+    assert_eq!(outcome.exit, 0, "{}", outcome.stdout);
+    for header in [
+        "== CLAS ZCL_TEST ==",
+        "== FUGR ZFG ==",
+        "== FUGR ZGRP ==",
+        "== PROG ZPROG_X ==",
+    ] {
+        assert!(outcome.stdout.contains(header), "{}", outcome.stdout);
+    }
+}
+#[test]
+fn a_request_lists_a_part_it_cannot_place_as_not_checked() {
+    let long_include = "ZCL_ABCDEFGHIJKLMNOPQRSTUVWXYZCP";
+    let rows = entries(&[
+        ("LIMU", "REPS", "ZUNKNOWN"),
+        ("LIMU", "REPT", "LZNOGRP001"),
+        ("LIMU", "REPS", "ZBAD'NAME"),
+        ("LIMU", "REPS", long_include),
+        ("LIMU", "DYNP", "ZDYNP"),
+    ]);
+    let mut sap = transport(vec![
+        client("T"),
+        task_numbers("DEVK900001", 0),
+        rows,
+        reply(&[("AREA", &[])]),
+        reply(&[("NAME", &[]), ("SUBC", &[])]),
+    ]);
+    let outcome = aunit_run(&mut sap, &Scope::Request("DEVK900001".to_owned()), "100").unwrap();
+    let long_line = format!("NOT-CHECKED LIMU REPS {long_include}");
+    assert_eq!(
+        body(&sap.calls[3]),
+        "SELECT AREA FROM TLIBG WHERE AREA IN ( 'ZNOGRP' )"
+    );
+    assert_eq!(
+        body(&sap.calls[4]),
+        format!(
+            "SELECT NAME, SUBC FROM TRDIR WHERE NAME IN ( 'LZNOGRP001', '{long_include}', 'ZUNKNOWN' )"
+        )
+    );
+    assert_eq!(sap.calls.len(), 5);
+    assert_eq!(outcome.exit, 1, "{}", outcome.stdout);
+    assert_eq!(
+        outcome.stdout.lines().collect::<Vec<_>>(),
+        [
+            "W: 1 request entries (other LIMU parts) are not mapped to an object; list the object with R3TR in the request or run it by name",
+            "NOT-CHECKED LIMU REPS ZBAD'NAME",
+            &long_line,
+            "NOT-CHECKED LIMU REPS ZUNKNOWN",
+            "NOT-CHECKED LIMU REPT LZNOGRP001",
+            "W: no PROG, CLAS or FUGR object (Z/Y) to test",
+            "SUMMARY: 0 OK, 0 FAILED",
+        ]
+    );
+}
+#[test]
+fn a_request_lists_interfaces_views_enhancements_and_foreign_names_as_not_checked() {
+    let interface_include = format!("{:=<30}IP", "ZIF_POOL");
+    let rows = entries(&[
+        ("R3TR", "INTF", "ZIF_TEST"),
+        ("R3TR", "DDLS", "ZDDL_VIEW"),
+        ("R3TR", "ENHO", "ZENH_EXIT"),
+        ("R3TR", "PROG", "SAPLZFG"),
+        ("R3TR", "CLAS", "/NS/ZCL_NS"),
+        ("R3TR", "FUGR", "SAPFG"),
+        ("R3TR", "TABL", "ZTAB"),
+        ("LIMU", "REPS", interface_include.as_str()),
+        ("LIMU", "METH", "CL_ABAP_ZIP RUN"),
+    ]);
+    let mut sap = transport(vec![client("T"), task_numbers("DEVK900001", 0), rows]);
+    let outcome = aunit_run(&mut sap, &Scope::Request("DEVK900001".to_owned()), "100").unwrap();
+    assert_eq!(sap.calls.len(), 3);
+    assert_eq!(outcome.exit, 1, "{}", outcome.stdout);
+    assert_eq!(
+        outcome
+            .stdout
+            .lines()
+            .filter(|line| line.starts_with("NOT-CHECKED"))
+            .collect::<Vec<_>>(),
+        [
+            "NOT-CHECKED CLAS /NS/ZCL_NS",
+            "NOT-CHECKED CLAS CL_ABAP_ZIP",
+            "NOT-CHECKED DDLS ZDDL_VIEW",
+            "NOT-CHECKED ENHO ZENH_EXIT",
+            "NOT-CHECKED FUGR SAPFG",
+            "NOT-CHECKED INTF ZIF_POOL",
+            "NOT-CHECKED INTF ZIF_TEST",
+            "NOT-CHECKED PROG SAPLZFG",
+        ]
+    );
+}
+#[test]
+fn a_request_read_of_5000_entries_is_refused_as_possibly_cut() {
+    let run = |count: usize| {
+        let pgmid = vec!["R3TR"; count];
+        let object = vec!["TABL"; count];
+        let name = vec!["ZTAB"; count];
+        let rows = reply(&[("PGMID", &pgmid), ("OBJECT", &object), ("OBJ_NAME", &name)]);
+        let mut sap = transport(vec![client("T"), task_numbers("DEVK900001", 0), rows]);
+        let outcome = aunit_run(&mut sap, &Scope::Request("DEVK900001".to_owned()), "100");
+        (outcome, sap.calls.len())
+    };
+    let (error, calls) = run(5000);
+    let error = error.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            QualityError::Rejected(message)
+                if message == "transport request DEVK900001: the E071 read returned 5000 rows and may be cut; nothing was run"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(calls, 3);
+    let (outcome, _) = run(4999);
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.exit, 1);
+    assert!(outcome.stdout.contains("SUMMARY: 0 OK, 0 FAILED"));
+    assert!(!outcome.stdout.contains("may be cut"));
+}
+#[test]
+fn a_request_lists_a_program_include_it_drops_as_not_checked() {
+    let trdir = || {
+        reply(&[
+            ("NAME", &["ZTEST_INC", "ZTEST_MAIN"]),
+            ("SUBC", &["I", "1"]),
+        ])
+    };
+    let rows = entries(&[
+        ("R3TR", "PROG", "ZTEST_MAIN"),
+        ("R3TR", "PROG", "ZTEST_INC"),
+    ]);
+    let mut sap = transport(vec![
+        client("T"),
+        task_numbers("DEVK900001", 0),
+        rows,
+        trdir(),
+        ok("<prog/>"),
+        ok(CLEAN),
+    ]);
+    let outcome = aunit_run(&mut sap, &Scope::Request("DEVK900001".to_owned()), "100").unwrap();
+    let lines: Vec<&str> = outcome.stdout.lines().collect();
+    let first_block = lines
+        .iter()
+        .position(|line| line.starts_with("== "))
+        .unwrap();
+    assert_eq!(outcome.exit, 0, "{}", outcome.stdout);
+    assert_eq!(
+        outcome.stdout.matches("NOT-CHECKED PROG ZTEST_INC").count(),
+        1
+    );
+    assert!(lines[..first_block].contains(&"NOT-CHECKED PROG ZTEST_INC"));
+    assert!(lines.contains(&"== PROG ZTEST_MAIN =="));
+    assert!(!outcome.stdout.contains("== PROG ZTEST_INC =="));
+    let tadir = reply(&[
+        ("OBJECT", &["PROG", "PROG"]),
+        ("OBJ_NAME", &["ZTEST_MAIN", "ZTEST_INC"]),
+    ]);
+    let mut sap = transport(vec![client("T"), tadir, trdir(), ok("<prog/>"), ok(CLEAN)]);
+    let outcome = aunit_run(&mut sap, &Scope::Package("ZPKG".to_owned()), "100").unwrap();
+    assert_eq!(outcome.exit, 0, "{}", outcome.stdout);
+    assert!(
+        !outcome.stdout.contains("NOT-CHECKED"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(outcome.stdout.contains("== PROG ZTEST_MAIN =="));
 }
 
 #[test]

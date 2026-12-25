@@ -11,11 +11,13 @@ use crate::hash::validate_name_within;
 use crate::object::check_request;
 use crate::operation::quality::{QualityError, check_client};
 use crate::operation::read_table::{Query, ReadTableRequest, TableData, fetch};
+use crate::operation::tr_objects::{self, TrObjects};
 use crate::policy::Policies;
 use crate::transport::{Request, SadtTransport};
 use clap::ValueEnum;
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use std::collections::BTreeSet;
 use std::fmt;
 
 const TESTRUNS_URI: &str = "/sap/bc/adt/abapunit/testruns";
@@ -534,12 +536,12 @@ fn package_objects(
         .collect())
 }
 
-/// The objects of a `--tr`: the request and its tasks, `R3TR` programs, classes and function
-/// groups, and the parts of a class (`LIMU`), which stand for the class.
+/// The objects of a `--tr`: the request and its tasks, then the `E071` entries mapped by
+/// [`tr_objects::map`]. An `E071` reply at the row limit may be cut and is refused.
 fn request_objects(
     transport: &mut dyn SadtTransport,
     request: &str,
-) -> Result<(Vec<AunitTarget>, usize), QualityError> {
+) -> Result<TrObjects, QualityError> {
     let tasks = preview(
         transport,
         "E070",
@@ -576,29 +578,14 @@ fn request_objects(
         &format!("TRKORR IN ({list})"),
         TADIR_ROWS,
     )?;
-    let mut targets = Vec::new();
-    let mut unmapped = 0;
 
-    for row in columns(&rows, &["PGMID", "OBJECT", "OBJ_NAME"])? {
-        match (row[0].as_str(), row[1].as_str()) {
-            ("R3TR", object) => targets.extend(target_of(object, &row[2])),
-            ("LIMU", "METH" | "CPUB" | "CPRO" | "CPRI" | "CLSD" | "CINC" | "CDEF" | "CIMP") => {
-                let class: String = row[2]
-                    .chars()
-                    .take(30)
-                    .take_while(|character| *character != '=' && *character != ' ')
-                    .collect();
-
-                if let Some(target) = target_of("CLAS", &class) {
-                    targets.push(target);
-                }
-            }
-            ("LIMU", _) => unmapped += 1,
-            _ => {}
-        }
+    if rows.rows.len() >= TADIR_ROWS as usize {
+        return Err(QualityError::rejected(format!(
+            "transport request {request}: the E071 read returned {TADIR_ROWS} rows and may be cut; nothing was run"
+        )));
     }
 
-    Ok((targets, unmapped))
+    tr_objects::map(transport, &rows)
 }
 
 fn target_of(object: &str, name: &str) -> Option<AunitTarget> {
@@ -612,7 +599,7 @@ fn target_of(object: &str, name: &str) -> Option<AunitTarget> {
     AunitTarget::new(kind, name.trim()).ok()
 }
 
-fn preview(
+pub(crate) fn preview(
     transport: &mut dyn SadtTransport,
     table: &str,
     fields: &[&str],
@@ -632,7 +619,7 @@ fn preview(
 }
 
 /// The named columns of every row, trimmed.
-fn columns(data: &TableData, names: &[&str]) -> Result<Vec<Vec<String>>, QualityError> {
+pub(crate) fn columns(data: &TableData, names: &[&str]) -> Result<Vec<Vec<String>>, QualityError> {
     let positions: Option<Vec<usize>> = names
         .iter()
         .map(|name| data.columns.iter().position(|column| column == name))
@@ -697,19 +684,23 @@ pub fn resolve_scope(
     scope: &Scope,
 ) -> Result<(Vec<AunitTarget>, Vec<String>), QualityError> {
     let mut notes = Vec::new();
+    let mut not_checked = BTreeSet::new();
+    let request = matches!(scope, Scope::Request(_));
     let mut targets = match scope {
         Scope::Object(target) => return Ok((vec![target.clone()], notes)),
         Scope::Package(package) => package_objects(transport, package)?,
         Scope::Request(request) => {
-            let (targets, unmapped) = request_objects(transport, request)?;
+            let mapped = request_objects(transport, request)?;
 
-            if unmapped > 0 {
+            if mapped.unmapped > 0 {
                 notes.push(format!(
-                    "W: {unmapped} request entries (LIMU REPS, FUNC and others) are not mapped to an object; list the object with R3TR in the request or run it by name"
+                    "W: {} request entries (other LIMU parts) are not mapped to an object; list the object with R3TR in the request or run it by name",
+                    mapped.unmapped
                 ));
             }
 
-            targets
+            not_checked.extend(mapped.not_checked);
+            mapped.targets
         }
     };
 
@@ -717,8 +708,21 @@ pub fn resolve_scope(
     targets.dedup();
 
     let includes = includes_among(transport, &targets)?;
+    let removed: Vec<String> = targets
+        .iter()
+        .filter(|target| target.kind == AunitKind::Prog && includes.contains(&target.name))
+        .map(|target| target.name.clone())
+        .collect();
 
     targets.retain(|target| target.kind != AunitKind::Prog || !includes.contains(&target.name));
+
+    if request {
+        for name in removed {
+            not_checked.insert(format!("NOT-CHECKED PROG {name}"));
+        }
+    }
+
+    notes.extend(not_checked);
 
     if targets.len() > MAX_BATCH {
         return Err(QualityError::rejected(format!(

@@ -48,6 +48,7 @@ pub mod search;
 pub mod simulate_ddic;
 pub mod sql;
 pub(crate) mod text;
+pub mod tr_objects;
 pub mod transport_request;
 pub mod versions;
 pub mod where_used;
