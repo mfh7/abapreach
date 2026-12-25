@@ -1734,6 +1734,7 @@ fn execute(
             package,
             dir,
             force,
+            backend,
             ..
         } => {
             if let Err(message) = mirror::folder(&dir, &package, force) {
@@ -1749,7 +1750,7 @@ fn execute(
 
             route(
                 OperationKind::Export,
-                None,
+                backend.map(backend_kind),
                 false,
                 connection,
                 &mut shared.lend(),

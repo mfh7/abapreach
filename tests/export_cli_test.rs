@@ -9,7 +9,7 @@ use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::manifest::{self, FILE};
 use abapreach::transport::{Response, TransportError};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
-use common::{ScriptedTransport, preview};
+use common::{CloseFails, ScriptedTransport, preview};
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -28,6 +28,7 @@ struct Fake {
     rfc_opened: usize,
     calls: Cell<usize>,
     adt_languages: Vec<Option<String>>,
+    adt_close_fails: VecDeque<bool>,
 }
 
 impl Default for Fake {
@@ -39,6 +40,7 @@ impl Default for Fake {
             rfc_opened: 0,
             calls: Cell::new(0),
             adt_languages: Vec::new(),
+            adt_close_fails: VecDeque::new(),
         }
     }
 }
@@ -59,7 +61,17 @@ impl Factories for Fake {
         self.adt_languages.push(connection.http_language.clone());
 
         match self.adt.pop_front() {
-            Some(Ok(replies)) => Ok(Box::new(ScriptedTransport::replies(replies))),
+            Some(Ok(replies)) => {
+                let transport = ScriptedTransport::replies(replies);
+                if self.adt_close_fails.pop_front() == Some(true) {
+                    Ok(Box::new(CloseFails {
+                        inner: transport,
+                        error: TransportError::PreSendConnectivity("logoff refused".to_owned()),
+                    }))
+                } else {
+                    Ok(Box::new(transport))
+                }
+            }
             Some(Err(error)) => Err(error),
             None => panic!("unexpected ADT open"),
         }
@@ -402,4 +414,105 @@ fn export_command_reads_a_message_class_in_its_master_language() {
         exit.stdout
     );
     assert!(out.join("zpkg").join("zmsg.msag.xml").exists());
+}
+
+#[test]
+fn export_command_with_backend_rfc_opens_rfc_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let out_arg = out.to_str().unwrap();
+    let mut fake = Fake {
+        rfc: VecDeque::from([Ok(package_replies(vec![
+            tadir(&[("PROG", "ZPROG_A")]),
+            ok("REPORT zprog_a.\n"),
+        ]))]),
+        ..Fake::default()
+    };
+
+    let exit = go(
+        &["--package", "ZPKG", out_arg, "--backend", "rfc"],
+        CONFIG_WRITE_OFF,
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stderr, "");
+    assert_eq!(fake.adt_opened, 0);
+    assert_eq!(fake.rfc_opened, 1);
+    assert_eq!(
+        fs::read(out.join("zpkg").join("zprog_a.prog.abap")).unwrap(),
+        b"REPORT zprog_a.\n"
+    );
+}
+
+#[test]
+fn export_command_falls_back_to_rfc_when_adt_cannot_connect() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let out_arg = out.to_str().unwrap();
+    let xml = msag_xml("ZMSG", "EN", "EN", &[("001", "One")]);
+    let mut fake = Fake {
+        adt: VecDeque::from([Err(TransportError::PreSendConnectivity(
+            "no route".to_owned(),
+        ))]),
+        rfc: VecDeque::from([Ok(package_replies(vec![
+            tadir(&[("MSAG", "ZMSG")]),
+            ok(&xml),
+        ]))]),
+        ..Fake::default()
+    };
+
+    let exit = go(
+        &["--package", "ZPKG", out_arg],
+        CONFIG_WRITE_OFF,
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(fake.adt_opened, 1);
+    assert_eq!(
+        fake.rfc_opened, 1,
+        "the master language equals the logon language, so no language session opens"
+    );
+    assert!(out.join("zpkg").join("zmsg.msag.xml").exists());
+}
+
+#[test]
+fn export_command_reports_the_warnings_of_a_renewed_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let out_arg = out.to_str().unwrap();
+    let names: Vec<String> = (0..14).map(|index| format!("ZPROG_{index:02}")).collect();
+    let rows: Vec<(&str, &str)> = names.iter().map(|name| ("PROG", name.as_str())).collect();
+    let mut replies = package_replies(vec![tadir(&rows)]);
+    for index in 0..names.len() {
+        replies.push(ok(format!("REPORT zprog_{index:02}.\n")));
+    }
+    let second = replies.split_off(16);
+    let mut fake = Fake::adt_scripts(vec![replies, second]);
+    fake.adt_close_fails.push_back(true);
+
+    let exit = go(
+        &["--package", "ZPKG", out_arg],
+        CONFIG_ADT,
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(fake.adt_opened, 2);
+    assert!(
+        exit.stderr.contains("W: session close failed:"),
+        "{}",
+        exit.stderr
+    );
+    for name in &names {
+        let file = format!("{}.prog.abap", name.to_ascii_lowercase());
+        assert!(out.join("zpkg").join(&file).exists(), "{file}");
+    }
 }
