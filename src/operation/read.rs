@@ -5,7 +5,7 @@
 
 use crate::adt::{function_group_of, function_group_search_uri, package_of};
 use crate::backend::Failure;
-use crate::cli::{IncludeKind, LineRange, ObjectKind};
+use crate::cli::{IncludeKind, LineRange, ObjectKind, Owner};
 use crate::config::{Connection, tls_warning};
 use crate::domain::{Outcome, Status};
 use crate::hash::{normalize, source_hash, validate_name_within};
@@ -100,6 +100,25 @@ pub(crate) fn tadir_package(
         .to_owned());
     };
     package_value(value)
+}
+pub(crate) fn tadir_text_package(
+    transport: &mut dyn SadtTransport,
+    name: &str,
+    owner: Option<Owner>,
+) -> PackageResult {
+    let object = match owner {
+        Some(owner) => format!("OBJECT = '{}'", owner.token()),
+        None => "OBJECT IN ( 'PROG', 'CLAS', 'FUGR' )".to_owned(),
+    };
+    let data = tadir_query(transport, &object, name, 2)?;
+    match data.rows.as_slice() {
+        [row] => match row.first() {
+            Some(value) => package_value(value),
+            None => Err("TADIR returned no DEVCLASS".to_owned()),
+        },
+        [] => Err("no TADIR row".to_owned()),
+        _ => Err("more than one TADIR row".to_owned()),
+    }
 }
 fn include_package_of(body: &[u8]) -> Option<String> {
     package_of(std::str::from_utf8(body).ok()?).ok().flatten()

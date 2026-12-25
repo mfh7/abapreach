@@ -19,7 +19,7 @@ use crate::hash::source_hash;
 use crate::object::DEFAULT_PACKAGE;
 use crate::operation::deploy::CancelFlag;
 use crate::operation::payload::{Kind, Mode, Request, encode};
-use crate::operation::read::emit_lines;
+use crate::operation::read::{PackageResult, emit_lines, package_value, stamp_package};
 use crate::operation::runner::{CycleInput, PostRoute, RunnerEnd, RunnerRun, run_cycle};
 use crate::operation::runner_evidence::{Expect, Proof, confirm, judge, read_evidence};
 use crate::operation::runner_reconcile::{
@@ -454,18 +454,25 @@ fn attempt_read(runtime: &mut Runtime<'_>, read: &TranRead<'_>, spec: &Spec<'_>)
 
             match report.status {
                 RunStatus::Ok => match tran_lines(&report, read.name) {
-                    Ok(lines) => match emit_lines(&lines, None, read.out, None) {
-                        Ok(written) => {
-                            print.stdout.push(written.stdout);
+                    Ok(lines) => {
+                        let package = tran_package(&lines);
 
-                            print.finish(&run, Some(Status::Active), 0)
-                        }
-                        Err(error) => {
-                            print.stderr.push(format!("ERROR: {}", error.message));
+                        match emit_lines(&lines, None, read.out, None) {
+                            Ok(written) => {
+                                let (stdout, warning) = stamp_package(&written.stdout, package);
 
-                            print.finish(&run, None, 1)
+                                print.stdout.push(stdout);
+                                print.stderr.extend(warning);
+
+                                print.finish(&run, Some(Status::Active), 0)
+                            }
+                            Err(error) => {
+                                print.stderr.push(format!("ERROR: {}", error.message));
+
+                                print.finish(&run, None, 1)
+                            }
                         }
-                    },
+                    }
                     Err(message) => {
                         print.stderr.push(format!("ERROR: {message}"));
 
@@ -519,6 +526,16 @@ fn tran_lines(report: &Report, name: &str) -> Result<Vec<String>, String> {
     }
 
     Ok(lines)
+}
+
+fn tran_package(lines: &[String]) -> PackageResult {
+    lines
+        .iter()
+        .find_map(|line| line.strip_prefix("package="))
+        .map_or_else(
+            || Err("the runner returned no package line".to_owned()),
+            package_value,
+        )
 }
 
 // --- create ------------------------------------------------------------------------------------

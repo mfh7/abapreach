@@ -23,9 +23,11 @@ use crate::config::Connection;
 use crate::hash::{normalize, source_hash};
 use crate::operation::deploy::CancelFlag;
 use crate::operation::payload::{Kind, Mode, Request, encode};
-use crate::operation::read::emit_lines;
+use crate::operation::read::{
+    PackageResult, emit_lines, package_value, stamp_package, tadir_package, tadir_text_package,
+};
 use crate::operation::runner::{CycleInput, PostRoute, RunnerEnd, RunnerRun, run_cycle};
-use crate::operation::runner_evidence::{Expect, Proof, judge, read_evidence};
+use crate::operation::runner_evidence::{Evidence, Expect, Proof, judge, read_evidence};
 use crate::operation::runner_reconcile::{Cause, uncertainty};
 use crate::operation::runner_route::{random_nonce, route};
 use crate::operation::runner_template::{
@@ -334,6 +336,31 @@ fn report_done(attempt: &Attempt<'_>, run: &RunnerRun, report: &Report, mut prin
     }
 }
 
+fn evidence_package_of(evidence: &Evidence) -> PackageResult {
+    match &evidence.directory {
+        Ok(Some(row)) => row.get("DEVCLASS").map_or_else(
+            || Err("the TADIR row has no DEVCLASS".to_owned()),
+            |value| package_value(value),
+        ),
+        Ok(None) => Err("no TADIR row".to_owned()),
+        Err(why) => Err(why.clone()),
+    }
+}
+
+fn package_in_new_session(attempt: &Attempt<'_>, kind: Kind) -> PackageResult {
+    let mut session =
+        (attempt.open)().map_err(|error| format!("cannot open a new session: {error}"))?;
+    let result = if kind == Kind::Text {
+        tadir_text_package(&mut *session, attempt.name, attempt.request.owner)
+    } else {
+        tadir_package(&mut *session, kind.token(), attempt.name)
+    };
+
+    let _ = session.close();
+
+    result
+}
+
 /// The run read the definition. The rows are checked, a new session confirms the definition, and
 /// only then is the file written.
 fn ok_done(attempt: &Attempt<'_>, run: &RunnerRun, report: &Report, mut print: Print) -> Done {
@@ -392,11 +419,14 @@ fn ok_done(attempt: &Attempt<'_>, run: &RunnerRun, report: &Report, mut print: P
 
     // A class that stays would make the evidence disagree for a reason that is not the read. A
     // text pool has no definition table to confirm.
+    let mut evidence_package = None;
+
     if let (None, Some(runner), false) = (&run.leftover, &run.name, kind == Kind::Text) {
         let open = attempt.open;
         let evidence = read_evidence(&mut || open(), kind, attempt.name, runner);
 
         print.stderr.extend(evidence.notes.clone());
+        evidence_package = Some(evidence_package_of(&evidence));
 
         match judge(
             &Expect::Present {
@@ -433,9 +463,14 @@ fn ok_done(attempt: &Attempt<'_>, run: &RunnerRun, report: &Report, mut print: P
         );
     }
 
+    let package = evidence_package.unwrap_or_else(|| package_in_new_session(attempt, kind));
+
     match emit_lines(&rows, None, attempt.request.out, None) {
         Ok(written) => {
-            print.stdout.push(written.stdout);
+            let (stdout, warning) = stamp_package(&written.stdout, package);
+
+            print.stdout.push(stdout);
+            print.stderr.extend(warning);
 
             print.finish(run, 0)
         }

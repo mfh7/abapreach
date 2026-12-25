@@ -23,7 +23,7 @@ const PAYLOAD_PREFIX: &str = "    lv_b64 = lv_b64 && '";
 const PREFLIGHT: &str =
     "RUNNER: preflight T000 CCCATEGORY=C CCCORACTIV=1 CCNOCLIIND=- TRNSPACE /0CUST/ EDITFLAG=X";
 /// Two previews for the preflight, one for the `OUT` type, one for the directory proof of the
-/// runner. A DDIC read adds three for the evidence; a text pool has none.
+/// runner. A DDIC read adds three for the evidence; a text pool read adds one for its package.
 const PREVIEWS: usize = 4;
 
 /// A title and a selection text whose entry starts with eight blanks and holds an escaped `&`.
@@ -377,14 +377,14 @@ fn a_text_read_writes_the_pool_on_adt_http_and_on_rfc() {
         assert_eq!(
             rest,
             format!(
-                "{PREFLIGHT}\n{} lines -> {}\nhash {POOL_HASH}",
+                "{PREFLIGHT}\n{} lines -> {}\npackage $TMP\nhash {POOL_HASH}",
                 POOL_XML.lines().count(),
                 done.out.display()
             ),
             "{post}"
         );
-        // No evidence read follows a text pool: no definition table is named.
-        assert_eq!(done.fake.sap.borrow().previews, PREVIEWS, "{post}");
+        // No evidence read follows a text pool; one preview reads the package of its owner.
+        assert_eq!(done.fake.sap.borrow().previews, PREVIEWS + 1, "{post}");
         assert_eq!(done.fake.sap.borrow().posts, 1, "{post}");
         assert_eq!(
             (done.fake.opens.0 > 0, done.fake.opens.1 > 0),
@@ -393,6 +393,28 @@ fn a_text_read_writes_the_pool_on_adt_http_and_on_rfc() {
         );
         done.assert_clean();
     }
+}
+
+#[test]
+fn a_text_read_prints_the_package_of_the_pool_owner() {
+    let done = read_text("zprog", &["--owner", "FUGR"], pool());
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert!(
+        done.exit.stdout.ends_with(&format!(
+            "lines -> {}\npackage $TMP\nhash {POOL_HASH}",
+            done.out.display()
+        )),
+        "{}",
+        done.exit.stdout
+    );
+    assert_eq!(done.fake.sap.borrow().previews, PREVIEWS + 1);
+    let previewed = done.fake.sap.borrow().previewed.clone();
+    assert!(
+        previewed
+            .iter()
+            .any(|body| body.contains("OBJECT = 'FUGR' AND OBJ_NAME = 'ZPROG'")),
+        "{previewed:?}"
+    );
 }
 
 #[test]

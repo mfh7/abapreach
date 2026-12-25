@@ -286,10 +286,30 @@ impl<G: WriteGate> McpTools<'_, G> {
         }
 
         let hash = source_hash(&rows);
+        // `finish` already redacted the operation's package line; move it before the hash.
+        let package = result
+            .text
+            .lines()
+            .find(|line| line.starts_with("package "))
+            .map(str::to_owned);
+        let rest = match &package {
+            Some(package) => result
+                .text
+                .lines()
+                .filter(|line| *line != package)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None => result.text.clone(),
+        };
+        let package = package.map_or(String::new(), |line| format!("\n{line}"));
+        let mut text = format!("{xml}\n{} lines{package}\nhash {hash}", rows.len());
 
-        result.text = format!("{xml}\n{} lines\nhash {hash}\n{}", rows.len(), result.text)
-            .trim_end()
-            .to_owned();
+        if !rest.is_empty() {
+            text.push('\n');
+            text.push_str(&rest);
+        }
+
+        result.text = text.trim_end().to_owned();
         result.structured["partial"] = json!(false);
         result.structured["source"] = json!(xml);
         result.structured["lines"] = json!(rows.len());

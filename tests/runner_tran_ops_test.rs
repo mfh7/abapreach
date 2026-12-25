@@ -338,6 +338,7 @@ fn read_writes_the_six_lines_and_prints_the_hash_and_the_runner_line() {
                 runner_line(post),
                 PREFLIGHT.to_owned(),
                 format!("6 lines -> {}", out.display()),
+                "package $TMP".to_owned(),
                 format!("hash {}", source_hash(&live_lines())),
             ]
         );
@@ -348,6 +349,24 @@ fn read_writes_the_six_lines_and_prints_the_hash_and_the_runner_line() {
         assert_eq!(rig.posts(), 1);
         assert_eq!(rig.classes(), 0, "the runner class is removed");
     }
+}
+
+#[test]
+fn a_tran_read_prints_the_package_of_its_package_line() {
+    let rig = rig(present());
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("tran.txt");
+    let mut lines = live_lines();
+    lines[5] = "package=ZPKG".to_owned();
+    let body: Vec<String> = lines.iter().map(|text| line(text)).collect();
+    rig.reply(vec![PostReply::Output(output("READ", &body, "OK"))]);
+    let exit = run_read(&rig, HTTP, &out);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert!(shown(&exit.stdout).ends_with(&[
+        "package ZPKG".to_owned(),
+        format!("hash {}", source_hash(&lines)),
+    ]));
+    assert_eq!(rig.sap.borrow().previews, 4);
 }
 
 #[test]

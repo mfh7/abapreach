@@ -505,7 +505,7 @@ fn the_xml_is_written_and_printed_for_each_type_on_adt_http() {
             done.exit.stdout,
             format!(
                 "RUNNER: {runner} {RUNNER_DONE} http, removed after the run)\n{PREFLIGHT}\n\
-                 {rows} lines -> {}\nhash {hash}",
+                 {rows} lines -> {}\npackage $TMP\nhash {hash}",
                 done.out.display()
             ),
             "{kind}"
@@ -647,6 +647,31 @@ fn xml_with_a_control_character_is_not_written() {
     );
     assert!(!done.exit.stderr.contains('\u{1b}'));
     assert_clean(&done);
+}
+
+#[test]
+fn a_ddic_read_prints_the_package_of_its_evidence_row_without_a_further_preview() {
+    let (kind, xml, name, hash) = FIXTURES[0];
+    let done = Case::new(kind, name, fixture_reply(xml, hash)).go();
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert!(
+        done.exit.stdout.ends_with(&format!(
+            "lines -> {}\npackage $TMP\nhash {hash}",
+            done.out.display()
+        )),
+        "{}",
+        done.exit.stdout
+    );
+    assert_eq!(done.sap.borrow().previews, 7);
+    assert!(
+        done.sap
+            .borrow()
+            .previewed
+            .iter()
+            .any(|body| body.contains("DEVCLASS, DELFLAG FROM TADIR")),
+        "{:?}",
+        done.sap.borrow().previewed
+    );
 }
 
 #[test]

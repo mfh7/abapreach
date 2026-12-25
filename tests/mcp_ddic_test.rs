@@ -785,6 +785,36 @@ fn a_file_the_adapter_refuses_stops_a_write_before_the_token_is_looked_at() {
 // ---- mcp_write and the read ------------------------------------------------------------------------
 
 #[test]
+fn an_mcp_runner_read_prints_the_package_line_once_before_the_hash() {
+    let mut lab = lab(TOKEN, present());
+    lab.sessions.package = "ZPKG";
+    for (kind, name, package) in [
+        ("DTEL", "ZDTEL", "ZPKG"),
+        ("TRAN", TCODE, "$TMP"),
+        ("TEXT", "ZPROG", "ZPKG"),
+    ] {
+        let result = lab.plain(
+            "abap_read_source",
+            json!({"conn": "DEV_100", "type": kind, "name": name}),
+        );
+        let lines: Vec<&str> = result.text.lines().collect();
+        let found: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| line.starts_with("package ").then_some(index))
+            .collect();
+        let hash = lines
+            .iter()
+            .position(|line| line.starts_with("hash "))
+            .unwrap();
+        assert!(!result.is_error, "{kind}: {}", result.text);
+        assert_eq!(found.len(), 1, "{kind}: {}", result.text);
+        assert_eq!(lines[found[0]], format!("package {package}"));
+        assert_eq!(found[0] + 1, hash);
+    }
+}
+
+#[test]
 fn a_ddic_or_transaction_read_is_refused_under_off_with_the_reason_and_opens_nothing() {
     for kind in ["DTEL", "DOMA", "TABL", "TTYP", "TRAN"] {
         let mut lab = lab(OFF, present());
