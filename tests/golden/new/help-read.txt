@@ -21,4 +21,4 @@ Options:
       --no-write           Refuses a read that would create an object in SAP (DTEL, DOMA, TABL, TTYP, TRAN, TEXT and extension types); TRAN only when its data preview is refused
   -h, --help               Print help
 
-DTEL, DOMA, TABL, TTYP, TRAN and TEXT are read through a temporary class that the command creates in $TMP and deletes again. TRAN is read by data preview and uses the class only when the preview is refused.
+DTEL, DOMA, TABL, TTYP and TEXT are read through a temporary class that the command creates in $TMP and deletes again. TRAN is read by data preview and uses the class only when the preview is refused.
