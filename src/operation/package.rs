@@ -119,7 +119,7 @@ pub fn list(
     })
 }
 
-fn package_name(package: &str) -> Result<String, CheckError> {
+pub(crate) fn package_name(package: &str) -> Result<String, CheckError> {
     let name = package.to_ascii_uppercase();
     let rest = name.strip_prefix('$').unwrap_or(&name);
     if name.chars().count() > PACKAGE_MAX {
