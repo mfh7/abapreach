@@ -6,6 +6,7 @@ use crate::app::{Attempt, Exit, Factories, exit_of, preview_error_attempt};
 use crate::backend::{BackendKind, OperationKind, OperationKind::SimulateMsag};
 use crate::config::Connection;
 use crate::domain::Outcome;
+use crate::hash::BASE_FORM;
 use crate::operation::dictionary::PreviewError;
 use crate::operation::msag::{holds_raw_secret, master_session, render};
 use crate::operation::msag_lookup::{Findings, SESSION_STATEMENTS, lookup, statement_count};
@@ -215,7 +216,7 @@ pub(crate) fn check_session(
         && !base.eq_ignore_ascii_case(&live.hash)
     {
         return Checked::Finished(preview_error_attempt(PreviewError::Refused(format!(
-            "live changed: live hash {} != --base {base}",
+            "live changed: live hash {} != --base {base} ({BASE_FORM})",
             live.hash
         ))));
     }

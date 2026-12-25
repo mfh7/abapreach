@@ -9,7 +9,7 @@ Arguments:
 
 Options:
       --simulate           PROG, FUNC, CLAS and INTF: runs the SAP syntax check (errors and warnings) on the file and saves nothing; the object must exist. No check runs when the file equals the live source, or when SAP reports the check of a `PROG` include at its first activation under `--main` as not processed; that case gives a warning, not a rejection. For DTEL, DOMA, TABL, TTYP and TEXT a simulate still creates and deletes a temporary class in $TMP. For MSAG a simulate compares the file with the live class, reads T100, T100U and DOKIL, saves nothing and makes no temporary class
-      --base <BASE>        
+      --base <BASE>        64 hex digits: the `hash` line that `read` prints, not the sha256 of a file
       --tr <TR>            
       --backend <BACKEND>  [possible values: adt, rfc]
       --include <INCLUDE>  [possible values: CCIMP, CCDEF, CCMAC, CCAU]

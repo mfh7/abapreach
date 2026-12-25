@@ -45,6 +45,10 @@ pub fn source_hash(lines: &[String]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// A `--base` that differs from the live hash names the form it expects: the file sha256 and the
+/// printed hash are both 64 hex digits, so length cannot tell them apart.
+pub const BASE_FORM: &str = "--base takes the hash that read prints, not the sha256 of a file";
+
 /// The program grammar: `NAME`, optionally prefixed by a namespace `/NAMESPACE/`. Names are
 /// compared uppercased; only A-Z, 0-9 and `_` are allowed.
 pub fn validate_name(name: &str) -> Result<(), String> {

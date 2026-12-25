@@ -1363,7 +1363,8 @@ fn a_base_that_is_not_the_live_hash_is_refused_before_any_select() {
     assert_eq!(
         exit.stderr,
         format!(
-            "STOP: live changed: live hash {} != --base {base}",
+            "STOP: live changed: live hash {} != --base {base} (--base takes the hash that read \
+             prints, not the sha256 of a file)",
             rendered(&live).hash
         )
     );

@@ -8,7 +8,7 @@ use crate::cli::{IncludeKind, ObjectKind};
 use crate::config::{Connection, tls_warning};
 use crate::domain::{Origin, Outcome, Status};
 use crate::edit::{EditPlan, apply_edits};
-use crate::hash::{normalize, source_hash};
+use crate::hash::{BASE_FORM, normalize, source_hash};
 use crate::object::{
     check_deploy_source, check_request, context_uri, function_module_include_prefix,
 };
@@ -1048,7 +1048,7 @@ impl Run<'_> {
                 return Err(Finish::stop(if edit_base.is_some() || mcp {
                     "live changed since your read: base does not match".to_owned()
                 } else {
-                    format!("live changed: live hash {live_hash} != --base {base}")
+                    format!("live changed: live hash {live_hash} != --base {base} ({BASE_FORM})")
                 }));
             }
         }

@@ -642,7 +642,10 @@ fn a_text_simulate_ends_in_no_changes_a_moved_base_or_the_rejection_of_the_run()
     assert_eq!(moved.exit.code, 2);
     assert_eq!(
         moved.exit.stderr,
-        format!("STOP: live changed: live hash {POOL_HASH} != --base {other}")
+        format!(
+            "STOP: live changed: live hash {POOL_HASH} != --base {other} (--base takes the hash \
+             that read prints, not the sha256 of a file)"
+        )
     );
     assert!(!moved.exit.stdout.contains("SIMULATED_OK"));
 
@@ -953,7 +956,8 @@ fn a_moved_base_stops_before_or_in_the_write_and_nothing_is_written() {
     assert_eq!(before.exit.code, 2);
     assert!(
         before.exit.stderr.ends_with(&format!(
-            "STOP: live changed: live hash {POOL_HASH} != --base {other}"
+            "STOP: live changed: live hash {POOL_HASH} != --base {other} (--base takes the hash \
+             that read prints, not the sha256 of a file)"
         )),
         "{}",
         before.exit.stderr

@@ -999,7 +999,8 @@ fn a_base_that_differs_from_the_live_hash_is_a_stop_after_the_first_run() {
     assert_eq!(
         done.exit.stderr,
         format!(
-            "STOP: live changed: live hash {} != --base {OTHER_BASE}",
+            "STOP: live changed: live hash {} != --base {OTHER_BASE} (--base takes the hash that \
+             read prints, not the sha256 of a file)",
             live_hash(xml)
         )
     );

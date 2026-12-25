@@ -120,6 +120,24 @@ fn initial_base_mismatch_stops_before_lock() {
 }
 
 #[test]
+fn a_wrong_base_stop_names_the_hash_form() {
+    let mut transport = replay(FIXTURE, vec![fx(6)]);
+    let wrong = "a".repeat(64);
+    let outcome = DeployProg::run(&mut transport, v1(Some(&wrong)), None);
+
+    assert_eq!(outcome.exit, 2);
+    assert_eq!(
+        outcome.stderr,
+        format!(
+            "STOP: live changed: live hash {V1_HASH} != --base {wrong} (--base takes the hash \
+             that read prints, not the sha256 of a file)"
+        )
+    );
+    assert_eq!(transport.calls.len(), 1);
+    transport.assert_finished();
+}
+
+#[test]
 fn diff_and_live_hash_precede_locked_reread_and_unlock() {
     let mut transport = replay(
         FIXTURE,

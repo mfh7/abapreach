@@ -93,6 +93,7 @@ pub enum Command {
         #[arg(long)]
         simulate: bool,
 
+        /// 64 hex digits: the `hash` line that `read` prints, not the sha256 of a file
         #[arg(long)]
         base: Option<String>,
 

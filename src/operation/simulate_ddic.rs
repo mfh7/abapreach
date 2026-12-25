@@ -26,7 +26,7 @@ use crate::backend::{BackendKind, Failure, Selection};
 use crate::cli::Owner;
 use crate::config::Connection;
 use crate::domain::Origin;
-use crate::hash::{local_source_lines, normalize, source_hash};
+use crate::hash::{BASE_FORM, local_source_lines, normalize, source_hash};
 use crate::object::DEFAULT_PACKAGE;
 use crate::operation::deploy::{CancelFlag, INTERRUPT_EXIT_CODE, WriteScope};
 use crate::operation::payload::{Kind, Mode, Request, encode};
@@ -778,7 +778,7 @@ fn deploy_report(
         // An MCP client sent no `--base` flag and may not read the definition: no flag, no hash.
         print.stderr.push(match origin {
             Origin::Cli => format!(
-                "STOP: live changed: live hash {} != --base {base}",
+                "STOP: live changed: live hash {} != --base {base} ({BASE_FORM})",
                 live.hash
             ),
             Origin::Mcp => "STOP: live changed since your read: base does not match".to_owned(),
