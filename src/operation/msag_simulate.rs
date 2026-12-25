@@ -3,7 +3,7 @@
 
 use crate::adt::MessageClass;
 use crate::app::{Attempt, Exit, Factories, exit_of, preview_error_attempt};
-use crate::backend::{BackendKind, OperationKind};
+use crate::backend::{BackendKind, OperationKind, OperationKind::SimulateMsag};
 use crate::config::Connection;
 use crate::domain::Outcome;
 use crate::operation::dictionary::PreviewError;
@@ -21,6 +21,7 @@ const NOTE_NO_RFC: &str =
 /// What the checks of one simulate session give: an attempt that already finished (a refusal or
 /// an error), the report lines and exit code for the caller to print, or the signal that an
 /// unpinned stateless ADT HTTP session must run the whole session again over RFC.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Checked {
     Finished(Attempt),
     Report {
@@ -28,9 +29,25 @@ pub(crate) enum Checked {
         code: i32,
         note: Option<String>,
     },
+    Passed {
+        lines: Vec<String>,
+        live_hash: String,
+        plan: Plan,
+        findings: Findings,
+        note: Option<String>,
+    },
     RerunOverRfc,
 }
 
+pub(crate) struct Pass {
+    pub lines: Vec<String>,
+    pub live_hash: String,
+    pub plan: Plan,
+    pub findings: Findings,
+    pub note: Option<String>,
+    pub backend: BackendKind,
+    pub master: String,
+}
 /// Simulates a deploy of the checked file onto the message class `name` in the master language
 /// session: `base` pins the backend and must equal the live hash.
 pub fn simulate(
@@ -66,68 +83,94 @@ fn run_operation(
     base: Option<&str>,
     guard_secrets: bool,
 ) -> Exit {
-    let mut rerun_over_rfc = false;
-    let first = master_session(
-        OperationKind::SimulateMsag,
+    first_session(
+        SimulateMsag,
+        connection,
+        factories,
         backend,
-        base.is_some(),
-        connection,
-        factories,
         name,
-        |transport, class, _master, live_backend| match check_session(
-            transport,
-            class,
-            name,
-            file,
-            base,
-            backend,
-            connection,
-            guard_secrets,
-            live_backend,
-        ) {
-            Checked::Finished(attempt) => attempt,
-            Checked::Report { lines, code, note } => output(lines, code).noted(note),
-            Checked::RerunOverRfc => {
-                rerun_over_rfc = true;
-                output(Vec::new(), 0)
-            }
-        },
-    );
-    if !rerun_over_rfc {
-        return first;
-    }
-    let second = master_session(
-        OperationKind::SimulateMsag,
-        Some(BackendKind::RfcSadt),
-        base.is_some(),
-        connection,
-        factories,
-        name,
-        |transport, class, _master, live_backend| match check_session(
-            transport,
-            class,
-            name,
-            file,
-            base,
-            backend,
-            connection,
-            guard_secrets,
-            live_backend,
-        ) {
-            Checked::Finished(attempt) => attempt,
-            Checked::Report { lines, code, note } => output(lines, code).noted(note),
-            Checked::RerunOverRfc => unreachable!("RFC SADT keeps its session"),
-        },
-    );
-    exit_of(
-        vec![first.stderr, NOTE_RFC_SWITCH.to_owned()],
-        Outcome {
-            status: None,
-            exit: second.code,
-            stdout: second.stdout,
-            stderr: second.stderr,
-        },
+        file,
+        base,
+        guard_secrets,
     )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn first_session(
+    op: OperationKind,
+    conn: &Connection,
+    factories: &mut dyn Factories,
+    backend: Option<BackendKind>,
+    name: &str,
+    file: &ParsedFile,
+    base: Option<&str>,
+    guard: bool,
+) -> (Exit, Option<Pass>) {
+    let mut earlier = Vec::new();
+    let mut pick = backend;
+    loop {
+        let (mut rerun, mut got) = (false, None);
+        let exit = master_session(
+            op,
+            pick,
+            base.is_some(),
+            conn,
+            factories,
+            name,
+            |t, c, m, on| match check_session(t, c, name, file, base, backend, conn, guard, on) {
+                Checked::Finished(a) => a,
+                Checked::Report { lines, code, note } => output(lines, code).noted(note),
+                Checked::RerunOverRfc => {
+                    rerun = true;
+                    output(Vec::new(), 0)
+                }
+                Checked::Passed {
+                    lines,
+                    live_hash,
+                    plan,
+                    findings,
+                    note,
+                } => {
+                    let pass = Pass {
+                        lines,
+                        live_hash,
+                        plan,
+                        findings,
+                        note,
+                        backend: on,
+                        master: m.to_owned(),
+                    };
+                    let a = if op == SimulateMsag {
+                        let mut l = pass.lines.clone();
+                        l.push(format!("live hash {}", pass.live_hash));
+                        l.push("SIMULATED_OK".to_owned());
+                        l.push("deploy for message classes is not available yet".to_owned());
+                        output(l, 0).noted(pass.note.clone())
+                    } else {
+                        output(Vec::new(), 0)
+                    };
+                    got = Some(pass);
+                    a
+                }
+            },
+        );
+        if got.is_some() || !rerun {
+            if earlier.is_empty() {
+                return (exit, got);
+            }
+            let o = Outcome {
+                status: None,
+                exit: exit.code,
+                stdout: exit.stdout,
+                stderr: exit.stderr,
+            };
+            return (exit_of(earlier, o), got);
+        }
+        earlier.push(exit.stderr);
+        earlier.push(NOTE_RFC_SWITCH.to_owned());
+        pick = Some(BackendKind::RfcSadt);
+    }
 }
 
 /// The checks of one simulate session: the secret guard, render, base, plan, the stateless ADT
@@ -233,13 +276,11 @@ pub(crate) fn check_session(
             note,
         };
     }
-    let mut lines = report.lines;
-    lines.push(format!("live hash {}", live.hash));
-    lines.push("SIMULATED_OK".to_owned());
-    lines.push("deploy for message classes is not available yet".to_owned());
-    Checked::Report {
-        lines,
-        code: 0,
+    Checked::Passed {
+        lines: report.lines,
+        live_hash: live.hash,
+        plan,
+        findings,
         note,
     }
 }

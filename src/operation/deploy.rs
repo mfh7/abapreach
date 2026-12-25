@@ -2787,7 +2787,7 @@ pub(crate) fn leaf_texts(xml: &str) -> Result<BTreeMap<String, String>, String> 
 
 /// The extraction reads CDATA that `leaf_texts` skips. A body cut before its closing tags still
 /// parses, so only a complete document counts.
-fn sap_text(response: &Response) -> Option<String> {
+pub(crate) fn sap_text(response: &Response) -> Option<String> {
     let body = String::from_utf8_lossy(&response.body);
     let message = localized_message(&body).ok()?;
 

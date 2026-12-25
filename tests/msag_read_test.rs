@@ -11,6 +11,7 @@ use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{Limits, McpTools, TokenGate};
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::msag::{dokil_select, render};
+use abapreach::operation::msag_deploy::deploy;
 use abapreach::operation::msag_plan::{FileMessage, ParsedFile};
 use abapreach::operation::msag_simulate::simulate;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
@@ -28,6 +29,9 @@ const NOTE_RFC_SWITCH: &str = "NOTE: ADT HTTP keeps no stateful session; using R
 const NOTE_NEEDS_RFC: &str = "NOTE: ADT HTTP keeps no stateful session; deploy needs --backend rfc";
 const NOTE_NO_RFC: &str =
     "NOTE: ADT HTTP keeps no stateful session; deploy needs an RFC connection, none is configured";
+const STOP_CHANGED: &str = "STOP: the message class, its translations or its long texts changed since the first read: nothing was written";
+const STOP_NOT_AVAILABLE: &str = "STOP: deploy for message classes is not available yet";
+const CHANGED_LINE: &str = r#"changed 001: "Old" -> "New""#;
 type Reply = Result<Response, TransportError>;
 type Opened = Result<Box<dyn SadtTransport>, TransportError>;
 #[derive(Clone, Default)]
@@ -60,6 +64,7 @@ struct Fake {
     adt: VecDeque<Opened>,
     rfc: VecDeque<Opened>,
     log: Log,
+    cancel: CancelFlag,
 }
 impl Factories for Fake {
     fn adt(&mut self, c: &Connection) -> Opened {
@@ -85,7 +90,7 @@ impl Factories for Fake {
         unreachable!("no ping")
     }
     fn cancel(&self) -> CancelFlag {
-        CancelFlag::new()
+        self.cancel.clone()
     }
 }
 struct Rig {
@@ -325,6 +330,45 @@ fn lookup_ok_for_one() -> Vec<Reply> {
         empty(&["OBJECT", "LANGU", "DOKSTATE", "SELFDEF"]),
     ));
     replies
+}
+fn lock_reply(handle: &str, local: bool, corrnr: &str) -> Reply {
+    let flag = if local { "X" } else { "" };
+    let body = format!(
+        r#"<DATA><LOCK_HANDLE>{handle}</LOCK_HANDLE><CORRNR>{corrnr}</CORRNR><IS_LOCAL>{flag}</IS_LOCAL></DATA>"#
+    );
+    ok(body)
+}
+fn a_replies(live: &str) -> Vec<Reply> {
+    let mut r = vec![ok(live)];
+    r.extend(lookup_ok_for_one());
+    r
+}
+fn b_replies(lock: Reply, live: &str) -> Vec<Reply> {
+    let mut r = vec![lock, ok(live)];
+    r.extend(lookup_ok_for_one());
+    r.push(ok(""));
+    r
+}
+fn deploy_call(rig: &mut Rig, file: &ParsedFile, backend: Option<BackendKind>) -> Exit {
+    let connection = connect(rig);
+    deploy(&connection, &mut rig.fake, backend, "ZMSG", file, None)
+}
+fn rfc_deploy(live: &str, file: &ParsedFile, b: Vec<Reply>) -> (Rig, Exit) {
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(live));
+    rig.rfc_replies(b);
+    let exit = deploy_call(&mut rig, file, Some(BackendKind::RfcSadt));
+    (rig, exit)
+}
+fn logged(rig: &Rig) -> Vec<Request> {
+    rig.fake.log.calls.borrow().clone()
+}
+fn assert_exit(exit: &Exit, code: i32, stderr: &str) {
+    assert_eq!(exit.code, code, "{exit:?}");
+    assert_eq!(exit.stderr, stderr, "{exit:?}");
+}
+fn has(calls: &[Request], part: &str) -> bool {
+    calls.iter().any(|call| call.uri.contains(part))
 }
 fn many_live(count: usize) -> String {
     let messages: String = (0..count)
@@ -1871,4 +1915,172 @@ fn abap_simulate_msag_obeys_mcp_write_off_and_the_call_deadline() {
     assert!(result.text.starts_with("STOP: "), "{}", result.text);
     assert!(result.text.contains("time limit of 0 s"), "{}", result.text);
     assert!(rig.none_opened());
+}
+
+#[test]
+fn msag_deploy_locks_rechecks_and_unlocks_without_a_write() {
+    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let expected = format!("{CHANGED_LINE}\nlive hash {}", rendered(&live).hash);
+    let mut ends = Vec::new();
+    for (local, corrnr) in [(true, ""), (false, "ZREQ")] {
+        let b = b_replies(lock_reply("h+1/=", local, corrnr), &live);
+        let (rig, exit) = rfc_deploy(&live, &file, b);
+        assert_exit(&exit, 2, STOP_NOT_AVAILABLE);
+        assert_eq!(exit.stdout, expected);
+        assert_eq!(rig.fake.log.rfc.borrow().len(), 2);
+        let calls = logged(&rig);
+        let pos = |p: &str| calls.iter().position(|c| c.uri.contains(p)).unwrap();
+        let (lock, unlock) = (pos("_action=LOCK"), pos("_action=UNLOCK"));
+        assert_eq!(unlock, calls.len() - 1);
+        assert!(!calls.iter().any(|c| c.method == "PUT"));
+        assert!(calls[lock + 1..unlock].iter().any(|c| c.method == "GET"));
+        assert!(select_count(&calls[lock..unlock]) > 0);
+        assert!(calls[unlock].uri.ends_with("lockHandle=h%2B1%2F%3D"));
+        ends.push((exit.code, exit.stdout, exit.stderr));
+    }
+    assert_eq!(ends[0], ends[1]);
+}
+#[test]
+fn msag_deploy_over_stateless_http_goes_to_rfc_and_locks_there() {
+    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_replies(lock_reply("h1", true, ""), &live));
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let exit = deploy_call(&mut rig, &file, None);
+    let want = format!("{NOTE_RFC_SWITCH}\n{STOP_NOT_AVAILABLE}");
+    assert_exit(&exit, 2, &want);
+    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN", "EN"]);
+    let calls = logged(&rig);
+    assert!(calls[..2].iter().all(|c| c.method == "GET") && has(&calls[2..], "_action=LOCK"));
+}
+#[test]
+fn msag_deploy_sends_no_lock_after_a_finished_first_session() {
+    let old = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let same = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Same", "false"));
+    let refused_live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "true"));
+    let mut refused = vec![ok(&refused_live)];
+    refused.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
+    refused.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    refused.extend(statement("DOKIL", dokil_rows(&[("ZMSG001", "E", "A", "")])));
+    let new = parsed("E", "Text", &[("001", "New")]);
+    let same_file = parsed("E", "Text", &[("001", "Same")]);
+    let cases = [
+        (
+            new.clone(),
+            "0".repeat(64),
+            vec![ok(&old)],
+            2,
+            "STOP: live changed",
+        ),
+        (new, String::new(), refused, 1, "REJECTED: 001"),
+        (same_file, String::new(), vec![ok(&same)], 0, "no changes"),
+    ];
+    for (file, base, replies, code, fragment) in cases {
+        let mut rig = make_rig("{}");
+        rig.rfc_replies(replies);
+        let base = (!base.is_empty()).then_some(base.as_str());
+        let c = connect(&rig);
+        let exit = deploy(
+            &c,
+            &mut rig.fake,
+            Some(BackendKind::RfcSadt),
+            "ZMSG",
+            &file,
+            base,
+        );
+        assert_eq!(exit.code, code, "{exit:?}");
+        let text = format!("{}\n{}", exit.stdout, exit.stderr);
+        assert!(text.contains(fragment), "{exit:?}");
+        assert!(!has(&logged(&rig), "_action=LOCK"));
+    }
+}
+#[test]
+fn msag_deploy_over_stateless_http_stops_before_the_lock_when_pinned_or_without_rfc() {
+    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let stop_rfc = "STOP: ADT HTTP keeps no stateful session; deploy needs --backend rfc";
+    let stop_no = "STOP: ADT HTTP keeps no stateful session; deploy needs an RFC connection, none is configured";
+    for (with_rfc, pinned, stop) in [(true, true, stop_rfc), (false, false, stop_no)] {
+        let mut rig = make_rig_rfc("{}", with_rfc);
+        rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+        rig.adt_replies_stateful(a_replies(&live), Some(false));
+        let exit = deploy_call(&mut rig, &file, pinned.then_some(BackendKind::AdtHttp));
+        assert_exit(&exit, 2, stop);
+        assert_eq!(exit.stdout, CHANGED_LINE);
+        assert_eq!(rig.fake.log.adt.borrow().len(), 2);
+        assert!(rig.fake.log.rfc.borrow().is_empty());
+        assert!(!has(&logged(&rig), "_action=LOCK"));
+    }
+}
+#[test]
+fn msag_deploy_unlocks_when_the_class_changed_under_the_lock() {
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "false"));
+    let file = parsed("D", "Text", &[("001", "New")]);
+    let other = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Other", "false"));
+    let mut rig = make_rig("{}");
+    rig.adt(ok(&live));
+    rig.adt_replies(a_replies(&live));
+    rig.adt_replies(vec![lock_reply("h2", true, ""), ok(&other), ok("")]);
+    let exit = deploy_call(&mut rig, &file, None);
+    assert_exit(&exit, 2, STOP_CHANGED);
+    let calls = logged(&rig);
+    let lock = calls
+        .iter()
+        .position(|c| c.uri.contains("_action=LOCK"))
+        .unwrap();
+    assert_eq!(select_count(&calls[lock..]), 0);
+    assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
+    let mut rig = make_rig("{}");
+    rig.adt(ok(&live));
+    rig.adt_replies(a_replies(&live));
+    let mut b = vec![lock_reply("h3", false, "ZREQ"), ok(&live)];
+    let t100 = common::preview(&[("MSGNR", &[Some("001")]), ("SPRSL", &[Some("D")])]);
+    b.extend(statement("T100", ok(t100)));
+    b.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    b.extend(statement(
+        "DOKIL",
+        empty(&["OBJECT", "LANGU", "DOKSTATE", "SELFDEF"]),
+    ));
+    b.push(ok(""));
+    rig.adt_replies(b);
+    let exit = deploy_call(&mut rig, &file, None);
+    assert_exit(&exit, 2, STOP_CHANGED);
+    assert!(has(&logged(&rig), "_action=UNLOCK"));
+}
+#[test]
+fn msag_deploy_reports_a_lock_not_taken_or_not_released() {
+    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let run = |b: Vec<Reply>| rfc_deploy(&live, &file, b);
+    let body = "<err><localizedMessage>Locked by user</localizedMessage></err>";
+    let (_rig, exit) = run(vec![Ok(Response::text(403, body))]);
+    assert_exit(&exit, 1, "REJECTED: lock failed: HTTP 403: Locked by user");
+    let (_rig, exit) = run(vec![Err(TransportError::PostSendUncertain("lost".into()))]);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    assert!(exit.stderr.contains("check SM12"));
+    let mut b = vec![lock_reply("h4", true, ""), ok(&live)];
+    b.extend(lookup_ok_for_one());
+    b.push(Ok(Response::text(500, "<exc/>")));
+    let (_rig, exit) = run(b);
+    let want =
+        format!("{STOP_NOT_AVAILABLE}\nUNLOCK FAILED (HTTP 500); the lock on ZMSG may remain");
+    assert_exit(&exit, 1, &want);
+}
+#[test]
+fn msag_deploy_cancelled_before_the_lock_sends_no_lock() {
+    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.fake.cancel.set();
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt));
+    let want = "CANCELED: interrupted before the lock was taken";
+    assert_exit(&exit, 130, want);
+    assert_eq!(exit.stdout, CHANGED_LINE);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 1);
+    assert!(!has(&logged(&rig), "_action=LOCK"));
 }

@@ -62,7 +62,7 @@ fn master_language(class: &MessageClass) -> Result<String, PreviewError> {
     Ok(code.to_owned())
 }
 /// Checks the two language fields; on 740 `adtcore:language` always reports the master language.
-fn check_language(
+pub(crate) fn check_language(
     c: &MessageClass,
     master: &str,
     backend: BackendKind,
@@ -84,6 +84,23 @@ fn check_language(
         return Err(PreviewError::Rejected(message));
     }
     Ok(())
+}
+/// Opens a new session of `backend` in the master language `language`.
+pub(crate) fn open_language_session(
+    backend: BackendKind,
+    language: &str,
+    conn: &Connection,
+    factories: &mut dyn Factories,
+) -> Result<Box<dyn SadtTransport>, TransportError> {
+    let mut connection = conn.clone();
+    match backend {
+        BackendKind::AdtHttp => connection.http_language = Some(language.to_owned()),
+        BackendKind::RfcSadt => connection.lang = language.to_owned(),
+    }
+    match backend {
+        BackendKind::AdtHttp => factories.adt(&connection),
+        BackendKind::RfcSadt => factories.rfc(&connection),
+    }
 }
 /// Runs an MSAG operation in the class's master language session and hands the session, the
 /// class, that language and the backend to `work`: the first GET, the second logon in the
@@ -142,15 +159,7 @@ pub(crate) fn master_session(
     let (Some(live_backend), Some(language)) = (chosen, master) else {
         return first;
     };
-    let mut connection = conn.clone();
-    match live_backend {
-        BackendKind::AdtHttp => connection.http_language = Some(language.clone()),
-        BackendKind::RfcSadt => connection.lang = language.clone(),
-    }
-    let opened = match live_backend {
-        BackendKind::AdtHttp => factories.adt(&connection),
-        BackendKind::RfcSadt => factories.rfc(&connection),
-    };
+    let opened = open_language_session(live_backend, &language, conn, factories);
     let second = match opened {
         Ok(mut t) => {
             let attempt = match fetch(&mut *t, name) {
