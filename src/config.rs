@@ -303,6 +303,20 @@ pub struct Config {
 impl Config {
     pub fn load(paths: ConfigPaths, _env: &BTreeMap<String, String>) -> Result<Self, String> {
         let connections = read_json::<ConfigFile>(&paths.connections)?;
+        if connections.write.is_some() {
+            return Err(format!(
+                "{}: write: move it to policies.write",
+                paths.connections.display()
+            ));
+        }
+        for (index, server) in connections.servers.iter().enumerate() {
+            if server.write.is_some() {
+                return Err(format!(
+                    "{}: servers[{index}].write: move it to servers[{index}].policies.write",
+                    paths.connections.display()
+                ));
+            }
+        }
         let mut first_index: BTreeMap<String, usize> = BTreeMap::new();
         for (index, server) in connections.servers.iter().enumerate() {
             if server.system_id.is_empty() {
@@ -662,6 +676,16 @@ struct ConfigFile {
     servers: Vec<Server>,
     #[serde(default)]
     policies: Option<PolicyDocument>,
+    /// Present only to refuse a misplaced `write` key, whatever its value, including null.
+    #[serde(default, deserialize_with = "present_value")]
+    write: Option<serde_json::Value>,
+}
+
+fn present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -687,6 +711,9 @@ struct Server {
     lang: Option<String>,
     #[serde(default)]
     policies: Option<PolicyDocument>,
+    /// Present only to refuse a misplaced `write` key, whatever its value, including null.
+    #[serde(default, deserialize_with = "present_value")]
+    write: Option<serde_json::Value>,
     /// The key is snake case on purpose, like the policy keys; `None` selects the default prefix.
     #[serde(default, rename = "runner_prefix")]
     runner_prefix: Option<String>,

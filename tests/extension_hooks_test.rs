@@ -541,6 +541,26 @@ fn cli(args: &[&str], directory: &Path, fake: &mut Fake, registry: &Registry) ->
     run_with(full, env(directory), fake, registry)
 }
 
+fn cli_with_write_off(
+    args: &[&str],
+    directory: &Path,
+    fake: &mut Fake,
+    registry: &Registry,
+) -> Exit {
+    let rfc = r#""rfc":{"ashost":"example.com","sysnr":"00"}"#;
+    let env = write_config(
+        directory,
+        &format!(
+            r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],{rfc},"policies":{{"write":"off"}}}}]}}"#
+        ),
+    );
+    let mut full = vec!["abapreach".to_owned()];
+
+    full.extend(args.iter().map(|arg| (*arg).to_owned()));
+
+    run_with(full, env, fake, registry)
+}
+
 /// The insecure-TLS warning every command on the test connections prints first.
 fn without_warning(stdout: &str) -> String {
     stdout
@@ -967,6 +987,52 @@ fn an_extension_read_with_no_write_is_refused_before_the_extension_runs() {
     assert!(state.borrow().checks.is_empty());
     assert!(state.borrow().preflights.is_empty());
     assert!(state.borrow().runs.is_empty());
+}
+
+#[test]
+fn an_extension_type_is_refused_on_a_write_off_connection() {
+    let (registry, state) = registry();
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out.abap");
+    let plan = directory.path().join("plan.json");
+    let out_arg = out.to_str().unwrap();
+    let plan_arg = plan.to_str().unwrap();
+    let cases: [(&[&str], &str); 5] = [
+        (&["read", "XTEST", NAME, out_arg], "read XTEST"),
+        (&["create", "XTEST", NAME, "--text", "t"], "create"),
+        (
+            &["create", "XTEST", NAME, "--text", "t", "--simulate"],
+            "create",
+        ),
+        (&["delete", "XTEST:ZX", "--plan", plan_arg], "delete"),
+        (
+            &["delete", "XTEST:ZX", "--simulate", "--plan", plan_arg],
+            "delete",
+        ),
+    ];
+
+    for (args, command) in cases {
+        let mut fake = Fake::default();
+        let mut full = args.to_vec();
+
+        full.extend(["--conn", "dev_100"]);
+
+        let exit = cli_with_write_off(&full, directory.path(), &mut fake, &registry);
+
+        assert_eq!(exit.code, 2, "{args:?}: {}", exit.stderr);
+        assert_eq!(
+            exit.stderr,
+            format!("STOP: {command} is refused for DEV_100 (policy write: off)"),
+            "{args:?}"
+        );
+        assert_eq!(fake.opens(), (0, 0, 0, 0), "{args:?}");
+    }
+
+    assert!(state.borrow().checks.is_empty());
+    assert!(state.borrow().preflights.is_empty());
+    assert!(state.borrow().runs.is_empty());
+    assert!(!out.exists());
+    assert!(!plan.exists());
 }
 
 #[test]

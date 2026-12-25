@@ -1416,6 +1416,46 @@ fn write_is_on_by_default_inherits_and_reaches_the_mcp_snapshot() {
 }
 
 #[test]
+fn a_write_key_outside_the_policies_block_stops_the_load() {
+    let directory = tempfile::tempdir().unwrap();
+    let connections = directory.path().join("connections.json");
+    let paths = ConfigPaths {
+        connections: connections.clone(),
+        local: directory.path().join("connections.local.json"),
+    };
+    let loads = |config: &str| {
+        fs::write(&connections, config).unwrap();
+        Config::load(paths.clone(), &BTreeMap::new()).unwrap_err()
+    };
+
+    for value in [r#""off""#, r#""on""#, "true", "null", r#"{"write":"off"}"#] {
+        let top = format!(
+            r#"{{"write":{value},"servers":[{{"systemId":"DEV","clients":["100"],"rfc":{{"ashost":"example.com","sysnr":"00"}}}}]}}"#
+        );
+        assert_eq!(
+            loads(&top),
+            format!(
+                "{}: write: move it to policies.write",
+                connections.display()
+            ),
+            "{value}"
+        );
+
+        let server = format!(
+            r#"{{"servers":[{{"systemId":"DEV","clients":["100"],"write":{value},"rfc":{{"ashost":"example.com","sysnr":"00"}}}}]}}"#
+        );
+        assert_eq!(
+            loads(&server),
+            format!(
+                "{}: servers[0].write: move it to servers[0].policies.write",
+                connections.display()
+            ),
+            "{value}"
+        );
+    }
+}
+
+#[test]
 fn an_unknown_run_value_stops_the_load_and_mcp_counts_direct_as_plan() {
     for bad in [
         r#","policies":{"run":"always"}"#,

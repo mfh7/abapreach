@@ -33,10 +33,19 @@ fn fake_sap() -> Shared {
     let now = Rc::new(Cell::new(Duration::ZERO));
     new_sap(true, &now, Box::new(|_| PRESENT))
 }
-fn env_in(directory: &Path, lang: Option<&str>) -> BTreeMap<String, String> {
+fn env_in_with_policies(
+    directory: &Path,
+    lang: Option<&str>,
+    policies: &str,
+) -> BTreeMap<String, String> {
     let lang = lang.map_or_else(String::new, |lang| format!(",\"lang\":\"{lang}\""));
+    let policies = if policies.is_empty() {
+        String::new()
+    } else {
+        format!(",\"policies\":{policies}")
+    };
     let config = format!(
-        r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"]{lang},"rfc":{{"ashost":"example.com","sysnr":"00"}}}}]}}"#
+        r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"]{lang}{policies},"rfc":{{"ashost":"example.com","sysnr":"00"}}}}]}}"#
     );
     let path = directory.join("connections.json");
     fs::write(&path, config).unwrap();
@@ -74,6 +83,9 @@ impl Done {
     }
 }
 fn cli(sap: &Shared, lang: Option<&str>, extra: &[&str]) -> Done {
+    cli_with_policies(sap, lang, extra, "")
+}
+fn cli_with_policies(sap: &Shared, lang: Option<&str>, extra: &[&str], policies: &str) -> Done {
     let directory = tempfile::tempdir().unwrap();
     let out = directory.path().join("out.txt");
     let mut args: Vec<String> = ["abapreach", "read", "TRAN", TCODE]
@@ -84,7 +96,7 @@ fn cli(sap: &Shared, lang: Option<&str>, extra: &[&str]) -> Done {
     args.extend(["--conn".to_owned(), "DEV_100".to_owned()]);
     let exit = run(
         args,
-        env_in(directory.path(), lang),
+        env_in_with_policies(directory.path(), lang, policies),
         &mut Fake { sap: sap.clone() },
     );
     Done {
@@ -222,4 +234,20 @@ fn a_refused_data_preview_with_no_write_is_a_stop() {
     assert!(done.file().is_none());
     assert_eq!(refused.borrow().posts, 0);
     assert!(refused.borrow().classes.is_empty());
+}
+#[test]
+fn a_refused_data_preview_with_write_off_is_a_stop() {
+    let stop = "STOP: read TRAN needs a temporary class in $TMP, which policy write: off \
+                refuses for DEV_100";
+    for extra in [&[][..], &["--no-write"][..]] {
+        let refused = fake_sap();
+        refused.borrow_mut().preview_refusal = Some(("FROM TSTC".to_owned(), 403));
+        let done = cli_with_policies(&refused, None, extra, r#"{"write":"off"}"#);
+        assert_eq!(done.exit.code, 2, "{extra:?}");
+        assert_eq!(done.exit.stdout, "", "{extra:?}");
+        assert_eq!(done.exit.stderr, format!("{NOTE_403}\n{stop}"), "{extra:?}");
+        assert!(done.file().is_none(), "{extra:?}");
+        assert_eq!(refused.borrow().posts, 0, "{extra:?}");
+        assert!(refused.borrow().classes.is_empty(), "{extra:?}");
+    }
 }

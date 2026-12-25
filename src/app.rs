@@ -1,7 +1,7 @@
 use crate::backend::{BackendKind, Failure, OperationKind, Router, Selection, SelectionReason};
 use crate::cli::{
-    Backend, Command, CreateKind, DeleteKind, DeleteTarget, LineRange, ObjectKind, Owner, Subc,
-    TypeArg,
+    Backend, Command, CreateKind, DeleteKind, DeleteTarget, LineRange, ObjectKind, Owner, RunKind,
+    Subc, TypeArg,
 };
 use crate::config::{
     Config, ConfigPaths, Connection, LocalCredentialsPermission, local_credentials_permission,
@@ -1280,6 +1280,73 @@ pub(crate) fn append_note(stderr: &mut String, note: Option<String>) {
     }
 }
 
+/// The command name a connection with `write: off` refuses before any connection, or `None`
+/// when the command sends no repository write. The match names every `Command` variant: a new
+/// command must be classified here to compile.
+fn write_off_refusal(command: &Command) -> Option<String> {
+    match command {
+        Command::Deploy {
+            kind: TypeArg::Msag,
+            simulate: true,
+            ..
+        } => None,
+        Command::Deploy { .. } => Some("deploy".to_owned()),
+        Command::Create { kind, simulate, .. } => {
+            let writes = !*simulate || !matches!(kind, TypeArg::Standard(_));
+
+            writes.then(|| "create".to_owned())
+        }
+        Command::Delete {
+            targets,
+            simulate,
+            remains,
+            ..
+        } => {
+            if *remains
+                || !*simulate
+                || targets.iter().any(|target| {
+                    matches!(
+                        target.kind,
+                        DeleteKind::Runner(_) | DeleteKind::Extension(_)
+                    )
+                })
+            {
+                Some("delete".to_owned())
+            } else {
+                None
+            }
+        }
+        Command::Activate { simulate, .. } => (!*simulate).then(|| "activate".to_owned()),
+        Command::TransportLog { .. } => Some("transport-log".to_owned()),
+        Command::Read { kind, .. } => match kind {
+            TypeArg::Standard(_) | TypeArg::Msag | TypeArg::Runner(Kind::Tran) => None,
+            TypeArg::Runner(kind) => Some(format!("read {}", kind.token())),
+            TypeArg::Extension(kind) => Some(format!("read {}", kind.token())),
+        },
+        Command::Run { kind, .. } => match kind {
+            RunKind::Clas => None,
+            RunKind::Prog | RunKind::Snippet => Some(format!("run {}", kind.token())),
+        },
+        Command::Check { .. }
+        | Command::ReadTable { .. }
+        | Command::Sql { .. }
+        | Command::Search { .. }
+        | Command::Versions { .. }
+        | Command::Dumps { .. }
+        | Command::Dump { .. }
+        | Command::WhereUsed { .. }
+        | Command::Gate { .. }
+        | Command::Locks { .. }
+        | Command::Status { .. }
+        | Command::Fields { .. }
+        | Command::Inactive { .. }
+        | Command::Aunit { .. }
+        | Command::Mcp
+        | Command::Doctor { .. }
+        | Command::Ping { .. } => None,
+    }
+}
+
 fn execute(
     command: Command,
     connection: &Connection,
@@ -1294,6 +1361,17 @@ fn execute(
         && connection.policies.run == RunPolicy::Off
     {
         return stop(format!("run is off for {} (policy run)", connection.id));
+    }
+
+    // A connection with `write: off` refuses every command that would send a repository write
+    // before any connection and before its argument rules.
+    if connection.policies.write == WritePolicy::Off
+        && let Some(refused) = write_off_refusal(&command)
+    {
+        return stop(format!(
+            "{refused} is refused for {} (policy write: off)",
+            connection.id
+        ));
     }
 
     // A TR target is the whole command: checked here, before the `--remains` and extension
@@ -1901,7 +1979,9 @@ fn execute(
                             name: &name,
                             out: &out,
                         };
-                        let fallback = if no_write {
+                        let fallback = if connection.policies.write == WritePolicy::Off {
+                            tran_preview::Fallback::WriteOff(&connection.id)
+                        } else if no_write {
                             tran_preview::Fallback::NoWrite
                         } else {
                             tran_preview::Fallback::Class

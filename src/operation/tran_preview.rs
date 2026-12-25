@@ -15,6 +15,8 @@ pub enum Fallback<'a> {
     Class,
     /// CLI `--no-write`: the NOTE on stderr, then today's STOP, exit 2.
     NoWrite,
+    /// CLI connection with `write: off`: the NOTE, then the policy STOP.
+    WriteOff(&'a str),
     /// MCP with `mcp_write: off`: today's refusal text for the connection id.
     Off(&'a str),
 }
@@ -70,6 +72,15 @@ pub fn read(
         Fallback::NoWrite => {
             let stopped =
                 stop("read TRAN needs a temporary class in $TMP, which --no-write refuses");
+            Exit {
+                stderr: join(&[&preview_exit.stderr, &note, &stopped.stderr]),
+                ..stopped
+            }
+        }
+        Fallback::WriteOff(id) => {
+            let stopped = stop(format!(
+                "read TRAN needs a temporary class in $TMP, which policy write: off refuses for {id}"
+            ));
             Exit {
                 stderr: join(&[&preview_exit.stderr, &note, &stopped.stderr]),
                 ..stopped

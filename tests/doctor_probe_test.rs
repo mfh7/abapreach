@@ -1240,6 +1240,60 @@ fn doctor_prints_the_effective_policy_lines() {
 }
 
 #[test]
+fn doctor_offers_no_deploy_for_a_write_off_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = concat!(
+        r#"{"servers":[{"systemId":"HD1","id":"DEV","host":"example.com","port":443,"#,
+        r#""clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"},"#,
+        r#""adt":{"insecure":true},"policies":{"write":"off"}}]}"#,
+    );
+    fs::write(directory.path().join("connections.json"), config).unwrap();
+    let env = BTreeMap::from([
+        (
+            "ABAP_CONNECTIONS".to_owned(),
+            directory
+                .path()
+                .join("connections.json")
+                .display()
+                .to_string(),
+        ),
+        ("DEV_100_USER".to_owned(), "user".to_owned()),
+        ("DEV_100_PASS".to_owned(), "secret-pw".to_owned()),
+    ]);
+    let mut fake = Fake::default();
+
+    fake.adt.push_back(discovery());
+    fake.library.push_back(library());
+    fake.ping.push_back(Ok(()));
+
+    let exit = run(
+        ["abapreach", "doctor", "--conn", "dev_100"]
+            .map(str::to_owned)
+            .to_vec(),
+        env,
+        &mut fake,
+    );
+    let lines = exit.stdout.lines().collect::<Vec<_>>();
+
+    assert_eq!(exit.code, 0, "{}", exit.stdout);
+    assert!(
+        lines.contains(&"capability deploy PROG: none (write: off)"),
+        "{}",
+        exit.stdout
+    );
+    assert!(
+        lines.contains(&"capability read PROG: ADT HTTP, RFC SADT"),
+        "{}",
+        exit.stdout
+    );
+    assert!(
+        lines.contains(&"capability doctor: ADT HTTP, RFC SADT"),
+        "{}",
+        exit.stdout
+    );
+}
+
+#[test]
 fn doctor_warns_about_the_default_entries_a_deny_list_lacks() {
     let exit = doctor_with_policies(r#"{"read_table_denied":["usr02","rfcdes"]}"#);
 

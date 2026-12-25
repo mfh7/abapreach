@@ -4,6 +4,7 @@ use crate::config::{Connection, LocalCredentialsPermission, tls_warning};
 use crate::extension::{Registry, doctor_line};
 use crate::operation::doctor_runner::RunnerFacts;
 use crate::operation::ping::{self, SidCheck};
+use crate::policy::WritePolicy;
 use crate::transport::Request;
 use crate::transport::SadtTransport;
 use crate::transport::rfc::identity_report;
@@ -237,9 +238,14 @@ impl Doctor {
         let capabilities = capability(&[adt, rfc]);
         // Without a stateful session a LOCK cannot survive to the PUT, so only RFC can deploy.
         let deployed = capability(&[adt.filter(|_| stateful != Some(false)), rfc]);
+        let deploy_line = if connection.policies.write == WritePolicy::Off {
+            "capability deploy PROG: none (write: off)".to_owned()
+        } else {
+            format!("capability deploy PROG: {deployed}")
+        };
         lines.extend([
             format!("capability read PROG: {capabilities}"),
-            format!("capability deploy PROG: {deployed}"),
+            deploy_line,
             format!("capability doctor: {capabilities}"),
         ]);
 
