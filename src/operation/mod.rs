@@ -54,6 +54,7 @@ pub(crate) mod text;
 pub mod tr_objects;
 pub mod tran_preview;
 pub mod transport_check;
+pub mod transport_keys;
 pub mod transport_log;
 pub mod transport_request;
 pub mod versions;
