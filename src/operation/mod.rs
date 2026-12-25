@@ -51,6 +51,7 @@ pub mod runner_tran;
 pub mod search;
 pub mod simulate_ddic;
 pub mod sql;
+pub mod status;
 pub(crate) mod text;
 pub mod tr_objects;
 pub mod tran_preview;
