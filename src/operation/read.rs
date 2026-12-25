@@ -653,6 +653,32 @@ fn normalize_of(
     Ok(normalize(source.split('\n').map(str::to_owned).collect()))
 }
 
+/// The active source of one local include of a class. An include the class does not have answers
+/// HTTP 404; that is `Ok(None)`, decided on the status alone.
+pub(crate) fn fetch_class_include(
+    transport: &mut dyn SadtTransport,
+    name: &str,
+    include: IncludeKind,
+) -> Result<Option<Vec<String>>, ReadError> {
+    let uri = ObjectKind::Clas
+        .source_uri(name, None, Some(include))
+        .map_err(ReadError::validation)?;
+    let response = fetch_source(transport, &uri)?;
+
+    if response.status == 404 {
+        return Ok(None);
+    }
+
+    let response = accept_source(transport, response, ObjectKind::Clas, name, Some(include))?;
+
+    Ok(Some(normalize_of(
+        response,
+        ObjectKind::Clas,
+        name,
+        Some(include),
+    )?))
+}
+
 fn write_source(output: &Path, lines: &[String]) -> Result<(), ReadError> {
     let mut written = lines.join("\n");
 
