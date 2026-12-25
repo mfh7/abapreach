@@ -732,6 +732,36 @@ fn force_overwrites_an_existing_file() {
 }
 
 #[test]
+fn a_read_with_no_write_is_refused_before_any_request() {
+    for (kind, name) in [("DTEL", "ZD"), ("TEXT", "ZPROG"), ("TRAN", "ZT")] {
+        let directory = tempfile::tempdir().unwrap();
+        let out = directory.path().join("out.xml");
+        let args = [
+            "abapreach",
+            "read",
+            kind,
+            name,
+            out.to_str().unwrap(),
+            "--no-write",
+            "--conn",
+            "DEV_100",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let exit = run(args, env_in(directory.path()), &mut NoTransport);
+
+        assert_eq!(exit.code, 2, "{kind}: {}", exit.stderr);
+        assert_eq!(
+            exit.stderr,
+            format!("STOP: read {kind} needs a temporary class in $TMP, which --no-write refuses"),
+            "{kind}"
+        );
+        assert_eq!(exit.stdout, "", "{kind}");
+        assert!(!out.exists(), "{kind}");
+    }
+}
+
+#[test]
 fn lines_is_a_stop_before_any_connection() {
     let directory = tempfile::tempdir().unwrap();
     let args = [

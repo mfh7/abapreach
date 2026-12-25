@@ -67,6 +67,11 @@ pub enum Command {
 
         #[arg(long)]
         conn: String,
+
+        /// Refuses a read that would create an object in SAP (DTEL, DOMA, TABL, TTYP, TRAN, TEXT
+        /// and extension types) before any request
+        #[arg(long)]
+        no_write: bool,
     },
     /// Writes a file to one existing object; `--simulate` checks it and saves nothing
     #[command(

@@ -951,6 +951,25 @@ fn a_connection_without_rfc_or_a_pin_to_adt_is_refused_before_any_connection() {
 }
 
 #[test]
+fn an_extension_read_with_no_write_is_refused_before_the_extension_runs() {
+    let (registry, state) = registry();
+    let (message, fake) = stops(
+        &["read", "XTEST", NAME, "-", "--no-write"],
+        "dev_100",
+        &registry,
+    );
+
+    assert_eq!(
+        message,
+        "STOP: read XTEST is an extension type and may write, which --no-write refuses"
+    );
+    assert_eq!(fake.opens(), (0, 0, 0, 0));
+    assert!(state.borrow().checks.is_empty());
+    assert!(state.borrow().preflights.is_empty());
+    assert!(state.borrow().runs.is_empty());
+}
+
+#[test]
 fn an_existing_output_file_stops_a_read_before_the_extension_runs() {
     let (registry, state) = registry();
     let directory = tempfile::tempdir().unwrap();

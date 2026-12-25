@@ -1450,6 +1450,7 @@ fn execute(
             version,
             diff,
             backend,
+            no_write,
             ..
         } => {
             // Before the type split: standard, runner and extension types all refuse it.
@@ -1472,6 +1473,13 @@ fn execute(
                     };
 
                     let checked = runner_cli::check_read(kind, &name, &out, force, lines, &options);
+
+                    if no_write && checked.is_ok() {
+                        return stop(format!(
+                            "read {} needs a temporary class in $TMP, which --no-write refuses",
+                            kind.token()
+                        ));
+                    }
 
                     if kind == Kind::Tran && checked.is_ok() {
                         let request = TranRead {
@@ -1539,6 +1547,13 @@ fn execute(
                     return exit_of(vec![exit.stderr], written.outcome);
                 }
                 TypeArg::Extension(kind) => {
+                    if no_write {
+                        return stop(format!(
+                            "read {} is an extension type and may write, which --no-write refuses",
+                            kind.token()
+                        ));
+                    }
+
                     let request = ReadRequest {
                         name: &name,
                         out: &out,

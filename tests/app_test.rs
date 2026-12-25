@@ -691,6 +691,28 @@ fn read_runs_on_adt_first_and_warns_for_an_insecure_connection() {
 }
 
 #[test]
+fn a_source_read_with_no_write_reads_as_before() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out.abap");
+    let mut fake = Fake::default();
+
+    fake.adt
+        .push_back(scripted(vec![source("A\nB"), package_reply()]));
+
+    let mut args = read_args(out.to_str().unwrap(), "dev_100");
+
+    args.push("--no-write");
+
+    let exit = go(&args, directory.path(), &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert!(exit.stdout.starts_with(&format!("{WARNING}\n2 lines ->")));
+    assert_eq!(exit.stderr, "");
+    assert_eq!((fake.adt_opened, fake.rfc_opened), (1, 0));
+    assert_eq!(fs::read_to_string(out).unwrap(), "A\nB\n");
+}
+
+#[test]
 fn a_stateful_session_the_server_does_not_keep_falls_back_to_rfc_for_deploy() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("src.abap");

@@ -18,6 +18,7 @@ Options:
       --diff               With `--version`: also prints a unified diff from that version to the active source; OUT still gets the version
       --backend <BACKEND>  [possible values: adt, rfc]
       --conn <CONN>        
+      --no-write           Refuses a read that would create an object in SAP (DTEL, DOMA, TABL, TTYP, TRAN, TEXT and extension types) before any request
   -h, --help               Print help
 
 DTEL, DOMA, TABL, TTYP, TRAN and TEXT are read through a temporary class that the command creates in $TMP and deletes again.
