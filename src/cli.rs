@@ -353,6 +353,29 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Runs the read-only transport gate of one request: conflicts, keys and inactive objects.
+    /// ATC and ABAP Unit are not run yet.
+    #[command(
+        after_help = "ATC and ABAP Unit are not run yet: both --no-atc and --no-aunit are required."
+    )]
+    Gate {
+        /// The transport request number, for example DEVK900001
+        trkorr: String,
+
+        /// Skips ATC; ATC is not run yet, so this flag is required
+        #[arg(long)]
+        no_atc: bool,
+
+        /// Skips ABAP Unit; ABAP Unit is not run yet, so this flag is required
+        #[arg(long)]
+        no_aunit: bool,
+
+        #[arg(long)]
+        backend: Option<Backend>,
+
+        #[arg(long)]
+        conn: String,
+    },
     /// Lists the logon user's own SAP lock entries (SM12); needs an RFC connection
     Locks {
         /// Keeps the entries whose lock argument contains the text, ASCII case-insensitive

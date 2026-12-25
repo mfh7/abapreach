@@ -37,6 +37,7 @@ use crate::operation::dictionary::PreviewError;
 use crate::operation::doctor::Doctor;
 use crate::operation::dumps::{self, DumpQuery, ListOptions, ListQuery};
 use crate::operation::fields::{self, FieldsError};
+use crate::operation::gate;
 use crate::operation::inactive;
 use crate::operation::locks;
 use crate::operation::msag;
@@ -52,9 +53,11 @@ use crate::operation::read_table::{
 };
 use crate::operation::runner_tran::{self, TranCreate, TranRead};
 use crate::operation::search::{self, Query as SearchQuery};
+use crate::operation::session_renewal::RenewingSession;
 use crate::operation::simulate_ddic::{self, DdicSimulate, Simulation};
 use crate::operation::sql::{self, Query as SqlQuery, TEXT_MAX};
 use crate::operation::tran_preview;
+use crate::operation::transport_check::CheckError;
 use crate::operation::transport_log;
 use crate::operation::versions::{self, VersionRead};
 use crate::operation::where_used::{self, Query as WhereUsedQuery};
@@ -485,6 +488,84 @@ pub(crate) fn run_transport_log(
     )
 }
 
+/// The stdout line of a gate run that failed without a report: exit 1, empty stdout. A script
+/// that reads the last stdout line must see a FAIL.
+const GATE_INCOMPLETE: &str = "GATE: FAIL transport=incomplete atc=skipped aunit=skipped";
+
+/// `gate`: the transport report and its verdict. The flags that skip ATC and ABAP Unit are
+/// required while neither runs; both they and the request number are checked before any logon.
+pub(crate) fn run_gate(
+    connection: &Connection,
+    trkorr: &str,
+    no_atc: bool,
+    no_aunit: bool,
+    backend: Option<BackendKind>,
+    factories: &mut dyn Factories,
+) -> Exit {
+    let missing = match (no_atc, no_aunit) {
+        (true, true) => "",
+        (false, false) => "--no-atc --no-aunit",
+        (false, true) => "--no-atc",
+        (true, false) => "--no-aunit",
+    };
+    if !missing.is_empty() {
+        return stop(format!(
+            "gate cannot run ATC or ABAP Unit yet; missing {missing}"
+        ));
+    }
+    let number = match delete_tr::normalize_request(trkorr) {
+        Ok(number) => number,
+        Err(message) => return stop(message),
+    };
+
+    let exit = route(
+        OperationKind::Gate,
+        backend,
+        false,
+        connection,
+        factories,
+        |transport, _, _, fresh| {
+            let mut open = || fresh();
+            let mut session = RenewingSession::new(transport, &mut open);
+            let read = gate::transport_gate(&mut session, &number, &connection.policies);
+
+            // A read holds no lock, so a failed session end is only a note.
+            let warnings: Vec<String> = session.warnings().to_vec();
+            let note = end_session(&mut session);
+            let attempt = match read {
+                Ok(report) => Attempt {
+                    outcome: Outcome {
+                        status: None,
+                        exit: if report.passed { 0 } else { 1 },
+                        stdout: report.text,
+                        stderr: String::new(),
+                    },
+                    failure: None,
+                    fallback_allowed: false,
+                    detail: None,
+                },
+                Err(CheckError::Stop(message)) => stop_attempt(&message),
+                Err(CheckError::Read(error)) => preview_error_attempt(error),
+                Err(CheckError::Unusable(message)) => Attempt::failed(message, Failure::Validation),
+            };
+
+            warnings
+                .into_iter()
+                .fold(attempt, |attempt, line| attempt.noted(Some(line)))
+                .noted(note)
+        },
+    );
+
+    if exit.code == 1 && exit.stdout.is_empty() {
+        return Exit {
+            stdout: GATE_INCOMPLETE.to_owned(),
+            ..exit
+        };
+    }
+
+    exit
+}
+
 /// The STOP of the rule a DDIC or transaction command broke; a command that passed its rules ran
 /// before this is reached, so a passed check here is a bug that stops instead of panicking.
 fn runner_exit(checked: Result<(), String>) -> Exit {
@@ -517,6 +598,7 @@ fn connection_id(command: &Command) -> Option<&str> {
         | Command::Dump { conn, .. }
         | Command::WhereUsed { conn, .. }
         | Command::TransportLog { conn, .. }
+        | Command::Gate { conn, .. }
         | Command::Locks { conn, .. }
         | Command::Fields { conn, .. }
         | Command::Delete { conn, .. }
@@ -1459,6 +1541,20 @@ fn execute(
         Command::TransportLog {
             trkorr, backend, ..
         } => run_transport_log(connection, &trkorr, backend.map(backend_kind), factories),
+        Command::Gate {
+            trkorr,
+            no_atc,
+            no_aunit,
+            backend,
+            ..
+        } => run_gate(
+            connection,
+            &trkorr,
+            no_atc,
+            no_aunit,
+            backend.map(backend_kind),
+            factories,
+        ),
         Command::Locks { name, .. } => run_locks(connection, name.as_deref(), factories, &mut None),
         Command::Fields { name, backend, .. } => {
             let name = match identifier("table", &name) {

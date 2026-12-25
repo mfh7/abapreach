@@ -1,0 +1,15 @@
+Runs the read-only transport gate of one request: conflicts, keys and inactive objects. ATC and ABAP Unit are not run yet
+
+Usage: abapreach gate [OPTIONS] --conn <CONN> <TRKORR>
+
+Arguments:
+  <TRKORR>  The transport request number, for example DEVK900001
+
+Options:
+      --no-atc             Skips ATC; ATC is not run yet, so this flag is required
+      --no-aunit           Skips ABAP Unit; ABAP Unit is not run yet, so this flag is required
+      --backend <BACKEND>  [possible values: adt, rfc]
+      --conn <CONN>        
+  -h, --help               Print help
+
+ATC and ABAP Unit are not run yet: both --no-atc and --no-aunit are required.
