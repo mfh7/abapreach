@@ -1,3 +1,4 @@
+use super::write_guard;
 use super::{Request, Response, SadtTransport, TransportError, is_csrf_required};
 use reqwest::blocking::{Client, ClientBuilder};
 use reqwest::{Certificate, Method, Url};
@@ -91,6 +92,8 @@ pub struct HttpTransport {
     stateful_supported: Option<bool>,
     /// The time limit of the request in flight, replacing the client's own for that request.
     request_limit: Option<Duration>,
+    /// `Some(runner_prefix)` while the `write: off` guard is on.
+    write_off: Option<String>,
     #[cfg(feature = "test-support")]
     responder: Option<Responder>,
     #[cfg(feature = "test-support")]
@@ -138,6 +141,7 @@ impl HttpTransport {
             session_id: Some(NEXT_SESSION.fetch_add(1, Ordering::Relaxed)),
             stateful_supported: None,
             request_limit: None,
+            write_off: None,
             #[cfg(feature = "test-support")]
             responder: None,
             #[cfg(feature = "test-support")]
@@ -206,10 +210,17 @@ impl HttpTransport {
             session_id: None,
             stateful_supported: None,
             request_limit: None,
+            write_off: None,
             responder: Some(responder),
             recorded: Vec::new(),
             limits: Vec::new(),
         }
+    }
+
+    /// Turns the `write: off` guard on with the connection's runner prefix. Never called means
+    /// every request goes as before.
+    pub fn set_write_off(&mut self, runner_prefix: &str) {
+        self.write_off = Some(runner_prefix.to_owned());
     }
 
     #[cfg(feature = "test-support")]
@@ -493,6 +504,10 @@ impl HttpTransport {
 
 impl SadtTransport for HttpTransport {
     fn request(&mut self, request: Request) -> Result<Response, TransportError> {
+        if let Some(prefix) = &self.write_off {
+            write_guard::check(&request, prefix)?;
+        }
+
         let response = self.send_once(&request, true)?;
 
         if !Self::classify(

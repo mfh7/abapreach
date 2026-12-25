@@ -1,6 +1,7 @@
 mod admission;
 pub mod http;
 pub mod rfc;
+mod write_guard;
 
 pub use admission::{RunnerArm, runner_verdict};
 pub use rfc::{TableCall, TableRows};

@@ -1,6 +1,7 @@
 use super::admission::Admission;
 #[cfg(feature = "fault-injection")]
 use super::admission::{is_classrun_post, is_create_post, is_delete_request, is_put_request};
+use super::write_guard;
 use super::{Request, Response, SadtTransport, TransportError};
 use crate::config::Connection;
 use crate::operation::read_table::{
@@ -931,6 +932,8 @@ pub struct RfcTransport<A> {
     opened: bool,
     /// The request boundary and the state of the activation protocol it keeps.
     admission: Admission,
+    /// `Some(runner_prefix)` while the `write: off` guard is on.
+    write_off: Option<String>,
     /// Test-only: the write whose reply is discarded after SAP executed it, and the read that fails.
     #[cfg(feature = "fault-injection")]
     faults: Vec<crate::fault::Fault>,
@@ -945,6 +948,7 @@ impl<A> RfcTransport<A> {
             api,
             opened: false,
             admission: Admission::default(),
+            write_off: None,
             #[cfg(feature = "fault-injection")]
             faults: crate::fault::Fault::from_env(),
             #[cfg(feature = "fault-injection")]
@@ -963,6 +967,7 @@ impl<A> RfcTransport<A> {
             api,
             opened: false,
             admission: Admission::default(),
+            write_off: None,
             faults,
             create_sent: false,
         }
@@ -970,6 +975,12 @@ impl<A> RfcTransport<A> {
 
     pub fn api(&self) -> &A {
         &self.api
+    }
+
+    /// Turns the `write: off` guard on with the connection's runner prefix. Never called means
+    /// every request goes as before.
+    pub fn set_write_off(&mut self, runner_prefix: &str) {
+        self.write_off = Some(runner_prefix.to_owned());
     }
 }
 
@@ -986,6 +997,14 @@ impl<A: RfcApi> RfcTransport<A> {
 
 impl<A: RfcApi> SadtTransport for RfcTransport<A> {
     fn request(&mut self, request: Request) -> Result<Response, TransportError> {
+        if let Some(prefix) = &self.write_off
+            && let Err(error) = write_guard::check(&request, prefix)
+        {
+            self.admission.clear();
+
+            return Err(error);
+        }
+
         if !self.admission.admits(&request) {
             self.admission.clear();
 

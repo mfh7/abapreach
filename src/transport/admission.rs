@@ -329,7 +329,7 @@ fn is_runner_name(name: &str) -> bool {
 
 /// An upper-case class name of at most 30 characters that starts with a letter. A namespaced name
 /// has no verified path form yet.
-fn is_class_name(name: &str) -> bool {
+pub(super) fn is_class_name(name: &str) -> bool {
     name.starts_with(|first: char| first.is_ascii_uppercase())
         && name.len() <= MAX_CLASS_NAME
         && name
@@ -358,7 +358,7 @@ pub fn runner_verdict(request: &Request) -> Option<bool> {
 /// Whether the URI reaches the classrun resource, or a path below it, in any spelling: case,
 /// repeated percent-encoding, `.`/`..` segments, doubled slashes, matrix parameters, or a query
 /// that starts early. The decision is on path segments: a class named `ZCL_X_CLASSRUN` is not it.
-fn reaches_classrun(uri: &str) -> bool {
+pub(super) fn reaches_classrun(uri: &str) -> bool {
     reaches(uri, is_classrun_window)
 }
 
@@ -760,7 +760,7 @@ fn is_program_validation(query: &str) -> bool {
         && matches!(object_type, "PROG/P" | "PROG/I")
 }
 
-fn split_query(uri: &str) -> (&str, Option<&str>) {
+pub(super) fn split_query(uri: &str) -> (&str, Option<&str>) {
     match uri.split_once('?') {
         Some((path, query)) => (path, Some(query)),
         None => (uri, None),
