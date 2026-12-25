@@ -7,7 +7,8 @@ use abapreach::transport::TransportError;
 use abapreach::transport::rfc::{
     AbapType, Cell, CellKind, ColumnRead, Direction, DynamicRfcApi, Env, FieldType, FunctionApi,
     FunctionCall, FunctionInfo, FunctionResult, ParameterType, RfcApi, RfcEndpointRequest,
-    RfcLibrary, RfcSymbols, TableRead, TableWrite, TypedFunction, TypedParameter,
+    RfcLibrary, RfcSymbols, TableRead, TableWrite, TypedCall, TypedFunction, TypedParameter,
+    TypedValue,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -50,6 +51,15 @@ const FN_READ_TABLE: usize = 0x70;
 const FN_SYSINFO: usize = 0x80;
 const FN_TYPED: usize = 0x90;
 const FN_TYPED_MANY: usize = 0xa0;
+const FN_SCALARS: usize = 0xb0;
+const FN_REFUSED: usize = 0xd0;
+const FN_LIMITS: usize = 0xe0;
+
+/// The functions the typed-call tests call: every scalar type, the refused descriptions and the
+/// over-limit outputs.
+fn typed_function(function: usize) -> bool {
+    matches!(function, FN_SCALARS | FN_REFUSED | FN_LIMITS)
+}
 
 unsafe fn read(pointer: *const c_void) -> String {
     if WIDE {
@@ -104,7 +114,7 @@ unsafe fn fail(info: *mut c_void, code: c_int, message: &str) -> c_int {
     fail_key(info, code, "", message)
 }
 
-enum Value { Text(String), Int(i32) }
+enum Value { Text(String), Int(i32), Bytes(Vec<u8>) }
 
 struct Node {
     kind: u8, // 0 function, 1 structure, 2 table, 3 row
@@ -166,6 +176,9 @@ pub unsafe extern "C" fn RfcGetFunctionDesc(_: *mut c_void, name: *const c_void,
         "RFC_SYSTEM_INFO" => FN_SYSINFO as *mut c_void,
         "YTEST_TYPED_FUNCTION" => FN_TYPED as *mut c_void,
         "YTEST_TYPED_MANY" => FN_TYPED_MANY as *mut c_void,
+        "YTEST_SCALARS" => FN_SCALARS as *mut c_void,
+        "YTEST_REFUSED" => FN_REFUSED as *mut c_void,
+        "YTEST_LIMITS" => FN_LIMITS as *mut c_void,
         "MISSING_FM" => { fail_key(info, 5, "FU_NOT_FOUND", "function module not found"); std::ptr::null_mut() }
         _ => { fail(info, 20, "bad function"); std::ptr::null_mut() }
     }
@@ -255,12 +268,23 @@ pub unsafe extern "C" fn RfcSetXString(_: *mut c_void, _: *const c_void, value: 
 
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetStringLength(container: *mut c_void, name: *const c_void, length: *mut c_uint, info: *mut c_void) -> c_int {
-    if at(container).function == FN_SYSINFO {
+    let owner = at(container);
+    if owner.function == FN_SYSINFO {
         // The RFCSI_EXPORT fields are CHAR: the SDK refuses a string read of one with code 20.
         STRING_LENGTHS.fetch_add(1, Ordering::SeqCst);
         return fail(info, 20, "Field not of type STRING or XSTRING");
     }
-    match read(name).as_str() {
+    let name = read(name);
+    if typed_function(owner.function) {
+        STRING_LENGTHS.fetch_add(1, Ordering::SeqCst);
+        if owner.function == FN_LIMITS && matches!(name.as_str(), "EV_STRING" | "EV_XSTRING") { *length = 1_048_577; return 0; }
+        return match owner.fields.get(&name) {
+            Some(Value::Text(text)) => { *length = text.chars().count() as c_uint; 0 }
+            Some(Value::Bytes(bytes)) => { *length = bytes.len() as c_uint; 0 }
+            _ => fail(info, 20, "bad length name"),
+        };
+    }
+    match name.as_str() {
         "STATUS_CODE" => { *length = 3; 0 }
         "MESSAGE_BODY" => { *length = BODY.lock().unwrap().len().max(2) as c_uint; 0 }
         _ => fail(info, 20, "bad length name"),
@@ -269,18 +293,32 @@ pub unsafe extern "C" fn RfcGetStringLength(container: *mut c_void, name: *const
 
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetString(container: *mut c_void, name: *const c_void, buffer: *mut c_void, size: c_uint, written: *mut c_uint, info: *mut c_void) -> c_int {
-    if at(container).function == FN_SYSINFO {
+    let owner = at(container);
+    if owner.function == FN_SYSINFO {
         STRING_GETS.fetch_add(1, Ordering::SeqCst);
         return fail(info, 20, "Field not of type STRING or XSTRING");
     }
-    if read(name) != "STATUS_CODE" || size < 4 { return fail(info, 20, "bad get string"); }
+    let name = read(name);
+    if typed_function(owner.function) {
+        STRING_GETS.fetch_add(1, Ordering::SeqCst);
+        let Some(Value::Text(text)) = owner.fields.get(&name) else { return fail(info, 20, "bad get string"); };
+        if text.chars().count() >= size as usize { return fail(info, 13, "buffer too small"); }
+        write_at(buffer, text, false); *written = text.chars().count() as c_uint; return 0;
+    }
+    if name != "STATUS_CODE" || size < 4 { return fail(info, 20, "bad get string"); }
     write(buffer, "200");
     *written = 3;
     0
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn RfcGetXString(_: *mut c_void, _: *const c_void, buffer: *mut c_void, size: c_uint, written: *mut c_uint, info: *mut c_void) -> c_int {
+pub unsafe extern "C" fn RfcGetXString(container: *mut c_void, name: *const c_void, buffer: *mut c_void, size: c_uint, written: *mut c_uint, info: *mut c_void) -> c_int {
+    let owner = at(container);
+    if typed_function(owner.function) {
+        let Some(Value::Bytes(bytes)) = owner.fields.get(&read(name)) else { return fail(info, 20, "bad get xstring"); };
+        if bytes.len() > size as usize { return fail(info, 13, "bad get xstring size"); }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer as *mut u8, bytes.len()); *written = bytes.len() as c_uint; return 0;
+    }
     let kept = BODY.lock().unwrap().clone();
     let bytes = if kept.is_empty() { b"ok".to_vec() } else { kept };
     if (size as usize) < bytes.len() { return fail(info, 20, "bad get xstring size"); }
@@ -415,6 +453,16 @@ pub unsafe extern "C" fn RfcInvoke(_: *mut c_void, function: *mut c_void, info: 
             function.children.insert("ET_MESSAGES".into(), table);
             0
         }
+        FN_SCALARS => {
+            for (name, value) in [
+                ("EV_TEXT", Value::Text("abcdefghij".into())), ("EV_NUMC", Value::Text("00042".into())), ("EV_DATE", Value::Text("20261225".into())), ("EV_TIME", Value::Text("123456".into())),
+                ("EV_INT1", Value::Int(7)), ("EV_INT2", Value::Int(300)), ("EV_INT4", Value::Int(-12345)), ("EV_PACKED", Value::Text("1234.56".into())),
+                ("EV_FLOAT", Value::Text("1.5E+02".into())), ("EV_INT8", Value::Text("1234567890123".into())), ("EV_DEC16", Value::Text("0.123456789".into())), ("EV_DEC34", Value::Text("1234567890.12345678901234".into())),
+                ("EV_STRING", Value::Text("a string longer than one char field".into())), ("EV_XSTRING", Value::Bytes(vec![0, 1, 254, 255])), ("EV_RAW", Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef])),
+            ] { function.fields.insert(name.into(), value); }
+            0
+        }
+        FN_REFUSED => { function.fields.insert("EV_GOOD".into(), Value::Text("ok".into())); 0 }
         _ => 0,
     }
 }
@@ -430,7 +478,7 @@ pub unsafe extern "C" fn RfcCloseConnection(_: *mut c_void, _: *mut c_void) -> c
 "#;
 
 /// The optional function-module symbols, one source each so a test can leave out exactly one.
-const FAKE_EXT: [(&str, &str); 10] = [
+const FAKE_EXT: [(&str, &str); 11] = [
     (
         "RfcGetRowCount",
         r#"
@@ -503,7 +551,7 @@ pub unsafe extern "C" fn RfcGetChars(container: *mut c_void, name: *const c_void
     if name == "WA" && at(container).fail_read { return fail(info, 22, "conversion failure"); }
     let text = match at(container).fields.get(&name) {
         Some(Value::Text(text)) => text.clone(),
-        Some(Value::Int(_)) => return fail(info, 22, "conversion failure"),
+        Some(Value::Int(_)) | Some(Value::Bytes(_)) => return fail(info, 22, "conversion failure"),
         None => String::new(),
     };
     if text.chars().count() > length as usize { return fail(info, 13, "buffer too small"); }
@@ -524,8 +572,10 @@ pub unsafe extern "C" fn RfcSetChars(container: *mut c_void, name: *const c_void
     let name = read(name);
     // The length counts characters, not bytes.
     let text = chars_of(value, length as usize);
+    let typed = match target.function { FN_SCALARS => matches!(name.as_str(), "IV_TEXT" | "CV_CHANGE"), FN_REFUSED => name == "IV_CHAR", _ => false };
     let allowed = match target.kind {
         0 => matches!(name.as_str(), "IV_OBJECT_TYPE" | "IV_OBJECT_NAME" | "IV_MODE" | "IV_PACKAGE" | "IV_TEXT")
+            || typed
             || (target.function == FN_READ_TABLE && matches!(name.as_str(), "QUERY_TABLE" | "ROWCOUNT")),
         3 => name == "LINE"
             || (target.function == FN_READ_TABLE && matches!(name.as_str(), "FIELDNAME" | "TEXT")),
@@ -547,10 +597,7 @@ pub unsafe extern "C" fn RfcSetChars(container: *mut c_void, name: *const c_void
         r#"
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetParameterCount(descriptor: *mut c_void, count: *mut c_uint, info: *mut c_void) -> c_int {
-    if descriptor as usize == FN_TYPED { *count = 3; return 0; }
-    if descriptor as usize == FN_TYPED_MANY { *count = 1; return 0; }
-    if descriptor as usize != FN_YFM { return fail(info, 20, "bad descriptor"); }
-    *count = 4;
+    *count = match descriptor as usize { FN_TYPED => 3, FN_TYPED_MANY => 1, FN_SCALARS => 17, FN_REFUSED => 6, FN_LIMITS => 2, FN_YFM => 4, _ => return fail(info, 20, "bad descriptor") };
     0
 }
 "#,
@@ -560,16 +607,23 @@ pub unsafe extern "C" fn RfcGetParameterCount(descriptor: *mut c_void, count: *m
         r#"
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetParameterDescByIndex(descriptor: *mut c_void, index: c_uint, out: *mut c_void, info: *mut c_void) -> c_int {
-    if descriptor as usize == FN_TYPED || descriptor as usize == FN_TYPED_MANY {
+    if matches!(descriptor as usize, FN_TYPED | FN_TYPED_MANY | FN_SCALARS | FN_REFUSED | FN_LIMITS) {
         // (name, RFCTYPE, RFC_DIRECTION, nucLength, ucLength, optional, decimals, typeDescHandle)
-        let rows: &[(&str, u32, u32, u32, u32, u8, u32, u64)] = if descriptor as usize == FN_TYPED {
-            &[
-                ("IV_AMOUNT", 2, 1, 8, 16, 0, 2, 0),
-                ("EV_STATUS", 17, 2, 40, 80, 0, 0, 0x100),
-                ("IT_ELEMENTARY", 5, 7, 30, 60, 0, 0, 0x300),
-            ]
-        } else {
-            &[("IT_WIDE", 5, 1, 255, 510, 0, 0, 0x400)]
+        let rows: &[(&str, u32, u32, u32, u32, u8, u32, u64)] = match descriptor as usize {
+            FN_TYPED => &[("IV_AMOUNT", 2, 1, 8, 16, 0, 2, 0), ("EV_STATUS", 17, 2, 40, 80, 0, 0, 0x100), ("IT_ELEMENTARY", 5, 7, 30, 60, 0, 0, 0x300)],
+            FN_TYPED_MANY => &[("IT_WIDE", 5, 1, 255, 510, 0, 0, 0x400)],
+            FN_SCALARS => &[
+                ("IV_TEXT", 0, 1, 10, 20, 0, 0, 0), ("CV_CHANGE", 0, 3, 10, 20, 0, 0, 0), ("EV_TEXT", 0, 2, 10, 20, 0, 0, 0), ("EV_NUMC", 6, 2, 5, 10, 0, 0, 0),
+                ("EV_DATE", 1, 2, 8, 16, 0, 0, 0), ("EV_TIME", 3, 2, 6, 12, 0, 0, 0), ("EV_INT1", 10, 2, 1, 2, 0, 0, 0), ("EV_INT2", 9, 2, 2, 4, 0, 0, 0),
+                ("EV_INT4", 8, 2, 4, 8, 0, 0, 0), ("EV_PACKED", 2, 2, 8, 16, 0, 2, 0), ("EV_FLOAT", 7, 2, 8, 16, 0, 0, 0), ("EV_INT8", 31, 2, 8, 16, 0, 0, 0),
+                ("EV_DEC16", 23, 2, 16, 32, 0, 0, 0), ("EV_DEC34", 24, 2, 34, 68, 0, 0, 0), ("EV_STRING", 29, 2, 0, 0, 0, 0, 0), ("EV_XSTRING", 30, 2, 0, 0, 0, 0, 0),
+                ("EV_RAW", 4, 2, 4, 8, 0, 0, 0),
+            ],
+            FN_REFUSED => &[
+                ("IV_CHAR", 0, 1, 4, 8, 0, 0, 0), ("IV_NUM", 8, 1, 4, 8, 0, 0, 0), ("EV_GOOD", 0, 2, 4, 8, 0, 0, 0), ("EV_OTHER", 99, 2, 4, 8, 0, 0, 0),
+                ("EV_NESTED", 17, 2, 12, 24, 0, 0, 0x100), ("EV_UNNAMED", 5, 2, 10, 20, 0, 0, 0x300),
+            ],
+            _ => &[("EV_STRING", 29, 2, 0, 0, 0, 0, 0), ("EV_XSTRING", 30, 2, 0, 0, 0, 0, 0)],
         };
         let Some(&(name, kind, direction, nuc, uc, optional, decimals, handle)) = rows.get(index as usize) else {
             return fail(info, 20, "bad parameter");
@@ -618,12 +672,7 @@ pub unsafe extern "C" fn RfcGetParameterDescByIndex(descriptor: *mut c_void, ind
         r#"
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetFieldCount(handle: *mut c_void, count: *mut c_uint, info: *mut c_void) -> c_int {
-    match handle as usize {
-        0x100 => *count = 4,
-        0x300 => *count = 1,
-        0x400 => *count = 1025,
-        _ => return fail(info, 20, "bad field handle"),
-    }
+    *count = match handle as usize { 0x100 => 4, 0x300 => 1, 0x400 => 1025, _ => return fail(info, 20, "bad field handle") };
     0
 }
 "#,
@@ -656,6 +705,19 @@ pub unsafe extern "C" fn RfcGetFieldDescByIndex(handle: *mut c_void, index: c_ui
     *(base.add(nuc_at) as *mut u32) = nuc;
     *(base.add(decimals_at) as *mut u32) = decimals;
     0
+}
+"#,
+    ),
+    (
+        "RfcGetBytes",
+        r#"
+#[no_mangle]
+pub unsafe extern "C" fn RfcGetBytes(container: *mut c_void, name: *const c_void, buffer: *mut c_void, length: c_uint, info: *mut c_void) -> c_int {
+    match at(container).fields.get(&read(name)) {
+        Some(Value::Bytes(bytes)) if bytes.len() == length as usize => { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer as *mut u8, bytes.len()); 0 }
+        Some(Value::Bytes(_)) => fail(info, 13, "bad buffer size"),
+        _ => fail(info, 20, "bad bytes field"),
+    }
 }
 "#,
     ),
@@ -1394,7 +1456,7 @@ fn a_typed_description_lists_abap_types_lengths_decimals_and_line_fields() {
             None,
             "wide: {wide}"
         );
-        assert_eq!(fixture.counter(b"fake_creates "), 0);
+        assert_eq!(fixture.counter(b"fake_creates\0"), 0);
     }
 }
 
@@ -1427,7 +1489,7 @@ fn a_typed_description_over_the_field_limit_or_without_a_type_handle_is_an_error
 fn a_library_without_the_field_symbols_refuses_typed_descriptions_only() {
     assert_eq!(
         RfcSymbols::typed_names(),
-        vec!["RfcGetFieldCount", "RfcGetFieldDescByIndex"]
+        vec!["RfcGetFieldCount", "RfcGetFieldDescByIndex", "RfcGetBytes"]
     );
 
     for missing in RfcSymbols::typed_names() {
@@ -1771,6 +1833,146 @@ fn a_library_without_a_symbol_the_call_reads_with_never_reaches_system_info() {
                 0,
                 "{symbol} wide {wide}"
             );
+        }
+    }
+}
+
+// ---- the typed function call -------------------------------------------------------------------
+
+fn tv_text(value: &str) -> TypedValue {
+    TypedValue::Text(value.to_owned())
+}
+
+fn tv_bytes(value: &[u8]) -> TypedValue {
+    TypedValue::Bytes(value.to_vec())
+}
+
+fn pair(name: &str, value: TypedValue) -> (String, TypedValue) {
+    (name.to_owned(), value)
+}
+
+fn tcall(function: &str, inputs: &[(&str, TypedValue)], outputs: &[&str]) -> TypedCall {
+    TypedCall {
+        function: function.to_owned(),
+        inputs: inputs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect(),
+        outputs: outputs.iter().map(|name| (*name).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn a_typed_call_reads_each_scalar_type_in_either_width() {
+    let expected = vec![
+        pair("EV_TEXT", tv_text("abcdefghij")),
+        pair("EV_NUMC", tv_text("00042")),
+        pair("EV_DATE", tv_text("20261225")),
+        pair("EV_TIME", tv_text("123456")),
+        pair("EV_INT1", tv_text("7")),
+        pair("EV_INT2", tv_text("300")),
+        pair("EV_INT4", tv_text("-12345")),
+        pair("EV_PACKED", tv_text("1234.56")),
+        pair("EV_FLOAT", tv_text("1.5E+02")),
+        pair("EV_INT8", tv_text("1234567890123")),
+        pair("EV_DEC16", tv_text("0.123456789")),
+        pair("EV_DEC34", tv_text("1234567890.12345678901234")),
+        pair("EV_STRING", tv_text("a string longer than one char field")),
+        pair("EV_XSTRING", tv_bytes(&[0, 1, 254, 255])),
+        pair("EV_RAW", tv_bytes(&[0xde, 0xad, 0xbe, 0xef])),
+        pair("CV_CHANGE", tv_text("sent")),
+    ];
+
+    for wide in WIDTHS {
+        let mut fixture = Fixture::new(wide, &[]);
+        let names: Vec<&str> = expected.iter().map(|(name, _)| name.as_str()).collect();
+        let call = tcall(
+            "YTEST_SCALARS",
+            &[("IV_TEXT", tv_text("abcd")), ("CV_CHANGE", tv_text("sent"))],
+            &names,
+        );
+        let result = fixture
+            .api
+            .call_function_typed(&call)
+            .unwrap_or_else(|error| panic!("wide {wide}: {error}"));
+
+        assert_eq!(result.outputs, expected, "wide: {wide}");
+        // A String and an XString ask their length in the cap check and again in the read;
+        // packed and float use one `RfcGetString` call into 64 characters.
+        assert_eq!(fixture.counter(b"fake_string_lengths\0"), 4, "wide: {wide}");
+        assert_eq!(fixture.counter(b"fake_string_gets\0"), 6, "wide: {wide}");
+        assert_eq!(fixture.counter(b"fake_sets\0"), 2, "wide: {wide}");
+        assert_eq!(fixture.counter(b"fake_creates\0"), 1, "wide: {wide}");
+        assert_eq!(fixture.counter(b"fake_destroys\0"), 1, "wide: {wide}");
+    }
+}
+
+#[test]
+fn a_typed_call_that_cannot_be_served_is_refused_before_anything_is_created() {
+    let mut fixture = Fixture::new(true, &[]);
+    let missing = TypedCall {
+        function: "MISSING_FM".to_owned(),
+        ..TypedCall::default()
+    };
+    let r =
+        |inputs: &[(&str, TypedValue)], outputs: &[&str]| tcall("YTEST_REFUSED", inputs, outputs);
+    let cases: Vec<(TypedCall, Vec<&str>)> = vec![
+        (missing, vec!["MISSING_FM"]),
+        (r(&[("NO_SUCH", tv_text("x"))], &[]), vec!["NO_SUCH"]),
+        (r(&[], &["NO_SUCH"]), vec!["NO_SUCH"]),
+        (r(&[("EV_GOOD", tv_text("x"))], &[]), vec!["EV_GOOD"]),
+        (r(&[], &["IV_CHAR"]), vec!["IV_CHAR"]),
+        (r(&[("IV_CHAR", tv_bytes(&[1]))], &[]), vec!["IV_CHAR"]),
+        (r(&[("IV_NUM", tv_text("1"))], &[]), vec!["IV_NUM"]),
+        (r(&[("IV_CHAR", tv_text("12345"))], &[]), vec!["IV_CHAR"]),
+        (r(&[], &["EV_OTHER"]), vec!["EV_OTHER"]),
+        (r(&[], &["EV_NESTED"]), vec!["EV_NESTED"]),
+        (r(&[], &["EV_UNNAMED"]), vec!["EV_UNNAMED"]),
+    ];
+
+    for (call, needles) in cases {
+        let error = fixture.api.call_function_typed(&call).unwrap_err();
+        let TransportError::Protocol(protocol) = &error else {
+            panic!("{error:?}");
+        };
+
+        assert!(protocol.starts_with("RFC call: "), "{protocol}");
+        for needle in needles {
+            assert!(protocol.contains(needle), "{needle}: {protocol}");
+        }
+        assert!(!error.was_sent(), "{protocol}");
+    }
+    assert_eq!(fixture.counter(b"fake_creates\0"), 0);
+
+    // A call that does not ask for the refused parameters passes.
+    let result = fixture
+        .api
+        .call_function_typed(&r(&[], &["EV_GOOD"]))
+        .unwrap();
+
+    assert_eq!(result.outputs, vec![pair("EV_GOOD", tv_text("ok"))]);
+    assert_eq!(fixture.counter(b"fake_creates\0"), 1);
+    assert_eq!(fixture.counter(b"fake_destroys\0"), 1);
+}
+
+#[test]
+fn a_typed_output_over_a_limit_is_an_uncertain_error_not_an_allocation() {
+    for wide in WIDTHS {
+        for (output, needle) in [("EV_STRING", "1048576"), ("EV_XSTRING", "1048576")] {
+            let mut fixture = Fixture::new(wide, &[]);
+            let call = tcall("YTEST_LIMITS", &[], &[output]);
+            let error = fixture.api.call_function_typed(&call).unwrap_err();
+
+            assert!(
+                error.is_post_send_uncertain(),
+                "{output} wide {wide}: {error:?}"
+            );
+            assert!(
+                error.to_string().contains(needle),
+                "{output} wide {wide}: {error}"
+            );
+            assert_eq!(fixture.counter(b"fake_string_gets\0"), 0);
+            assert_clean(&fixture, &format!("{output} wide {wide}"));
         }
     }
 }

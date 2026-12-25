@@ -1487,6 +1487,8 @@ type RfcGetInt =
     unsafe extern "C" fn(RfcHandle, *const c_void, *mut c_int, *mut RfcErrorInfo) -> RfcRc;
 type RfcGetChars =
     unsafe extern "C" fn(RfcHandle, *const c_void, *mut c_void, c_uint, *mut RfcErrorInfo) -> RfcRc;
+type RfcGetBytes =
+    unsafe extern "C" fn(RfcHandle, *const c_void, *mut c_void, c_uint, *mut RfcErrorInfo) -> RfcRc;
 type RfcSetChars = unsafe extern "C" fn(
     RfcHandle,
     *const c_void,
@@ -1640,7 +1642,7 @@ const FUNCTION_SYMBOL_NAMES: [&str; 8] = [
     "RfcGetParameterDescByIndex",
 ];
 
-const TYPED_SYMBOL_NAMES: [&str; 2] = ["RfcGetFieldCount", "RfcGetFieldDescByIndex"];
+const TYPED_SYMBOL_NAMES: [&str; 3] = ["RfcGetFieldCount", "RfcGetFieldDescByIndex", "RfcGetBytes"];
 
 fn optional_symbol<T: Copy>(
     library: &Library,
@@ -1656,32 +1658,41 @@ fn optional_symbol<T: Copy>(
     symbol
 }
 
-/// The symbols only the typed function description needs, loaded apart from the first group:
+/// The symbols only the typed function path needs, loaded apart from the first group:
 /// a library that lacks one still serves `describe_function` and `call_function`.
 #[derive(Clone, Copy)]
 struct TypedSymbols {
     get_field_count: RfcGetFieldCount,
     get_field_desc_by_index: RfcGetFieldDescByIndex,
+    get_bytes: RfcGetBytes,
 }
 
 impl TypedSymbols {
-    /// Both symbols, or the names of the missing ones.
+    /// All symbols, or the names of the missing ones.
     fn load(library: &Library) -> Result<Self, Vec<&'static str>> {
         let mut missing = Vec::new();
-        let [count, desc] = TYPED_SYMBOL_NAMES;
+        let [count, desc, bytes] = TYPED_SYMBOL_NAMES;
         let loaded = (
             optional_symbol(library, count, &mut missing),
             optional_symbol(library, desc, &mut missing),
+            optional_symbol(library, bytes, &mut missing),
         );
 
         match loaded {
-            (Some(get_field_count), Some(get_field_desc_by_index)) => Ok(Self {
+            (Some(get_field_count), Some(get_field_desc_by_index), Some(get_bytes)) => Ok(Self {
                 get_field_count,
                 get_field_desc_by_index,
+                get_bytes,
             }),
             _ => Err(missing),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct TypedRead<'a> {
+    symbols: &'a FunctionSymbols,
+    typed: &'a TypedSymbols,
 }
 
 impl FunctionSymbols {
@@ -2253,6 +2264,8 @@ impl RfcApi for DynamicRfcApi {
 pub const MAX_CALL_CHARS: usize = 255;
 /// The most rows one table may carry in or out of a generic call.
 pub const MAX_CALL_ROWS: usize = 100_000;
+/// The most characters of a String or bytes of an XString one typed output may read.
+pub const MAX_TYPED_STRING: usize = 1_048_576;
 /// The most parameters one function description may list.
 pub const MAX_CALL_PARAMETERS: usize = 1024;
 /// The most fields one structure or table line type may list.
@@ -2346,6 +2359,25 @@ pub struct TypedFunction {
     pub parameters: Vec<TypedParameter>,
 }
 
+/// A value sent to or read from a typed parameter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TypedValue {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TypedCall {
+    pub function: String,
+    pub inputs: Vec<(String, TypedValue)>,
+    pub outputs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TypedResult {
+    pub outputs: Vec<(String, TypedValue)>,
+}
+
 /// A value read back from an exporting field or a table cell.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Cell {
@@ -2416,6 +2448,14 @@ pub trait FunctionApi {
 
     fn call_function(&mut self, call: &FunctionCall) -> Result<FunctionResult, TransportError>;
 
+    /// Calls a function module using the types of [`describe_function_types`](Self::describe_function_types).
+    /// A layer that does not serve typed calls refuses with `Protocol`.
+    fn call_function_typed(&mut self, _call: &TypedCall) -> Result<TypedResult, TransportError> {
+        Err(TransportError::Protocol(
+            "RFC call: this function layer does not serve typed calls".to_owned(),
+        ))
+    }
+
     /// Whether the library can serve function calls; `Err` is the library message.
     fn function_support(&self) -> Result<(), String> {
         Ok(())
@@ -2438,6 +2478,10 @@ impl<T: FunctionApi + ?Sized> FunctionApi for Box<T> {
         (**self).call_function(call)
     }
 
+    fn call_function_typed(&mut self, call: &TypedCall) -> Result<TypedResult, TransportError> {
+        (**self).call_function_typed(call)
+    }
+
     fn function_support(&self) -> Result<(), String> {
         (**self).function_support()
     }
@@ -2457,6 +2501,10 @@ impl<T: FunctionApi + ?Sized> FunctionApi for &mut T {
 
     fn call_function(&mut self, call: &FunctionCall) -> Result<FunctionResult, TransportError> {
         (**self).call_function(call)
+    }
+
+    fn call_function_typed(&mut self, call: &TypedCall) -> Result<TypedResult, TransportError> {
+        (**self).call_function_typed(call)
     }
 
     fn function_support(&self) -> Result<(), String> {
@@ -2564,6 +2612,70 @@ fn validate_call_within(call: &FunctionCall, max_column: usize) -> Result<(), Tr
     }
 
     Ok(())
+}
+
+fn typed_refusal(function: &str, detail: &str) -> TransportError {
+    TransportError::Protocol(format!("RFC call: {function} {detail}"))
+}
+
+/// Checks a typed call against the function description before the function is created, and
+/// returns the requested output parameters in the order asked.
+fn validate_typed_call<'a>(
+    description: &'a TypedFunction,
+    call: &TypedCall,
+) -> Result<Vec<&'a TypedParameter>, TransportError> {
+    let function = &description.name;
+    let find = |name: &str| description.parameters.iter().find(|p| p.name == name);
+    let refuse = |detail: String| Err(typed_refusal(function, &detail));
+
+    for (name, value) in &call.inputs {
+        let Some(parameter) = find(name) else {
+            return refuse(format!("no parameter {name}"));
+        };
+        if parameter.direction == Direction::Export {
+            return refuse(format!(
+                "{name} is an exporting parameter and takes no input"
+            ));
+        }
+        if !matches!(
+            parameter.abap_type,
+            AbapType::Char | AbapType::Numc | AbapType::Date | AbapType::Time
+        ) {
+            return refuse(format!("{name} is not a character scalar input"));
+        }
+        let TypedValue::Text(text) = value else {
+            return refuse(format!("{name} takes a text input"));
+        };
+        let chars = text.chars().count();
+        if chars > parameter.length as usize {
+            return refuse(format!(
+                "{name} has {chars} characters; the limit is {}",
+                parameter.length
+            ));
+        }
+    }
+
+    let mut outputs = Vec::with_capacity(call.outputs.len());
+    for name in &call.outputs {
+        let Some(parameter) = find(name) else {
+            return refuse(format!("no parameter {name}"));
+        };
+        if parameter.direction == Direction::Import {
+            return refuse(format!(
+                "{name} is an importing parameter and returns no output"
+            ));
+        }
+        if matches!(parameter.abap_type, AbapType::Other(_)) {
+            return refuse(format!("{name} has an unsupported type"));
+        }
+        if matches!(parameter.abap_type, AbapType::Structure | AbapType::Table) {
+            return refuse(format!(
+                "{name} is a structure or table output, which is not served yet"
+            ));
+        }
+        outputs.push(parameter);
+    }
+    Ok(outputs)
 }
 
 /// Like `rfc_error`, plus the error key (an ABAP exception name, for example) when there is one.
@@ -2765,6 +2877,159 @@ impl DynamicRfcApi {
                 missing.join(", ")
             ))
         })
+    }
+
+    fn invoke_check(
+        &self,
+        operation: &str,
+        result: RfcRc,
+        error: &RfcErrorInfo,
+    ) -> Result<(), TransportError> {
+        function_check(self.width, RfcPhase::Invoke, operation, result, error)
+    }
+
+    /// Checks `RfcGetStringLength` of one typed output against `MAX_TYPED_STRING`.
+    fn check_typed_length(
+        &self,
+        container: RfcHandle,
+        field: &str,
+        unit: &str,
+    ) -> Result<(), TransportError> {
+        let name = encode(self.width, RfcPhase::Invoke, field)?;
+        let length = self.string_length(container, &name)?;
+        if length > MAX_TYPED_STRING {
+            return Err(TransportError::PostSendUncertain(format!(
+                "RFC call: field {field} has {length} {unit}; the limit is {MAX_TYPED_STRING}"
+            )));
+        }
+        Ok(())
+    }
+    fn typed_string(&self, container: RfcHandle, field: &str) -> Result<String, TransportError> {
+        self.check_typed_length(container, field, "characters")?;
+        self.get_string(container, field)
+    }
+    fn typed_xstring(&self, container: RfcHandle, field: &str) -> Result<Vec<u8>, TransportError> {
+        self.check_typed_length(container, field, "bytes")?;
+        self.get_xstring(container, field)
+    }
+    /// A Packed, Float, Int8 or DECF output read with `RfcGetString` into 64 characters.
+    fn typed_fixed(&self, container: RfcHandle, field: &str) -> Result<String, TransportError> {
+        let name = encode(self.width, RfcPhase::Invoke, field)?;
+        let mut buffer = UcBuffer::new(self.width, 64);
+        let mut written = 0;
+        let mut error = RfcErrorInfo::default();
+        // SAFETY: `container` is a live handle of this call, `name` is a NUL-terminated string,
+        // `buffer` holds 64 characters of the library's size, the capacity passed to the library,
+        // and `written` and `error` outlive the call.
+        let result = unsafe {
+            (self.symbols.get_string)(
+                container,
+                name.as_ptr(),
+                buffer.as_mut_ptr(),
+                64,
+                &mut written,
+                &mut error,
+            )
+        };
+        self.invoke_check("RfcGetString", result, &error)?;
+        buffer
+            .text(written as usize)
+            .map_err(TransportError::PostSendUncertain)
+    }
+    fn typed_field(
+        &self,
+        read: &TypedRead<'_>,
+        container: RfcHandle,
+        field: &str,
+        abap_type: AbapType,
+        length: u32,
+    ) -> Result<TypedValue, TransportError> {
+        let kind = match abap_type {
+            AbapType::Char | AbapType::Numc | AbapType::Date | AbapType::Time => {
+                CellKind::Chars(length as usize)
+            }
+            AbapType::Int1 | AbapType::Int2 | AbapType::Int4 => CellKind::Int,
+            AbapType::Packed
+            | AbapType::Float
+            | AbapType::Int8
+            | AbapType::Decf16
+            | AbapType::Decf34 => {
+                return Ok(TypedValue::Text(self.typed_fixed(container, field)?));
+            }
+            AbapType::String => return Ok(TypedValue::Text(self.typed_string(container, field)?)),
+            AbapType::XString => {
+                return Ok(TypedValue::Bytes(self.typed_xstring(container, field)?));
+            }
+            AbapType::Raw => {
+                let name = encode(self.width, RfcPhase::Invoke, field)?;
+                let mut buffer = vec![0u8; length as usize];
+                let mut error = RfcErrorInfo::default();
+                // SAFETY: `container` is a live handle of this call, `name` is a NUL-terminated
+                // string, `buffer` holds `length` bytes, the size passed to the library, and
+                // `error` outlives the call.
+                let result = unsafe {
+                    (read.typed.get_bytes)(
+                        container,
+                        name.as_ptr(),
+                        buffer.as_mut_ptr().cast(),
+                        length,
+                        &mut error,
+                    )
+                };
+                self.invoke_check("RfcGetBytes", result, &error)?;
+                return Ok(TypedValue::Bytes(buffer));
+            }
+            _ => {
+                return Err(TransportError::PostSendUncertain(format!(
+                    "RFC call: field {field} has a type the typed call cannot read"
+                )));
+            }
+        };
+        let column = ColumnRead {
+            name: field.to_owned(),
+            kind,
+        };
+        Ok(match self.read_cell(read.symbols, container, &column)? {
+            Cell::Text(text) => TypedValue::Text(text),
+            Cell::Int(value) => TypedValue::Text(value.to_string()),
+        })
+    }
+    fn run_typed_function(
+        &self,
+        symbols: &FunctionSymbols,
+        typed: &TypedSymbols,
+        connection: RfcHandle,
+        function: RfcHandle,
+        call: &TypedCall,
+        outputs: &[&TypedParameter],
+    ) -> Result<TypedResult, TransportError> {
+        for (name, value) in &call.inputs {
+            if let TypedValue::Text(text) = value {
+                self.set_chars(symbols, function, name, text)?;
+            }
+        }
+        let mut error = RfcErrorInfo::default();
+        // SAFETY: `function` was created by `create_function` on `connection`, both are live,
+        // and `error` outlives the call.
+        let result = unsafe { (self.symbols.invoke)(connection, function, &mut error) };
+        self.invoke_check("RfcInvoke", result, &error)?;
+        let read = TypedRead { symbols, typed };
+        let outputs = outputs
+            .iter()
+            .map(|parameter| {
+                Ok((
+                    parameter.name.clone(),
+                    self.typed_field(
+                        &read,
+                        function,
+                        &parameter.name,
+                        parameter.abap_type,
+                        parameter.length,
+                    )?,
+                ))
+            })
+            .collect::<Result<Vec<_>, TransportError>>()?;
+        Ok(TypedResult { outputs })
     }
 
     fn set_chars(
@@ -3219,6 +3484,30 @@ impl FunctionApi for DynamicRfcApi {
         validate_call(call)?;
 
         self.invoke_function(call)
+    }
+
+    fn call_function_typed(&mut self, call: &TypedCall) -> Result<TypedResult, TransportError> {
+        let Some(description) = self.describe_function_types(&call.function)? else {
+            return Err(typed_refusal(
+                "function",
+                &format!("{} does not exist", call.function),
+            ));
+        };
+        let outputs = validate_typed_call(&description, call)?;
+        let typed = self.loaded_typed_symbols()?;
+        let symbols = self.loaded_symbols()?;
+        let connection = self.ensure_open()?;
+        let function = self.create_function(connection, &call.function)?;
+        let result =
+            self.run_typed_function(&symbols, &typed, connection, function, call, &outputs);
+        let mut destroy_error = RfcErrorInfo::default();
+        // A failing destroy must not turn a sent request into a reported failure.
+        // SAFETY: `function` was created by `create_function` on this connection and is destroyed
+        // exactly once, here; `destroy_error` outlives the call.
+        unsafe {
+            (self.symbols.destroy_function)(function, &mut destroy_error);
+        }
+        result
     }
 }
 
