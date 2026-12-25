@@ -1,7 +1,10 @@
-//! The logon user's enqueue (SM12) entries, read with the standard `ENQUEUE_READ` function module.
+//! The enqueue (SM12) entries, read with the standard `ENQUEUE_READ` function module.
 //!
-//! The call sends no `GUNAME` and no `GCLIENT`, so SAP keeps the logon user and the own client.
-//! Each entry prints as one plain line; no user, host or owner id is ever read into it.
+//! `list` reads the logon user's entries: the call sends no `GUNAME` and no `GCLIENT`, so SAP
+//! keeps the logon user and the own client. It reads no user into an entry.
+//! `list_all` reads the entries of every user and reads user and client into each entry; a later
+//! command decides how to show them.
+//! Each entry of `list` prints as one plain line; no user, host or owner id is in it.
 
 use crate::transport::TransportError;
 use crate::transport::rfc::{FunctionApi, TypedCall, TypedResult, TypedValue};
@@ -45,6 +48,14 @@ impl LockEntry {
 
 fn protocol(detail: &str) -> TransportError {
     TransportError::Protocol(format!("{ENQUEUE_READ}: {detail}"))
+}
+
+/// One enqueue entry together with the user and client that hold it, as received from SAP.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserLock {
+    pub entry: LockEntry,
+    pub user: String,
+    pub client: String,
 }
 
 /// The text of one field of an `ENQ` row, or `Protocol` when the field is absent or not text.
@@ -119,6 +130,47 @@ pub fn list(
 
         entries.retain(|entry| entry.argument.to_ascii_lowercase().contains(&needle));
     }
+
+    Ok(entries)
+}
+
+/// The enqueue entries of all users, in SAP's order. A `name` keeps the entries whose argument
+/// contains it, ASCII case-insensitively; an empty name keeps every entry.
+///
+/// Both `GUNAME` and `GCLIENT` are sent as empty text, which leaves the function module's
+/// defaults (`SY-UNAME`, `SY-MANDT`) out of the call. UNVERIFIED: that a blank value makes the
+/// kernel (`C_ENQUEUE`) return the entries of every user and every client. Fakes cannot show
+/// it and this code has not been run against a live system.
+pub fn list_all(api: &mut dyn FunctionApi, name: &str) -> Result<Vec<UserLock>, TransportError> {
+    let call = TypedCall {
+        function: ENQUEUE_READ.to_owned(),
+        inputs: vec![
+            ("GUNAME".to_owned(), TypedValue::Text(String::new())),
+            ("GCLIENT".to_owned(), TypedValue::Text(String::new())),
+        ],
+        outputs: vec![ENQ.to_owned()],
+    };
+    let result = api.call_function_typed(&call)?;
+    let rows = table_rows(&result)?;
+    let mut entries = Vec::with_capacity(rows.len());
+
+    for (index, row) in rows.iter().enumerate() {
+        entries.push(UserLock {
+            entry: LockEntry {
+                object: field(row, index, "GNAME")?,
+                argument: field(row, index, "GARG")?,
+                mode: field(row, index, "GMODE")?,
+                transaction: field(row, index, "GTCODE")?,
+                date: field(row, index, "GTDATE")?,
+                time: field(row, index, "GTTIME")?,
+            },
+            user: field(row, index, "GUNAME")?,
+            client: field(row, index, "GCLIENT")?,
+        });
+    }
+
+    let needle = name.to_ascii_lowercase();
+    entries.retain(|lock| lock.entry.argument.to_ascii_lowercase().contains(&needle));
 
     Ok(entries)
 }

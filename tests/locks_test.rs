@@ -5,7 +5,7 @@ use abapreach::config::{Config, ConfigPaths, Connection};
 use abapreach::mcp::{READ_TOOLS, ToolHandler, ToolResult};
 use abapreach::mcp_read::ReadTools;
 use abapreach::operation::deploy::CancelFlag;
-use abapreach::operation::locks::{ENQUEUE_READ, LockEntry, list};
+use abapreach::operation::locks::{ENQUEUE_READ, LockEntry, list, list_all};
 use abapreach::transport::TransportError;
 use abapreach::transport::rfc::{
     FunctionApi, FunctionCall, FunctionInfo, FunctionResult, TypedCall, TypedResult, TypedValue,
@@ -69,6 +69,21 @@ fn entry(
     ]
 }
 
+fn held(row: Vec<(String, TypedValue)>, user: &str, client: &str) -> Vec<(String, TypedValue)> {
+    let mut row = row;
+    row.push(text("GUNAME", user));
+    row.push(text("GCLIENT", client));
+    row
+}
+
+fn named(argument: &str, user: &str, client: &str) -> Vec<(String, TypedValue)> {
+    held(
+        entry("ZOBJ", argument, "E", "", "20260101", "000000"),
+        user,
+        client,
+    )
+}
+
 fn reply(rows: Vec<Vec<(String, TypedValue)>>) -> Result<TypedResult, TransportError> {
     Ok(TypedResult {
         outputs: vec![("ENQ".to_owned(), TypedValue::Table(rows))],
@@ -87,6 +102,131 @@ fn protocol_error(reply: Result<TypedResult, TransportError>) -> String {
 
     assert!(detail.starts_with("ENQUEUE_READ: "), "{detail}");
     detail
+}
+
+#[test]
+fn locks_of_all_users_sends_guname_and_gclient_blank_and_returns_user_and_client() {
+    let rows = vec![
+        held(
+            entry("ZPROG", "ZPROG", "E", "SE38", "20261225", "123456"),
+            "ALICE",
+            "100",
+        ),
+        held(
+            entry("MARA", "MARA", "S", "", "20260102", "010203"),
+            "BOB",
+            "200",
+        ),
+    ];
+    let mut api = FakeApi::new(reply(rows));
+    let locks = list_all(&mut api, "").expect("the list");
+
+    assert_eq!(api.calls.len(), 1);
+    let call = &api.calls[0];
+    assert_eq!(call.function, ENQUEUE_READ);
+    assert_eq!(call.inputs, vec![text("GUNAME", ""), text("GCLIENT", ""),]);
+    assert_eq!(call.outputs, vec!["ENQ".to_owned()]);
+    let holders: Vec<(&str, &str, &str)> = locks
+        .iter()
+        .map(|lock| {
+            (
+                lock.entry.object.as_str(),
+                lock.user.as_str(),
+                lock.client.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        holders,
+        vec![("ZPROG", "ALICE", "100"), ("MARA", "BOB", "200")]
+    );
+    assert_eq!(locks[0].entry.argument, "ZPROG");
+    assert_eq!(locks[0].entry.mode, "E");
+    assert_eq!(locks[0].entry.transaction, "SE38");
+    assert_eq!(locks[0].entry.date, "20261225");
+    assert_eq!(locks[0].entry.time, "123456");
+    assert_eq!(locks[1].entry.mode, "S");
+    assert_eq!(locks[1].entry.transaction, "");
+}
+
+#[test]
+fn locks_of_all_users_filters_by_name_and_returns_an_empty_list_without_a_match() {
+    let rows = vec![
+        named("ZTEST_PROG", "A", "100"),
+        named("ztest_prog_lower", "C", "200"),
+        named("R3TR PROG ZTEST_PROG", "D", "300"),
+        held(
+            entry("ZTEST_IN_NAME_ONLY", "UNRELATED", "E", "", "0", "0"),
+            "E",
+            "100",
+        ),
+        named("ÄTEST", "F", "100"),
+    ];
+    let mut api = FakeApi::new(reply(rows));
+
+    let matched = list_all(&mut api, "ztest_prog").expect("the filtered list");
+    let users: Vec<&str> = matched.iter().map(|lock| lock.user.as_str()).collect();
+    assert_eq!(users, vec!["A", "C", "D"]);
+
+    let all = list_all(&mut api, "").expect("the unfiltered list");
+    assert_eq!(all.len(), 5);
+    assert!(list_all(&mut api, "zmissing").expect("no match").is_empty());
+    assert!(list_all(&mut api, "ätest").expect("non-ASCII").is_empty());
+}
+
+#[test]
+fn locks_of_all_users_reply_without_user_or_client_is_an_error() {
+    fn failed(reply: Result<TypedResult, TransportError>) -> String {
+        let mut api = FakeApi::new(reply);
+        let error = list_all(&mut api, "").expect_err("the reply must be refused");
+
+        assert_eq!(api.calls.len(), 1);
+
+        let TransportError::Protocol(detail) = error else {
+            panic!("{error:?}");
+        };
+
+        assert!(detail.starts_with("ENQUEUE_READ: "), "{detail}");
+        detail
+    }
+
+    assert!(
+        failed(Ok(TypedResult {
+            outputs: Vec::new()
+        }))
+        .contains("ENQ")
+    );
+    assert!(
+        failed(Ok(TypedResult {
+            outputs: vec![("ENQ".to_owned(), TypedValue::Text("x".to_owned()))],
+        }))
+        .contains("ENQ")
+    );
+
+    for field in [
+        "GUNAME", "GCLIENT", "GNAME", "GARG", "GMODE", "GTCODE", "GTDATE", "GTTIME",
+    ] {
+        let row: Vec<_> = named("B", "U", "100")
+            .into_iter()
+            .filter(|(name, _)| name != field)
+            .collect();
+        let detail = failed(reply(vec![row]));
+        assert!(detail.contains(field), "{detail}");
+
+        let mut row = named("B", "U", "100");
+        let (_, value) = row
+            .iter_mut()
+            .find(|(name, _)| name == field)
+            .expect("the field");
+        *value = TypedValue::Bytes(vec![1]);
+        let detail = failed(reply(vec![row]));
+        assert!(detail.contains(field), "{detail}");
+    }
+
+    let original = TransportError::NoResponse("read-only call lost".to_owned());
+    let mut api = FakeApi::new(Err(original.clone()));
+    assert_eq!(list_all(&mut api, ""), Err(original));
+    assert_eq!(api.calls.len(), 1);
 }
 
 #[test]
