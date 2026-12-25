@@ -2,8 +2,10 @@ use crate::adt::{MessageClass, parse_message_class};
 use crate::app::{Exit, Factories, append_note, end_session, preview_error_attempt};
 use crate::backend::{BackendKind, Failure, OperationKind::DeployMsag};
 use crate::config::Connection;
+use crate::object::check_request;
 use crate::operation::deploy::{
-    INTERRUPT_EXIT_CODE, LOCK_ACCEPT, LockInfo, encode_lock_handle, parse_lock, sap_text,
+    INTERRUPT_EXIT_CODE, LOCK_ACCEPT, LockInfo, NO_REQUEST, encode_lock_handle, parse_lock,
+    sap_text,
 };
 use crate::operation::dictionary::PreviewError;
 use crate::operation::msag::{check_language, open_language_session, read_message_class, render};
@@ -11,6 +13,7 @@ use crate::operation::msag_lookup::lookup;
 use crate::operation::msag_plan::{ParsedFile, plan};
 use crate::operation::msag_simulate::first_session;
 use crate::operation::text::squeeze;
+use crate::operation::transport_request::check_open_request;
 use crate::transport::{Request, SadtTransport};
 const CHANGED: &str = "STOP: the message class, its translations or its long texts changed since the first read: nothing was written";
 const NOT_YET: &str = "STOP: deploy for message classes is not available yet";
@@ -23,7 +26,17 @@ pub fn deploy(
     name: &str,
     file: &ParsedFile,
     base: Option<&str>,
+    tr: Option<&str>,
 ) -> Exit {
+    if let Some(tr) = tr
+        && let Err(reason) = check_request(tr)
+    {
+        return Exit {
+            code: 2,
+            stdout: String::new(),
+            stderr: format!("STOP: {reason}"),
+        };
+    }
     let cancel = factories.cancel();
     let (exit, pass) = first_session(
         DeployMsag, conn, factories, backend, name, file, base, false,
@@ -54,9 +67,17 @@ pub fn deploy(
         }
     };
     let _scope = cancel.hold_lock();
+    if cancel.is_set() {
+        let note = end_session(&mut *b);
+        let mut end = stop(BEFORE.to_owned(), INTERRUPT_EXIT_CODE);
+        append_note(&mut end.stderr, note);
+
+        return exit_with(&head, report, &end.stderr, end.code);
+    }
     let uri = format!("/sap/bc/adt/messageclass/{}", name.to_ascii_lowercase());
     let mut end = match lock(&mut *b, &uri, name) {
         Ok(lock) => {
+            let mut transport_line = None;
             let mut check = || -> Result<End, End> {
                 if cancel.is_set() {
                     return Err(stop(HELD.to_owned(), INTERRUPT_EXIT_CODE));
@@ -83,16 +104,40 @@ pub fn deploy(
                     return Err(stop(HELD.to_owned(), INTERRUPT_EXIT_CODE));
                 }
                 report.push(format!("live hash {}", pass.live_hash));
-                Ok(End {
+                let chosen = choose_request(&lock, tr)?;
+                let mut close_note = None;
+                if let Some(request) = chosen.as_deref() {
+                    close_note = check_request_in_session(
+                        pass.backend,
+                        &pass.master,
+                        conn,
+                        factories,
+                        request,
+                    )?;
+                }
+                if cancel.is_set() {
+                    let mut end = stop(HELD.to_owned(), INTERRUPT_EXIT_CODE);
+                    append_note(&mut end.stderr, close_note);
+
+                    return Err(end);
+                }
+                if let Some(request) = chosen {
+                    transport_line = Some(format!("transport request {request}"));
+                }
+                let mut end = End {
                     stderr: NOT_YET.to_owned(),
                     code: 2,
-                })
+                };
+                append_note(&mut end.stderr, close_note);
+                Ok(end)
             };
             let mut end = check().unwrap_or_else(|e| e);
             if let Err(reason) = unlock(&mut *b, &uri, &lock.handle) {
                 let note = format!("UNLOCK FAILED ({reason}); the lock on {name} may remain");
                 append_note(&mut end.stderr, Some(note));
                 end.code = 1;
+            } else if let Some(line) = transport_line {
+                report.push(line);
             }
             end
         }
@@ -101,6 +146,66 @@ pub fn deploy(
     append_note(&mut end.stderr, end_session(&mut *b));
     exit_with(&head, report, &end.stderr, end.code)
 }
+fn choose_request(lock: &LockInfo, tr: Option<&str>) -> Result<Option<String>, End> {
+    let corrnr = lock.corrnr.as_str();
+
+    match (lock.is_local, tr) {
+        (true, Some(_)) => Err(stop(
+            "STOP: --tr is not allowed for a local ($TMP) object".to_owned(),
+            2,
+        )),
+        (true, None) => Ok(None),
+        (false, None) if corrnr.is_empty() => Err(stop(format!("STOP: {NO_REQUEST}"), 2)),
+        (false, Some(tr)) if corrnr.is_empty() => Ok(Some(tr.to_ascii_uppercase())),
+        (false, Some(tr)) if !tr.eq_ignore_ascii_case(corrnr) => Err(stop(
+            format!("STOP: --tr {tr} does not match the transport request {corrnr} of the lock"),
+            2,
+        )),
+        (false, _) => {
+            check_request(corrnr).map_err(|_| {
+                stop(
+                    format!("STOP: the lock returned an invalid transport request {corrnr}"),
+                    2,
+                )
+            })?;
+
+            Ok(Some(corrnr.to_owned()))
+        }
+    }
+}
+
+fn check_request_in_session(
+    backend: BackendKind,
+    master: &str,
+    conn: &Connection,
+    factories: &mut dyn Factories,
+    request: &str,
+) -> Result<Option<String>, End> {
+    let mut c = match open_language_session(backend, master, conn, factories) {
+        Ok(c) => c,
+        Err(error) => {
+            let e = PreviewError::Failed {
+                failure: Failure::from(&error),
+                message: error.to_string(),
+            };
+
+            return Err(preview(e));
+        }
+    };
+    let checked = check_open_request(&mut *c, request, &conn.user);
+    let note = end_session(&mut *c);
+
+    match checked {
+        Ok(()) => Ok(note),
+        Err(reason) => {
+            let mut end = stop(format!("STOP: {reason}"), 2);
+            append_note(&mut end.stderr, note);
+
+            Err(end)
+        }
+    }
+}
+
 struct End {
     stderr: String,
     code: i32,
