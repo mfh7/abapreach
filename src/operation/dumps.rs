@@ -198,6 +198,18 @@ fn format_date(days: i64) -> String {
     format!("{year:04}{month:02}{day:02}")
 }
 
+/// Seconds since the Unix epoch as `YYYY-MM-DDTHH:MM:SSZ` (UTC).
+pub fn utc_timestamp(seconds: u64) -> String {
+    let days = i64::try_from(seconds / 86_400).unwrap_or(0);
+    let (year, month, day) = civil_from_days(days);
+    let second_of_day = seconds % 86_400;
+    let hour = second_of_day / 3_600;
+    let minute = (second_of_day % 3_600) / 60;
+    let second = second_of_day % 60;
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 /// Today as `YYYYMMDD` (UTC).
 pub fn today() -> String {
     let seconds = SystemTime::now()
