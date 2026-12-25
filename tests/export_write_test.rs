@@ -3,9 +3,11 @@
 
 mod common;
 
-use abapreach::backend::Failure;
+use abapreach::backend::{BackendKind, Failure};
 use abapreach::operation::delete_adt::Opener;
-use abapreach::operation::export::{CollectError, ExportError, Exported, export_package};
+use abapreach::operation::export::{
+    CollectError, ExportError, Exported, LanguageOpener, MasterLogon, export_package,
+};
 use abapreach::operation::manifest::{self, Entry, FILE, Manifest};
 use abapreach::operation::session_renewal::RenewingSession;
 use abapreach::policy::Policies;
@@ -56,6 +58,13 @@ fn run(
     let mut open: Box<Opener<'_>> =
         Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
     let mut session = RenewingSession::new(transport, &mut *open);
+    let mut language: Box<LanguageOpener<'_>> =
+        Box::new(|_| Err(TransportError::Protocol("not used".to_owned())));
+    let mut logon = MasterLogon {
+        backend: BackendKind::AdtHttp,
+        language: "EN",
+        open: &mut *language,
+    };
 
     export_package(
         &mut session,
@@ -64,6 +73,7 @@ fn run(
         force,
         "DEV_100",
         "2026-01-01T00:00:00Z",
+        &mut logon,
         &Policies::default(),
     )
 }

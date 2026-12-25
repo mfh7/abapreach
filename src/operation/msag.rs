@@ -37,7 +37,10 @@ pub fn prepare(
     let name = name.to_ascii_uppercase();
     check_plain_name(WhereUsedKind::Msag, &name).map(|()| name)
 }
-fn fetch(transport: &mut dyn SadtTransport, name: &str) -> Result<MessageClass, PreviewError> {
+pub(crate) fn fetch(
+    transport: &mut dyn SadtTransport,
+    name: &str,
+) -> Result<MessageClass, PreviewError> {
     let bad = PreviewError::Rejected;
     let xml = String::from_utf8(read_message_class(transport, name)?)
         .map_err(|e| bad(format!("the message class reply is not UTF-8: {e}")))?;
@@ -47,7 +50,7 @@ fn fetch(transport: &mut dyn SadtTransport, name: &str) -> Result<MessageClass, 
     }
     Ok(class)
 }
-fn master_language(class: &MessageClass) -> Result<String, PreviewError> {
+pub(crate) fn master_language(class: &MessageClass) -> Result<String, PreviewError> {
     let bad = PreviewError::Rejected;
     let code = class.master_language.trim();
     if code.is_empty() {

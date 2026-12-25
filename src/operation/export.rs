@@ -1,18 +1,25 @@
 //! Reading one object for the package export and writing one export to disk: each object's main
-//! source and, for a class, its local includes, then the package's files and its manifest. Each
-//! part carries its own failure, so one unreadable include leaves the other parts in place.
+//! source, a class's local includes and a message class read in its master language, then the
+//! package's files and its manifest. A message class takes a GET on the export session to learn
+//! its master language and a second GET in a session opened in that language. Each part carries
+//! its own failure, so one unreadable include leaves the other parts in place.
 
-use crate::backend::Failure;
+use crate::adt::MessageClass;
+use crate::app::end_session;
+use crate::backend::{BackendKind, Failure};
 use crate::cli::{IncludeKind, ObjectKind};
 use crate::hash::source_hash;
+use crate::operation::dictionary::PreviewError;
 use crate::operation::manifest;
 use crate::operation::mirror;
+use crate::operation::msag::{self, MsagFile};
 use crate::operation::package::{self, Object};
 use crate::operation::read::{ReadError, ReadProg, ReadTarget, fetch_class_include};
 use crate::operation::session_renewal::RenewingSession;
 use crate::operation::transport_check::CheckError;
+use crate::operation::where_used::{Kind as WhereUsedKind, check_plain_name};
 use crate::policy::Policies;
-use crate::transport::SadtTransport;
+use crate::transport::{SadtTransport, TransportError};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -84,8 +91,20 @@ fn fatal(error: &ReadError) -> bool {
     )
 }
 
-/// One package read into memory: its files, objects, failed and skipped entries, and the listing
-/// counts.
+/// Opens a new session in the master language of a message class.
+pub type LanguageOpener<'a> =
+    dyn FnMut(&str) -> Result<Box<dyn SadtTransport>, TransportError> + 'a;
+
+/// The export session's backend and logon language, and the master-language session opener.
+/// `language` is the logon language of the export session.
+pub struct MasterLogon<'a> {
+    pub backend: BackendKind,
+    pub language: &'a str,
+    pub open: &'a mut LanguageOpener<'a>,
+}
+
+/// One package read into memory: its files, objects, failed and skipped entries, the listing
+/// counts and the `W:` lines of message class sessions whose close failed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Collected {
     pub files: Vec<(String, Vec<u8>)>,
@@ -94,6 +113,7 @@ pub struct Collected {
     pub skipped: BTreeMap<String, String>,
     pub other: BTreeMap<String, usize>,
     pub groups: usize,
+    pub warnings: Vec<String>,
 }
 
 /// Why `collect` returned no collection: the listing failed, or a fatal read stopped the run.
@@ -125,11 +145,14 @@ pub enum ExportError {
 }
 
 /// Lists `package` and reads every object it can into memory with its source hash. It writes no
-/// file and sends no write. The command builds the renewing session, reports its `warnings` and
-/// ends it, as `gate` does.
+/// file and sends no write. A message class is read in its master language, in a session opened
+/// through `logon` unless RFC SADT already uses that language. Its failed close is one `W:` line in
+/// `warnings`. The command builds the renewing session, reports its `warnings` and ends it, as
+/// `gate` does.
 pub fn collect(
     session: &mut RenewingSession<'_>,
     package: &str,
+    logon: &mut MasterLogon<'_>,
     policies: &Policies,
 ) -> Result<Collected, CollectError> {
     let listing = package::list(session, package, policies).map_err(CollectError::List)?;
@@ -140,7 +163,9 @@ pub fn collect(
         skipped: BTreeMap::new(),
         other: listing.other,
         groups: listing.groups,
+        warnings: Vec::new(),
     };
+    let mut refused_languages: BTreeMap<String, String> = BTreeMap::new();
 
     for failed in &listing.failed {
         collected.failed.insert(
@@ -158,12 +183,43 @@ pub fn collect(
 
     for object in &listing.objects {
         let key = object_key(object, None);
+        let main_file = match mirror::file_name(object, None) {
+            Ok(file) => file,
+            Err(reason) => {
+                collected.failed.insert(key, reason);
+                continue;
+            }
+        };
         if object.object == "MSAG" {
-            collected.failed.insert(key, "not read yet".to_owned());
-            continue;
-        }
-        if let Err(reason) = mirror::file_name(object, None) {
-            collected.failed.insert(key, reason);
+            if let Err(reason) = check_plain_name(WhereUsedKind::Msag, &object.name) {
+                collected.failed.insert(key, reason);
+                continue;
+            }
+            let outcome = read_msag(
+                session,
+                &object.name,
+                logon,
+                &mut refused_languages,
+                &mut collected.warnings,
+            )
+            .map_err(CollectError::Read)?;
+            match outcome {
+                MsagRead::File(file) => {
+                    collected
+                        .files
+                        .push((main_file.clone(), source_bytes(&file.lines)));
+                    collected.objects.insert(
+                        key,
+                        manifest::Entry {
+                            file: main_file,
+                            hash: file.hash,
+                        },
+                    );
+                }
+                MsagRead::Failed(reason) => {
+                    collected.failed.insert(key, reason);
+                }
+            }
             continue;
         }
         let kind = match object.object.as_str() {
@@ -218,7 +274,9 @@ pub fn collect(
 /// Writes one export of `package` below `dir`: first the folder check, then the whole package read,
 /// then its files and manifest. A failed folder check sends no request and leaves the disk alone.
 /// A failed collection writes nothing, even with `force`, so an existing export stays as it was. A
-/// failed write leaves no manifest. `passed` is false exactly when an object failed.
+/// failed write leaves no manifest. The warnings of the message class sessions come before those
+/// of the manifest. `passed` is false exactly when an object failed.
+#[allow(clippy::too_many_arguments)]
 pub fn export_package(
     session: &mut RenewingSession<'_>,
     package: &str,
@@ -226,10 +284,11 @@ pub fn export_package(
     force: bool,
     conn: &str,
     exported_at: &str,
+    logon: &mut MasterLogon<'_>,
     policies: &Policies,
 ) -> Result<Exported, ExportError> {
     let folder = mirror::folder(dir, package, force).map_err(ExportError::Folder)?;
-    let collected = collect(session, package, policies).map_err(ExportError::Collect)?;
+    let collected = collect(session, package, logon, policies).map_err(ExportError::Collect)?;
     let name = package::package_name(package).map_err(|error| match error {
         CheckError::Stop(message) | CheckError::Unusable(message) => ExportError::Folder(message),
         CheckError::Read(error) => {
@@ -248,8 +307,10 @@ pub fn export_package(
         failed: collected.failed,
         skipped: collected.skipped,
     };
-    let warnings =
+    let manifest_warnings =
         manifest::write(&folder, &manifest, &collected.files).map_err(ExportError::Write)?;
+    let mut warnings = collected.warnings;
+    warnings.extend(manifest_warnings);
 
     Ok(Exported {
         folder,
@@ -259,6 +320,103 @@ pub fn export_package(
         warnings,
         passed,
     })
+}
+
+enum MsagRead {
+    File(MsagFile),
+    Failed(String),
+}
+
+/// Reads one message class through the export session and, unless RFC SADT already uses its
+/// master language, a session opened in that language.
+fn read_msag(
+    session: &mut RenewingSession<'_>,
+    name: &str,
+    logon: &mut MasterLogon<'_>,
+    refused_languages: &mut BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> Result<MsagRead, ReadError> {
+    let first = msag::fetch(session, name);
+    if let Some(error) = session.failed_open() {
+        return Err(read_error(error));
+    }
+    let first = match first {
+        Ok(class) => class,
+        Err(error) => return preview_outcome(error),
+    };
+    let language = match msag::master_language(&first) {
+        Ok(language) => language,
+        Err(error) => return Ok(MsagRead::Failed(msag_reason(error))),
+    };
+    if logon.backend == BackendKind::RfcSadt
+        && logon.language.trim().eq_ignore_ascii_case(&language)
+    {
+        return Ok(checked_render(&first, &language, logon.backend));
+    }
+    let key = language.to_ascii_uppercase();
+    if let Some(reason) = refused_languages.get(&key) {
+        return Ok(MsagRead::Failed(reason.clone()));
+    }
+    let mut transport = match (logon.open)(&language) {
+        Ok(transport) => transport,
+        Err(error) => {
+            if Failure::from(&error) == Failure::Authorization {
+                let reason = format!("logon in language {language} was refused: {error}");
+                refused_languages.insert(key, reason.clone());
+                return Ok(MsagRead::Failed(reason));
+            }
+            return Err(read_error(&error));
+        }
+    };
+    let outcome = match msag::fetch(&mut *transport, name) {
+        Ok(class) => Ok(checked_render(&class, &language, logon.backend)),
+        Err(error) => preview_outcome(error),
+    };
+    if let Some(warning) = end_session(&mut *transport) {
+        warnings.push(warning);
+    }
+    outcome
+}
+
+fn checked_render(class: &MessageClass, language: &str, backend: BackendKind) -> MsagRead {
+    if let Err(error) = msag::check_language(class, language, backend) {
+        return MsagRead::Failed(msag_reason(error));
+    }
+    match msag::render(class) {
+        Ok(file) => MsagRead::File(file),
+        Err(message) => MsagRead::Failed(format!("cannot render the message class: {message}")),
+    }
+}
+
+fn preview_outcome(error: PreviewError) -> Result<MsagRead, ReadError> {
+    let read = match error {
+        PreviewError::Failed { failure, message } => ReadError {
+            failure,
+            message,
+            stop: false,
+        },
+        error => return Ok(MsagRead::Failed(msag_reason(error))),
+    };
+    if fatal(&read) {
+        Err(read)
+    } else {
+        Ok(MsagRead::Failed(read.message))
+    }
+}
+
+fn msag_reason(error: PreviewError) -> String {
+    match error {
+        PreviewError::Refused(message) | PreviewError::Rejected(message) => message,
+        PreviewError::Failed { message, .. } => message,
+    }
+}
+
+fn read_error(error: &TransportError) -> ReadError {
+    ReadError {
+        failure: Failure::from(error),
+        message: error.to_string(),
+        stop: false,
+    }
 }
 
 fn object_key(object: &Object, include: Option<IncludeKind>) -> String {

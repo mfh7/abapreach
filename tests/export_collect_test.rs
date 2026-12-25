@@ -3,9 +3,9 @@
 
 mod common;
 
-use abapreach::backend::Failure;
+use abapreach::backend::{BackendKind, Failure};
 use abapreach::operation::delete_adt::Opener;
-use abapreach::operation::export::{CollectError, collect};
+use abapreach::operation::export::{CollectError, LanguageOpener, MasterLogon, collect};
 use abapreach::operation::manifest::Entry;
 use abapreach::operation::session_renewal::RenewingSession;
 use abapreach::policy::Policies;
@@ -61,6 +61,18 @@ fn entry(file: &str, hash: &str) -> Entry {
     }
 }
 
+fn master_logon<'a>(open: &'a mut LanguageOpener<'a>, language: &'a str) -> MasterLogon<'a> {
+    MasterLogon {
+        backend: BackendKind::AdtHttp,
+        language,
+        open,
+    }
+}
+
+fn unused_language() -> Box<LanguageOpener<'static>> {
+    Box::new(|_| Err(TransportError::Protocol("not used".to_owned())))
+}
+
 #[test]
 fn export_collect_keeps_each_source_as_a_file_with_its_hash() {
     let mut transport = package_replies(vec![
@@ -79,8 +91,10 @@ fn export_collect_keeps_each_source_as_a_file_with_its_hash() {
     let mut open: Box<Opener<'_>> =
         Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
     let mut session = RenewingSession::new(&mut transport, &mut *open);
+    let mut language = unused_language();
+    let mut logon = master_logon(&mut *language, "EN");
 
-    let collected = collect(&mut session, "ZPKG", &Policies::default()).unwrap();
+    let collected = collect(&mut session, "ZPKG", &mut logon, &Policies::default()).unwrap();
     drop(session);
 
     assert_eq!(
@@ -161,8 +175,10 @@ fn export_collect_records_failed_parts_and_names_and_reads_on() {
     let mut open: Box<Opener<'_>> =
         Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
     let mut session = RenewingSession::new(&mut transport, &mut *open);
+    let mut language = unused_language();
+    let mut logon = master_logon(&mut *language, "EN");
 
-    let collected = collect(&mut session, "ZPKG", &Policies::default()).unwrap();
+    let collected = collect(&mut session, "ZPKG", &mut logon, &Policies::default()).unwrap();
     drop(session);
 
     assert_eq!(
@@ -216,27 +232,6 @@ fn export_collect_records_failed_parts_and_names_and_reads_on() {
 }
 
 #[test]
-fn export_collect_marks_a_listed_msag_as_not_read() {
-    let mut transport = package_replies(vec![tadir(&[("MSAG", "ZMSG")])]);
-    let mut open: Box<Opener<'_>> =
-        Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
-    let mut session = RenewingSession::new(&mut transport, &mut *open);
-
-    let collected = collect(&mut session, "ZPKG", &Policies::default()).unwrap();
-    drop(session);
-
-    assert_eq!(
-        collected.failed,
-        BTreeMap::from([("MSAG ZMSG".to_owned(), "not read yet".to_owned())])
-    );
-    assert!(collected.objects.is_empty());
-    assert!(collected.files.is_empty());
-    assert!(collected.skipped.is_empty());
-    assert_eq!(transport.calls.len(), 4);
-    transport.assert_finished();
-}
-
-#[test]
 fn export_collect_skips_the_ddic_names_and_counts_other_types() {
     let mut transport = package_replies(vec![
         tadir(&[
@@ -253,8 +248,10 @@ fn export_collect_skips_the_ddic_names_and_counts_other_types() {
     let mut open: Box<Opener<'_>> =
         Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
     let mut session = RenewingSession::new(&mut transport, &mut *open);
+    let mut language = unused_language();
+    let mut logon = master_logon(&mut *language, "EN");
 
-    let collected = collect(&mut session, "ZPKG", &Policies::default()).unwrap();
+    let collected = collect(&mut session, "ZPKG", &mut logon, &Policies::default()).unwrap();
     drop(session);
 
     assert_eq!(
@@ -285,8 +282,10 @@ fn export_collect_ends_on_a_fatal_read() {
     let mut open: Box<Opener<'_>> =
         Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
     let mut session = RenewingSession::new(&mut transport, &mut *open);
+    let mut language = unused_language();
+    let mut logon = master_logon(&mut *language, "EN");
 
-    let error = collect(&mut session, "ZPKG", &Policies::default()).unwrap_err();
+    let error = collect(&mut session, "ZPKG", &mut logon, &Policies::default()).unwrap_err();
     drop(session);
 
     let CollectError::Read(error) = &error else {
@@ -327,8 +326,10 @@ fn export_collect_stops_when_a_session_renewal_fails() {
         }
     });
     let mut session = RenewingSession::new(&mut transport, &mut *open);
+    let mut language = unused_language();
+    let mut logon = master_logon(&mut *language, "EN");
 
-    let error = collect(&mut session, "ZPKG", &Policies::default()).unwrap_err();
+    let error = collect(&mut session, "ZPKG", &mut logon, &Policies::default()).unwrap_err();
     drop(session);
 
     let CollectError::Read(error) = &error else {
