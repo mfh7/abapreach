@@ -261,6 +261,11 @@ fn literal_ok(name: &str) -> bool {
     !name.is_empty() && !name.chars().any(|c| c == '\'' || c.is_control())
 }
 
+/// An own `R3TR` name may hold blanks, as `SICF` paths do, but stays within 40 characters.
+fn r3tr_name(name: &str) -> bool {
+    literal_ok(name) && name.chars().count() <= 40
+}
+
 fn in_list(names: &[String]) -> String {
     names
         .iter()
@@ -311,7 +316,7 @@ pub fn owners(
         let object = entry.object.as_str();
         let name = entry.name.as_str();
         if entry.pgmid == "R3TR" {
-            if is_name(object) && is_name(name) {
+            if is_name(object) && r3tr_name(name) {
                 found[at] = Some(Owner {
                     object: object.to_owned(),
                     name: name.to_owned(),
@@ -460,13 +465,18 @@ pub fn owners(
     }
 
     let mut by_type: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for slot in &mut found {
+    for (entry, slot) in request.entries.iter().zip(&mut found) {
         let Some(owner) = slot.as_ref() else {
             continue;
         };
         let object = owner.object.clone();
         let name = owner.name.clone();
-        if is_name(&object) && is_name(&name) {
+        let name_ok = if entry.pgmid == "R3TR" {
+            r3tr_name(&name)
+        } else {
+            is_name(&name)
+        };
+        if is_name(&object) && name_ok {
             by_type.entry(object).or_default().insert(name);
         } else {
             *slot = None;
@@ -573,9 +583,6 @@ fn mapped_owner(
     groups: &BTreeSet<String>,
     modules: &BTreeMap<String, String>,
 ) -> Option<Owner> {
-    if pgmid == "R3TR" {
-        return (is_name(object) && is_name(name)).then(|| owner_of(object, name));
-    }
     if pgmid != "LIMU" || !literal_ok(name) {
         return None;
     }

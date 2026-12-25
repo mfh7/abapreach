@@ -822,6 +822,44 @@ fn conflicts_split_part_names_and_patterns_within_the_limits() {
 }
 
 #[test]
+fn conflicts_find_an_own_sicf_name_with_blanks_elsewhere() {
+    let sicf = "Z_SICF NAME";
+    let spaced = request(vec![entry("R3TR", "SICF", sicf)]);
+    let mut transport = ScriptedTransport::replies(tadir(&[sicf]));
+    let placed = owners(&mut transport, &spaced, &Policies::default()).unwrap();
+    assert_eq!(placed.whole, [owner("SICF", sicf)]);
+    assert!(placed.not_checked.is_empty());
+    transport.assert_finished();
+
+    let mut replies = tadir(&[sicf]);
+    replies.extend(join![frow("R3TR", "SICF", sicf)]);
+    replies.extend(join![]);
+    let (result, _bodies) = run_bodies(&spaced, replies);
+    assert_eq!(
+        result.lines,
+        [oline(("SICF", sicf), &format!("R3TR SICF {sicf}"))]
+    );
+    assert!(result.not_checked.is_empty() && result.incomplete.is_empty());
+
+    let quoted = "Z'BAD";
+    let long = "Z".repeat(41);
+    let bad = request(vec![
+        entry("R3TR", "SICF", quoted),
+        entry("R3TR", "SICF", &long),
+    ]);
+    let (result, bodies) = run_bodies(&bad, Vec::new());
+    assert!(bodies.is_empty() && result.lines.is_empty());
+    assert!(result.incomplete.is_empty());
+    assert_eq!(
+        result.not_checked,
+        [
+            format!("NOT-CHECKED R3TR SICF {quoted}"),
+            format!("NOT-CHECKED R3TR SICF {long}"),
+        ]
+    );
+}
+
+#[test]
 fn conflicts_at_the_row_limit_are_incomplete_not_empty() {
     let request = request(vec![entry("R3TR", "PROG", "ZPROG")]);
     let held = vec![[OTHER_TR, "R3TR", "PROG", "ZPROG", OTHER, "D", ""]; CLI_MAX_ROWS as usize];
