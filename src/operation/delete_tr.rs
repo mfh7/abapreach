@@ -352,11 +352,11 @@ pub fn execute(
     if checked.hash != plan.objects[0].2 {
         return Err(refused(PLAN_CHANGED));
     }
-    if cancel.is_set() {
-        return Ok(stopped());
-    }
     let (response, lost, read) = {
         let _write = cancel.hold_write();
+        if cancel.is_set() {
+            return Ok(stopped());
+        }
         let (response, lost) = match t.request(Request::delete(format!("{CTS}/{request}"))) {
             Ok(response) => (Some(response), None),
             Err(error) if error.was_sent() => (None, Some(error.to_string())),
