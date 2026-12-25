@@ -268,6 +268,17 @@ struct Proof {
 
 const PARTIAL_HEADER: &str = "PARTIAL: the message class still differs from the file after the PUT as listed below (flag and long text lines: before -> after); check with read before retrying";
 
+fn refused_put_line(sent: Option<&Response>) -> Option<String> {
+    let response = sent?;
+    if (200..300).contains(&response.status) {
+        return None;
+    }
+    Some(match sap_text(response) {
+        Some(text) => format!("PUT failed: HTTP {}: {text}", response.status),
+        None => format!("PUT failed: HTTP {}", response.status),
+    })
+}
+
 fn result_lines(
     report: &mut Vec<String>,
     sent: Option<&Response>,
@@ -280,6 +291,9 @@ fn result_lines(
             report.push(format!(
                 "PARTIAL: outcome unknown, the message class cannot be read back ({reason}); check with read before retrying"
             ));
+            if let Some(line) = refused_put_line(sent) {
+                report.push(line);
+            }
             1
         }
         Ok(back) => {
@@ -296,21 +310,16 @@ fn result_lines(
                 lines.push(format!("hash {}", back.hash));
                 i32::from(!ok)
             } else if back.plan != Plan::default() && back.hash == live_hash && !differs {
-                lines.push(match sent {
-                    Some(response) if !(200..300).contains(&response.status) => {
-                        match sap_text(response) {
-                            Some(text) => format!(
-                                "REJECTED: PUT failed: HTTP {}: {text}",
-                                response.status
-                            ),
-                            None => format!("REJECTED: PUT failed: HTTP {}", response.status),
-                        }
-                    }
-                    _ => "REJECTED: the message class is unchanged after the PUT; check with read before retrying".to_owned(),
+                lines.push(match refused_put_line(sent) {
+                    Some(line) => format!("REJECTED: {line}"),
+                    None => "REJECTED: the message class is unchanged after the PUT; check with read before retrying".to_owned(),
                 });
                 1
             } else {
                 lines.push(PARTIAL_HEADER.to_owned());
+                if let Some(line) = refused_put_line(sent) {
+                    lines.push(line);
+                }
                 if back.plan != Plan::default() {
                     lines.extend(
                         crate::operation::msag_report::report(&back.plan, &Findings::default())

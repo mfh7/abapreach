@@ -2817,7 +2817,66 @@ fn msag_deploy_reports_partial_when_a_long_text_differs_after_the_put() {
     rig.rfc_replies(long_texts(&[]));
     let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
     let want = format!(
-        "deleted 001: \"Old\"\nW: 001: deleted, it has a long text: release 758 removes it, 740 keeps the rows\nlive hash {}\n{PARTIAL}\ndeleted 001: \"Old\"\nlong text 001: E A -> none",
+        "deleted 001: \"Old\"\nW: 001: deleted, it has a long text: release 758 removes it, 740 keeps the rows\nlive hash {}\n{PARTIAL}\nPUT failed: HTTP 403\ndeleted 001: \"Old\"\nlong text 001: E A -> none",
+        rendered(&live).hash
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+}
+
+#[test]
+fn msag_deploy_names_the_refused_put_in_every_partial() {
+    let live = class_with_package("Old");
+    let other = class_with_package("Other");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let refused = "<err><localizedMessage>Class locked by user</localizedMessage></err>";
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h1", true, ""),
+        &live,
+        Ok(Response::text(403, refused)),
+        ok(&other),
+    ));
+    rig.rfc_replies(long_texts(&[]));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "{CHANGED_LINE}\nlive hash {}\n{PARTIAL}\nPUT failed: HTTP 403: Class locked by user\nchanged 001: \"Other\" -> \"New\"",
+        rendered(&live).hash
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h2", true, ""),
+        &live,
+        Ok(Response::text(403, "<exc/>")),
+        Ok(Response::text(500, "<exc/>")),
+    ));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "{CHANGED_LINE}\nlive hash {}\nPARTIAL: outcome unknown, the message class cannot be read back (the message class read answered HTTP 500); check with read before retrying\nPUT failed: HTTP 403",
+        rendered(&live).hash
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+
+    let live = class_of(&[("001", "Old", "true")]);
+    let back = class_of(&[("001", "New", "false")]);
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h3", true, ""),
+        &live,
+        Ok(Response::text(403, refused)),
+        ok(&back),
+    ));
+    rig.rfc_replies(long_texts(&[]));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "{CHANGED_LINE}\nlive hash {}\n{PARTIAL}\nPUT failed: HTTP 403: Class locked by user\nflag 001: selfexplainatory \"true\" -> \"false\"",
         rendered(&live).hash
     );
     assert_exit(&exit, 1, "");
