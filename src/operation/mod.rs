@@ -49,6 +49,7 @@ pub mod runner_template;
 mod runner_trace;
 pub mod runner_tran;
 pub mod search;
+pub mod session_renewal;
 pub mod simulate_ddic;
 pub mod sql;
 pub mod status;
