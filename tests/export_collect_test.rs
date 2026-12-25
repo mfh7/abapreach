@@ -4,9 +4,15 @@
 mod common;
 
 use abapreach::backend::{BackendKind, Failure};
+use abapreach::cli::Owner;
 use abapreach::operation::delete_adt::Opener;
-use abapreach::operation::export::{CollectError, LanguageOpener, MasterLogon, collect};
+use abapreach::operation::export::{
+    CollectError, LanguageOpener, MasterLogon, collect, collect_with,
+};
 use abapreach::operation::manifest::Entry;
+use abapreach::operation::payload::Kind;
+use abapreach::operation::read::ReadError;
+use abapreach::operation::read_ddic::RunnerRead;
 use abapreach::operation::session_renewal::RenewingSession;
 use abapreach::policy::Policies;
 use abapreach::transport::{Response, TransportError};
@@ -270,6 +276,238 @@ fn export_collect_skips_the_ddic_names_and_counts_other_types() {
     assert!(collected.files.is_empty());
     assert!(collected.failed.is_empty());
     assert_eq!(transport.calls.len(), 6);
+    transport.assert_finished();
+}
+
+#[test]
+fn export_collect_writes_the_ddic_objects_of_a_runner_source() {
+    let mut transport = package_replies(vec![tadir(&[
+        ("DTEL", "ZDTEL"),
+        ("DOMA", "ZDOMA"),
+        ("TABL", "ZTABL"),
+        ("TTYP", "ZTTYP"),
+    ])]);
+    let mut open: Box<Opener<'_>> =
+        Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
+    let mut session = RenewingSession::new(&mut transport, &mut *open);
+    let mut language = unused_language();
+    let mut logon = master_logon(&mut *language, "EN");
+    let mut calls = Vec::new();
+    let mut source = |kind: Kind, name: &str, owner: Option<Owner>| {
+        calls.push((kind, name.to_owned(), owner));
+        let (lines, hash) = match kind {
+            Kind::Doma => (
+                vec!["<DOMA>", "  <name>ZDOMA</name>", "</DOMA>"],
+                "1111111111111111111111111111111111111111111111111111111111111111",
+            ),
+            Kind::Dtel => (
+                vec!["<DTEL>", "  <name>ZDTEL</name>", "</DTEL>"],
+                "2222222222222222222222222222222222222222222222222222222222222222",
+            ),
+            Kind::Tabl => (
+                vec!["<TABL>", "  <name>ZTABL</name>", "</TABL>"],
+                "3333333333333333333333333333333333333333333333333333333333333333",
+            ),
+            Kind::Ttyp => (
+                vec!["<TTYP>", "  <name>ZTTYP</name>", "</TTYP>"],
+                "4444444444444444444444444444444444444444444444444444444444444444",
+            ),
+            other => panic!("unexpected kind {}", other.token()),
+        };
+        RunnerRead::Read {
+            lines: lines.into_iter().map(str::to_owned).collect(),
+            hash: hash.to_owned(),
+        }
+    };
+
+    let collected = collect_with(
+        &mut session,
+        "ZPKG",
+        &mut logon,
+        &Policies::default(),
+        Some(&mut source),
+    )
+    .unwrap();
+    drop(source);
+    drop(session);
+
+    assert_eq!(
+        collected.objects,
+        BTreeMap::from([
+            (
+                "DOMA ZDOMA".to_owned(),
+                entry(
+                    "zdoma.doma.xml",
+                    "1111111111111111111111111111111111111111111111111111111111111111",
+                ),
+            ),
+            (
+                "DTEL ZDTEL".to_owned(),
+                entry(
+                    "zdtel.dtel.xml",
+                    "2222222222222222222222222222222222222222222222222222222222222222",
+                ),
+            ),
+            (
+                "TABL ZTABL".to_owned(),
+                entry(
+                    "ztabl.tabl.xml",
+                    "3333333333333333333333333333333333333333333333333333333333333333",
+                ),
+            ),
+            (
+                "TTYP ZTTYP".to_owned(),
+                entry(
+                    "zttyp.ttyp.xml",
+                    "4444444444444444444444444444444444444444444444444444444444444444",
+                ),
+            ),
+        ])
+    );
+    assert_eq!(
+        collected.files,
+        vec![
+            (
+                "zdoma.doma.xml".to_owned(),
+                b"<DOMA>\n  <name>ZDOMA</name>\n</DOMA>\n".to_vec(),
+            ),
+            (
+                "zdtel.dtel.xml".to_owned(),
+                b"<DTEL>\n  <name>ZDTEL</name>\n</DTEL>\n".to_vec(),
+            ),
+            (
+                "ztabl.tabl.xml".to_owned(),
+                b"<TABL>\n  <name>ZTABL</name>\n</TABL>\n".to_vec(),
+            ),
+            (
+                "zttyp.ttyp.xml".to_owned(),
+                b"<TTYP>\n  <name>ZTTYP</name>\n</TTYP>\n".to_vec(),
+            ),
+        ]
+    );
+    assert!(collected.failed.is_empty());
+    assert!(collected.skipped.is_empty());
+    assert_eq!(
+        calls,
+        vec![
+            (Kind::Doma, "ZDOMA".to_owned(), None),
+            (Kind::Dtel, "ZDTEL".to_owned(), None),
+            (Kind::Tabl, "ZTABL".to_owned(), None),
+            (Kind::Ttyp, "ZTTYP".to_owned(), None),
+        ]
+    );
+    assert_eq!(transport.calls.len(), 4);
+    transport.assert_finished();
+}
+
+#[test]
+fn export_collect_records_a_failed_runner_read_and_reads_on() {
+    let mut transport = package_replies(vec![tadir(&[("DTEL", "ZBAD"), ("DTEL", "ZGOOD")])]);
+    let mut open: Box<Opener<'_>> =
+        Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
+    let mut session = RenewingSession::new(&mut transport, &mut *open);
+    let mut language = unused_language();
+    let mut logon = master_logon(&mut *language, "EN");
+    let mut calls = Vec::new();
+    let mut source = |kind: Kind, name: &str, _owner: Option<Owner>| {
+        calls.push((kind, name.to_owned()));
+        match name {
+            "ZBAD" => {
+                RunnerRead::Failed("read DTEL ZBAD: NOT_FOUND (no active version)".to_owned())
+            }
+            "ZGOOD" => RunnerRead::Read {
+                lines: vec!["<DTEL>ZGOOD</DTEL>".to_owned()],
+                hash: "5555555555555555555555555555555555555555555555555555555555555555".to_owned(),
+            },
+            other => panic!("unexpected name {other}"),
+        }
+    };
+
+    let collected = collect_with(
+        &mut session,
+        "ZPKG",
+        &mut logon,
+        &Policies::default(),
+        Some(&mut source),
+    )
+    .unwrap();
+    drop(source);
+    drop(session);
+
+    assert_eq!(
+        collected.failed,
+        BTreeMap::from([(
+            "DTEL ZBAD".to_owned(),
+            "read DTEL ZBAD: NOT_FOUND (no active version)".to_owned(),
+        )])
+    );
+    assert_eq!(
+        collected.objects,
+        BTreeMap::from([(
+            "DTEL ZGOOD".to_owned(),
+            entry(
+                "zgood.dtel.xml",
+                "5555555555555555555555555555555555555555555555555555555555555555",
+            ),
+        )])
+    );
+    assert_eq!(
+        collected.files,
+        vec![(
+            "zgood.dtel.xml".to_owned(),
+            b"<DTEL>ZGOOD</DTEL>\n".to_vec(),
+        )]
+    );
+    assert!(collected.skipped.is_empty());
+    assert_eq!(
+        calls,
+        vec![
+            (Kind::Dtel, "ZBAD".to_owned()),
+            (Kind::Dtel, "ZGOOD".to_owned()),
+        ]
+    );
+    assert_eq!(transport.calls.len(), 4);
+    transport.assert_finished();
+}
+
+#[test]
+fn export_collect_ends_when_the_runner_source_ends_the_run() {
+    let mut transport = package_replies(vec![tadir(&[("DTEL", "ZFIRST"), ("DTEL", "ZSECOND")])]);
+    let mut open: Box<Opener<'_>> =
+        Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
+    let mut session = RenewingSession::new(&mut transport, &mut *open);
+    let mut language = unused_language();
+    let mut logon = master_logon(&mut *language, "EN");
+    let end = ReadError {
+        failure: Failure::Authorization,
+        message: "read DTEL ZFIRST: the runner logon was refused".to_owned(),
+        stop: false,
+    };
+    let expected = end.clone();
+    let mut calls = Vec::new();
+    let mut source = |kind: Kind, name: &str, _owner: Option<Owner>| {
+        calls.push((kind, name.to_owned()));
+        RunnerRead::End(end.clone())
+    };
+
+    let error = collect_with(
+        &mut session,
+        "ZPKG",
+        &mut logon,
+        &Policies::default(),
+        Some(&mut source),
+    )
+    .unwrap_err();
+    drop(source);
+    drop(session);
+
+    assert_eq!(error, CollectError::Read(expected));
+    let CollectError::Read(read) = &error else {
+        panic!("expected a read error: {error:?}");
+    };
+    assert_eq!(read.failure, Failure::Authorization);
+    assert_eq!(calls, vec![(Kind::Dtel, "ZFIRST".to_owned())]);
+    assert_eq!(transport.calls.len(), 4);
     transport.assert_finished();
 }
 

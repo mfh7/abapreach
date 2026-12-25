@@ -2,23 +2,27 @@
 //! source, a class's local includes and a message class read in its master language, then the
 //! package's files and its manifest. A message class takes a GET on the export session to learn
 //! its master language and a second GET in a session opened in that language. Each part carries
-//! its own failure, so one unreadable include leaves the other parts in place. The report of an
-//! export prints each `FAILED <key>: <reason>` and `SKIPPED <TYPE> <count>: <reason>` line, the
-//! `SKIPPED FUGR` line when the package has function groups, and the `SUMMARY:` line with its
-//! counts and folder. A message class in the files adds one warning that they hold the master
-//! language only.
+//! its own failure, so one unreadable include leaves the other parts in place. A runner source
+//! reads the package's `DTEL`, `DOMA`, `TABL` and `TTYP` objects as `<name>.dtel.xml`,
+//! `<name>.doma.xml`, `<name>.tabl.xml` and `<name>.ttyp.xml`; without one those names are skipped
+//! as not read yet. The report of an export prints each `FAILED <key>: <reason>` and
+//! `SKIPPED <TYPE> <count>: <reason>` line, the `SKIPPED FUGR` line when the package has function
+//! groups, and the `SUMMARY:` line with its counts and folder. A message class in the files adds
+//! one warning that they hold the master language only.
 
 use crate::adt::MessageClass;
 use crate::app::end_session;
 use crate::backend::{BackendKind, Failure};
-use crate::cli::{IncludeKind, ObjectKind};
+use crate::cli::{IncludeKind, ObjectKind, Owner};
 use crate::hash::source_hash;
 use crate::operation::dictionary::PreviewError;
 use crate::operation::manifest;
 use crate::operation::mirror;
 use crate::operation::msag::{self, MsagFile};
 use crate::operation::package::{self, Object};
+use crate::operation::payload::Kind;
 use crate::operation::read::{ReadError, ReadProg, ReadTarget, fetch_class_include};
+use crate::operation::read_ddic::RunnerRead;
 use crate::operation::session_renewal::RenewingSession;
 use crate::operation::transport_check::{CheckError, printable};
 use crate::operation::where_used::{Kind as WhereUsedKind, check_plain_name};
@@ -106,6 +110,9 @@ pub struct MasterLogon<'a> {
     pub language: &'a str,
     pub open: &'a mut LanguageOpener<'a>,
 }
+
+/// The runner source of one export: it reads one DDIC object and the caller closes its reader.
+pub type RunnerSource<'a> = dyn FnMut(Kind, &str, Option<Owner>) -> RunnerRead + 'a;
 
 /// One package read into memory: its files, objects, failed and skipped entries, the listing
 /// counts and the `W:` lines of message class sessions whose close failed.
@@ -214,12 +221,28 @@ pub enum ExportError {
 /// file and sends no write. A message class is read in its master language, in a session opened
 /// through `logon` unless RFC SADT already uses that language. Its failed close is one `W:` line in
 /// `warnings`. The command builds the renewing session, reports its `warnings` and ends it, as
-/// `gate` does.
+/// `gate` does. Without a runner source every `DTEL`, `DOMA`, `TABL` and `TTYP` name is skipped as
+/// not read yet; `collect_with` adds the source.
 pub fn collect(
     session: &mut RenewingSession<'_>,
     package: &str,
     logon: &mut MasterLogon<'_>,
     policies: &Policies,
+) -> Result<Collected, CollectError> {
+    collect_with(session, package, logon, policies, None)
+}
+
+/// `collect` with an optional runner source: given one, each `DTEL`, `DOMA`, `TABL` and `TTYP` name
+/// of the listing is asked once in listing order and written as `<name>.dtel.xml`,
+/// `<name>.doma.xml`, `<name>.tabl.xml` or `<name>.ttyp.xml`. A refused file name is one `failed`
+/// entry without asking the source; `RunnerRead::Failed` is one `failed` entry and the next name is
+/// still read; `RunnerRead::End` stops the collection.
+pub fn collect_with(
+    session: &mut RenewingSession<'_>,
+    package: &str,
+    logon: &mut MasterLogon<'_>,
+    policies: &Policies,
+    runner: Option<&mut RunnerSource<'_>>,
 ) -> Result<Collected, CollectError> {
     let listing = package::list(session, package, policies).map_err(CollectError::List)?;
     let mut collected = Collected {
@@ -232,6 +255,7 @@ pub fn collect(
         warnings: Vec::new(),
     };
     let mut refused_languages: BTreeMap<String, String> = BTreeMap::new();
+    let has_runner = runner.is_some();
 
     for failed in &listing.failed {
         collected.failed.insert(
@@ -240,6 +264,9 @@ pub fn collect(
         );
     }
     for (object, names) in &listing.ddic {
+        if has_runner {
+            continue;
+        }
         for name in names {
             collected
                 .skipped
@@ -334,14 +361,59 @@ pub fn collect(
         }
     }
 
+    if let Some(source) = runner {
+        for (object_type, names) in &listing.ddic {
+            let kind = ddic_kind(object_type);
+            for name in names {
+                let object = Object {
+                    object: object_type.clone(),
+                    name: name.clone(),
+                    group: None,
+                };
+                let key = object_key(&object, None);
+                let file = match mirror::file_name(&object, None) {
+                    Ok(file) => file,
+                    Err(reason) => {
+                        collected.failed.insert(key, reason);
+                        continue;
+                    }
+                };
+                match source(kind, name, None) {
+                    RunnerRead::Read { lines, hash } => {
+                        collected.files.push((file.clone(), source_bytes(&lines)));
+                        collected
+                            .objects
+                            .insert(key, manifest::Entry { file, hash });
+                    }
+                    RunnerRead::Failed(reason) => {
+                        collected.failed.insert(key, reason);
+                    }
+                    RunnerRead::End(error) => return Err(CollectError::Read(error)),
+                }
+            }
+        }
+    }
+
     Ok(collected)
+}
+
+fn ddic_kind(object: &str) -> Kind {
+    match object {
+        "DTEL" => Kind::Dtel,
+        "DOMA" => Kind::Doma,
+        "TABL" => Kind::Tabl,
+        "TTYP" => Kind::Ttyp,
+        other => unreachable!("package::list gives only DDIC types: {other}"),
+    }
 }
 
 /// Writes one export of `package` below `dir`: first the folder check, then the whole package read,
 /// then its files and manifest. A failed folder check sends no request and leaves the disk alone.
 /// A failed collection writes nothing, even with `force`, so an existing export stays as it was. A
 /// failed write leaves no manifest. The warnings of the message class sessions come before those
-/// of the manifest. `passed` is false exactly when an object failed.
+/// of the manifest. `passed` is false exactly when an object failed. Without a runner source the
+/// manifest says `runner` is false and the DDIC objects are skipped; `export_package_with` adds
+/// the source, which writes those DDIC XML files and marks the manifest `runner` true.
 #[allow(clippy::too_many_arguments)]
 pub fn export_package(
     session: &mut RenewingSession<'_>,
@@ -353,8 +425,38 @@ pub fn export_package(
     logon: &mut MasterLogon<'_>,
     policies: &Policies,
 ) -> Result<Exported, ExportError> {
+    export_package_with(
+        session,
+        package,
+        dir,
+        force,
+        conn,
+        exported_at,
+        logon,
+        policies,
+        None,
+    )
+}
+
+/// `export_package` with an optional runner source for the package's `DTEL`, `DOMA`, `TABL` and
+/// `TTYP` objects. The manifest `runner` is true exactly when a source is given; `text` stays
+/// false.
+#[allow(clippy::too_many_arguments)]
+pub fn export_package_with(
+    session: &mut RenewingSession<'_>,
+    package: &str,
+    dir: &Path,
+    force: bool,
+    conn: &str,
+    exported_at: &str,
+    logon: &mut MasterLogon<'_>,
+    policies: &Policies,
+    runner: Option<&mut RunnerSource<'_>>,
+) -> Result<Exported, ExportError> {
     let folder = mirror::folder(dir, package, force).map_err(ExportError::Folder)?;
-    let collected = collect(session, package, logon, policies).map_err(ExportError::Collect)?;
+    let has_runner = runner.is_some();
+    let collected =
+        collect_with(session, package, logon, policies, runner).map_err(ExportError::Collect)?;
     let name = package::package_name(package).map_err(|error| match error {
         CheckError::Stop(message) | CheckError::Unusable(message) => ExportError::Folder(message),
         CheckError::Read(error) => {
@@ -367,7 +469,7 @@ pub fn export_package(
         conn: conn.to_owned(),
         package: name,
         exported_at: exported_at.to_owned(),
-        runner: false,
+        runner: has_runner,
         text: false,
         objects: collected.objects,
         failed: collected.failed,

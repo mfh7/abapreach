@@ -1,5 +1,6 @@
 //! Package export file names, the export folder of a package and a replacement write that leaves
-//! no temporary file behind.
+//! no temporary file behind. The names cover the ABAP source files, message class XML and the DDIC
+//! XML files `DTEL`, `DOMA`, `TABL` and `TTYP`.
 
 use crate::cli::IncludeKind;
 use crate::hash::validate_name;
@@ -16,9 +17,10 @@ const RESERVED: [&str; 22] = [
 ];
 
 /// The file name of one object: `<name>.prog.abap`, `<name>.intf.abap`, `<name>.clas.abap` or
-/// `<name>.clas.<include>.abap`, `<group>.fugr.<fm>.abap` and `<name>.msag.xml`. Names are lower
-/// case and `/` becomes `#`. An unknown type, an include outside a class, a function module without
-/// a group, an invalid name and a Windows reserved stem are `Err`.
+/// `<name>.clas.<include>.abap`, `<group>.fugr.<fm>.abap`, `<name>.msag.xml` and
+/// `<name>.<dtel|doma|tabl|ttyp>.xml`. Names are lower case and `/` becomes `#`. An unknown type,
+/// an include outside a class, a function module without a group, an invalid name and a Windows
+/// reserved stem are `Err`.
 pub fn file_name(object: &Object, include: Option<IncludeKind>) -> Result<String, String> {
     if include.is_some() && object.object != "CLAS" {
         return Err(format!(
@@ -28,7 +30,7 @@ pub fn file_name(object: &Object, include: Option<IncludeKind>) -> Result<String
     }
 
     match object.object.as_str() {
-        "PROG" | "INTF" | "CLAS" | "MSAG" => {
+        "PROG" | "INTF" | "CLAS" | "MSAG" | "DTEL" | "DOMA" | "TABL" | "TTYP" => {
             validate_name(&object.name)?;
             let stem = file_part(&object.name);
             reserved_stem(&stem)?;
@@ -36,6 +38,10 @@ pub fn file_name(object: &Object, include: Option<IncludeKind>) -> Result<String
                 "PROG" => Ok(format!("{stem}.prog.abap")),
                 "INTF" => Ok(format!("{stem}.intf.abap")),
                 "MSAG" => Ok(format!("{stem}.msag.xml")),
+                "DTEL" => Ok(format!("{stem}.dtel.xml")),
+                "DOMA" => Ok(format!("{stem}.doma.xml")),
+                "TABL" => Ok(format!("{stem}.tabl.xml")),
+                "TTYP" => Ok(format!("{stem}.ttyp.xml")),
                 _ => {
                     let suffix = match include {
                         None => "clas",

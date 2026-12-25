@@ -68,6 +68,14 @@ fn mirror_names_files_as_check_reads_them() {
             "#ns#zfg.fugr.z_func.abap",
         ),
         (object("MSAG", "ZMSG", None), None, "zmsg.msag.xml"),
+        (object("DTEL", "ZDTEL", None), None, "zdtel.dtel.xml"),
+        (
+            object("DOMA", "/NS/ZDOMA", None),
+            None,
+            "#ns#zdoma.doma.xml",
+        ),
+        (object("TABL", "ZTABL", None), None, "ztabl.tabl.xml"),
+        (object("TTYP", "ZTTYP", None), None, "zttyp.ttyp.xml"),
     ];
 
     for (item, include, expected) in &cases {

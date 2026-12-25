@@ -4,11 +4,15 @@
 mod common;
 
 use abapreach::backend::{BackendKind, Failure};
+use abapreach::cli::Owner;
 use abapreach::operation::delete_adt::Opener;
 use abapreach::operation::export::{
     CollectError, ExportError, Exported, LanguageOpener, MasterLogon, export_package,
+    export_package_with,
 };
 use abapreach::operation::manifest::{self, Entry, FILE, Manifest};
+use abapreach::operation::payload::Kind;
+use abapreach::operation::read_ddic::RunnerRead;
 use abapreach::operation::session_renewal::RenewingSession;
 use abapreach::policy::Policies;
 use abapreach::transport::{Response, TransportError};
@@ -158,6 +162,77 @@ fn export_package_writes_the_files_and_the_manifest() {
         expected
     );
     assert_eq!(transport.calls.len(), 5);
+    transport.assert_finished();
+}
+
+#[test]
+fn export_write_marks_a_runner_run_in_the_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut transport = package_replies(vec![tadir(&[("DTEL", "ZDTEL")])]);
+    let hash = "6666666666666666666666666666666666666666666666666666666666666666";
+    let mut source = |kind: Kind, name: &str, owner: Option<Owner>| {
+        assert_eq!(kind, Kind::Dtel);
+        assert_eq!(name, "ZDTEL");
+        assert_eq!(owner, None);
+        RunnerRead::Read {
+            lines: vec![
+                "<DTEL>".to_owned(),
+                "  <name>ZDTEL</name>".to_owned(),
+                "</DTEL>".to_owned(),
+            ],
+            hash: hash.to_owned(),
+        }
+    };
+    let mut open: Box<Opener<'_>> =
+        Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
+    let mut session = RenewingSession::new(&mut transport, &mut *open);
+    let mut language: Box<LanguageOpener<'_>> =
+        Box::new(|_| Err(TransportError::Protocol("not used".to_owned())));
+    let mut logon = MasterLogon {
+        backend: BackendKind::AdtHttp,
+        language: "EN",
+        open: &mut *language,
+    };
+
+    let exported = export_package_with(
+        &mut session,
+        "ZPKG",
+        dir.path(),
+        false,
+        "DEV_100",
+        "2026-01-01T00:00:00Z",
+        &mut logon,
+        &Policies::default(),
+        Some(&mut source),
+    )
+    .unwrap();
+    drop(session);
+
+    assert!(exported.manifest.runner);
+    assert!(!exported.manifest.text);
+    assert!(exported.passed);
+    assert!(exported.manifest.skipped.is_empty());
+    assert!(exported.manifest.failed.is_empty());
+    assert_eq!(
+        exported.manifest.objects,
+        BTreeMap::from([(
+            "DTEL ZDTEL".to_owned(),
+            Entry {
+                file: "zdtel.dtel.xml".to_owned(),
+                hash: hash.to_owned(),
+            },
+        )])
+    );
+    let folder = dir.path().join("zpkg");
+    assert_eq!(
+        fs::read(folder.join("zdtel.dtel.xml")).unwrap(),
+        b"<DTEL>\n  <name>ZDTEL</name>\n</DTEL>\n"
+    );
+    assert_eq!(
+        manifest::parse(&fs::read(folder.join(FILE)).unwrap()).unwrap(),
+        exported.manifest
+    );
+    assert_eq!(transport.calls.len(), 4);
     transport.assert_finished();
 }
 
