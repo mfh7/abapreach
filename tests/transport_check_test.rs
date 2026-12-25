@@ -6,7 +6,9 @@ use abapreach::backend::Failure;
 use abapreach::operation::dictionary::PreviewError;
 use abapreach::operation::read_table::CLI_MAX_ROWS;
 use abapreach::operation::sql::FREESTYLE_URI;
-use abapreach::operation::transport_check::{CheckError, Entry, read_request};
+use abapreach::operation::transport_check::{
+    CheckError, Entry, Owner, Owners, Part, Request, owners, read_request,
+};
 use abapreach::policy::Policies;
 use abapreach::transport::{Response, TransportError};
 use common::{ScriptedTransport, preview};
@@ -65,6 +67,57 @@ fn e071(rows: &[(&str, &str, &str, &str)]) -> Reply {
         ("OBJECT", &object),
         ("OBJ_NAME", &name),
     ]))
+}
+
+fn rows(columns: &[(&str, &[&str])]) -> Reply {
+    let cells: Vec<Vec<Option<&str>>> = columns
+        .iter()
+        .map(|(_, values)| values.iter().map(|value| Some(*value)).collect())
+        .collect();
+    let named: Vec<(&str, &[Option<&str>])> = columns
+        .iter()
+        .zip(&cells)
+        .map(|((name, _), values)| (*name, values.as_slice()))
+        .collect();
+    ok(preview(&named))
+}
+
+fn empty(columns: &[&str]) -> Reply {
+    let columns: Vec<(&str, &[&str])> = columns.iter().map(|name| (*name, &[][..])).collect();
+    rows(&columns)
+}
+
+fn entry(pgmid: &str, object: &str, name: &str) -> Entry {
+    Entry {
+        pgmid: pgmid.to_owned(),
+        object: object.to_owned(),
+        name: name.to_owned(),
+        holder: TR.to_owned(),
+    }
+}
+
+fn request(entries: Vec<Entry>) -> Request {
+    Request {
+        lines: Vec::new(),
+        own: vec![TR.to_owned()],
+        entries,
+        incomplete: Vec::new(),
+    }
+}
+
+fn owner(object: &str, name: &str) -> Owner {
+    Owner {
+        object: object.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+fn part(object: &str, name: &str, owner_object: &str, owner_name: &str) -> Part {
+    Part {
+        object: object.to_owned(),
+        name: name.to_owned(),
+        owner: owner(owner_object, owner_name),
+    }
 }
 
 fn freestyle_bodies(transport: &ScriptedTransport) -> Vec<String> {
@@ -285,6 +338,231 @@ fn request_read_at_the_row_limit_is_incomplete_and_a_failed_query_keeps_its_fail
     ]);
 
     let error = read_request(&mut transport, TR, &Policies::default()).unwrap_err();
+
+    match error {
+        CheckError::Read(PreviewError::Failed { failure, .. }) => {
+            assert_eq!(failure, Failure::Authorization);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(transport.calls.len(), 2);
+    transport.assert_finished();
+}
+
+#[test]
+fn owners_place_each_own_entry_on_its_object() {
+    let meth = format!("{:<30}CM001", "ZCL_SPACE");
+    let include = format!("{:=<30}CM001", "ZCL_POOL");
+    let request = request(vec![
+        entry("LIMU", "METH", &meth),
+        entry("LIMU", "REPS", &include),
+        entry("LIMU", "DYNP", "SAPLZFG 0100"),
+        entry("LIMU", "WAPP", "ZWAPP_ONE"),
+        entry("LIMU", "FUNC", "Z_FUNC"),
+    ]);
+    let mut transport = ScriptedTransport::replies(vec![
+        dd02l("TFDIR"),
+        rows(&[("FUNCNAME", &["Z_FUNC"]), ("PNAME", &["/NS/SAPLZG"])]),
+        dd02l("TLIBG"),
+        rows(&[("AREA", &["ZFG"])]),
+        dd02l("TADIR"),
+        rows(&[("OBJ_NAME", &["ZCL_POOL", "ZCL_SPACE"])]),
+        dd02l("TADIR"),
+        rows(&[("OBJ_NAME", &["/NS/ZG", "ZFG"])]),
+        dd02l("TADIR"),
+        rows(&[("OBJ_NAME", &["ZWAPP_ONE"])]),
+    ]);
+
+    let result = owners(&mut transport, &request, &Policies::default()).unwrap();
+
+    assert_eq!(
+        result,
+        Owners {
+            whole: Vec::new(),
+            parts: vec![
+                part("DYNP", "SAPLZFG 0100", "FUGR", "ZFG"),
+                part("FUNC", "Z_FUNC", "FUGR", "/NS/ZG"),
+                part("METH", &meth, "CLAS", "ZCL_SPACE"),
+                part("REPS", &include, "CLAS", "ZCL_POOL"),
+                part("WAPP", "ZWAPP_ONE", "WAPA", "ZWAPP_ONE"),
+            ],
+            groups: vec!["ZFG".to_owned()],
+            not_checked: Vec::new(),
+            incomplete: Vec::new(),
+        }
+    );
+    assert_eq!(
+        freestyle_bodies(&transport),
+        [
+            "SELECT FUNCNAME, PNAME FROM TFDIR WHERE FUNCNAME IN ( 'Z_FUNC' )".to_owned(),
+            "SELECT AREA FROM TLIBG WHERE AREA IN ( 'ZFG' )".to_owned(),
+            "SELECT OBJ_NAME FROM TADIR WHERE PGMID = 'R3TR' AND OBJECT = 'CLAS' AND OBJ_NAME IN ( 'ZCL_POOL', 'ZCL_SPACE' )".to_owned(),
+            "SELECT OBJ_NAME FROM TADIR WHERE PGMID = 'R3TR' AND OBJECT = 'FUGR' AND OBJ_NAME IN ( '/NS/ZG', 'ZFG' )".to_owned(),
+            "SELECT OBJ_NAME FROM TADIR WHERE PGMID = 'R3TR' AND OBJECT = 'WAPA' AND OBJ_NAME IN ( 'ZWAPP_ONE' )".to_owned(),
+        ]
+    );
+    transport.assert_finished();
+}
+
+#[test]
+fn owners_print_every_unplaced_entry_as_not_checked() {
+    let request = request(vec![
+        entry("R3TR", "TABU", "ZTAB"),
+        entry("R3TR", "PROG", "ZPROG"),
+        entry("LIMU", "COMM", "ZCL_A"),
+        entry("LIMU", "METH", "ZCL'BAD"),
+        entry("LIMU", "FUNC", "ZMISSING"),
+        entry("LIMU", "REPS", "ZINC"),
+    ]);
+    let mut transport = ScriptedTransport::replies(vec![
+        dd02l("TFDIR"),
+        empty(&["FUNCNAME", "PNAME"]),
+        dd02l("TADIR"),
+        rows(&[("OBJ_NAME", &["ZPROG"])]),
+        dd02l("TADIR"),
+        empty(&["OBJ_NAME"]),
+    ]);
+
+    let result = owners(&mut transport, &request, &Policies::default()).unwrap();
+
+    assert_eq!(result.whole, [owner("PROG", "ZPROG")]);
+    assert!(result.parts.is_empty());
+    assert!(result.groups.is_empty());
+    assert_eq!(
+        result.not_checked,
+        [
+            "NOT-CHECKED LIMU COMM ZCL_A".to_owned(),
+            "NOT-CHECKED LIMU FUNC ZMISSING".to_owned(),
+            "NOT-CHECKED LIMU METH ZCL'BAD".to_owned(),
+            "NOT-CHECKED LIMU REPS ZINC".to_owned(),
+            "NOT-CHECKED R3TR TABU ZTAB".to_owned(),
+        ]
+    );
+    assert!(result.incomplete.is_empty());
+    assert_eq!(
+        freestyle_bodies(&transport),
+        [
+            "SELECT FUNCNAME, PNAME FROM TFDIR WHERE FUNCNAME IN ( 'ZMISSING' )".to_owned(),
+            "SELECT OBJ_NAME FROM TADIR WHERE PGMID = 'R3TR' AND OBJECT = 'PROG' AND OBJ_NAME IN ( 'ZINC', 'ZPROG' )".to_owned(),
+            "SELECT OBJ_NAME FROM TADIR WHERE PGMID = 'R3TR' AND OBJECT = 'TABU' AND OBJ_NAME IN ( 'ZTAB' )".to_owned(),
+        ]
+    );
+    transport.assert_finished();
+}
+
+#[test]
+fn owners_split_long_name_lists_into_statements_within_the_limits() {
+    let functions: Vec<String> = (0..31).map(|index| format!("ZF{index:028}")).collect();
+    let includes: Vec<String> = (0..31).map(|index| format!("SAPL{index:036}")).collect();
+    let groups: Vec<String> = (0..31).map(|index| format!("{index:036}")).collect();
+    let mut entries = Vec::new();
+    for name in &functions {
+        entries.push(entry("LIMU", "FUNC", name));
+    }
+    for name in &includes {
+        entries.push(entry("LIMU", "REPS", name));
+    }
+    let request = request(entries);
+    let mut replies = Vec::new();
+    for _ in 0..2 {
+        replies.push(dd02l("TFDIR"));
+        replies.push(empty(&["FUNCNAME", "PNAME"]));
+    }
+    for _ in 0..2 {
+        replies.push(dd02l("TLIBG"));
+        replies.push(empty(&["AREA"]));
+    }
+    for _ in 0..2 {
+        replies.push(dd02l("TADIR"));
+        replies.push(empty(&["OBJ_NAME"]));
+    }
+    let mut transport = ScriptedTransport::replies(replies);
+
+    let result = owners(&mut transport, &request, &Policies::default()).unwrap();
+
+    assert!(result.whole.is_empty());
+    assert!(result.parts.is_empty());
+    assert!(result.groups.is_empty());
+    assert!(result.incomplete.is_empty());
+    assert_eq!(result.not_checked.len(), functions.len() + includes.len());
+    assert!(
+        result
+            .not_checked
+            .iter()
+            .all(|line| line.starts_with("NOT-CHECKED "))
+    );
+    let list = |names: &[String]| {
+        names
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let expected = vec![
+        format!(
+            "SELECT FUNCNAME, PNAME FROM TFDIR WHERE FUNCNAME IN ( {} )",
+            list(&functions[..30])
+        ),
+        format!(
+            "SELECT FUNCNAME, PNAME FROM TFDIR WHERE FUNCNAME IN ( {} )",
+            list(&functions[30..])
+        ),
+        format!(
+            "SELECT AREA FROM TLIBG WHERE AREA IN ( {} )",
+            list(&groups[..30])
+        ),
+        format!(
+            "SELECT AREA FROM TLIBG WHERE AREA IN ( {} )",
+            list(&groups[30..])
+        ),
+        format!(
+            "SELECT OBJ_NAME FROM TADIR WHERE PGMID = 'R3TR' AND OBJECT = 'PROG' AND OBJ_NAME IN ( {} )",
+            list(&includes[..30])
+        ),
+        format!(
+            "SELECT OBJ_NAME FROM TADIR WHERE PGMID = 'R3TR' AND OBJECT = 'PROG' AND OBJ_NAME IN ( {} )",
+            list(&includes[30..])
+        ),
+    ];
+    let bodies = freestyle_bodies(&transport);
+    let unwrapped: Vec<String> = bodies
+        .iter()
+        .map(|body| body.replace("\r\n", " "))
+        .collect();
+    assert_eq!(unwrapped, expected);
+    for body in &bodies {
+        assert!(body.len() < 1500, "statement too long: {}", body.len());
+    }
+    transport.assert_finished();
+}
+
+#[test]
+fn owners_at_the_row_limit_are_incomplete_and_a_failed_lookup_keeps_its_class() {
+    let request = request(vec![entry("R3TR", "PROG", "ZPROG")]);
+    let count = CLI_MAX_ROWS as usize;
+    let names: Vec<Option<&str>> = vec![Some("ZPROG"); count];
+    let full = ok(preview(&[("OBJ_NAME", names.as_slice())]));
+    let mut transport = ScriptedTransport::replies(vec![dd02l("TADIR"), full]);
+
+    let result = owners(&mut transport, &request, &Policies::default()).unwrap();
+
+    assert_eq!(result.whole, [owner("PROG", "ZPROG")]);
+    assert!(result.not_checked.is_empty());
+    assert_eq!(
+        result.incomplete,
+        [format!(
+            "TADIR: the reply reached the {CLI_MAX_ROWS} row limit"
+        )]
+    );
+    assert_eq!(transport.calls.len(), 2);
+    transport.assert_finished();
+
+    let mut transport = ScriptedTransport::replies(vec![
+        dd02l("TADIR"),
+        Err(TransportError::Authorization("logon refused".to_owned())),
+    ]);
+
+    let error = owners(&mut transport, &request, &Policies::default()).unwrap_err();
 
     match error {
         CheckError::Read(PreviewError::Failed { failure, .. }) => {

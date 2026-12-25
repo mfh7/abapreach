@@ -181,7 +181,7 @@ fn owner(
 
 /// The class or interface of a pool include: the pool name padded with `=` to 30 characters,
 /// followed by a pool suffix. A 30-character pool name has no padding and is not recognized.
-fn pool_owner(include: &str) -> Option<(&'static str, String)> {
+pub(crate) fn pool_owner(include: &str) -> Option<(&'static str, String)> {
     let head = include.get(..POOL_NAME_WIDTH)?;
     let suffix = &include[POOL_NAME_WIDTH..];
     let name = head.trim_end_matches('=');
@@ -205,7 +205,7 @@ fn pool_owner(include: &str) -> Option<(&'static str, String)> {
 
 /// The function group a program or include could belong to: `SAPL<FG>` or `L<FG>xxx`, with an
 /// optional namespace. Only `TLIBG` decides whether the group exists.
-fn group_candidate(name: &str) -> Option<String> {
+pub(crate) fn group_candidate(name: &str) -> Option<String> {
     if !is_name(name) {
         return None;
     }
@@ -230,7 +230,7 @@ fn group_candidate(name: &str) -> Option<String> {
 }
 
 /// A name that may sit in a literal of a lookup: letters, digits, `_` and `/`.
-fn is_name(name: &str) -> bool {
+pub(crate) fn is_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 40
         && name
