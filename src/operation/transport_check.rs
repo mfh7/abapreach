@@ -15,6 +15,13 @@ const E070: &str = "E070";
 const E07T: &str = "E07T";
 const E071: &str = "E071";
 const OWNER_CHUNK: usize = 30;
+const PART_CHUNK: usize = 14;
+const PATTERN_CHUNK: usize = 20;
+const COLS: &[&str] = &[
+    "TRKORR", "PGMID", "OBJECT", "OBJ_NAME", "AS4USER", "TRSTATUS", "STRKORR",
+];
+type Names = BTreeMap<String, BTreeSet<String>>;
+const CONFLICT_HEAD: &str = "SELECT E071~TRKORR, E071~PGMID, E071~OBJECT, E071~OBJ_NAME, E070~AS4USER, E070~TRSTATUS, E070~STRKORR FROM E071 INNER JOIN E070 ON E071~TRKORR = E070~TRKORR WHERE E070~TRSTATUS IN ( 'D', 'L' ) AND";
 
 /// Why the request could not be read.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,6 +65,12 @@ fn values(data: &TableData, name: &str) -> Result<Vec<String>, CheckError> {
         .iter()
         .map(|row| row[index].trim().to_owned())
         .collect())
+}
+
+fn printable(line: &str) -> String {
+    line.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 fn statement(
@@ -175,17 +188,17 @@ pub fn read_request(
         head_line.push(' ');
         head_line.push_str(&description);
     }
-    lines.push(head_line);
+    lines.push(printable(&head_line));
     for (task, task_owner, task_status) in &tasks {
-        lines.push(format!(
+        lines.push(printable(&format!(
             "TASK {task} owner={task_owner} status={task_status}"
-        ));
+        )));
     }
     if !matches!(status[head].as_str(), "D" | "L") {
-        lines.push(format!(
+        lines.push(printable(&format!(
             "W: request {number} has status {}, not D or L",
             status[head]
-        ));
+        )));
     }
 
     let mut own = Vec::with_capacity(tasks.len() + 1);
@@ -230,10 +243,10 @@ pub fn read_request(
         })
         .collect();
     for entry in &entries {
-        lines.push(format!(
+        lines.push(printable(&format!(
             "OBJECT {} {} {} task={}",
             entry.pgmid, entry.object, entry.name, entry.holder
-        ));
+        )));
     }
 
     Ok(Request {
@@ -501,10 +514,10 @@ pub fn owners(
                 });
             }
             _ => {
-                not_checked.insert(format!(
+                not_checked.insert(printable(&format!(
                     "NOT-CHECKED {} {} {}",
                     entry.pgmid, entry.object, entry.name
-                ));
+                )));
             }
         }
     }
@@ -515,5 +528,294 @@ pub fn owners(
         groups: groups.into_iter().collect(),
         not_checked: not_checked.into_iter().collect(),
         incomplete,
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Conflicts {
+    pub lines: Vec<String>,
+    pub not_checked: Vec<String>,
+    pub incomplete: Vec<String>,
+}
+
+fn owner_of(object: &str, name: &str) -> Owner {
+    Owner {
+        object: object.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+fn sapl_program(group: &str) -> String {
+    let split = group.strip_prefix('/').and_then(|r| r.split_once('/'));
+    match split {
+        Some((space, local)) => format!("/{space}/SAPL{local}"),
+        None => format!("SAPL{group}"),
+    }
+}
+
+fn owner_patterns(owner: &Owner) -> Vec<String> {
+    let mut p = vec![format!("{}%", owner.name)];
+    if owner.object == "FUGR" {
+        let (pre, local) = match owner.name.rsplit_once('/') {
+            Some((space, local)) if space.starts_with('/') => (format!("{space}/"), local),
+            Some(_) => return p,
+            None => (String::new(), owner.name.as_str()),
+        };
+        p.extend([format!("{pre}SAPL{local}%"), format!("{pre}L{local}%")]);
+    }
+    p
+}
+
+fn mapped_owner(
+    pgmid: &str,
+    object: &str,
+    name: &str,
+    groups: &BTreeSet<String>,
+    modules: &BTreeMap<String, String>,
+) -> Option<Owner> {
+    if pgmid == "R3TR" {
+        return (is_name(object) && is_name(name)).then(|| owner_of(object, name));
+    }
+    if pgmid != "LIMU" || !literal_ok(name) {
+        return None;
+    }
+    let group = |c: Option<String>| c.filter(|g| groups.contains(g));
+    match object {
+        "METH" | "CPUB" | "CPRO" | "CPRI" | "CLSD" | "CINC" => {
+            let class: String = name.chars().take(30).collect();
+            simple_owner("CLAS", class.trim_end_matches([' ', '=']))
+        }
+        "REPS" | "REPT" => match pool_owner(name) {
+            Some((kind, owner_name)) => Some(owner_of(kind, &owner_name)),
+            None if is_name(name) => Some(
+                group(group_candidate(name))
+                    .map_or_else(|| owner_of("PROG", name), |g| owner_of("FUGR", &g)),
+            ),
+            None => None,
+        },
+        "DYNP" | "CUAD" => {
+            let word = first_word(name).filter(|w| is_name(w))?;
+            let owner = group(sapl_group(word));
+            Some(owner.map_or_else(|| owner_of("PROG", word), |g| owner_of("FUGR", &g)))
+        }
+        "FUNC" if name.chars().count() <= 30 => modules.get(name).map(|g| owner_of("FUGR", g)),
+        "FUNC" => None,
+        "MESS" if name.chars().count() > 3 => {
+            let cut: String = name.chars().take(name.chars().count() - 3).collect();
+            simple_owner("MSAG", cut.trim_end())
+        }
+        "MESS" => None,
+        "WAPP" => simple_owner("WAPA", name.chars().take(30).collect::<String>().trim()),
+        "DOMD" => simple_owner("DOMA", name),
+        "DTED" => simple_owner("DTEL", name),
+        "TABD" | "TABT" => simple_owner("TABL", name),
+        "VIED" => simple_owner("VIEW", name),
+        "TTYD" => simple_owner("TTYP", name),
+        _ => None,
+    }
+}
+
+struct Scan<'a> {
+    own: &'a [String],
+    whole: &'a BTreeSet<Owner>,
+    owners: &'a BTreeSet<Owner>,
+    parts: &'a BTreeMap<(String, String), Owner>,
+    groups: &'a BTreeSet<String>,
+    modules: &'a BTreeMap<String, String>,
+    lines: BTreeSet<String>,
+    not_checked: BTreeSet<String>,
+}
+
+impl Scan<'_> {
+    fn consider(&mut self, cols: &[Vec<String>], at: usize, third: bool) {
+        let r = [0, 1, 2, 3, 4, 5, 6].map(|n| cols[n][at].as_str());
+        let (tr, pgmid, object, name, user, status, parent) =
+            (r[0], r[1], r[2], r[3], r[4], r[5], r[6]);
+        if self.own.iter().any(|n| n.eq_ignore_ascii_case(tr)) {
+            return;
+        }
+        let request = if parent.is_empty() { tr } else { parent };
+        let owner = if pgmid == "R3TR" {
+            let owner = owner_of(object, name);
+            self.owners.contains(&owner).then_some(owner)
+        } else if pgmid != "LIMU" {
+            None
+        } else if let Some(owner) = self.parts.get(&(object.to_owned(), name.to_owned())) {
+            Some(owner.clone())
+        } else if object == "FUNC"
+            && let Some(g) = self.modules.get(name)
+        {
+            Some(owner_of("FUGR", g))
+        } else {
+            mapped_owner(pgmid, object, name, self.groups, self.modules)
+                .filter(|o| self.whole.contains(o))
+        };
+        if let Some(owner) = owner {
+            let line = format!(
+                "CONFLICT R3TR {} {} in={tr} request={request} owner={user} status={status} via={pgmid} {object} {name}",
+                owner.object, owner.name
+            );
+            self.lines.insert(printable(&line));
+            return;
+        }
+        if !third {
+            return;
+        }
+        let word = name.split([' ', '=']).next().unwrap_or_default();
+        if word.is_empty() || !self.whole.iter().any(|o| o.name == word) {
+            return;
+        }
+        if mapped_owner(pgmid, object, name, self.groups, self.modules).is_some() {
+            return;
+        }
+        let line = format!("NOT-CHECKED {pgmid} {object} {name} request={request}");
+        self.not_checked.insert(printable(&line));
+    }
+}
+
+fn rows(
+    t: &mut dyn SadtTransport,
+    p: &Policies,
+    inc: &mut Vec<String>,
+    scan: &mut Scan<'_>,
+    text: &str,
+    third: bool,
+) -> Result<(), CheckError> {
+    let data = statement(t, E071, text, p, inc)?;
+    let cols: Vec<Vec<_>> = COLS
+        .iter()
+        .map(|n| values(&data, n))
+        .collect::<Result<_, _>>()?;
+    for at in 0..cols[0].len() {
+        scan.consider(&cols, at, third);
+    }
+    Ok(())
+}
+
+fn named(
+    t: &mut dyn SadtTransport,
+    p: &Policies,
+    inc: &mut Vec<String>,
+    scan: &mut Scan<'_>,
+    pgmid: &str,
+    map: Names,
+    chunk: usize,
+) -> Result<(), CheckError> {
+    for (object, names) in map {
+        let names: Vec<String> = names.into_iter().filter(|n| literal_ok(n)).collect();
+        for part in names.chunks(chunk) {
+            let text = format!(
+                "{CONFLICT_HEAD} E071~PGMID = '{pgmid}' AND E071~OBJECT = '{object}' AND E071~OBJ_NAME IN ({})",
+                in_list(part)
+            );
+            rows(t, p, inc, scan, &text, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Finds the objects of the request that other open requests and tasks also hold.
+pub fn object_conflicts(
+    transport: &mut dyn SadtTransport,
+    request: &Request,
+    policies: &Policies,
+) -> Result<Conflicts, CheckError> {
+    let owners = owners(transport, request, policies)?;
+    let mut inc = owners.incomplete;
+    let whole: BTreeSet<Owner> = owners.whole.into_iter().collect();
+    let mut all_owners = whole.clone();
+    let mut parts = BTreeMap::new();
+    for part in owners.parts {
+        all_owners.insert(part.owner.clone());
+        parts.insert((part.object, part.name), part.owner);
+    }
+    let whole_fugr: BTreeSet<String> = whole
+        .iter()
+        .filter(|o| o.object == "FUGR")
+        .map(|o| o.name.clone())
+        .collect();
+    let mut groups: BTreeSet<String> = owners.groups.into_iter().collect();
+    groups.extend(whole_fugr.iter().cloned());
+
+    let mut modules = BTreeMap::new();
+    let programs: Vec<String> = whole_fugr.iter().map(|g| sapl_program(g)).collect();
+    for chunk in programs.chunks(OWNER_CHUNK) {
+        let text = format!(
+            "SELECT FUNCNAME, PNAME FROM TFDIR WHERE PNAME IN ({})",
+            in_list(chunk)
+        );
+        let data = statement(transport, "TFDIR", &text, policies, &mut inc)?;
+        let (funcs, pnames) = (values(&data, "FUNCNAME")?, values(&data, "PNAME")?);
+        for (func, pname) in funcs.iter().zip(&pnames) {
+            if let Some(g) = sapl_group(pname)
+                && whole_fugr.contains(&g)
+                && literal_ok(func)
+            {
+                modules.insert(func.clone(), g);
+            }
+        }
+    }
+
+    let mut scan = Scan {
+        own: &request.own,
+        whole: &whole,
+        owners: &all_owners,
+        parts: &parts,
+        groups: &groups,
+        modules: &modules,
+        lines: BTreeSet::new(),
+        not_checked: owners.not_checked.into_iter().collect(),
+    };
+    let mut owner_names = Names::new();
+    for owner in &all_owners {
+        owner_names
+            .entry(owner.object.clone())
+            .or_default()
+            .insert(owner.name.clone());
+    }
+    named(
+        transport,
+        policies,
+        &mut inc,
+        &mut scan,
+        "R3TR",
+        owner_names,
+        OWNER_CHUNK,
+    )?;
+
+    let mut part_names = Names::new();
+    for (object, name) in parts.keys() {
+        part_names
+            .entry(object.clone())
+            .or_default()
+            .insert(name.clone());
+    }
+    for func in modules.keys() {
+        part_names
+            .entry("FUNC".to_owned())
+            .or_default()
+            .insert(func.clone());
+    }
+    named(
+        transport, policies, &mut inc, &mut scan, "LIMU", part_names, PART_CHUNK,
+    )?;
+
+    let patterns: Vec<String> = whole.iter().flat_map(owner_patterns).collect();
+    for chunk in patterns.chunks(PATTERN_CHUNK) {
+        let terms: Vec<_> = chunk
+            .iter()
+            .map(|p| format!("E071~OBJ_NAME LIKE '{p}'"))
+            .collect();
+        let text = format!(
+            "{CONFLICT_HEAD} E071~PGMID = 'LIMU' AND ( {} )",
+            terms.join(" OR ")
+        );
+        rows(transport, policies, &mut inc, &mut scan, &text, true)?;
+    }
+
+    Ok(Conflicts {
+        lines: scan.lines.into_iter().collect(),
+        not_checked: scan.not_checked.into_iter().collect(),
+        incomplete: inc,
     })
 }

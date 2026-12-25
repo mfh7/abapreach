@@ -7,7 +7,8 @@ use abapreach::operation::dictionary::PreviewError;
 use abapreach::operation::read_table::CLI_MAX_ROWS;
 use abapreach::operation::sql::FREESTYLE_URI;
 use abapreach::operation::transport_check::{
-    CheckError, Entry, Owner, Owners, Part, Request, owners, read_request,
+    CheckError, Conflicts, Entry, Owner, Owners, Part, Request, object_conflicts, owners,
+    read_request,
 };
 use abapreach::policy::Policies;
 use abapreach::transport::{Response, TransportError};
@@ -18,6 +19,8 @@ const TASK_A: &str = "DEVK900002";
 const TASK_B: &str = "DEVK900003";
 const USER: &str = "USER";
 const OTHER: &str = "OTHER";
+const OTHER_TR: &str = "DEVK900010";
+const OTHER_TASK: &str = "DEVK900011";
 
 type Reply = Result<Response, TransportError>;
 
@@ -571,5 +574,277 @@ fn owners_at_the_row_limit_are_incomplete_and_a_failed_lookup_keeps_its_class() 
         other => panic!("{other:?}"),
     }
     assert_eq!(transport.calls.len(), 2);
+    transport.assert_finished();
+}
+
+type CRow<'a> = [&'a str; 7];
+type S = &'static str;
+
+fn list(ns: &[String]) -> String {
+    let items: Vec<String> = ns.iter().map(|n| format!("'{n}'")).collect();
+    items.join(", ")
+}
+
+fn conflict_reply(data: &[CRow<'_>]) -> Reply {
+    let names = [
+        "TRKORR", "PGMID", "OBJECT", "OBJ_NAME", "AS4USER", "TRSTATUS", "STRKORR",
+    ];
+    let cols: Vec<Vec<&str>> = (0..7)
+        .map(|i| data.iter().map(|r| r[i]).collect())
+        .collect();
+    let named: Vec<(&str, &[&str])> = names
+        .iter()
+        .copied()
+        .zip(cols.iter().map(Vec::as_slice))
+        .collect();
+    rows(&named)
+}
+
+macro_rules! join {
+    ($($row:expr),* $(,)?) => {
+        vec![dd02l("E071"), dd02l("E070"), conflict_reply(&[$($row),*])]
+    };
+}
+
+fn frow(p: &'static str, o: &'static str, n: &'static str) -> CRow<'static> {
+    [OTHER_TR, p, o, n, OTHER, "D", ""]
+}
+
+fn trow(tr: S, p: S, o: S, n: S, parent: S) -> CRow<'static> {
+    [tr, p, o, n, OTHER, "D", parent]
+}
+
+fn oline(owner: (&str, &str), via: &str) -> String {
+    format!(
+        "CONFLICT R3TR {} {} in={OTHER_TR} request={OTHER_TR} owner={OTHER} status=D via={via}",
+        owner.0, owner.1
+    )
+}
+
+fn nline(p: &str, o: &str, n: &str, request: &str) -> String {
+    format!("NOT-CHECKED {p} {o} {n} request={request}")
+}
+
+fn tadir(names: &[&str]) -> Vec<Reply> {
+    vec![dd02l("TADIR"), rows(&[("OBJ_NAME", names)])]
+}
+
+fn run_bodies(request: &Request, replies: Vec<Reply>) -> (Conflicts, Vec<String>) {
+    let mut transport = ScriptedTransport::replies(replies);
+    let result = object_conflicts(&mut transport, request, &Policies::default()).unwrap();
+    transport.assert_finished();
+    (result, freestyle_bodies(&transport))
+}
+
+#[test]
+fn conflicts_of_an_own_whole_object_find_the_object_and_its_parts_elsewhere() {
+    let request = request(vec![entry("R3TR", "FUGR", "/NS/ZG")]);
+    let mut replies = tadir(&["/NS/ZG"]);
+    replies.extend([
+        dd02l("TFDIR"),
+        rows(&[("FUNCNAME", &["Z_FUNC"]), ("PNAME", &["/NS/SAPLZG"])]),
+    ]);
+    replies.extend(join![frow("R3TR", "FUGR", "/NS/ZG")]);
+    replies.extend(join![frow("LIMU", "FUNC", "Z_FUNC")]);
+    replies.extend(join![
+        frow("LIMU", "REPS", "/NS/LZG001"),
+        frow("LIMU", "DYNP", "/NS/SAPLZG 0100"),
+    ]);
+    let (result, bodies) = run_bodies(&request, replies);
+    assert_eq!(
+        result.lines,
+        [
+            oline(("FUGR", "/NS/ZG"), "LIMU DYNP /NS/SAPLZG 0100"),
+            oline(("FUGR", "/NS/ZG"), "LIMU FUNC Z_FUNC"),
+            oline(("FUGR", "/NS/ZG"), "LIMU REPS /NS/LZG001"),
+            oline(("FUGR", "/NS/ZG"), "R3TR FUGR /NS/ZG"),
+        ]
+    );
+    assert!(result.not_checked.is_empty() && result.incomplete.is_empty());
+    let p = "PNAME IN ( '/NS/SAPLZG' )";
+    assert!(bodies.iter().any(|b| b.contains(p)));
+}
+
+#[test]
+fn conflicts_of_an_own_part_find_the_same_part_and_the_whole_object_but_no_sibling() {
+    let meth = format!("{:=<30}CM001", "ZCL");
+    let sibling = format!("{:=<30}CM002", "ZCL");
+    let request = request(vec![entry("LIMU", "METH", &meth)]);
+    let mut replies = tadir(&["ZCL"]);
+    replies.extend(join![frow("R3TR", "CLAS", "ZCL")]);
+    replies.extend(join![
+        [OTHER_TR, "LIMU", "METH", meth.as_str(), OTHER, "D", ""],
+        [OTHER_TR, "LIMU", "METH", sibling.as_str(), OTHER, "D", ""],
+    ]);
+    let result = run_bodies(&request, replies).0;
+    assert_eq!(
+        result.lines,
+        [
+            oline(("CLAS", "ZCL"), &format!("LIMU METH {meth}")),
+            oline(("CLAS", "ZCL"), "R3TR CLAS ZCL"),
+        ]
+    );
+    assert!(result.lines.iter().all(|line| !line.contains(&sibling)));
+    assert!(result.not_checked.is_empty() && result.incomplete.is_empty());
+}
+
+#[test]
+fn conflicts_never_name_the_request_or_its_own_tasks() {
+    let mut request = request(vec![entry("R3TR", "PROG", "ZPROG")]);
+    request.own = vec![TR.to_owned(), TASK_A.to_owned()];
+    let mut replies = tadir(&["ZPROG"]);
+    replies.extend(join![
+        [TR, "R3TR", "PROG", "ZPROG", USER, "D", ""],
+        [TASK_A, "R3TR", "PROG", "ZPROG", USER, "D", TR],
+    ]);
+    replies.extend(join![
+        [TR, "LIMU", "DYNP", "ZPROG 0100", USER, "D", ""],
+        [TASK_A, "LIMU", "DYNP", "ZPROG 0100", USER, "D", TR],
+    ]);
+    let result = run_bodies(&request, replies).0;
+    assert!(
+        result.lines.is_empty() && result.not_checked.is_empty() && result.incomplete.is_empty()
+    );
+}
+
+#[test]
+fn conflicts_print_a_row_without_an_owner_rule_as_not_checked_with_its_request() {
+    let request = request(vec![entry("R3TR", "PROG", "ZPROG")]);
+    let mut replies = tadir(&["ZPROG"]);
+    replies.extend(join![]);
+    replies.extend(join![
+        frow("LIMU", "COMM", "ZPROG"),
+        trow(OTHER_TASK, "LIMU", "COMM", "ZPROG=EXTRA", OTHER_TR),
+    ]);
+    let result = run_bodies(&request, replies).0;
+    assert!(result.lines.is_empty() && result.incomplete.is_empty());
+    assert_eq!(
+        result.not_checked,
+        [
+            nline("LIMU", "COMM", "ZPROG", OTHER_TR),
+            nline("LIMU", "COMM", "ZPROG=EXTRA", OTHER_TR),
+        ]
+    );
+}
+
+#[test]
+fn conflicts_replace_control_characters_in_every_printed_line() {
+    let mut transport = ScriptedTransport::replies(vec![
+        dd02l("E070"),
+        e070(&[(TR, "", "K", "D", USER, "20240115")]),
+        dd02l("E07T"),
+        e07t(&[("E", "Text\tHere")]),
+        dd02l("E071"),
+        e071(&[(TR, "LIMU", "COMM", "ZBAD\nX")]),
+    ]);
+    let read = read_request(&mut transport, TR, &Policies::default()).unwrap();
+    assert!(
+        read.lines[0].ends_with("Text?Here") && read.lines[1].ends_with("ZBAD?X task=DEVK900001")
+    );
+    transport.assert_finished();
+    let entries = request(vec![
+        entry("LIMU", "COMM", "ZCL\tBAD"),
+        entry("R3TR", "PROG", "ZP\nROG"),
+    ]);
+    let mut transport = ScriptedTransport::replies(Vec::new());
+    let placed = owners(&mut transport, &entries, &Policies::default()).unwrap();
+    assert_eq!(
+        placed.not_checked.join("|"),
+        "NOT-CHECKED LIMU COMM ZCL?BAD|NOT-CHECKED R3TR PROG ZP?ROG"
+    );
+    let request = request(vec![entry("R3TR", "PROG", "ZPROG")]);
+    let mut replies = tadir(&["ZPROG"]);
+    replies.extend(join![[
+        OTHER_TR, "R3TR", "PROG", "ZPROG", "US\tER", "D", ""
+    ]]);
+    replies.extend(join![[
+        OTHER_TR, "LIMU", "COMM", "ZPROG", OTHER, "D", "DE\tVK"
+    ]]);
+    let result = run_bodies(&request, replies).0;
+    assert_eq!(
+        result.lines,
+        [format!(
+            "CONFLICT R3TR PROG ZPROG in={OTHER_TR} request={OTHER_TR} owner=US?ER status=D via=R3TR PROG ZPROG"
+        )]
+    );
+    assert_eq!(
+        result.not_checked,
+        [nline("LIMU", "COMM", "ZPROG", "DE?VK")]
+    );
+}
+
+#[test]
+fn conflicts_split_part_names_and_patterns_within_the_limits() {
+    let cls: Vec<String> = (0..15).map(|i| format!("ZCL_{i:03}")).collect();
+    let parts: Vec<String> = cls
+        .iter()
+        .map(|c| format!("{c:30}{}", "X".repeat(90)))
+        .collect();
+    let whole: Vec<String> = (0..21).map(|i| format!("ZWHOLE_{i:03}")).collect();
+    let crefs: Vec<&str> = cls.iter().map(String::as_str).collect();
+    let wrefs: Vec<&str> = whole.iter().map(String::as_str).collect();
+    let mut entries: Vec<Entry> = parts.iter().map(|n| entry("LIMU", "METH", n)).collect();
+    entries.extend(whole.iter().map(|n| entry("R3TR", "PROG", n)));
+    let request = request(entries);
+    let mut replies = tadir(&crefs);
+    replies.extend(tadir(&wrefs));
+    for _ in 0..6 {
+        replies.extend(join![]);
+    }
+    let (result, bodies) = run_bodies(&request, replies);
+    assert!(
+        result.lines.is_empty() && result.not_checked.is_empty() && result.incomplete.is_empty()
+    );
+    let all: Vec<String> = bodies.iter().map(|b| b.replace("\r\n", " ")).collect();
+    let j: Vec<&String> = all
+        .iter()
+        .filter(|b| b.contains(" INNER JOIN E070 "))
+        .collect();
+    let m: Vec<&String> = j
+        .iter()
+        .copied()
+        .filter(|b| b.contains("OBJECT = 'METH'"))
+        .collect();
+    assert_eq!(m.len(), 2);
+    assert!(m[0].contains(&list(&parts[..14])) && m[1].contains(&list(&parts[14..])));
+    let p: Vec<&String> = j
+        .iter()
+        .copied()
+        .filter(|b| b.contains(" LIKE '"))
+        .collect();
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0].matches(" LIKE '").count(), 20);
+    assert_eq!(p[1].matches(" LIKE '").count(), 1);
+    assert!(p[0].contains(whole[0].as_str()) && p[1].contains(whole[20].as_str()));
+    for b in &j {
+        assert!(b.len() < 4000 && b.split_once(" WHERE ").unwrap().1.len() < 2000);
+    }
+}
+
+#[test]
+fn conflicts_at_the_row_limit_are_incomplete_not_empty() {
+    let request = request(vec![entry("R3TR", "PROG", "ZPROG")]);
+    let held = vec![[OTHER_TR, "R3TR", "PROG", "ZPROG", OTHER, "D", ""]; CLI_MAX_ROWS as usize];
+    let mut replies = tadir(&["ZPROG"]);
+    replies.extend([dd02l("E071"), dd02l("E070"), conflict_reply(&held)]);
+    replies.extend(join![]);
+    let result = run_bodies(&request, replies).0;
+    assert_eq!(result.lines, [oline(("PROG", "ZPROG"), "R3TR PROG ZPROG")]);
+    let limit = format!("E071: the reply reached the {CLI_MAX_ROWS} row limit");
+    assert_eq!(result.incomplete, [limit]);
+    let mut transport = ScriptedTransport::replies(vec![
+        dd02l("TADIR"),
+        rows(&[("OBJ_NAME", &["ZPROG"])]),
+        dd02l("E071"),
+        dd02l("E070"),
+        Err(TransportError::Authorization("logon refused".to_owned())),
+    ]);
+    let error = object_conflicts(&mut transport, &request, &Policies::default()).unwrap_err();
+    match error {
+        CheckError::Read(PreviewError::Failed { failure, .. }) => {
+            assert_eq!(failure, Failure::Authorization)
+        }
+        other => panic!("{other:?}"),
+    }
     transport.assert_finished();
 }
