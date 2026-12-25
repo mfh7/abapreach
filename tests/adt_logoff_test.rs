@@ -80,6 +80,10 @@ fn plain(status: u16, body: &str) -> Reply {
     Ok(Response::text(status, body))
 }
 
+/// A TADIR preview reply for the package line of a source read.
+fn package_preview() -> Reply {
+    plain(200, &common::preview(&[("DEVCLASS", &[Some("ZPKG")])]))
+}
 fn gone() -> Reply {
     Err(TransportError::PostSendUncertain("gone".to_owned()))
 }
@@ -208,7 +212,11 @@ fn only_the_close_warning(exit: &Exit, reason: &str) {
 #[test]
 fn a_read_ends_its_session_with_one_logoff() {
     let directory = tempfile::tempdir().unwrap();
-    let (log, opened) = http(vec![ctx(Response::text(200, "A")), plain(200, "")]);
+    let (log, opened) = http(vec![
+        ctx(Response::text(200, "A")),
+        package_preview(),
+        plain(200, ""),
+    ]);
     let mut fake = Fake::default();
 
     fake.adt.push_back(opened);
@@ -217,7 +225,8 @@ fn a_read_ends_its_session_with_one_logoff() {
 
     assert_eq!(exit.code, 0, "{}", exit.stderr);
     assert_eq!(exit.stderr, "");
-    assert_eq!(log.borrow().len(), 2);
+    assert!(exit.stdout.contains("package ZPKG\n"), "{}", exit.stdout);
+    assert_eq!(log.borrow().len(), 3);
     assert_eq!(logoffs(&log), 1);
     ends_with_logoff(&log);
 }
@@ -260,7 +269,11 @@ fn a_call_that_never_opened_a_session_sends_no_logoff() {
 #[test]
 fn a_failed_logoff_is_a_w_line_and_changes_neither_status_nor_exit_code() {
     let directory = tempfile::tempdir().unwrap();
-    let (good_log, good) = http(vec![ctx(Response::text(200, "A")), plain(200, "")]);
+    let (good_log, good) = http(vec![
+        ctx(Response::text(200, "A")),
+        package_preview(),
+        plain(200, ""),
+    ]);
     let mut fake = Fake::default();
 
     fake.adt.push_back(good);
@@ -271,7 +284,11 @@ fn a_failed_logoff_is_a_w_line_and_changes_neither_status_nor_exit_code() {
         (gone(), "post-send outcome uncertain: gone"),
         (plain(500, ""), "HTTP 500: HTTP request failed"),
     ] {
-        let (log, opened) = http(vec![ctx(Response::text(200, "A")), second]);
+        let (log, opened) = http(vec![
+            ctx(Response::text(200, "A")),
+            package_preview(),
+            second,
+        ]);
 
         fake.adt.push_back(opened);
 

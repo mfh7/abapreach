@@ -6,8 +6,9 @@ use abapreach::{
     cli::{IncludeKind, LineRange, ObjectKind},
     config::Connection,
     domain::Status,
+    hash::source_hash,
     operation::read::{ReadProg, ReadTarget, project_lines},
-    transport::{Response, TransportError},
+    transport::{Request, Response, SadtTransport, TransportError},
 };
 use std::fs;
 
@@ -18,16 +19,54 @@ const V1_RESPONSE_BODY: &str = "REPORT ytest_abapreach01.\r\n\r\nWRITE / 'v1'.";
 const V1_WRITTEN_SOURCE: &str = "REPORT ytest_abapreach01.\n\nWRITE / 'v1'.\n";
 const V1_HASH: &str = "63886692bf652fa419147f746d6b7760d6c991606fa9603d8ade3caf08ac7c64";
 
+fn package_preview() -> String {
+    common::preview(&[("DEVCLASS", &[Some("$TMP")])])
+}
+fn package_reply() -> Result<Response, TransportError> {
+    Ok(Response::text(200, package_preview()))
+}
+/// A fixture transport that answers the TADIR package preview itself.
+struct Previewing(common::ScriptedTransport);
+
+impl Previewing {
+    fn new(inner: common::ScriptedTransport) -> Self {
+        Self(inner)
+    }
+}
+
+impl std::ops::Deref for Previewing {
+    type Target = common::ScriptedTransport;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl SadtTransport for Previewing {
+    fn request(&mut self, request: Request) -> Result<Response, TransportError> {
+        if request.method == "POST" && request.uri.contains("ddicEntityName=TADIR") {
+            return package_reply();
+        }
+        self.0.request(request)
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        self.0.close()
+    }
+}
+
 #[test]
 fn reads_fixture_normalizes_crlf_writes_hash_and_warns_for_tls() {
-    let mut transport =
-        common::from_fixture(common::fixture_path("dev-750-rfc.json"), |exchange| {
+    let mut transport = Previewing::new(common::from_fixture(
+        common::fixture_path("dev-750-rfc.json"),
+        |exchange| {
             exchange.request.method == "GET"
                 && exchange.request.uri == SOURCE_URI
                 && exchange.request.headers.get("Accept").map(String::as_str) == Some("text/plain")
                 && exchange.response.status == 200
                 && exchange.response.body == V1_RESPONSE_BODY
-        });
+        },
+    ));
     let directory = tempfile::tempdir().unwrap();
     let output = directory.path().join("program.abap");
     let outcome = ReadProg::run(
@@ -46,7 +85,8 @@ fn reads_fixture_normalizes_crlf_writes_hash_and_warns_for_tls() {
     assert_eq!(
         outcome.stdout,
         format!(
-            "WARNING: connection DEV_100 uses insecure TLS or HTTP.\n3 lines -> {}\nhash {V1_HASH}",
+            "WARNING: connection DEV_100 uses insecure TLS or HTTP.\n3 lines -> {}\n\
+             package $TMP\nhash {V1_HASH}",
             output.display()
         )
     );
@@ -168,10 +208,13 @@ fn a_refused_logon_is_the_authorization_failure_with_its_status() {
 fn read_output_is_lf_only_even_for_crlf_and_trailing_space_replies() {
     let directory = tempfile::tempdir().unwrap();
     let output = directory.path().join("program.abap");
-    let mut transport = common::ScriptedTransport::replies(vec![Ok(Response::text(
-        200,
-        "REPORT z.  \r\n\r\nWRITE / 'v1'.\r\n\r\n",
-    ))]);
+    let mut transport = common::ScriptedTransport::replies(vec![
+        Ok(Response::text(
+            200,
+            "REPORT z.  \r\n\r\nWRITE / 'v1'.\r\n\r\n",
+        )),
+        package_reply(),
+    ]);
 
     ReadProg::run(&mut transport, "Z", &output, false, None).unwrap();
 
@@ -222,12 +265,13 @@ const FM_HASH: &str = "09140b690c1ad8465017452731367df32b9471044ec52b887fa1c7186
 /// The hash of one canonical empty source, whichever form the release returns for it.
 const EMPTY_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-/// The recorded exchanges whose request URI is listed, in fixture order.
-fn read_fixture(uris: &'static [&'static str]) -> common::ScriptedTransport {
-    common::from_fixture(
+/// The recorded exchanges whose request URI is listed, in fixture order, with the TADIR package
+/// preview answered here.
+fn read_fixture(uris: &'static [&'static str]) -> Previewing {
+    Previewing::new(common::from_fixture(
         common::fixture_path_in("m3", READ_FIXTURE),
         move |exchange| uris.contains(&exchange.request.uri.as_str()),
-    )
+    ))
 }
 
 const FM_READ_URIS: &[&str] = &[SEARCH_URI, FM_SOURCE_URI];
@@ -256,7 +300,10 @@ fn a_function_module_read_resolves_its_group_then_reads_the_active_source() {
     assert_eq!((outcome.exit, outcome.stderr.as_str()), (0, ""));
     assert_eq!(
         outcome.stdout,
-        format!("10 lines -> {}\nhash {FM_HASH}", output.display())
+        format!(
+            "10 lines -> {}\npackage $TMP\nhash {FM_HASH}",
+            output.display()
+        )
     );
     assert_eq!(
         fs::read_to_string(output).unwrap(),
@@ -406,7 +453,10 @@ fn the_empty_source_of_a_function_module_hashes_like_no_source() {
 
     assert_eq!(
         outcome.stdout,
-        format!("0 lines -> {}\nhash {EMPTY_HASH}", empty.display())
+        format!(
+            "0 lines -> {}\npackage $TMP\nhash {EMPTY_HASH}",
+            empty.display()
+        )
     );
     assert_eq!(fs::read(&empty).unwrap(), b"");
 }
@@ -429,7 +479,10 @@ fn a_lone_nul_source_normalizes_like_an_empty_body() {
 
     assert_eq!(
         outcome.stdout,
-        format!("0 lines -> {}\nhash {EMPTY_HASH}", output.display())
+        format!(
+            "0 lines -> {}\npackage $TMP\nhash {EMPTY_HASH}",
+            output.display()
+        )
     );
     assert_eq!(fs::read(&output).unwrap(), b"");
     assert_eq!(transport.calls[1].uri, NUL_SOURCE_URI);
@@ -506,10 +559,13 @@ fn a_namespaced_class_reads_its_main_source_and_includes_under_the_class_resourc
         let output = directory
             .path()
             .join(format!("{tail}.abap").replace('/', "-"));
-        let mut transport = common::ScriptedTransport::replies(vec![Ok(Response::text(
-            200,
-            "class /UI5/CL_UI5_APP_INDEX definition.\r\nendclass.",
-        ))]);
+        let mut transport = common::ScriptedTransport::replies(vec![
+            Ok(Response::text(
+                200,
+                "class /UI5/CL_UI5_APP_INDEX definition.\r\nendclass.",
+            )),
+            package_reply(),
+        ]);
 
         ReadProg::run_target(
             &mut transport,
@@ -520,7 +576,7 @@ fn a_namespaced_class_reads_its_main_source_and_includes_under_the_class_resourc
         )
         .unwrap();
 
-        assert_eq!(transport.calls.len(), 1);
+        assert_eq!(transport.calls.len(), 2);
         assert_eq!(
             transport.calls[0].uri,
             format!("{CLASS}/{tail}?version=active")
@@ -554,6 +610,75 @@ fn a_namespaced_class_reads_its_main_source_and_includes_under_the_class_resourc
         transport.calls[1].uri,
         format!("{CLASS}/objectstructure?version=active&withShortDescriptions=true")
     );
+}
+
+// ---- the package line ------------------------------------------------------------------------
+
+const SEARCH_XML: &str = r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core"><adtcore:objectReference uri="/sap/bc/adt/functions/groups/ytest_abapreach_fg3/fmodules/ytest_abapreach_fm3" adtcore:type="FUGR/FF" adtcore:name="YTEST_ABAPREACH_FM3"/></adtcore:objectReferences>"#;
+const FM_PREVIEW: &str = "/sap/bc/adt/datapreview/ddic?rowNumber=1&ddicEntityName=TADIR";
+
+#[test]
+fn a_source_read_prints_the_tadir_package_before_the_hash() {
+    let source = "FUNCTION ytest_abapreach_fm3.\nENDFUNCTION.";
+    let mut transport = common::ScriptedTransport::replies(vec![
+        Ok(Response::text(200, SEARCH_XML)),
+        Ok(Response::text(200, source)),
+        Ok(Response::text(
+            200,
+            common::preview(&[("DEVCLASS", &[Some("ZPKG")])]),
+        )),
+    ]);
+    let target = ReadTarget::new(ObjectKind::Func, "YTEST_ABAPREACH_FM3")
+        .lines(Some(LineRange { start: 1, end: 1 }));
+    let outcome = ReadProg::run_target(&mut transport, target, stdout(), false, None).unwrap();
+    let hash = source_hash(&[
+        "FUNCTION ytest_abapreach_fm3.".to_owned(),
+        "ENDFUNCTION.".to_owned(),
+    ]);
+    assert_eq!(
+        outcome.stdout,
+        format!(
+            "FUNCTION ytest_abapreach_fm3.\n1 lines -> - (lines 1-1)\npackage ZPKG\nhash {hash}"
+        )
+    );
+    assert_eq!(outcome.stderr, "");
+    assert_eq!(transport.calls[2].uri, FM_PREVIEW);
+    assert_eq!(
+        String::from_utf8(transport.calls[2].body.clone()).unwrap(),
+        "SELECT DEVCLASS FROM TADIR WHERE PGMID = 'R3TR' AND OBJECT = 'FUGR' AND OBJ_NAME = 'YTEST_ABAPREACH_FG3'"
+    );
+}
+
+#[test]
+fn a_read_without_a_package_prints_one_w_line_and_still_delivers_the_source() {
+    let cases = [
+        (200, common::preview(&[("DEVCLASS", &[])])),
+        (200, common::preview(&[("DEVCLASS", &[Some("   ")])])),
+        (500, "boom".to_owned()),
+    ];
+    for (status, body) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("program.abap");
+        let mut transport = common::ScriptedTransport::replies(vec![
+            Ok(Response::text(200, "REPORT z.\nWRITE 'x'.")),
+            Ok(Response::text(status, body)),
+        ]);
+        let outcome = ReadProg::run(&mut transport, "ZT", &output, false, None).unwrap();
+        let hash = source_hash(&["REPORT z.".to_owned(), "WRITE 'x'.".to_owned()]);
+        assert_eq!((outcome.status, outcome.exit), (Some(Status::Active), 0));
+        assert!(
+            outcome.stdout.ends_with(&format!("\nhash {hash}")),
+            "{}",
+            outcome.stdout
+        );
+        assert!(!outcome.stdout.contains("package "), "{}", outcome.stdout);
+        assert_eq!(outcome.stderr.lines().count(), 1, "{}", outcome.stderr);
+        assert!(outcome.stderr.starts_with("W: package not read: "));
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            "REPORT z.\nWRITE 'x'.\n"
+        );
+    }
 }
 
 // ---- --lines: the projection after reading and hashing the whole source ---------------
@@ -601,7 +726,8 @@ fn a_projection_prints_the_partial_source_and_hashes_the_whole_one() {
     assert_eq!(
         outcome.stdout,
         format!(
-            "FUNCTION YTEST_ABAPREACH_FM3\n  IMPORTING\n2 lines -> - (lines 1-2)\nhash {FM_HASH}"
+            "FUNCTION YTEST_ABAPREACH_FM3\n  IMPORTING\n2 lines -> - (lines 1-2)\n\
+             package $TMP\nhash {FM_HASH}"
         )
     );
     assert_eq!(transport.calls.len(), 2);
@@ -622,7 +748,7 @@ fn an_out_of_range_projection_prints_no_source_line_and_still_reports_the_full_h
 
     assert_eq!(
         outcome.stdout,
-        format!("0 lines -> - (lines 50-60)\nhash {FM_HASH}")
+        format!("0 lines -> - (lines 50-60)\npackage $TMP\nhash {FM_HASH}")
     );
     assert!(!outcome.stdout.contains("FUNCTION"));
 }

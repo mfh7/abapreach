@@ -127,6 +127,13 @@ fn source(text: &str) -> Result<Response, TransportError> {
     Ok(Response::text(200, text))
 }
 
+/// The TADIR preview reply of a source read.
+fn package_reply() -> Result<Response, TransportError> {
+    Ok(Response::text(
+        200,
+        common::preview(&[("DEVCLASS", &[Some("$TMP")])]),
+    ))
+}
 fn pre_send() -> Result<Response, TransportError> {
     Err(TransportError::PreSendConnectivity("no route".to_owned()))
 }
@@ -465,7 +472,8 @@ fn a_get_that_lost_its_reply_falls_back_to_rfc_for_read() {
     let mut fake = Fake::default();
 
     fake.adt.push_back(scripted(vec![lost()]));
-    fake.rfc.push_back(scripted(vec![source("A")]));
+    fake.rfc
+        .push_back(scripted(vec![source("A"), package_reply()]));
 
     let exit = go(
         &read_args(out.to_str().unwrap(), "dev_100"),
@@ -666,7 +674,8 @@ fn read_runs_on_adt_first_and_warns_for_an_insecure_connection() {
     let out = directory.path().join("out.abap");
     let mut fake = Fake::default();
 
-    fake.adt.push_back(scripted(vec![source("A\nB")]));
+    fake.adt
+        .push_back(scripted(vec![source("A\nB"), package_reply()]));
 
     let exit = go(
         &read_args(out.to_str().unwrap(), "dev_100"),
@@ -773,7 +782,8 @@ fn no_warning_for_a_verified_https_connection() {
     let out = directory.path().join("out.abap");
     let mut fake = Fake::default();
 
-    fake.adt.push_back(scripted(vec![source("A")]));
+    fake.adt
+        .push_back(scripted(vec![source("A"), package_reply()]));
 
     let exit = go(
         &read_args(out.to_str().unwrap(), "dv2_100"),
@@ -792,7 +802,8 @@ fn a_pre_send_failure_falls_back_to_rfc_for_read() {
     let mut fake = Fake::default();
 
     fake.adt.push_back(scripted(vec![pre_send()]));
-    fake.rfc.push_back(scripted(vec![source("A")]));
+    fake.rfc
+        .push_back(scripted(vec![source("A"), package_reply()]));
 
     let exit = go(
         &read_args(out.to_str().unwrap(), "dev_100"),
@@ -814,7 +825,8 @@ fn a_factory_failure_before_send_also_falls_back() {
     fake.adt.push_back(Err(TransportError::PreSendConnectivity(
         "bad CA".to_owned(),
     )));
-    fake.rfc.push_back(scripted(vec![source("A")]));
+    fake.rfc
+        .push_back(scripted(vec![source("A"), package_reply()]));
 
     let exit = go(
         &read_args(out.to_str().unwrap(), "dev_100"),
@@ -1259,7 +1271,8 @@ fn an_rfc_only_connection_reads_on_rfc_without_opening_adt() {
     let out = directory.path().join("out.abap");
     let mut fake = Fake::default();
 
-    fake.rfc.push_back(scripted(vec![source("A\nB")]));
+    fake.rfc
+        .push_back(scripted(vec![source("A\nB"), package_reply()]));
 
     let exit = go(
         &read_args(out.to_str().unwrap(), "qas_100"),
@@ -1525,8 +1538,10 @@ fn a_class_read_runs_on_adt_and_writes_the_active_source() {
     let out = directory.path().join("clas.abap");
     let mut fake = Fake::default();
 
-    fake.adt
-        .push_back(scripted(vec![Ok(Response::text(200, CLAS_BODY))]));
+    fake.adt.push_back(scripted(vec![
+        Ok(Response::text(200, CLAS_BODY)),
+        package_reply(),
+    ]));
 
     let exit = go(
         &read_kind_args(
@@ -1542,7 +1557,10 @@ fn a_class_read_runs_on_adt_and_writes_the_active_source() {
     assert_eq!(exit.code, 0, "{}", exit.stderr);
     assert_eq!(
         exit.stdout,
-        format!("{WARNING}\n13 lines -> {}\nhash {CLAS_HASH}", out.display())
+        format!(
+            "{WARNING}\n13 lines -> {}\npackage $TMP\nhash {CLAS_HASH}",
+            out.display()
+        )
     );
     assert_eq!((fake.adt_opened, fake.rfc_opened), (1, 0));
     assert!(fs::read_to_string(out).unwrap().contains("ENDCLASS."));
@@ -1553,8 +1571,10 @@ fn a_lines_read_prints_the_interval_and_writes_no_file() {
     let directory = tempfile::tempdir().unwrap();
     let mut fake = Fake::default();
 
-    fake.adt
-        .push_back(scripted(vec![Ok(Response::text(200, CLAS_BODY))]));
+    fake.adt.push_back(scripted(vec![
+        Ok(Response::text(200, CLAS_BODY)),
+        package_reply(),
+    ]));
 
     let exit = go(
         &[
@@ -1578,7 +1598,7 @@ fn a_lines_read_prints_the_interval_and_writes_no_file() {
         exit.stdout,
         format!(
             "{WARNING}\nclass YTEST_ABAPREACH_CL3 definition\n  public\n\
-             2 lines -> - (lines 1-2)\nhash {CLAS_HASH}"
+             2 lines -> - (lines 1-2)\npackage $TMP\nhash {CLAS_HASH}"
         )
     );
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);

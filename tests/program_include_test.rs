@@ -4,6 +4,8 @@
 //! unscripted request is a failed test. The fake also models the enqueue table (LOCK adds, UNLOCK
 //! removes), so every flow can assert that no lock is left behind.
 
+mod common;
+
 use abapreach::cli::ObjectKind;
 use abapreach::config::Connection;
 use abapreach::domain::Status;
@@ -34,6 +36,8 @@ const CONTEXT: &str = "%2Fsap%2Fbc%2Fadt%2Fprograms%2Fprograms%2Fzprog_a";
 const CHECKRUNS: &str = "/sap/bc/adt/checkruns?reporters=abapCheckRun";
 const ACTIVATE: &str = "/sap/bc/adt/activation?method=activate&preauditRequested=true";
 const HANDLE_QUERY: &str = "lockHandle=h%2B1%2F%3D";
+/// The data preview of the TADIR package of a source read.
+const PREVIEW_URI: &str = "/sap/bc/adt/datapreview/ddic?rowNumber=1&ddicEntityName=TADIR";
 
 type Reply = Result<Response, TransportError>;
 type Rule = (String, String, VecDeque<Reply>);
@@ -707,6 +711,10 @@ fn a_listed_main_needs_no_extra_request() {
 
 // ---- Read ----------------------------------------------------------------------------------
 
+/// A TADIR package preview reply.
+fn package_preview() -> String {
+    common::preview(&[("DEVCLASS", &[Some("$TMP")])])
+}
 fn read(fake: &mut Fake, name: &str, main: Option<&str>) -> Result<String, String> {
     let directory = tempfile::tempdir().unwrap();
     let out = directory.path().join("out.abap");
@@ -724,23 +732,34 @@ fn read(fake: &mut Fake, name: &str, main: Option<&str>) -> Result<String, Strin
 }
 
 #[test]
-fn reading_a_program_keeps_its_single_request() {
-    let mut fake = Fake::new().get(&active(PROG), 200, live_text());
+fn reading_a_program_reads_its_source_then_one_tadir_preview() {
+    let mut fake =
+        Fake::new()
+            .get(&active(PROG), 200, live_text())
+            .post(PREVIEW_URI, 200, &package_preview());
     let stdout = read(&mut fake, "ZPROG_A", None).unwrap();
 
     assert!(stdout.contains("1 lines"), "{stdout}");
-    assert_eq!(fake.uris(), [format!("GET {}", active(PROG))]);
+    assert!(stdout.contains("package $TMP\nhash "), "{stdout}");
+    assert_eq!(
+        fake.uris(),
+        [
+            format!("GET {}", active(PROG)),
+            format!("POST {PREVIEW_URI}"),
+        ]
+    );
 }
 
 #[test]
 fn reading_an_include_uses_its_own_uri_and_needs_no_main() {
-    let mut fake = is_include(live_text());
+    let mut fake = is_include(live_text()).post(PREVIEW_URI, 200, &package_preview());
     let stdout = read(&mut fake, "ZINCL_A", None).unwrap();
 
     assert!(
         stdout.contains(&source_hash(&lines(live_text()))),
         "{stdout}"
     );
+    assert!(stdout.contains("package $TMP\nhash "), "{stdout}");
     assert_eq!(
         fake.uris(),
         [
@@ -748,6 +767,7 @@ fn reading_an_include_uses_its_own_uri_and_needs_no_main() {
             format!("GET {INCL_AS_PROG}"),
             format!("GET {INCL}"),
             format!("GET {}", active(INCL)),
+            format!("POST {PREVIEW_URI}"),
         ]
     );
     fake.assert_finished();
@@ -760,15 +780,42 @@ fn reading_an_include_with_main_checks_the_main() {
         &["ZPROG_A"],
         Some(("ZPROG_A", "INCLUDE zincl_a.")),
     );
-    let mut fake = fake;
+    let mut fake = fake.post(PREVIEW_URI, 200, &package_preview());
 
-    assert!(read(&mut fake, "ZINCL_A", Some("ZPROG_A")).is_ok());
+    let stdout = read(&mut fake, "ZINCL_A", Some("ZPROG_A")).unwrap();
+
+    assert!(stdout.contains("package $TMP\nhash "), "{stdout}");
     fake.assert_finished();
 
     let mut fake = with_main(is_include(live_text()), &["ZPROG_B"], None);
     let error = read(&mut fake, "ZINCL_A", Some("ZPROG_A")).unwrap_err();
 
     assert!(error.starts_with("STOP: main program ZPROG_A is not a main program"));
+}
+
+#[test]
+fn an_include_read_takes_the_package_of_its_metadata_without_a_tadir_preview() {
+    let mut fake = Fake::new()
+        .get(&active(INCL_AS_PROG), 404, &not_found("ZINCL_A"))
+        .get(INCL_AS_PROG, 404, &not_found("ZINCL_A"))
+        .get(
+            INCL,
+            200,
+            r#"<include:abapInclude xmlns:adtcore="http://www.sap.com/adt/core"><adtcore:packageRef adtcore:name="ZPKG"/></include:abapInclude>"#,
+        )
+        .get(&active(INCL), 200, live_text());
+    let stdout = read(&mut fake, "ZINCL_A", None).unwrap();
+    assert!(stdout.contains("package ZPKG\nhash "), "{stdout}");
+    assert_eq!(
+        fake.uris(),
+        [
+            format!("GET {}", active(INCL_AS_PROG)),
+            format!("GET {INCL_AS_PROG}"),
+            format!("GET {INCL}"),
+            format!("GET {}", active(INCL)),
+        ]
+    );
+    fake.assert_finished();
 }
 
 #[test]

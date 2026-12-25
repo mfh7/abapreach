@@ -3,20 +3,107 @@
 //! parent identity, so every kind follows the same overwrite, normalization, hash and
 //! classification rules.
 
-use crate::adt::{function_group_of, function_group_search_uri};
+use crate::adt::{function_group_of, function_group_search_uri, package_of};
 use crate::backend::Failure;
 use crate::cli::{IncludeKind, LineRange, ObjectKind};
 use crate::config::{Connection, tls_warning};
 use crate::domain::{Outcome, Status};
-use crate::hash::{normalize, source_hash};
+use crate::hash::{normalize, source_hash, validate_name_within};
 use crate::object::{check_group_match, class_read_uri};
-use crate::operation::include::{Located, ResolveError, locate, resolve_main};
+use crate::operation::include::{ResolveError, locate_properties, resolve_main};
+use crate::operation::read_table::{ReadTableError, TableData, fetch};
+use crate::operation::text::squeeze;
 use crate::transport::{Request, Response, SadtTransport, TransportError};
 use std::fs;
 use std::path::Path;
 
 const SEARCH_ACCEPT: &str = "application/*";
 
+pub(crate) type PackageResult = Result<String, String>;
+fn insert_before_hash(stdout: &str, line: &str) -> String {
+    match stdout.rfind("\nhash ") {
+        Some(index) => format!("{}\n{line}\n{}", &stdout[..index], &stdout[index + 1..]),
+        None => format!("{stdout}\n{line}"),
+    }
+}
+/// The `W:` line of a package that could not be read.
+pub(crate) fn package_warning(reason: &str) -> String {
+    format!("W: package not read: {}", squeeze(reason))
+}
+pub(crate) fn stamp_package(stdout: &str, package: PackageResult) -> (String, Option<String>) {
+    match package {
+        Ok(value) => (
+            insert_before_hash(stdout, &format!("package {value}")),
+            None,
+        ),
+        Err(reason) => (stdout.to_owned(), Some(package_warning(&reason))),
+    }
+}
+pub(crate) fn with_package(mut outcome: Outcome, package: PackageResult) -> Outcome {
+    let (stdout, warning) = stamp_package(&outcome.stdout, package);
+    outcome.stdout = stdout;
+    if let Some(warning) = warning {
+        if !outcome.stderr.is_empty() {
+            outcome.stderr.push('\n');
+        }
+        outcome.stderr.push_str(&warning);
+    }
+    outcome
+}
+pub(crate) fn package_value(raw: &str) -> PackageResult {
+    let value = squeeze(raw);
+    if value.is_empty() {
+        Err("the package value is empty".to_owned())
+    } else {
+        Ok(value)
+    }
+}
+fn preview_tadir(
+    transport: &mut dyn SadtTransport,
+    condition: &str,
+    rows: u32,
+) -> Result<TableData, String> {
+    let body = format!("SELECT DEVCLASS FROM TADIR WHERE {condition}");
+    match fetch(transport, "TADIR", &body, rows) {
+        Ok(data) => Ok(data),
+        Err(ReadTableError::Rejected(message) | ReadTableError::Failed { message, .. }) => {
+            Err(message)
+        }
+    }
+}
+fn tadir_query(
+    transport: &mut dyn SadtTransport,
+    object: &str,
+    name: &str,
+    rows: u32,
+) -> Result<TableData, String> {
+    let name = name.to_ascii_uppercase();
+    validate_name_within(&name, 40).map_err(|error| format!("cannot query TADIR: {error}"))?;
+    preview_tadir(
+        transport,
+        &format!("PGMID = 'R3TR' AND {object} AND OBJ_NAME = '{name}'"),
+        rows,
+    )
+}
+pub(crate) fn tadir_package(
+    transport: &mut dyn SadtTransport,
+    object: &str,
+    name: &str,
+) -> PackageResult {
+    let data = tadir_query(transport, &format!("OBJECT = '{object}'"), name, 1)?;
+    let Some(value) = data.rows.first().and_then(|row| row.first()) else {
+        return Err(if data.rows.is_empty() {
+            "no TADIR row"
+        } else {
+            "TADIR returned no DEVCLASS"
+        }
+        .to_owned());
+    };
+    package_value(value)
+}
+fn include_package_of(body: &[u8]) -> Option<String> {
+    package_of(std::str::from_utf8(body).ok()?).ok().flatten()
+}
 /// The class-state probe of a freshly created class: its source and metadata answer HTTP 500
 /// until the first PUT, while `objectstructure` answers 200 in that state.
 pub(crate) const OBJECT_STRUCTURE: &str =
@@ -165,26 +252,13 @@ impl ReadProg {
             .map_err(|error| error.message)
     }
 
-    /// The normalized active source of the target; `target.lines` is not applied.
+    /// The normalized active source of the target; `target.lines` is not applied. It sends no
+    /// package preview: `--version` and `dump` read through it.
     pub fn fetch_lines(
         transport: &mut dyn SadtTransport,
         target: ReadTarget<'_>,
     ) -> Result<Vec<String>, ReadError> {
-        let name = target.name;
-        let group = match target.kind {
-            ObjectKind::Func => Some(resolve_group(transport, name, target.group)?),
-            _ => None,
-        };
-        let uri = target
-            .kind
-            .source_uri(name, group.as_deref(), target.include)
-            .map_err(ReadError::validation)?;
-        let response = match target.kind {
-            ObjectKind::Prog => read_prog(transport, &uri, name, target.main)?,
-            _ => read_source(transport, &uri, target.kind, name, target.include)?,
-        };
-
-        normalize_of(response, target.kind, name, target.include)
+        Ok(fetch_target(transport, target)?.0)
     }
 
     pub fn run_target_classified(
@@ -210,10 +284,71 @@ impl ReadProg {
             )));
         }
 
-        let lines = Self::fetch_lines(transport, target)?;
+        let (lines, source) = fetch_target(transport, target)?;
+        let outcome = emit_lines(&lines, target.lines, output, connection)?;
+        let package = match source {
+            PackageSource::Known(package) => package,
+            PackageSource::Tadir { object, name } => tadir_package(transport, object, &name),
+        };
 
-        emit_lines(&lines, target.lines, output, connection)
+        Ok(with_package(outcome, package))
     }
+}
+
+/// Where the package of a fetched source comes from: a value already known, or a TADIR lookup.
+enum PackageSource {
+    Known(PackageResult),
+    Tadir { object: &'static str, name: String },
+}
+
+fn fetch_target(
+    transport: &mut dyn SadtTransport,
+    target: ReadTarget<'_>,
+) -> Result<(Vec<String>, PackageSource), ReadError> {
+    let name = target.name;
+    let group = match target.kind {
+        ObjectKind::Func => Some(resolve_group(transport, name, target.group)?),
+        _ => None,
+    };
+    let uri = target
+        .kind
+        .source_uri(name, group.as_deref(), target.include)
+        .map_err(ReadError::validation)?;
+
+    if target.kind == ObjectKind::Prog {
+        let (response, include_package) = read_prog(transport, &uri, name, target.main)?;
+        let lines = normalize_of(response, target.kind, name, target.include)?;
+        let source = match include_package {
+            Some(package) => PackageSource::Known(package_value(&package)),
+            None => PackageSource::Tadir {
+                object: "PROG",
+                name: name.to_owned(),
+            },
+        };
+
+        return Ok((lines, source));
+    }
+
+    let kind = target.kind;
+    let response = read_source(transport, &uri, kind, name, target.include)?;
+    let lines = normalize_of(response, kind, name, target.include)?;
+    let source = match kind {
+        ObjectKind::Func => PackageSource::Tadir {
+            object: "FUGR",
+            name: group.as_deref().unwrap_or(name).to_owned(),
+        },
+        ObjectKind::Clas => PackageSource::Tadir {
+            object: "CLAS",
+            name: name.to_owned(),
+        },
+        ObjectKind::Intf => PackageSource::Tadir {
+            object: "INTF",
+            name: name.to_owned(),
+        },
+        ObjectKind::Prog => unreachable!("the PROG branch returned above"),
+    };
+
+    Ok((lines, source))
 }
 
 /// Writes the source to `output`, or for a line interval prints it, and reports lines and hash.
@@ -320,25 +455,27 @@ fn read_prog(
     program_source: &str,
     name: &str,
     main: Option<&str>,
-) -> Result<Response, ReadError> {
+) -> Result<(Response, Option<String>), ReadError> {
     let mut source = program_source.to_owned();
     let mut response = fetch_source(transport, &source)?;
     let mut include = false;
+    let mut include_package = None;
 
     if response.status == 404 {
-        match locate(transport, name).map_err(resolve_failure)? {
-            Located::NotFound => {
+        match locate_properties(transport, name).map_err(resolve_failure)? {
+            None => {
                 return Err(ReadError::validation(format!(
                     "read PROG {}: NOT_FOUND (no program or include of that name)",
                     name.to_ascii_uppercase()
                 )));
             }
-            Located::Found(target) if target.is_include() => {
+            Some((target, properties)) if target.is_include() => {
                 source = target.source_uri();
                 include = true;
+                include_package = include_package_of(&properties.body);
                 response = fetch_source(transport, &source)?;
             }
-            Located::Found(_) => {}
+            Some(_) => {}
         }
     }
 
@@ -353,7 +490,9 @@ fn read_prog(
         }
     }
 
-    accept_source(transport, response, ObjectKind::Prog, name, None)
+    let response = accept_source(transport, response, ObjectKind::Prog, name, None)?;
+
+    Ok((response, include_package))
 }
 
 fn resolve_failure(error: ResolveError) -> ReadError {
