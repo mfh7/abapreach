@@ -36,6 +36,8 @@ const PROGRAMS: &str = "/sap/bc/adt/programs/programs";
 const PROGRAM_INCLUDES: &str = "/sap/bc/adt/programs/includes";
 const PROGRAM_VALIDATION: &str = "/sap/bc/adt/programs/validation";
 const MESSAGE_CLASS: &str = "/sap/bc/adt/messageclass";
+/// The CTS transport request collection; only `DELETE <collection>/<request>` is admitted.
+const TRANSPORT_REQUESTS: &str = "/sap/bc/adt/cts/transportrequests";
 /// The `context` of an include request: the encoded URI prefix of a main program or a plain
 /// function group. A checkrun and an activation carry one of the two.
 const CONTEXT_PREFIX: &str = "context=%2Fsap%2Fbc%2Fadt%2Fprograms%2Fprograms%2F";
@@ -1146,7 +1148,19 @@ fn is_post(request: &Request, uri: &str, path: &str, query: Option<&str>) -> boo
 
 /// `DELETE <object>?lockHandle=<handle>[&corrNr=<request>]`: one object of the delete kinds
 /// (a program include included), under its lock, never a part, a collection or another endpoint.
+/// Also exactly `DELETE <collection>/<request>` with a 10-character `A-Z0-9` number and no query.
 fn is_delete(path: &str, query: Option<&str>) -> bool {
+    if let Some(request) = path
+        .strip_prefix(TRANSPORT_REQUESTS)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        return query.is_none()
+            && request.len() == 10
+            && request
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit());
+    }
+
     parse_path(path).is_some_and(|parsed| parsed.part == Part::Object)
         && query.is_some_and(is_lock_and_request)
 }
@@ -1775,6 +1789,20 @@ mod tests {
 
         assert_eq!((path.kind, path.part), (Kind::Func, Part::Source));
         assert!(parse_path("/sap/bc/adt/oo/classes/zcl/includes/main").is_none());
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn admission_passes_the_delete_of_one_request_and_no_other_path() {
+        use super::Admission;
+        use crate::transport::Request;
+        let uri = "/sap/bc/adt/cts/transportrequests/DEVK900001";
+        let mut admission = Admission::default();
+        assert!(admission.admits(&Request::delete(uri)));
+        assert!(!admission.admits(&Request::new("DELETE", uri, b"body".to_vec())));
+        for bad in [format!("{uri}?lockHandle=x"), format!("{uri}/X"), format!("{uri}0"), "/sap/bc/adt/cts/transportrequests/DEVK90001".to_owned()] {
+            assert!(!admission.admits(&Request::delete(bad.clone())), "{bad}");
+        }
     }
 
     #[cfg(feature = "fault-injection")]

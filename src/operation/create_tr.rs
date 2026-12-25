@@ -406,7 +406,7 @@ fn reply_line(response: &Response, number: Option<&str>) -> String {
     )
 }
 
-fn refusal(response: &Response) -> String {
+pub(crate) fn refusal(response: &Response) -> String {
     let body = String::from_utf8_lossy(&response.body);
 
     let text = leaf_texts(&body).ok().and_then(|fields| {

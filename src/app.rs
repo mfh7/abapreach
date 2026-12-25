@@ -1019,27 +1019,41 @@ fn execute(
     } = &command
         && targets.iter().any(|target| target.kind == DeleteKind::Tr)
     {
-        let request =
-            match delete_tr::check_command(targets, tr.as_deref(), *owner, *remains, *simulate) {
-                Ok(request) => request,
+        let request = match delete_tr::check_command(targets, tr.as_deref(), *owner, *remains) {
+            Ok(request) => request,
+            Err(message) => return stop(message),
+        };
+        let plan_checked = if *simulate {
+            None
+        } else {
+            let loaded = match delete::load_plan(plan) {
+                Ok(plan) => plan,
                 Err(message) => return stop(message),
             };
+            if let Err(message) = delete_tr::check_plan(&loaded, &connection.id, &request) {
+                return stop(message);
+            }
+            Some(loaded)
+        };
         return route(
             OperationKind::Delete,
             None,
             false,
             connection,
             factories,
-            |transport, _, _, _| {
+            |transport, _, cancel, fresh| {
                 let input = delete_tr::SimulateInput {
                     conn: &connection.id,
                     user: &connection.user,
                     tr: &request,
                     plan,
                 };
-                let result = delete_tr::simulate(transport, &input);
+                let result = match &plan_checked {
+                    Some(plan) => delete_tr::execute(transport, &input, plan, cancel, fresh),
+                    None => delete_tr::simulate(transport, &input),
+                };
                 let note = end_session(transport);
-                outcome_attempt(result.map_err(PreviewError::Refused)).noted(note)
+                outcome_attempt(result).noted(note)
             },
         );
     }
