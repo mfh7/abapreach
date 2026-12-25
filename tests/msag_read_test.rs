@@ -24,6 +24,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 const SECRET_REJECTED: &str = "REJECTED: payload contains a configured secret";
+const NOTE_RFC_SWITCH: &str = "NOTE: ADT HTTP keeps no stateful session; using RFC SADT";
+const NOTE_NEEDS_RFC: &str = "NOTE: ADT HTTP keeps no stateful session; deploy needs --backend rfc";
+const NOTE_NO_RFC: &str =
+    "NOTE: ADT HTTP keeps no stateful session; deploy needs an RFC connection, none is configured";
 type Reply = Result<Response, TransportError>;
 type Opened = Result<Box<dyn SadtTransport>, TransportError>;
 #[derive(Clone, Default)]
@@ -90,9 +94,23 @@ struct Rig {
     dir: tempfile::TempDir,
 }
 fn make_rig(policies: &str) -> Rig {
+    make_rig_rfc(policies, true)
+}
+fn make_rig_rfc(policies: &str, with_rfc: bool) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.json");
-    fs::write(&path, format!(r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{{"ashost":"example.com","sysnr":"00"}},"adt":{{}},"policies":{policies}}}]}}"#)).unwrap();
+    let rfc = if with_rfc {
+        r#","rfc":{"ashost":"example.com","sysnr":"00"}"#
+    } else {
+        ""
+    };
+    fs::write(
+        &path,
+        format!(
+            r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"]{rfc},"adt":{{}},"policies":{policies}}}]}}"#
+        ),
+    )
+    .unwrap();
     Rig {
         fake: Fake::default(),
         dir,
@@ -1367,10 +1385,90 @@ fn over_stateful_http_the_limit_is_twelve_statements() {
 }
 
 #[test]
-fn over_stateless_http_thirteen_statements_pass() {
+fn msag_simulate_over_stateless_http_goes_to_rfc_before_any_select() {
+    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let file = parsed("E", "Text", &[("001", "New")]);
     let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    let mut replies = vec![ok(&live)];
+    replies.extend(lookup_ok_for_one());
+    rig.rfc_replies(replies);
+    let connection = connect(&rig);
+    let exit = simulate(&connection, &mut rig.fake, None, "ZMSG", &file, None);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(
+        exit.stdout.lines().collect::<Vec<_>>(),
+        vec![
+            r#"changed 001: "Old" -> "New""#,
+            &format!("live hash {}", rendered(&live).hash),
+            "SIMULATED_OK",
+            "deploy for message classes is not available yet",
+        ]
+    );
+    assert_eq!(exit.stderr, NOTE_RFC_SWITCH);
+    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN"]);
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.len(), 9);
+    assert!(calls[..2].iter().all(|call| call.method == "GET"));
+    assert_eq!(select_count(&calls[..2]), 0);
+    assert_eq!(select_count(&calls), 3);
+    drop(calls);
+
     let live = many_live(501);
     let file = many_file(501);
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    rig.rfc_replies(vec![ok(&live)]);
+    let connection = connect(&rig);
+    let exit = simulate(&connection, &mut rig.fake, None, "ZMSG", &file, None);
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert!(exit.stdout.is_empty(), "{}", exit.stdout);
+    assert_eq!(
+        exit.stderr,
+        format!(
+            "{NOTE_RFC_SWITCH}\nREJECTED: the change needs 13 SELECT statements, one SAP session takes 12: change fewer messages at a time"
+        )
+    );
+    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN"]);
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[..2].iter().all(|call| call.method == "GET"));
+    assert_eq!(select_count(&calls), 0);
+}
+
+#[test]
+fn msag_simulate_pinned_or_without_rfc_reports_over_http_with_the_note() {
+    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let base = rendered(&live).hash;
+    let cases: [(Option<BackendKind>, Option<&str>, &str); 2] = [
+        (Some(BackendKind::AdtHttp), None, NOTE_NEEDS_RFC),
+        (None, Some(base.as_str()), NOTE_NEEDS_RFC),
+    ];
+    for (backend, base_arg, note) in cases {
+        let mut rig = make_rig("{}");
+        rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+        let mut replies = vec![ok(&live)];
+        replies.extend(lookup_ok_for_one());
+        rig.adt_replies_stateful(replies, Some(false));
+        let connection = connect(&rig);
+        let exit = simulate(&connection, &mut rig.fake, backend, "ZMSG", &file, base_arg);
+        assert_eq!(exit.code, 0, "{}", exit.stderr);
+        assert!(
+            exit.stdout
+                .ends_with("SIMULATED_OK\ndeploy for message classes is not available yet"),
+            "{}",
+            exit.stdout
+        );
+        assert_eq!(exit.stderr, note);
+        assert!(rig.fake.log.rfc.borrow().is_empty());
+    }
+
+    let live = many_live(501);
+    let file = many_file(501);
+    let mut rig = make_rig_rfc("{}", false);
     rig.adt_replies_stateful(vec![ok(&live)], Some(false));
     let mut replies = vec![ok(&live)];
     replies.extend(changed_replies(501));
@@ -1384,6 +1482,94 @@ fn over_stateless_http_thirteen_statements_pass() {
         "{}",
         exit.stdout
     );
+    assert_eq!(exit.stderr, NOTE_NO_RFC);
+    assert!(rig.fake.log.rfc.borrow().is_empty());
+    assert_eq!(select_count(&rig.fake.log.calls.borrow()), 13);
+}
+
+#[test]
+fn msag_simulate_over_stateless_http_finishes_before_the_rule_without_rfc() {
+    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Same", "false"));
+    let file = parsed("E", "Text", &[("001", "Same")]);
+    let mut rig = make_rig_rfc("{}", false);
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    let connection = connect(&rig);
+    let exit = simulate(&connection, &mut rig.fake, None, "ZMSG", &file, None);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "no changes");
+    assert!(exit.stderr.is_empty(), "{}", exit.stderr);
+    assert!(rig.fake.log.rfc.borrow().is_empty());
+    assert_eq!(rig.fake.log.calls.borrow().len(), 2);
+    assert_eq!(select_count(&rig.fake.log.calls.borrow()), 0);
+
+    let live = reply_xml("ZMSG", "EN", "EN", "");
+    let file = parsed("D", "Text", &[]);
+    let mut rig = make_rig_rfc("{}", false);
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    let connection = connect(&rig);
+    let exit = simulate(&connection, &mut rig.fake, None, "ZMSG", &file, None);
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert!(exit.stdout.is_empty(), "{}", exit.stdout);
+    assert_eq!(
+        exit.stderr,
+        r#"REJECTED: MASTERLANG "D" does not match the live master language "EN" (key E)"#
+    );
+    assert!(rig.fake.log.rfc.borrow().is_empty());
+    assert_eq!(rig.fake.log.calls.borrow().len(), 2);
+    assert_eq!(select_count(&rig.fake.log.calls.borrow()), 0);
+}
+
+#[test]
+fn abap_simulate_msag_guards_secrets_on_the_rfc_pass_too() {
+    let live_http = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let live_rfc = reply_xml("ZMSG", "EN", "EN", &flagged("001", "secret-pw", "false"));
+    let source = msag_xml("ZMSG", "EN", &[("001", "New")]);
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.adt_replies_stateful(vec![ok(&live_http)], Some(false));
+    rig.adt_replies_stateful(vec![ok(&live_http)], Some(false));
+    rig.rfc_replies(vec![ok(&live_rfc)]);
+    let result = rig.write(
+        "abap_simulate",
+        json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": source}),
+    );
+    assert!(result.is_error, "{}", result.text);
+    assert_eq!(result.text, SECRET_REJECTED);
+    assert_eq!(result.structured, json!({"message": SECRET_REJECTED}));
+    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN"]);
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(select_count(&calls), 0);
+}
+
+#[test]
+fn over_stateless_http_thirteen_statements_pass() {
+    let mut rig = make_rig("{}");
+    let live = many_live(501);
+    let file = many_file(501);
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    let mut replies = vec![ok(&live)];
+    replies.extend(changed_replies(501));
+    rig.adt_replies_stateful(replies, Some(false));
+    let connection = connect(&rig);
+    let exit = simulate(
+        &connection,
+        &mut rig.fake,
+        Some(BackendKind::AdtHttp),
+        "ZMSG",
+        &file,
+        None,
+    );
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert!(
+        exit.stdout
+            .ends_with("SIMULATED_OK\ndeploy for message classes is not available yet"),
+        "{}",
+        exit.stdout
+    );
+    assert_eq!(exit.stderr, NOTE_NEEDS_RFC);
+    assert!(rig.fake.log.rfc.borrow().is_empty());
     assert_eq!(select_count(&rig.fake.log.calls.borrow()), 13);
 }
 
