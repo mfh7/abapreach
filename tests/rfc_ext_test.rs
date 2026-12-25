@@ -5,8 +5,9 @@
 
 use abapreach::transport::TransportError;
 use abapreach::transport::rfc::{
-    Cell, CellKind, ColumnRead, Direction, DynamicRfcApi, Env, FunctionApi, FunctionCall,
-    ParameterType, RfcApi, RfcEndpointRequest, RfcLibrary, RfcSymbols, TableRead, TableWrite,
+    AbapType, Cell, CellKind, ColumnRead, Direction, DynamicRfcApi, Env, FieldType, FunctionApi,
+    FunctionCall, FunctionInfo, FunctionResult, ParameterType, RfcApi, RfcEndpointRequest,
+    RfcLibrary, RfcSymbols, TableRead, TableWrite, TypedFunction, TypedParameter,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,8 @@ const FN_HUGE: usize = 0x50;
 const FN_NULL_ROW: usize = 0x60;
 const FN_READ_TABLE: usize = 0x70;
 const FN_SYSINFO: usize = 0x80;
+const FN_TYPED: usize = 0x90;
+const FN_TYPED_MANY: usize = 0xa0;
 
 unsafe fn read(pointer: *const c_void) -> String {
     if WIDE {
@@ -161,6 +164,8 @@ pub unsafe extern "C" fn RfcGetFunctionDesc(_: *mut c_void, name: *const c_void,
         "NULL_ROW" => FN_NULL_ROW as *mut c_void,
         "RFC_READ_TABLE" => FN_READ_TABLE as *mut c_void,
         "RFC_SYSTEM_INFO" => FN_SYSINFO as *mut c_void,
+        "YTEST_TYPED_FUNCTION" => FN_TYPED as *mut c_void,
+        "YTEST_TYPED_MANY" => FN_TYPED_MANY as *mut c_void,
         "MISSING_FM" => { fail_key(info, 5, "FU_NOT_FOUND", "function module not found"); std::ptr::null_mut() }
         _ => { fail(info, 20, "bad function"); std::ptr::null_mut() }
     }
@@ -425,7 +430,7 @@ pub unsafe extern "C" fn RfcCloseConnection(_: *mut c_void, _: *mut c_void) -> c
 "#;
 
 /// The optional function-module symbols, one source each so a test can leave out exactly one.
-const FAKE_EXT: [(&str, &str); 8] = [
+const FAKE_EXT: [(&str, &str); 10] = [
     (
         "RfcGetRowCount",
         r#"
@@ -542,6 +547,8 @@ pub unsafe extern "C" fn RfcSetChars(container: *mut c_void, name: *const c_void
         r#"
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetParameterCount(descriptor: *mut c_void, count: *mut c_uint, info: *mut c_void) -> c_int {
+    if descriptor as usize == FN_TYPED { *count = 3; return 0; }
+    if descriptor as usize == FN_TYPED_MANY { *count = 1; return 0; }
     if descriptor as usize != FN_YFM { return fail(info, 20, "bad descriptor"); }
     *count = 4;
     0
@@ -553,6 +560,35 @@ pub unsafe extern "C" fn RfcGetParameterCount(descriptor: *mut c_void, count: *m
         r#"
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetParameterDescByIndex(descriptor: *mut c_void, index: c_uint, out: *mut c_void, info: *mut c_void) -> c_int {
+    if descriptor as usize == FN_TYPED || descriptor as usize == FN_TYPED_MANY {
+        // (name, RFCTYPE, RFC_DIRECTION, nucLength, ucLength, optional, decimals, typeDescHandle)
+        let rows: &[(&str, u32, u32, u32, u32, u8, u32, u64)] = if descriptor as usize == FN_TYPED {
+            &[
+                ("IV_AMOUNT", 2, 1, 8, 16, 0, 2, 0),
+                ("EV_STATUS", 17, 2, 40, 80, 0, 0, 0x100),
+                ("IT_ELEMENTARY", 5, 7, 30, 60, 0, 0, 0x300),
+            ]
+        } else {
+            &[("IT_WIDE", 5, 1, 255, 510, 0, 0, 0x400)]
+        };
+        let Some(&(name, kind, direction, nuc, uc, optional, decimals, handle)) = rows.get(index as usize) else {
+            return fail(info, 20, "bad parameter");
+        };
+        // Offsets written down independently of the product: 31 characters of name, then type,
+        // direction, nucLength, ucLength, decimals, the aligned type handle and `optional`.
+        let (kind_at, direction_at, nuc_at, uc_at, decimals_at, handle_at, optional_at) =
+            if WIDE { (64, 68, 72, 76, 80, 88, 318) } else { (32, 36, 40, 44, 48, 56, 175) };
+        let base = out as *mut u8;
+        write(out, name);
+        *(base.add(kind_at) as *mut u32) = kind;
+        *(base.add(direction_at) as *mut u32) = direction;
+        *(base.add(nuc_at) as *mut u32) = nuc;
+        *(base.add(uc_at) as *mut u32) = uc;
+        *(base.add(decimals_at) as *mut u32) = decimals;
+        *(base.add(handle_at) as *mut u64) = handle;
+        *base.add(optional_at) = optional;
+        return 0;
+    }
     if descriptor as usize != FN_YFM || index > 3 { return fail(info, 20, "bad parameter"); }
     // (name, RFCTYPE, RFC_DIRECTION, nucLength, ucLength, optional)
     let (name, kind, direction, nuc, uc, optional) = [
@@ -572,6 +608,53 @@ pub unsafe extern "C" fn RfcGetParameterDescByIndex(descriptor: *mut c_void, ind
     *(base.add(nuc_at) as *mut u32) = nuc;
     *(base.add(uc_at) as *mut u32) = uc;
     *base.add(optional_at) = optional;
+    0
+}
+
+"#,
+    ),
+    (
+        "RfcGetFieldCount",
+        r#"
+#[no_mangle]
+pub unsafe extern "C" fn RfcGetFieldCount(handle: *mut c_void, count: *mut c_uint, info: *mut c_void) -> c_int {
+    match handle as usize {
+        0x100 => *count = 4,
+        0x300 => *count = 1,
+        0x400 => *count = 1025,
+        _ => return fail(info, 20, "bad field handle"),
+    }
+    0
+}
+"#,
+    ),
+    (
+        "RfcGetFieldDescByIndex",
+        r#"
+#[no_mangle]
+pub unsafe extern "C" fn RfcGetFieldDescByIndex(handle: *mut c_void, index: c_uint, out: *mut c_void, info: *mut c_void) -> c_int {
+    // (name, RFCTYPE, nucLength, decimals)
+    let rows: &[(&str, u32, u32, u32)] = match handle as usize {
+        0x100 => &[
+            ("NAME", 0, 30, 0),
+            ("CREATED", 1, 8, 0),
+            ("AMOUNT", 2, 9, 2),
+            ("NESTED", 17, 12, 0),
+        ],
+        0x300 => &[("", 0, 10, 0)],
+        _ => return fail(info, 20, "bad field handle"),
+    };
+    let Some(&(name, kind, nuc, decimals)) = rows.get(index as usize) else {
+        return fail(info, 20, "bad field index");
+    };
+    // Byte offsets written down independently of the product: 31 characters of name, then
+    // type, nucLength after nucOffset, and decimals after ucOffset.
+    let (kind_at, nuc_at, decimals_at) = if WIDE { (64, 68, 84) } else { (32, 36, 52) };
+    let base = out as *mut u8;
+    write(out, name);
+    *(base.add(kind_at) as *mut u32) = kind;
+    *(base.add(nuc_at) as *mut u32) = nuc;
+    *(base.add(decimals_at) as *mut u32) = decimals;
     0
 }
 "#,
@@ -1239,6 +1322,165 @@ fn a_library_with_the_ext_symbols_reports_support_and_sadt_is_unchanged() {
             .status,
         200
     );
+}
+
+// ---- typed parameter and field metadata --------------------------------------------------------
+
+fn field(name: &str, abap_type: AbapType, length: u32, decimals: u32) -> FieldType {
+    FieldType {
+        name: name.to_owned(),
+        abap_type,
+        length,
+        decimals,
+    }
+}
+
+#[test]
+fn a_typed_description_lists_abap_types_lengths_decimals_and_line_fields() {
+    for wide in WIDTHS {
+        let mut fixture = Fixture::new(wide, &[]);
+        let function = fixture
+            .api
+            .describe_function_types("YTEST_TYPED_FUNCTION")
+            .unwrap_or_else(|error| panic!("wide {wide}: {error}"))
+            .expect("the function exists");
+
+        assert_eq!(function.name, "YTEST_TYPED_FUNCTION", "wide: {wide}");
+        assert_eq!(
+            function,
+            TypedFunction {
+                name: "YTEST_TYPED_FUNCTION".to_owned(),
+                parameters: vec![
+                    TypedParameter {
+                        name: "IV_AMOUNT".to_owned(),
+                        direction: Direction::Import,
+                        abap_type: AbapType::Packed,
+                        length: 8,
+                        decimals: 2,
+                        optional: false,
+                        fields: Vec::new(),
+                    },
+                    TypedParameter {
+                        name: "EV_STATUS".to_owned(),
+                        direction: Direction::Export,
+                        abap_type: AbapType::Structure,
+                        length: 40,
+                        decimals: 0,
+                        optional: false,
+                        fields: vec![
+                            field("NAME", AbapType::Char, 30, 0),
+                            field("CREATED", AbapType::Date, 8, 0),
+                            field("AMOUNT", AbapType::Packed, 9, 2),
+                            // A nested structure is listed once, without its own fields.
+                            field("NESTED", AbapType::Structure, 12, 0),
+                        ],
+                    },
+                    TypedParameter {
+                        name: "IT_ELEMENTARY".to_owned(),
+                        direction: Direction::Tables,
+                        abap_type: AbapType::Table,
+                        length: 30,
+                        decimals: 0,
+                        optional: false,
+                        // An elementary line type keeps the field name the library gives.
+                        fields: vec![field("", AbapType::Char, 10, 0)],
+                    },
+                ],
+            },
+            "wide: {wide}"
+        );
+        assert_eq!(
+            fixture.api.describe_function_types("MISSING_FM").unwrap(),
+            None,
+            "wide: {wide}"
+        );
+        assert_eq!(fixture.counter(b"fake_creates "), 0);
+    }
+}
+
+#[test]
+fn a_typed_description_over_the_field_limit_or_without_a_type_handle_is_an_error() {
+    for wide in WIDTHS {
+        let mut fixture = Fixture::new(wide, &[]);
+        for (function, parameter, count, limit) in [
+            ("YTEST_TYPED_MANY", "IT_WIDE", "1025", "1024"),
+            ("YTEST_FAKE_FUNCTION", "IT_SOURCE", "", ""),
+        ] {
+            let error = fixture.api.describe_function_types(function).unwrap_err();
+            let text = error.to_string();
+
+            assert!(matches!(&error, TransportError::Protocol(_)), "{text}");
+            assert!(
+                text.contains(function)
+                    && text.contains(parameter)
+                    && text.contains(count)
+                    && text.contains(limit),
+                "wide {wide}: {text}"
+            );
+            assert!(!error.was_sent());
+        }
+        assert_eq!(fixture.counter(b"fake_creates\0"), 0);
+    }
+}
+
+#[test]
+fn a_library_without_the_field_symbols_refuses_typed_descriptions_only() {
+    assert_eq!(
+        RfcSymbols::typed_names(),
+        vec!["RfcGetFieldCount", "RfcGetFieldDescByIndex"]
+    );
+
+    for missing in RfcSymbols::typed_names() {
+        let mut fixture = Fixture::new(true, &[missing]);
+        let error = fixture
+            .api
+            .describe_function_types("YTEST_TYPED_FUNCTION")
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            TransportError::Protocol(format!(
+                "the RFC library does not export {missing}; typed function calls are unavailable"
+            ))
+        );
+        assert!(
+            fixture
+                .api
+                .describe_function("YTEST_FAKE_FUNCTION")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            fixture
+                .api
+                .call_function(&deploy_call("YTEST1", "READ", &[]))
+                .is_ok()
+        );
+        assert_eq!(fixture.counter(b"fake_creates\0"), 1);
+    }
+}
+
+struct PlainApi;
+
+impl FunctionApi for PlainApi {
+    fn describe_function(&mut self, _: &str) -> Result<Option<FunctionInfo>, TransportError> {
+        Ok(None)
+    }
+
+    fn call_function(&mut self, _: &FunctionCall) -> Result<FunctionResult, TransportError> {
+        Ok(FunctionResult::default())
+    }
+}
+
+#[test]
+fn a_function_layer_without_types_refuses_a_typed_description() {
+    let mut api = PlainApi;
+    let refused = TransportError::Protocol(
+        "RFC call: this function layer does not serve typed calls".to_owned(),
+    );
+
+    assert_eq!(api.describe_function_types("ANY_FUNCTION"), Err(refused));
+    assert_eq!(api.describe_function("ANY_FUNCTION"), Ok(None));
 }
 
 // ---- the typed RFC_READ_TABLE read -------------------------------------------------------------

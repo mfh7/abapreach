@@ -1498,6 +1498,9 @@ type RfcGetParameterCount =
     unsafe extern "C" fn(RfcHandle, *mut c_uint, *mut RfcErrorInfo) -> RfcRc;
 type RfcGetParameterDescByIndex =
     unsafe extern "C" fn(RfcHandle, c_uint, *mut c_void, *mut RfcErrorInfo) -> RfcRc;
+type RfcGetFieldCount = unsafe extern "C" fn(RfcHandle, *mut c_uint, *mut RfcErrorInfo) -> RfcRc;
+type RfcGetFieldDescByIndex =
+    unsafe extern "C" fn(RfcHandle, c_uint, *mut c_void, *mut RfcErrorInfo) -> RfcRc;
 
 /// Where the trace directory was set; the environment is the fallback when the symbol is absent
 /// or returned an error.
@@ -1576,6 +1579,11 @@ impl RfcSymbols {
         FUNCTION_SYMBOL_NAMES.to_vec()
     }
 
+    /// The symbols the typed function-module path loads optionally, on top of `optional_names`.
+    pub fn typed_names() -> Vec<&'static str> {
+        TYPED_SYMBOL_NAMES.to_vec()
+    }
+
     fn load(library: &Library) -> Result<Self, String> {
         Ok(Self {
             open_connection: load_symbol(library, b"RfcOpenConnection\0")?,
@@ -1632,6 +1640,8 @@ const FUNCTION_SYMBOL_NAMES: [&str; 8] = [
     "RfcGetParameterDescByIndex",
 ];
 
+const TYPED_SYMBOL_NAMES: [&str; 2] = ["RfcGetFieldCount", "RfcGetFieldDescByIndex"];
+
 fn optional_symbol<T: Copy>(
     library: &Library,
     name: &'static str,
@@ -1644,6 +1654,34 @@ fn optional_symbol<T: Copy>(
     }
 
     symbol
+}
+
+/// The symbols only the typed function description needs, loaded apart from the first group:
+/// a library that lacks one still serves `describe_function` and `call_function`.
+#[derive(Clone, Copy)]
+struct TypedSymbols {
+    get_field_count: RfcGetFieldCount,
+    get_field_desc_by_index: RfcGetFieldDescByIndex,
+}
+
+impl TypedSymbols {
+    /// Both symbols, or the names of the missing ones.
+    fn load(library: &Library) -> Result<Self, Vec<&'static str>> {
+        let mut missing = Vec::new();
+        let [count, desc] = TYPED_SYMBOL_NAMES;
+        let loaded = (
+            optional_symbol(library, count, &mut missing),
+            optional_symbol(library, desc, &mut missing),
+        );
+
+        match loaded {
+            (Some(get_field_count), Some(get_field_desc_by_index)) => Ok(Self {
+                get_field_count,
+                get_field_desc_by_index,
+            }),
+            _ => Err(missing),
+        }
+    }
 }
 
 impl FunctionSymbols {
@@ -1725,6 +1763,8 @@ pub struct DynamicRfcApi {
     symbols: RfcSymbols,
     // The function-module symbols, or the names the library does not export.
     function: Result<FunctionSymbols, Vec<&'static str>>,
+    // The typed function-module symbols, or the names the library does not export.
+    typed: Result<TypedSymbols, Vec<&'static str>>,
     width: UcWidth,
     // Owns the buffers that `parameters` points into.
     _parameter_storage: Vec<UcString>,
@@ -1736,6 +1776,7 @@ impl DynamicRfcApi {
     pub fn load(library: RfcLibrary, parameters: Vec<(String, String)>) -> Result<Self, String> {
         let symbols = RfcSymbols::load(library.library())?;
         let function = FunctionSymbols::load(library.library());
+        let typed = TypedSymbols::load(library.library());
         let width = library.width();
         let mut storage = Vec::with_capacity(parameters.len() * 2);
 
@@ -1763,6 +1804,7 @@ impl DynamicRfcApi {
             _library: library,
             symbols,
             function,
+            typed,
             width,
             _parameter_storage: storage,
             parameters,
@@ -2213,6 +2255,8 @@ pub const MAX_CALL_CHARS: usize = 255;
 pub const MAX_CALL_ROWS: usize = 100_000;
 /// The most parameters one function description may list.
 pub const MAX_CALL_PARAMETERS: usize = 1024;
+/// The most fields one structure or table line type may list.
+pub const MAX_CALL_FIELDS: usize = 1024;
 /// The error key of `RfcGetFunctionDesc` for a function module that does not exist.
 pub const FUNCTION_NOT_FOUND_KEY: &str = "FU_NOT_FOUND";
 
@@ -2248,6 +2292,58 @@ pub struct ParameterInfo {
 pub struct FunctionInfo {
     pub name: String,
     pub parameters: Vec<ParameterInfo>,
+}
+
+/// The ABAP type of a parameter or field, from the `RFCTYPE` of `sapnwrfc.h`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbapType {
+    Char,
+    Date,
+    Packed,
+    Time,
+    Raw,
+    Table,
+    Numc,
+    Float,
+    Int4,
+    Int2,
+    Int1,
+    Structure,
+    Decf16,
+    Decf34,
+    String,
+    XString,
+    Int8,
+    Other(i32),
+}
+
+/// One field of a structure or table line type. Lengths are in characters for the character and
+/// date/time types, bytes for the rest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FieldType {
+    pub name: String,
+    pub abap_type: AbapType,
+    pub length: u32,
+    pub decimals: u32,
+}
+
+/// One parameter of a typed function description, with the fields of a structure or table line
+/// type.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TypedParameter {
+    pub name: String,
+    pub direction: Direction,
+    pub abap_type: AbapType,
+    pub length: u32,
+    pub decimals: u32,
+    pub optional: bool,
+    pub fields: Vec<FieldType>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TypedFunction {
+    pub name: String,
+    pub parameters: Vec<TypedParameter>,
 }
 
 /// A value read back from an exporting field or a table cell.
@@ -2307,6 +2403,17 @@ pub trait FunctionApi {
     /// `None` when the function module does not exist (`FU_NOT_FOUND`); any other failure is an error.
     fn describe_function(&mut self, name: &str) -> Result<Option<FunctionInfo>, TransportError>;
 
+    /// Like [`describe_function`](Self::describe_function), with each parameter's ABAP type,
+    /// decimals and fields. A layer that does not serve typed calls refuses with `Protocol`.
+    fn describe_function_types(
+        &mut self,
+        _name: &str,
+    ) -> Result<Option<TypedFunction>, TransportError> {
+        Err(TransportError::Protocol(
+            "RFC call: this function layer does not serve typed calls".to_owned(),
+        ))
+    }
+
     fn call_function(&mut self, call: &FunctionCall) -> Result<FunctionResult, TransportError>;
 
     /// Whether the library can serve function calls; `Err` is the library message.
@@ -2318,6 +2425,13 @@ pub trait FunctionApi {
 impl<T: FunctionApi + ?Sized> FunctionApi for Box<T> {
     fn describe_function(&mut self, name: &str) -> Result<Option<FunctionInfo>, TransportError> {
         (**self).describe_function(name)
+    }
+
+    fn describe_function_types(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<TypedFunction>, TransportError> {
+        (**self).describe_function_types(name)
     }
 
     fn call_function(&mut self, call: &FunctionCall) -> Result<FunctionResult, TransportError> {
@@ -2332,6 +2446,13 @@ impl<T: FunctionApi + ?Sized> FunctionApi for Box<T> {
 impl<T: FunctionApi + ?Sized> FunctionApi for &mut T {
     fn describe_function(&mut self, name: &str) -> Result<Option<FunctionInfo>, TransportError> {
         (**self).describe_function(name)
+    }
+
+    fn describe_function_types(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<TypedFunction>, TransportError> {
+        (**self).describe_function_types(name)
     }
 
     fn call_function(&mut self, call: &FunctionCall) -> Result<FunctionResult, TransportError> {
@@ -2486,6 +2607,8 @@ struct ParameterLayout {
     direction: usize,
     nuc_length: usize,
     uc_length: usize,
+    decimals: usize,
+    type_desc_handle: usize,
     optional: usize,
     size: usize,
 }
@@ -2510,6 +2633,8 @@ impl ParameterLayout {
             direction,
             nuc_length,
             uc_length,
+            decimals: kind + 16,
+            type_desc_handle: handle,
             optional,
             size: align(
                 align(optional + 1, pointer_bytes) + pointer_bytes,
@@ -2528,11 +2653,72 @@ impl ParameterLayout {
     }
 }
 
+/// Byte offsets inside `RFC_FIELD_DESC` on a 64-bit pointer, following `sapnwrfc.h`.
+#[derive(Debug, Eq, PartialEq)]
+struct FieldLayout {
+    name_bytes: usize,
+    kind: usize,
+    nuc_length: usize,
+    decimals: usize,
+}
+
+impl FieldLayout {
+    fn of(width: UcWidth) -> Self {
+        let char_bytes = if width == UcWidth::Utf16 { 2 } else { 1 };
+        let name_bytes = 31 * char_bytes;
+        let kind = align(name_bytes, 4);
+
+        Self {
+            name_bytes,
+            kind,
+            nuc_length: kind + 4,
+            decimals: kind + 20,
+        }
+    }
+}
+
 /// Room for a parameter description of either width.
 const PARAMETER_DESC_WORDS: usize = 64;
+/// Room for a field description of either width.
+const FIELD_DESC_WORDS: usize = 16;
 
 fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_ne_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn raw_bytes(raw: &[u64]) -> Vec<u8> {
+    raw.iter().flat_map(|word| word.to_ne_bytes()).collect()
+}
+
+fn pointer_at(bytes: &[u8], at: usize) -> RfcHandle {
+    let size = std::mem::size_of::<RfcHandle>();
+    let mut raw = [0u8; std::mem::size_of::<RfcHandle>()];
+
+    raw.copy_from_slice(&bytes[at..at + size]);
+    usize::from_ne_bytes(raw) as RfcHandle
+}
+
+fn abap_type_of(code: i32) -> AbapType {
+    match code {
+        0 => AbapType::Char,
+        1 => AbapType::Date,
+        2 => AbapType::Packed,
+        3 => AbapType::Time,
+        4 => AbapType::Raw,
+        5 => AbapType::Table,
+        6 => AbapType::Numc,
+        7 => AbapType::Float,
+        8 => AbapType::Int4,
+        9 => AbapType::Int2,
+        10 => AbapType::Int1,
+        17 => AbapType::Structure,
+        23 => AbapType::Decf16,
+        24 => AbapType::Decf34,
+        29 => AbapType::String,
+        30 => AbapType::XString,
+        31 => AbapType::Int8,
+        other => AbapType::Other(other),
+    }
 }
 
 impl DynamicRfcApi {
@@ -2569,6 +2755,16 @@ impl DynamicRfcApi {
         self.function_support()
             .map(|()| *self.function.as_ref().expect("checked by function_support"))
             .map_err(TransportError::Protocol)
+    }
+
+    fn loaded_typed_symbols(&self) -> Result<TypedSymbols, TransportError> {
+        self.loaded_symbols()?;
+        self.typed.clone().map_err(|missing| {
+            TransportError::Protocol(format!(
+                "the RFC library does not export {}; typed function calls are unavailable",
+                missing.join(", ")
+            ))
+        })
     }
 
     fn set_chars(
@@ -2743,6 +2939,21 @@ impl DynamicRfcApi {
         Ok(outcome)
     }
 
+    fn descriptor_name(&self, bytes: &[u8], name_bytes: usize) -> Result<String, TransportError> {
+        match self.width {
+            UcWidth::Utf16 => from_sap_uc(
+                &bytes[..name_bytes]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(TransportError::Protocol),
+            UcWidth::Narrow => Ok(narrow_text(&bytes[..name_bytes])),
+        }
+    }
+
     fn parameter(
         &self,
         symbols: &FunctionSymbols,
@@ -2807,6 +3018,122 @@ impl DynamicRfcApi {
             optional: bytes[layout.optional] != 0,
         })
     }
+
+    fn fields(
+        &self,
+        typed: &TypedSymbols,
+        function: &str,
+        parameter: &str,
+        handle: RfcHandle,
+    ) -> Result<Vec<FieldType>, TransportError> {
+        let mut count: c_uint = 0;
+        let mut error = RfcErrorInfo::default();
+        let result = unsafe { (typed.get_field_count)(handle, &mut count, &mut error) };
+
+        function_check(
+            self.width,
+            RfcPhase::Prepare,
+            "RfcGetFieldCount",
+            result,
+            &error,
+        )?;
+
+        if count as usize > MAX_CALL_FIELDS {
+            return Err(TransportError::Protocol(format!(
+                "RFC call: {function} parameter {parameter} lists {count} fields; the limit is {MAX_CALL_FIELDS}"
+            )));
+        }
+
+        let layout = FieldLayout::of(self.width);
+        let mut fields = Vec::with_capacity(count as usize);
+
+        for index in 0..count {
+            let mut raw = [0u64; FIELD_DESC_WORDS];
+            let mut error = RfcErrorInfo::default();
+            let result = unsafe {
+                (typed.get_field_desc_by_index)(handle, index, raw.as_mut_ptr().cast(), &mut error)
+            };
+
+            function_check(
+                self.width,
+                RfcPhase::Prepare,
+                "RfcGetFieldDescByIndex",
+                result,
+                &error,
+            )?;
+            let bytes = raw_bytes(&raw);
+
+            fields.push(FieldType {
+                name: self.descriptor_name(&bytes, layout.name_bytes)?,
+                abap_type: abap_type_of(word(&bytes, layout.kind) as i32),
+                length: word(&bytes, layout.nuc_length),
+                decimals: word(&bytes, layout.decimals),
+            });
+        }
+
+        Ok(fields)
+    }
+
+    fn typed_parameter(
+        &self,
+        symbols: &FunctionSymbols,
+        typed: &TypedSymbols,
+        function: &str,
+        descriptor: RfcHandle,
+        index: c_uint,
+    ) -> Result<TypedParameter, TransportError> {
+        let layout = ParameterLayout::of(self.width);
+        let mut raw = [0u64; PARAMETER_DESC_WORDS];
+        let mut error = RfcErrorInfo::default();
+        let result = unsafe {
+            (symbols.get_parameter_desc_by_index)(
+                descriptor,
+                index,
+                raw.as_mut_ptr().cast(),
+                &mut error,
+            )
+        };
+
+        function_check(
+            self.width,
+            RfcPhase::Prepare,
+            "RfcGetParameterDescByIndex",
+            result,
+            &error,
+        )?;
+
+        let bytes = raw_bytes(&raw);
+        let name = self.descriptor_name(&bytes, layout.name_bytes)?;
+        let abap_type = abap_type_of(word(&bytes, layout.kind) as i32);
+        let handle = pointer_at(&bytes, layout.type_desc_handle);
+        let fields = if matches!(abap_type, AbapType::Structure | AbapType::Table) {
+            if handle.is_null() {
+                return Err(TransportError::Protocol(format!(
+                    "RFC call: {function} parameter {name} has no type description"
+                )));
+            }
+
+            self.fields(typed, function, &name, handle)?
+        } else {
+            Vec::new()
+        };
+
+        Ok(TypedParameter {
+            name,
+            direction: match word(&bytes, layout.direction) as i32 {
+                1 => Direction::Import,
+                2 => Direction::Export,
+                3 => Direction::Changing,
+                7 => Direction::Tables,
+                other => Direction::Other(other),
+            },
+            abap_type,
+            length: word(&bytes, layout.nuc_length),
+            decimals: word(&bytes, layout.decimals),
+            optional: bytes[layout.optional] != 0,
+            fields,
+        })
+    }
 }
 
 impl FunctionApi for DynamicRfcApi {
@@ -2859,6 +3186,31 @@ impl FunctionApi for DynamicRfcApi {
             name: name.to_owned(),
             parameters: (0..count)
                 .map(|index| self.parameter(&symbols, descriptor, index))
+                .collect::<Result<_, _>>()?,
+        }))
+    }
+
+    fn describe_function_types(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<TypedFunction>, TransportError> {
+        let typed = self.loaded_typed_symbols()?;
+        let symbols = self.loaded_symbols()?;
+        let Some(info) = self.describe_function(name)? else {
+            return Ok(None);
+        };
+        let connection = self.ensure_open()?;
+        let encoded = encode(self.width, RfcPhase::Prepare, name)?;
+        let descriptor = self
+            .function_descriptor(connection, &encoded)
+            .map_err(|error| {
+                function_error(self.width, RfcPhase::Prepare, "RfcGetFunctionDesc", &error)
+            })?;
+
+        Ok(Some(TypedFunction {
+            name: info.name,
+            parameters: (0..info.parameters.len() as c_uint)
+                .map(|index| self.typed_parameter(&symbols, &typed, name, descriptor, index))
                 .collect::<Result<_, _>>()?,
         }))
     }
