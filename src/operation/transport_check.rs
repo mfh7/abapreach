@@ -721,6 +721,34 @@ fn named(
     Ok(())
 }
 
+/// The module name to function group map `TFDIR` gives for the own whole function groups.
+pub(crate) fn group_modules(
+    transport: &mut dyn SadtTransport,
+    whole_fugr: &BTreeSet<String>,
+    policies: &Policies,
+    incomplete: &mut Vec<String>,
+) -> Result<BTreeMap<String, String>, CheckError> {
+    let mut modules = BTreeMap::new();
+    let programs: Vec<String> = whole_fugr.iter().map(|g| sapl_program(g)).collect();
+    for chunk in programs.chunks(OWNER_CHUNK) {
+        let text = format!(
+            "SELECT FUNCNAME, PNAME FROM TFDIR WHERE PNAME IN ({})",
+            in_list(chunk)
+        );
+        let data = statement(transport, "TFDIR", &text, policies, incomplete)?;
+        let (funcs, pnames) = (values(&data, "FUNCNAME")?, values(&data, "PNAME")?);
+        for (func, pname) in funcs.iter().zip(&pnames) {
+            if let Some(g) = sapl_group(pname)
+                && whole_fugr.contains(&g)
+                && literal_ok(func)
+            {
+                modules.insert(func.clone(), g);
+            }
+        }
+    }
+    Ok(modules)
+}
+
 /// Finds the objects of the request that other open requests and tasks also hold.
 pub fn object_conflicts(
     transport: &mut dyn SadtTransport,
@@ -744,24 +772,7 @@ pub fn object_conflicts(
     let mut groups: BTreeSet<String> = owners.groups.into_iter().collect();
     groups.extend(whole_fugr.iter().cloned());
 
-    let mut modules = BTreeMap::new();
-    let programs: Vec<String> = whole_fugr.iter().map(|g| sapl_program(g)).collect();
-    for chunk in programs.chunks(OWNER_CHUNK) {
-        let text = format!(
-            "SELECT FUNCNAME, PNAME FROM TFDIR WHERE PNAME IN ({})",
-            in_list(chunk)
-        );
-        let data = statement(transport, "TFDIR", &text, policies, &mut inc)?;
-        let (funcs, pnames) = (values(&data, "FUNCNAME")?, values(&data, "PNAME")?);
-        for (func, pname) in funcs.iter().zip(&pnames) {
-            if let Some(g) = sapl_group(pname)
-                && whole_fugr.contains(&g)
-                && literal_ok(func)
-            {
-                modules.insert(func.clone(), g);
-            }
-        }
-    }
+    let modules = group_modules(transport, &whole_fugr, policies, &mut inc)?;
 
     let mut scan = Scan {
         own: &request.own,
