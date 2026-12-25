@@ -1,8 +1,7 @@
 //! The field list of a DDIC table or structure, read through the data preview.
 //!
 //! Three SELECTs in order: DD03L for the active fields, DD04T for the English texts of data
-//! elements and DD03T for the English texts of directly typed fields. No other language is read
-//! (D-1150).
+//! elements and DD03T for the English texts of directly typed fields. No other language is read.
 
 use crate::operation::dictionary::PreviewError;
 use crate::operation::read_table::{CLI_MAX_ROWS, TableData, identifier};
@@ -19,7 +18,7 @@ const HEADER: &str = "FIELDNAME|KEY|DATATYPE|LENG|DECIMALS|DESCRIPTION";
 pub enum FieldsError {
     /// The name or one statement was refused locally.
     Stop(String),
-    /// The data preview or its dictionary check failed; 3b routes this with
+    /// The data preview or its dictionary check failed; the command routes this with
     /// `preview_error_attempt`.
     Read(PreviewError),
     /// The reply cannot give a complete field list.

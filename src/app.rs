@@ -36,6 +36,7 @@ use crate::operation::deploy_ddic::{self, DdicDeploy};
 use crate::operation::dictionary::PreviewError;
 use crate::operation::doctor::Doctor;
 use crate::operation::dumps::{self, DumpQuery, ListOptions, ListQuery};
+use crate::operation::fields::{self, FieldsError};
 use crate::operation::inactive;
 use crate::operation::msag;
 use crate::operation::msag_plan;
@@ -46,7 +47,7 @@ use crate::operation::quality;
 use crate::operation::read::{ReadError, ReadProg, ReadTarget, emit_lines};
 use crate::operation::read_ddic::{self, DdicRead};
 use crate::operation::read_table::{
-    CLI_MAX_ROWS, MAX_OUTPUT_BYTES, Query, ReadTable, ReadTableRequest, TableData,
+    CLI_MAX_ROWS, MAX_OUTPUT_BYTES, Query, ReadTable, ReadTableRequest, TableData, identifier,
 };
 use crate::operation::runner_tran::{self, TranCreate, TranRead};
 use crate::operation::search::{self, Query as SearchQuery};
@@ -422,6 +423,7 @@ fn connection_id(command: &Command) -> Option<&str> {
         | Command::Dump { conn, .. }
         | Command::WhereUsed { conn, .. }
         | Command::TransportLog { conn, .. }
+        | Command::Fields { conn, .. }
         | Command::Delete { conn, .. }
         | Command::Inactive { conn, .. }
         | Command::Activate { conn, .. }
@@ -628,6 +630,27 @@ pub(crate) fn text_attempt(read: Result<String, PreviewError>) -> Attempt {
         Err(PreviewError::Refused(message)) => stop_attempt(&message),
         Err(PreviewError::Rejected(message)) => rejected_attempt(&message),
         Err(PreviewError::Failed { failure, message }) => Attempt::failed(message, failure),
+    }
+}
+
+/// The attempt of a `fields` run: the text without its last newline, a STOP, a failure that keeps
+/// its routing class, or a reply that cannot give a complete field list.
+fn fields_attempt(read: Result<String, FieldsError>) -> Attempt {
+    match read {
+        Ok(text) => Attempt {
+            outcome: Outcome {
+                status: None,
+                exit: 0,
+                stdout: text.strip_suffix('\n').unwrap_or(&text).to_owned(),
+                stderr: String::new(),
+            },
+            failure: None,
+            fallback_allowed: false,
+            detail: None,
+        },
+        Err(FieldsError::Stop(message)) => stop_attempt(&message),
+        Err(FieldsError::Read(error)) => preview_error_attempt(error),
+        Err(FieldsError::Unusable(message)) => Attempt::failed(message, Failure::Validation),
     }
 }
 
@@ -1334,6 +1357,28 @@ fn execute(
                         cancel,
                     );
                     outcome_attempt(read).noted(end_session(transport))
+                },
+            )
+        }
+        Command::Fields { name, backend, .. } => {
+            let name = match identifier("table", &name) {
+                Ok(name) => name,
+                Err(message) => return stop(message),
+            };
+
+            route(
+                OperationKind::Fields,
+                backend.map(backend_kind),
+                false,
+                connection,
+                factories,
+                |transport, _, _, _| {
+                    let read = fields::read(transport, &name, &connection.policies);
+
+                    // A read holds no lock, so a failed session end is only a note.
+                    let note = end_session(transport);
+
+                    fields_attempt(read).noted(note)
                 },
             )
         }

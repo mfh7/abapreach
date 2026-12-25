@@ -341,6 +341,15 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Prints the field list of a table or structure
+    Fields {
+        /// The table or structure name
+        name: String,
+        #[arg(long)]
+        backend: Option<Backend>,
+        #[arg(long)]
+        conn: String,
+    },
     /// Deletes objects from a plan written by `--simulate`.
     Delete {
         #[arg(required = true, value_name = "TYPE:NAME")]

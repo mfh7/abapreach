@@ -1,0 +1,11 @@
+Prints the field list of a table or structure
+
+Usage: abapreach fields [OPTIONS] --conn <CONN> <NAME>
+
+Arguments:
+  <NAME>  The table or structure name
+
+Options:
+      --backend <BACKEND>  [possible values: adt, rfc]
+      --conn <CONN>        
+  -h, --help               Print help
