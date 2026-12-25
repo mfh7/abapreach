@@ -195,6 +195,24 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Exports the sources of one package into DIR/<package>; it writes nothing in SAP
+    #[command(
+        after_help = "DDIC objects, text pools and function group includes are not exported."
+    )]
+    Export {
+        /// The package to export
+        #[arg(long)]
+        package: String,
+
+        /// The directory that receives the package folder
+        dir: PathBuf,
+
+        #[arg(long)]
+        force: bool,
+
+        #[arg(long)]
+        conn: String,
+    },
     /// Reads rows of one table through the ADT data preview.
     ReadTable {
         table: String,

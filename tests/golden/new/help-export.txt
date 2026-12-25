@@ -1,0 +1,14 @@
+Exports the sources of one package into DIR/<package>; it writes nothing in SAP
+
+Usage: abapreach export [OPTIONS] --package <PACKAGE> --conn <CONN> <DIR>
+
+Arguments:
+  <DIR>  The directory that receives the package folder
+
+Options:
+      --package <PACKAGE>  The package to export
+      --force              
+      --conn <CONN>        
+  -h, --help               Print help
+
+DDIC objects, text pools and function group includes are not exported.

@@ -36,10 +36,12 @@ use crate::operation::deploy_ddic::{self, DdicDeploy};
 use crate::operation::dictionary::PreviewError;
 use crate::operation::doctor::Doctor;
 use crate::operation::dumps::{self, DumpQuery, ListOptions, ListQuery};
+use crate::operation::export::{self, CollectError, ExportError, MasterLogon};
 use crate::operation::fields::{self, FieldsError};
 use crate::operation::gate;
 use crate::operation::inactive;
 use crate::operation::locks;
+use crate::operation::mirror;
 use crate::operation::msag;
 use crate::operation::msag_plan;
 use crate::operation::msag_simulate;
@@ -74,7 +76,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -675,6 +677,7 @@ fn connection_id(command: &Command) -> Option<&str> {
         | Command::Deploy { conn, .. }
         | Command::Create { conn, .. }
         | Command::Check { conn, .. }
+        | Command::Export { conn, .. }
         | Command::ReadTable { conn, .. }
         | Command::Sql { conn, .. }
         | Command::Search { conn, .. }
@@ -1338,6 +1341,7 @@ fn write_off_refusal(command: &Command) -> Option<String> {
             RunKind::Prog | RunKind::Snippet => Some(format!("run {}", kind.token())),
         },
         Command::Check { .. }
+        | Command::Export { .. }
         | Command::ReadTable { .. }
         | Command::Sql { .. }
         | Command::Search { .. }
@@ -1726,6 +1730,98 @@ fn execute(
             backend.map(backend_kind),
             factories,
         ),
+        Command::Export {
+            package,
+            dir,
+            force,
+            ..
+        } => {
+            if let Err(message) = mirror::folder(&dir, &package, force) {
+                return stop(message);
+            }
+
+            let exported_at = dumps::utc_timestamp(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_secs()),
+            );
+            let shared = SharedFactories::new(factories);
+
+            route(
+                OperationKind::Export,
+                None,
+                false,
+                connection,
+                &mut shared.lend(),
+                |transport, selection, _, fresh| {
+                    let mut open = || fresh();
+                    let mut session = RenewingSession::new(transport, &mut open);
+                    let mut language = |language: &str| {
+                        msag::open_language_session(
+                            selection.backend,
+                            language,
+                            connection,
+                            &mut shared.lend(),
+                        )
+                    };
+                    let mut logon = MasterLogon {
+                        backend: selection.backend,
+                        language: &connection.lang,
+                        open: &mut language,
+                    };
+                    let read = export::export_package(
+                        &mut session,
+                        &package,
+                        &dir,
+                        force,
+                        &connection.id,
+                        &exported_at,
+                        &mut logon,
+                        &connection.policies,
+                    );
+
+                    // The export writes nothing in SAP, so a failed close is only a note.
+                    let warnings: Vec<String> = session.warnings().to_vec();
+                    let note = end_session(&mut session);
+                    let attempt = match read {
+                        Ok(exported) => {
+                            let report = export::report(&exported);
+
+                            Attempt {
+                                outcome: Outcome {
+                                    status: None,
+                                    exit: if exported.passed { 0 } else { 1 },
+                                    stdout: report.lines.join("\n"),
+                                    stderr: report.warnings.join("\n"),
+                                },
+                                failure: None,
+                                fallback_allowed: false,
+                                detail: None,
+                            }
+                        }
+                        Err(ExportError::Folder(message)) => stop_attempt(&message),
+                        Err(ExportError::Collect(CollectError::List(error))) => match error {
+                            CheckError::Stop(message) => stop_attempt(&message),
+                            CheckError::Read(error) => preview_error_attempt(error),
+                            CheckError::Unusable(message) => {
+                                Attempt::failed(message, Failure::Validation)
+                            }
+                        },
+                        Err(ExportError::Collect(CollectError::Read(error))) => {
+                            Attempt::failed(error.message, error.failure)
+                        }
+                        Err(ExportError::Write(message)) => {
+                            Attempt::failed(message, Failure::Validation)
+                        }
+                    };
+
+                    warnings
+                        .into_iter()
+                        .fold(attempt, |attempt, line| attempt.noted(Some(line)))
+                        .noted(note)
+                },
+            )
+        }
         Command::Locks { name, .. } => run_locks(connection, name.as_deref(), factories, &mut None),
         Command::Status {
             kind,

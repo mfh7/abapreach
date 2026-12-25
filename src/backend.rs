@@ -93,6 +93,7 @@ pub enum OperationKind {
     Activate,
     Aunit,
     Check,
+    Export,
 }
 
 impl fmt::Display for OperationKind {
@@ -123,6 +124,7 @@ impl fmt::Display for OperationKind {
             Self::Activate => write!(formatter, "activate"),
             Self::Aunit => write!(formatter, "aunit"),
             Self::Check => write!(formatter, "check"),
+            Self::Export => write!(formatter, "export"),
         }
     }
 }
