@@ -8,6 +8,7 @@ pub mod delete;
 pub mod delete_adt;
 pub mod delete_ddic;
 pub mod delete_remains;
+pub mod delete_tr;
 pub mod deploy;
 pub mod deploy_ddic;
 pub mod dictionary;

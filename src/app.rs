@@ -30,6 +30,7 @@ use crate::operation::delete::{self, Context};
 use crate::operation::delete_adt::{AdtDelete, NO_STATEFUL_SESSION};
 use crate::operation::delete_ddic::{DdicDelete, DdicEnv, RunnerBatch, batch_unsent_failure};
 use crate::operation::delete_remains::{self, RemainsEnv};
+use crate::operation::delete_tr;
 use crate::operation::deploy::{CancelFlag, DeployInput, DeployProg, DeployScope, DeploySource};
 use crate::operation::deploy_ddic::{self, DdicDeploy};
 use crate::operation::dictionary::PreviewError;
@@ -1001,6 +1002,44 @@ fn execute(
         && connection.policies.run == RunPolicy::Off
     {
         return stop(format!("run is off for {} (policy run)", connection.id));
+    }
+
+    // A TR target is the whole command: checked here, before the `--remains` and extension
+    // routes, so a mixed batch never reaches them.
+    if let Command::Delete {
+        targets,
+        simulate,
+        tr,
+        plan,
+        owner,
+        remains,
+        ..
+    } = &command
+        && targets.iter().any(|target| target.kind == DeleteKind::Tr)
+    {
+        let request =
+            match delete_tr::check_command(targets, tr.as_deref(), *owner, *remains, *simulate) {
+                Ok(request) => request,
+                Err(message) => return stop(message),
+            };
+        return route(
+            OperationKind::Delete,
+            None,
+            false,
+            connection,
+            factories,
+            |transport, _, _, _| {
+                let input = delete_tr::SimulateInput {
+                    conn: &connection.id,
+                    user: &connection.user,
+                    tr: &request,
+                    plan,
+                };
+                let result = delete_tr::simulate(transport, &input);
+                let note = end_session(transport);
+                outcome_attempt(result.map_err(PreviewError::Refused)).noted(note)
+            },
+        );
     }
 
     // The option rules of a delete batch come first: the extension path below dispatches a batch

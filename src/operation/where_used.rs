@@ -720,7 +720,9 @@ fn table_collection(
 
 /// The collections the discovery document lists, without a trailing slash. A reply other than
 /// 200 (a release that serves no discovery on this route) lists nothing.
-fn discovery_hrefs(transport: &mut dyn SadtTransport) -> Result<Vec<String>, PreviewError> {
+pub(crate) fn discovery_hrefs(
+    transport: &mut dyn SadtTransport,
+) -> Result<Vec<String>, PreviewError> {
     // No headers, like the `doctor` probe: the admission accepts this one request only.
     let response = transport
         .request(Request::get(DISCOVERY_URI))

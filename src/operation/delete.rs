@@ -39,6 +39,7 @@ impl DeleteKind {
             Self::Clas => "CLAS",
             Self::Intf => "INTF",
             Self::Runner(kind) => kind.token(),
+            Self::Tr => "TR",
             Self::Extension(kind) => kind.token(),
         }
     }
@@ -50,6 +51,7 @@ impl DeleteKind {
             Self::Fugr => 26,
             Self::Func | Self::Clas | Self::Intf => 30,
             Self::Runner(kind) => kind.max_name(),
+            Self::Tr => 10,
             Self::Extension(kind) => kind.spec().max_name,
         }
     }
@@ -71,6 +73,7 @@ impl DeleteKind {
             Self::Runner(Kind::Tabl) => 7,
             Self::Runner(Kind::Dtel) => 8,
             Self::Runner(Kind::Doma) => 9,
+            Self::Tr => 10,
             Self::Extension(kind) => kind.spec().delete_rank,
         }
     }
@@ -446,7 +449,7 @@ pub(crate) fn is_self(kind: DeleteKind, name: &str, group: Option<&str>) -> bool
         }
         DeleteKind::Clas => class(),
         DeleteKind::Prog => name == "SAPLYFG_UTILS" || name.starts_with("LYFG_UTILS") || class(),
-        DeleteKind::Intf | DeleteKind::Runner(_) => false,
+        DeleteKind::Intf | DeleteKind::Runner(_) | DeleteKind::Tr => false,
         DeleteKind::Extension(kind) => kind.spec().is_self.is_some_and(|is_self| is_self(name)),
     }
 }

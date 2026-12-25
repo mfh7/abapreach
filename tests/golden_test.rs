@@ -134,7 +134,7 @@ fn the_cli_golden_texts_name_the_new_types_the_prog_option_and_the_footprint() {
     for file in ["err-delete-unknown-type.txt", "err-delete-bad-target.txt"] {
         assert!(
             golden("new", file)
-                .contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT)"),
+                .contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT|TR)"),
             "{file}"
         );
     }

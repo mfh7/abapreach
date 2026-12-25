@@ -293,7 +293,7 @@ impl<'a> AdtDelete<'a> {
             DeleteKind::Clas => ObjectKind::Clas,
             DeleteKind::Intf => ObjectKind::Intf,
             DeleteKind::Fugr => return Ok(Some((group_uri(name), None))),
-            DeleteKind::Extension(_) | DeleteKind::Runner(_) => {
+            DeleteKind::Extension(_) | DeleteKind::Runner(_) | DeleteKind::Tr => {
                 return Err(format!("{} is not an ADT object", kind.token()));
             }
             DeleteKind::Func => {
@@ -713,7 +713,7 @@ impl DeleteBackend for AdtDelete<'_> {
         let mut where_used = Vec::new();
 
         match kind {
-            DeleteKind::Extension(_) | DeleteKind::Runner(_) => {
+            DeleteKind::Extension(_) | DeleteKind::Runner(_) | DeleteKind::Tr => {
                 return Err(format!("{} is not an ADT object", kind.token()));
             }
             DeleteKind::Fugr => {
