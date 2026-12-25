@@ -1,28 +1,46 @@
 //! `transport-log <TRKORR>`: the request line and one line per action of the request's log.
 //! The facts come from one read-only `E070` preview; the log from a read-only snippet through
 //! the temporary runner class (`TR_READ_GLOBAL_INFO_OF_REQUEST`).
+
 use crate::backend::{BackendKind, Failure};
+
 use crate::cli::RunKind;
+
 use crate::config::Connection;
+
 use crate::domain::Outcome;
+
 use crate::operation::delete_adt::Opener;
+
 use crate::operation::deploy::CancelFlag;
+
 use crate::operation::dictionary::PreviewError;
+
 use crate::operation::read_table::{ReadTableError, fetch};
+
 use crate::operation::run::{DEFAULT_TIMEOUT_SECS, Verdict};
+
 use crate::operation::run_plan::{RawArgs, RunArgs};
+
 use crate::operation::run_runner::{DEFAULT_MAX_OUTPUT, RunCall, RunSettings, unix_now};
+
 use crate::operation::runner_route::random_nonce;
+
 use crate::transport::SadtTransport;
+
 const E070: &str = "E070";
+
 const COLUMNS: &str = "TRKORR, STRKORR, TRSTATUS, TARSYSTEM, AS4USER";
+
 const LEN: usize = 10;
+
 const STEP_TEXTS: &str = concat!(
     "A=Dictionary Activation;B=Inactive Import;C=HANA Deployment;D=Import of Objects in Readable Format;E=Export;e=Pre-Export Methods;F=Check-in VCS;f=Checks at Operating System Level;G=Generation of Programs and Screens;",
     "H=Import of Dictionary Objects;I=Import;K=R3trans Shadow Import;L=Import of Order List;M=Matchcode and Enqueue Activation;m=Creation of Transport Info File;O=Trace Patch Manager;P=Test Import;p=Waiting for QA Approval;Q=unknown step;q=QA Approval Granted;R=Method Execution;",
     "r=File Transfer between Transport Groups;T=Deployment (non-ABAP / cCTS Collections);t=Check Deployment Status;V=Check Versions;v=Versioning after Import;W=Forwarding;w=Versioning before Import;X=Export of Application Objects;Y=Further Transport with Merge Request;",
     "7=Method Execution Post-processing;<=Selection for Import;>=Deleted from Buffer;|=Import not Approved;)=Source System;(=Continued in another Transport Group;:=Other Domain;#=ADO Code Page Change;!=Import Finished",
 );
+
 /// The upper-case request number, exactly `[A-Z0-9]{3}K[0-9]{6}`. `Err` is the text of a STOP.
 pub fn normalize_request(text: &str) -> Result<String, String> {
     let number = text.to_ascii_uppercase();
@@ -37,6 +55,7 @@ pub fn normalize_request(text: &str) -> Result<String, String> {
         format!("request number must be [A-Z0-9]{{3}}K[0-9]{{6}} (for example DEVK900001): {text}")
     })
 }
+
 /// The `REQUEST` line built from one read-only `E070` preview.
 pub fn request_line(
     transport: &mut dyn SadtTransport,
@@ -80,6 +99,7 @@ pub fn request_line(
         cell("AS4USER")
     ))
 }
+
 /// The built-in snippet that prints one `L|<rc>|<date>|<time>|<sysid>|<client>|<step>` line per
 /// action and one closing `END|<count>`. Only the checked request number enters the source.
 pub fn snippet(request: &str) -> String {
@@ -112,6 +132,7 @@ print( |END\|{{ lv_count }}| ).
 "#
     )
 }
+
 /// The fixed English step texts of `LTR_LOG_OVERVIEWF02 write_step_description`.
 pub fn step_text(step: &str) -> &'static str {
     STEP_TEXTS
@@ -122,24 +143,30 @@ pub fn step_text(step: &str) -> &'static str {
         })
         .unwrap_or("unknown step")
 }
+
 fn not_done(rc: i32) -> bool {
     rc == -1 || (9997..=9999).contains(&rc)
 }
+
 fn running(rc: i32) -> bool {
     (8996..=8999).contains(&rc)
 }
+
 fn is_state(rc: i32) -> bool {
     not_done(rc) || running(rc)
 }
+
 struct Action<'a> {
     rc: i32,
     client: &'a str,
     step: &'a str,
 }
+
 struct System<'a> {
     id: &'a str,
     actions: Vec<Action<'a>>,
 }
+
 /// One `SUMMARY: <SYSID> <status> rc=<n>` line per system, in first-appearance order.
 fn summary_lines(systems: &[System<'_>]) -> Vec<String> {
     systems
@@ -195,6 +222,7 @@ fn summary_lines(systems: &[System<'_>]) -> Vec<String> {
         })
         .collect()
 }
+
 /// The shape of an ISO date (`YYYY-MM-DD`) or time (`HH:MM:SS`); compact digits are not accepted.
 fn shaped(value: &str, sep: u8, [first, second]: [usize; 2]) -> bool {
     let bytes = value.as_bytes();
@@ -207,6 +235,7 @@ fn shaped(value: &str, sep: u8, [first, second]: [usize; 2]) -> bool {
             .enumerate()
             .all(|(at, byte)| at == first || at == second || byte.is_ascii_digit())
 }
+
 /// Parse the snippet's stdout into the printed step lines and one summary line per system. Any
 /// line other than `L|...` or the closing `END|<count>`, a count mismatch, a missing `END`, or a
 /// malformed field is an error and no line is printed.
@@ -276,6 +305,7 @@ pub fn parse_output(text: &str) -> Result<Vec<String>, String> {
     lines.extend(summary_lines(&systems));
     Ok(lines)
 }
+
 /// Read the request and its log on one backend. `Err` is a preview failure that routing handles.
 pub fn run(
     transport: &mut dyn SadtTransport,

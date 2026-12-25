@@ -295,3 +295,46 @@ L|-1|2024-01-15|10:03:00|TST|100|H\nEND|4";
         ]
     );
 }
+#[test]
+fn transport_log_fails_when_the_end_count_differs_from_the_action_lines() {
+    let reply = "L|0|2024-01-15|10:20:30|DEV|100|E\nEND|2";
+    let d = plain("DEVK000010", reply);
+    assert_eq!(d.0.code, 1, "{}", d.0.stderr);
+    assert_eq!(
+        d.0.stdout,
+        "REQUEST DEVK000010 status D target QAS owner USER",
+    );
+    assert!(d.0.stderr.contains("ERROR:"), "{}", d.0.stderr);
+}
+#[test]
+fn transport_log_prints_not_done_for_the_unfinished_return_codes() {
+    let reply = "L|9997|2024-01-15|10:00:00|DEV|100|I\n\
+L|9999|2024-01-15|10:01:00|QAS|100|I\n\
+L|9996|2024-01-15|10:02:00|PRD|100|I\nEND|3";
+    let d = plain("DEVK000011", reply);
+    assert_eq!(d.0.code, 0, "{}", d.0.stderr);
+    let expected = "REQUEST DEVK000011 status D target QAS owner USER\n\
+DEV I Import NOT DONE\n\
+QAS I Import NOT DONE\n\
+PRD I Import 2024-01-15 10:02:00 rc=9996\n\
+SUMMARY: DEV NOT IMPORTED rc=-\n\
+SUMMARY: QAS NOT IMPORTED rc=-\n\
+SUMMARY: PRD FAILED rc=9996";
+    assert_eq!(d.0.stdout, expected);
+}
+#[test]
+fn transport_log_names_the_less_common_steps_and_an_unknown_one() {
+    let reply = "L|0|2024-01-15|10:00:00|DEV|100|f\n\
+L|0|2024-01-15|10:01:00|DEV|100|(\n\
+L|0|2024-01-15|10:02:00|DEV|100|!\n\
+L|0|2024-01-15|10:03:00|DEV|100|z\nEND|4";
+    let d = plain("DEVK000012", reply);
+    assert_eq!(d.0.code, 0, "{}", d.0.stderr);
+    let expected = "REQUEST DEVK000012 status D target QAS owner USER\n\
+DEV f Checks at Operating System Level 2024-01-15 10:00:00 rc=0\n\
+DEV ( Continued in another Transport Group 2024-01-15 10:01:00 rc=0\n\
+DEV ! Import Finished 2024-01-15 10:02:00 rc=0\n\
+DEV z unknown step 2024-01-15 10:03:00 rc=0\n\
+SUMMARY: DEV NOT IMPORTED rc=0";
+    assert_eq!(d.0.stdout, expected);
+}
