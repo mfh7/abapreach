@@ -30,7 +30,6 @@ const NOTE_NEEDS_RFC: &str = "NOTE: ADT HTTP keeps no stateful session; deploy n
 const NOTE_NO_RFC: &str =
     "NOTE: ADT HTTP keeps no stateful session; deploy needs an RFC connection, none is configured";
 const STOP_CHANGED: &str = "STOP: the message class, its translations or its long texts changed since the first read: nothing was written";
-const STOP_NOT_AVAILABLE: &str = "STOP: deploy for message classes is not available yet";
 const CHANGED_LINE: &str = r#"changed 001: "Old" -> "New""#;
 const TR: &str = "DEVK900001";
 const STOP_NO_REQUEST: &str = "STOP: the object is not local but the lock returned no transport request; pass --tr <request> to add the object to a modifiable request of yours";
@@ -168,6 +167,10 @@ impl Rig {
         let s = self.session(replies);
         self.fake.rfc.push_back(s);
     }
+    fn rfc_replies_stateful(&mut self, replies: Vec<Reply>, stateful: Option<bool>) {
+        let s = self.session_stateful(replies, stateful);
+        self.fake.rfc.push_back(s);
+    }
     fn cancel_on_open(&mut self, nth: usize) {
         let opens = Rc::new(Cell::new(0));
         self.fake.on_open = Some(Box::new(move |cancel: &CancelFlag| {
@@ -213,6 +216,12 @@ fn msg(number: &str, text: &str) -> String {
 fn reply_xml(name: &str, language: &str, master: &str, messages: &str) -> String {
     format!(
         r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="{name}" adtcore:description="Text" adtcore:language="{language}" adtcore:masterLanguage="{master}">{messages}</mc:messageClass>"#
+    )
+}
+fn class_with_package(text: &str) -> String {
+    let messages = flagged("001", text, "false");
+    format!(
+        r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:description="Text" adtcore:language="EN" adtcore:masterLanguage="EN"><adtcore:packageRef adtcore:name="ZPKG"/>{messages}</mc:messageClass>"#
     )
 }
 fn reply_with_package(package: &str) -> String {
@@ -376,6 +385,14 @@ fn a_replies(live: &str) -> Vec<Reply> {
 fn b_replies(lock: Reply, live: &str) -> Vec<Reply> {
     let mut r = vec![lock, ok(live)];
     r.extend(lookup_ok_for_one());
+    r.push(ok(""));
+    r
+}
+fn b_write_replies(lock: Reply, live: &str, put: Reply, back: Reply) -> Vec<Reply> {
+    let mut r = vec![lock, ok(live)];
+    r.extend(lookup_ok_for_one());
+    r.push(put);
+    r.push(back);
     r.push(ok(""));
     r
 }
@@ -1953,59 +1970,348 @@ fn abap_simulate_msag_obeys_mcp_write_off_and_the_call_deadline() {
 }
 
 #[test]
-fn msag_deploy_locks_rechecks_and_unlocks_without_a_write() {
-    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+fn msag_deploy_writes_one_put_under_the_lock_and_reads_it_back() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
     let file = parsed("E", "Text", &[("001", "New")]);
-    let expected = format!("{CHANGED_LINE}\nlive hash {}", rendered(&live).hash);
-    let mut ends = Vec::new();
-    for (local, corrnr, c, sessions, stdout) in [
-        (true, "", None, 2, expected.clone()),
+    let old_hash = rendered(&live).hash;
+    let new_hash = rendered(&updated).hash;
+    for (local, corrnr, c, transport, sessions) in [
+        (true, "", None, None, 2),
         (
             false,
-            "ZREQ",
-            Some(open_request("ZREQ", "D", "user")),
+            TR,
+            Some(open_request(TR, "D", "user")),
+            Some(format!("transport request {TR}")),
             3,
-            format!("{expected}\ntransport request ZREQ"),
         ),
     ] {
         let mut rig = make_rig("{}");
         rig.rfc_replies(a_replies(&live));
-        rig.rfc_replies(b_replies(lock_reply("h+1/=", local, corrnr), &live));
+        rig.rfc_replies(b_write_replies(
+            lock_reply("h+1/=", local, corrnr),
+            &live,
+            ok(""),
+            ok(&updated),
+        ));
         if let Some(c) = c {
             rig.rfc_replies(vec![c]);
         }
         let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
-        assert_exit(&exit, 2, STOP_NOT_AVAILABLE);
-        assert_eq!(exit.stdout, stdout);
+        let mut want = vec![CHANGED_LINE.to_owned(), format!("live hash {old_hash}")];
+        if let Some(line) = transport {
+            want.push(line);
+        }
+        want.push("ACTIVE".to_owned());
+        want.push(format!("hash {new_hash}"));
+        assert_exit(&exit, 0, "");
+        assert_eq!(
+            exit.stdout.lines().collect::<Vec<_>>(),
+            want.iter().map(String::as_str).collect::<Vec<_>>()
+        );
         assert_eq!(rig.fake.log.rfc.borrow().len(), sessions);
         assert_eq!(rig.fake.log.closes.get(), sessions);
         let calls = logged(&rig);
         let pos = |p: &str| calls.iter().position(|c| c.uri.contains(p)).unwrap();
-        let (lock, unlock) = (pos("_action=LOCK"), pos("_action=UNLOCK"));
+        let lock = pos("_action=LOCK");
+        let put = pos("/sap/bc/adt/messageclass/zmsg?lockHandle=h%2B1%2F%3D");
+        let unlock = pos("_action=UNLOCK");
         assert_eq!(unlock, calls.len() - 1);
-        assert!(!calls.iter().any(|c| c.method == "PUT"));
-        assert!(calls[lock + 1..unlock].iter().any(|c| c.method == "GET"));
-        assert!(select_count(&calls[lock..unlock]) > 0);
+        assert_eq!(calls[put].method, "PUT");
+        assert_eq!(
+            calls[put].headers["Content-Type"],
+            "application/vnd.sap.adt.mc.messageclass+xml"
+        );
+        assert_eq!(calls[put].headers["Accept"], "*/*");
+        assert_eq!(
+            calls[put].uri,
+            if local {
+                "/sap/bc/adt/messageclass/zmsg?lockHandle=h%2B1%2F%3D".to_owned()
+            } else {
+                format!("/sap/bc/adt/messageclass/zmsg?lockHandle=h%2B1%2F%3D&corrNr={TR}")
+            }
+        );
+        let gets: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(index, call)| {
+                *index > lock && call.method == "GET" && call.uri == "/sap/bc/adt/messageclass/zmsg"
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(gets.len(), 2, "{calls:?}");
+        assert!(gets[0] < put && put < gets[1] && gets[1] < unlock);
+        assert!(select_count(&calls[lock..put]) > 0);
+        assert_eq!(select_count(&calls[put..unlock]), 0);
+        assert_eq!(calls.iter().filter(|call| call.method == "PUT").count(), 1);
         assert!(calls[unlock].uri.ends_with("lockHandle=h%2B1%2F%3D"));
-        ends.push((exit.code, exit.stdout, exit.stderr));
     }
-    assert_ne!(ends[0], ends[1]);
+}
+#[test]
+fn msag_deploy_sends_no_put_when_the_lock_session_is_stateless_or_the_reply_names_no_package() {
+    let live = class_with_package("Old");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies_stateful(b_replies(lock_reply("h2", true, ""), &live), Some(false));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    assert_exit(
+        &exit,
+        2,
+        "STOP: ADT HTTP keeps no stateful session; deploy needs --backend rfc",
+    );
+    assert!(!logged(&rig).iter().any(|call| call.method == "PUT"));
+    assert!(logged(&rig).last().unwrap().uri.contains("_action=UNLOCK"));
+    assert_eq!(rig.fake.log.closes.get(), 2);
+
+    let no_package = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&no_package));
+    rig.rfc_replies(b_replies(lock_reply("h2", true, ""), &no_package));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    assert_exit(
+        &exit,
+        2,
+        "STOP: message class ZMSG: the read reply names no package",
+    );
+    assert!(!logged(&rig).iter().any(|call| call.method == "PUT"));
+    assert!(logged(&rig).last().unwrap().uri.contains("_action=UNLOCK"));
+    assert_eq!(rig.fake.log.closes.get(), 2);
+}
+#[test]
+fn msag_deploy_reports_rejected_when_the_read_back_equals_the_first_read() {
+    let live = class_with_package("Old");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let cases = [
+        (
+            ok(""),
+            "REJECTED: the message class is unchanged after the PUT; check with read before retrying",
+        ),
+        (
+            Ok(Response::text(
+                403,
+                "<err><localizedMessage>Locked by user</localizedMessage></err>",
+            )),
+            "REJECTED: PUT failed: HTTP 403: Locked by user",
+        ),
+        (
+            Ok(Response::text(403, "<exc/>")),
+            "REJECTED: PUT failed: HTTP 403",
+        ),
+    ];
+    for (put, line) in cases {
+        let mut rig = make_rig("{}");
+        rig.rfc_replies(a_replies(&live));
+        rig.rfc_replies(b_write_replies(
+            lock_reply("h3", true, ""),
+            &live,
+            put,
+            ok(&live),
+        ));
+        let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+        let want = format!("{CHANGED_LINE}\nlive hash {}\n{line}", rendered(&live).hash);
+        assert_exit(&exit, 1, "");
+        assert_eq!(exit.stdout, want);
+        let calls = logged(&rig);
+        assert_eq!(calls.iter().filter(|call| call.method == "PUT").count(), 1);
+        assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
+    }
+}
+#[test]
+fn msag_deploy_reconciles_a_refused_or_lost_put_that_applied() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let want = format!(
+        "{CHANGED_LINE}\nlive hash {}\nACTIVE (reconciled): the message class equals the file; check with read before retrying\nhash {}",
+        rendered(&live).hash,
+        rendered(&updated).hash
+    );
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h4", true, ""),
+        &live,
+        Ok(Response::text(403, "<exc/>")),
+        ok(&updated),
+    ));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 2);
+    assert_eq!(rig.fake.log.closes.get(), 2);
+
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    let mut b = vec![lock_reply("h4", true, ""), ok(&live)];
+    b.extend(lookup_ok_for_one());
+    b.push(Err(TransportError::PostSendUncertain("lost".into())));
+    b.push(ok(""));
+    rig.rfc_replies(b);
+    rig.rfc_replies(vec![ok(&updated)]);
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN", "EN", "EN"]);
+    assert_eq!(rig.fake.log.closes.get(), 3);
+    let calls = logged(&rig);
+    let put = calls.iter().position(|call| call.method == "PUT").unwrap();
+    let unlock = calls
+        .iter()
+        .position(|call| call.uri.contains("_action=UNLOCK"))
+        .unwrap();
+    assert_eq!(unlock, calls.len() - 1);
+    assert!(
+        calls[put + 1..unlock]
+            .iter()
+            .any(|call| { call.method == "GET" && call.uri == "/sap/bc/adt/messageclass/zmsg" })
+    );
+    assert_eq!(calls.iter().filter(|call| call.method == "PUT").count(), 1);
+}
+#[test]
+fn msag_deploy_reports_partial_when_the_read_back_differs_or_fails() {
+    let live = class_with_package("Old");
+    let other = class_with_package("Other");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h5", true, ""),
+        &live,
+        ok(""),
+        ok(&other),
+    ));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "{CHANGED_LINE}\nlive hash {}\nPARTIAL: the message class equals neither the file nor the first read; check with read before retrying\nchanged 001: \"Other\" -> \"New\"",
+        rendered(&live).hash
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+    assert!(logged(&rig).last().unwrap().uri.contains("_action=UNLOCK"));
+
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h5", true, ""),
+        &live,
+        ok(""),
+        Ok(Response::text(500, "<exc/>")),
+    ));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stderr, "");
+    assert!(
+        exit.stdout.ends_with(
+            "PARTIAL: outcome unknown, the message class cannot be read back (the message class read answered HTTP 500); check with read before retrying"
+        ),
+        "{}",
+        exit.stdout
+    );
+    assert!(has(&logged(&rig), "_action=UNLOCK"));
+
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    let mut b = vec![lock_reply("h5", true, ""), ok(&live)];
+    b.extend(lookup_ok_for_one());
+    b.push(Err(TransportError::PostSendUncertain("lost".into())));
+    b.push(ok(""));
+    rig.rfc_replies(b);
+    rig.fake
+        .rfc
+        .push_back(Err(TransportError::PreSendConnectivity("no route".into())));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stderr, "");
+    assert!(
+        exit.stdout.ends_with(
+            "PARTIAL: outcome unknown, the message class cannot be read back (pre-send connectivity failure: no route); check with read before retrying"
+        ),
+        "{}",
+        exit.stdout
+    );
+    assert_eq!(rig.fake.log.closes.get(), 2);
+    assert!(has(&logged(&rig), "_action=UNLOCK"));
+}
+#[test]
+fn msag_deploy_reports_a_put_that_was_not_sent() {
+    let live = class_with_package("Old");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    let mut b = vec![lock_reply("h6", false, ""), ok(&live)];
+    b.extend(lookup_ok_for_one());
+    b.push(Err(TransportError::PreSendConnectivity("down".into())));
+    b.push(ok(""));
+    rig.rfc_replies(b);
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), Some(TR));
+    assert_exit(&exit, 1, "ERROR: pre-send connectivity failure: down");
+    assert!(
+        !exit.stdout.contains("transport request"),
+        "{}",
+        exit.stdout
+    );
+    let calls = logged(&rig);
+    let put = calls.iter().position(|call| call.method == "PUT").unwrap();
+    assert_eq!(calls.iter().filter(|call| call.method == "PUT").count(), 1);
+    assert!(!calls[put + 1..].iter().any(|call| call.method == "GET"));
+    assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
+    assert_eq!(rig.fake.log.closes.get(), 3);
+}
+#[test]
+fn msag_deploy_finishes_the_read_back_when_cancelled_after_the_put() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut rig = make_rig("{}");
+    rig.cancel_on_open(3);
+    rig.rfc_replies(a_replies(&live));
+    let mut b = vec![lock_reply("h7", true, ""), ok(&live)];
+    b.extend(lookup_ok_for_one());
+    b.push(Err(TransportError::PostSendUncertain("lost".into())));
+    b.push(ok(""));
+    rig.rfc_replies(b);
+    rig.rfc_replies(vec![ok(&updated)]);
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "{CHANGED_LINE}\nlive hash {}\nACTIVE (reconciled): the message class equals the file; check with read before retrying\nhash {}",
+        rendered(&live).hash,
+        rendered(&updated).hash
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 3);
+    assert_eq!(rig.fake.log.closes.get(), 3);
+    assert!(logged(&rig).last().unwrap().uri.contains("_action=UNLOCK"));
 }
 #[test]
 fn msag_deploy_over_stateless_http_goes_to_rfc_and_locks_there() {
-    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
     let mut rig = make_rig("{}");
     rig.adt_replies_stateful(vec![ok(&live)], Some(false));
     rig.adt_replies_stateful(vec![ok(&live)], Some(false));
     rig.rfc_replies(a_replies(&live));
-    rig.rfc_replies(b_replies(lock_reply("h1", true, ""), &live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h1", true, ""),
+        &live,
+        ok(""),
+        ok(&updated),
+    ));
     let file = parsed("E", "Text", &[("001", "New")]);
     let exit = deploy_call(&mut rig, &file, None, None);
-    let want = format!("{NOTE_RFC_SWITCH}\n{STOP_NOT_AVAILABLE}");
-    assert_exit(&exit, 2, &want);
+    assert_exit(&exit, 0, NOTE_RFC_SWITCH);
+    assert!(
+        exit.stdout
+            .ends_with(&format!("ACTIVE\nhash {}", rendered(&updated).hash)),
+        "{}",
+        exit.stdout
+    );
     assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN", "EN"]);
     let calls = logged(&rig);
     assert!(calls[..2].iter().all(|c| c.method == "GET") && has(&calls[2..], "_action=LOCK"));
+    assert_eq!(calls.iter().filter(|call| call.method == "PUT").count(), 1);
 }
 #[test]
 fn msag_deploy_sends_no_lock_after_a_finished_first_session() {
@@ -2109,7 +2415,8 @@ fn msag_deploy_unlocks_when_the_class_changed_under_the_lock() {
 }
 #[test]
 fn msag_deploy_reports_a_lock_not_taken_or_not_released() {
-    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
     let file = parsed("E", "Text", &[("001", "New")]);
     let run = |b: Vec<Reply>| rfc_deploy(&live, &file, b);
     let body = "<err><localizedMessage>Locked by user</localizedMessage></err>";
@@ -2118,13 +2425,31 @@ fn msag_deploy_reports_a_lock_not_taken_or_not_released() {
     let (_rig, exit) = run(vec![Err(TransportError::PostSendUncertain("lost".into()))]);
     assert_eq!(exit.code, 1, "{exit:?}");
     assert!(exit.stderr.contains("check SM12"));
-    let mut b = vec![lock_reply("h4", true, ""), ok(&live)];
+
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    let mut b = vec![lock_reply("h4", false, TR), ok(&live)];
     b.extend(lookup_ok_for_one());
+    b.push(ok(""));
+    b.push(ok(&updated));
     b.push(Ok(Response::text(500, "<exc/>")));
-    let (_rig, exit) = run(b);
-    let want =
-        format!("{STOP_NOT_AVAILABLE}\nUNLOCK FAILED (HTTP 500); the lock on ZMSG may remain");
-    assert_exit(&exit, 1, &want);
+    rig.rfc_replies(b);
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "{CHANGED_LINE}\nlive hash {}\ntransport request {TR}\nACTIVE\nhash {}",
+        rendered(&live).hash,
+        rendered(&updated).hash
+    );
+    assert_exit(
+        &exit,
+        1,
+        "UNLOCK FAILED (HTTP 500); the lock on ZMSG may remain",
+    );
+    assert_eq!(exit.stdout, want);
+    let calls = logged(&rig);
+    assert_eq!(calls.iter().filter(|call| call.method == "PUT").count(), 1);
+    assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
 }
 #[test]
 fn msag_deploy_cancelled_before_the_lock_sends_no_lock() {
@@ -2143,19 +2468,33 @@ fn msag_deploy_cancelled_before_the_lock_sends_no_lock() {
 
 #[test]
 fn msag_deploy_checks_the_request_of_the_lock_or_tr_in_a_third_session() {
-    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
     let file = parsed("E", "Text", &[("001", "New")]);
-    for (corrnr, tr) in [(TR, None), ("", Some("devk900001"))] {
+    for (corrnr, tr, line) in [
+        (TR, None, format!("transport request {TR}")),
+        (
+            "",
+            Some("devk900001"),
+            format!("transport request {TR} (object added)"),
+        ),
+    ] {
         let mut rig = make_rig("{}");
         rig.rfc_replies(a_replies(&live));
-        rig.rfc_replies(b_replies(lock_reply("h5", false, corrnr), &live));
+        rig.rfc_replies(b_write_replies(
+            lock_reply("h5", false, corrnr),
+            &live,
+            ok(""),
+            ok(&updated),
+        ));
         rig.rfc_replies(vec![open_request(TR, "D", "user")]);
         let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), tr);
         let want = format!(
-            "{CHANGED_LINE}\nlive hash {}\ntransport request {TR}",
-            rendered(&live).hash
+            "{CHANGED_LINE}\nlive hash {}\n{line}\nACTIVE\nhash {}",
+            rendered(&live).hash,
+            rendered(&updated).hash
         );
-        assert_exit(&exit, 2, STOP_NOT_AVAILABLE);
+        assert_exit(&exit, 0, "");
         assert_eq!(exit.stdout, want);
         assert_eq!(rig.fake.log.rfc.borrow().len(), 3);
         assert_eq!(rig.fake.log.closes.get(), 3);
@@ -2167,8 +2506,10 @@ fn msag_deploy_checks_the_request_of_the_lock_or_tr_in_a_third_session() {
             .filter(|text| text.contains(&body))
             .collect();
         assert_eq!(reads.len(), 1);
+        let put = calls.iter().find(|call| call.method == "PUT").unwrap();
+        assert!(put.uri.contains(&format!("&corrNr={TR}")), "{}", put.uri);
+        assert_eq!(calls.iter().filter(|call| call.method == "PUT").count(), 1);
         assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
-        assert!(!calls.iter().any(|call| call.method == "PUT"));
     }
 }
 #[test]

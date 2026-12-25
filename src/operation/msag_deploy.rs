@@ -9,14 +9,14 @@ use crate::operation::deploy::{
 };
 use crate::operation::dictionary::PreviewError;
 use crate::operation::msag::{check_language, open_language_session, read_message_class, render};
-use crate::operation::msag_lookup::lookup;
-use crate::operation::msag_plan::{ParsedFile, plan};
+use crate::operation::msag_lookup::{Findings, lookup};
+use crate::operation::msag_plan::{ParsedFile, Plan, plan};
+use crate::operation::msag_put::put_body;
 use crate::operation::msag_simulate::first_session;
 use crate::operation::text::squeeze;
 use crate::operation::transport_request::check_open_request;
 use crate::transport::{Request, SadtTransport};
 const CHANGED: &str = "STOP: the message class, its translations or its long texts changed since the first read: nothing was written";
-const NOT_YET: &str = "STOP: deploy for message classes is not available yet";
 const BEFORE: &str = "CANCELED: interrupted before the lock was taken";
 const HELD: &str = "CANCELED: interrupted while the lock was held";
 pub fn deploy(
@@ -48,12 +48,7 @@ pub fn deploy(
         return exit_with(&head, report, BEFORE, INTERRUPT_EXIT_CODE);
     }
     if pass.note.is_some() {
-        let stop = if conn.rfc.is_some() {
-            "STOP: ADT HTTP keeps no stateful session; deploy needs --backend rfc"
-        } else {
-            "STOP: ADT HTTP keeps no stateful session; deploy needs an RFC connection, none is configured"
-        };
-        return exit_with(&head, report, stop, 2);
+        return exit_with(&head, report, no_stateful_session(conn), 2);
     }
     let mut b = match open_language_session(pass.backend, &pass.master, conn, factories) {
         Ok(b) => b,
@@ -77,7 +72,6 @@ pub fn deploy(
     let uri = format!("/sap/bc/adt/messageclass/{}", name.to_ascii_lowercase());
     let mut end = match lock(&mut *b, &uri, name) {
         Ok(lock) => {
-            let mut transport_line = None;
             let mut check = || -> Result<End, End> {
                 if cancel.is_set() {
                     return Err(stop(HELD.to_owned(), INTERRUPT_EXIT_CODE));
@@ -121,14 +115,123 @@ pub fn deploy(
 
                     return Err(end);
                 }
-                if let Some(request) = chosen {
-                    transport_line = Some(format!("transport request {request}"));
-                }
-                let mut end = End {
-                    stderr: NOT_YET.to_owned(),
-                    code: 2,
+                let body = match put_body(&class, &pass.plan, &findings.changed_without_t100u) {
+                    Ok(body) => body,
+                    Err(reason) => {
+                        let mut end = stop(format!("STOP: {reason}"), 2);
+                        append_note(&mut end.stderr, close_note);
+
+                        return Err(end);
+                    }
                 };
+                if b.stateful_supported() == Some(false) {
+                    let mut end = stop(no_stateful_session(conn).to_owned(), 2);
+                    append_note(&mut end.stderr, close_note);
+
+                    return Err(end);
+                }
+                let mut put_uri = format!("{uri}?lockHandle={}", encode_lock_handle(&lock.handle));
+                let transport_line = chosen.as_ref().map(|request| {
+                    if lock.corrnr.is_empty() {
+                        format!("transport request {request} (object added)")
+                    } else {
+                        format!("transport request {request}")
+                    }
+                });
+                if let Some(request) = chosen.as_deref() {
+                    put_uri.push_str(&format!("&corrNr={request}"));
+                }
+                let mut put = Request::put(put_uri, body.into_bytes());
+                put.headers.insert(
+                    "Content-Type".to_owned(),
+                    "application/vnd.sap.adt.mc.messageclass+xml".to_owned(),
+                );
+                put.headers.insert("Accept".to_owned(), "*/*".to_owned());
+                let sent = match b.request(put) {
+                    Ok(response) => Some(response),
+                    Err(error) if error.was_sent() => None,
+                    Err(error) => {
+                        let mut end = stop(format!("ERROR: {error}"), 1);
+                        append_note(&mut end.stderr, close_note);
+
+                        return Err(end);
+                    }
+                };
+                if let Some(line) = transport_line {
+                    report.push(line);
+                }
+                let mut extra_note = None;
+                let back = match &sent {
+                    Some(_) => read_back(&mut *b, name, file, pass.backend, &pass.master),
+                    None => {
+                        match open_language_session(pass.backend, &pass.master, conn, factories) {
+                            Ok(mut c) => {
+                                let back =
+                                    read_back(&mut *c, name, file, pass.backend, &pass.master);
+                                extra_note = end_session(&mut *c);
+
+                                back
+                            }
+                            Err(error) => Err(error.to_string()),
+                        }
+                    }
+                };
+                let code = match &back {
+                    Err(reason) => {
+                        report.push(format!(
+                            "PARTIAL: outcome unknown, the message class cannot be read back ({reason}); check with read before retrying"
+                        ));
+                        1
+                    }
+                    Ok((back_plan, hash)) => {
+                        if *back_plan == Plan::default() {
+                            report.push(if sent
+                                .as_ref()
+                                .is_some_and(|response| (200..300).contains(&response.status))
+                            {
+                                "ACTIVE".to_owned()
+                            } else {
+                                "ACTIVE (reconciled): the message class equals the file; check with read before retrying".to_owned()
+                            });
+                            report.push(format!("hash {hash}"));
+                            i32::from(
+                                !sent
+                                    .as_ref()
+                                    .is_some_and(|response| (200..300).contains(&response.status)),
+                            )
+                        } else if hash == &pass.live_hash {
+                            let line = match &sent {
+                                Some(response) if !(200..300).contains(&response.status) => {
+                                    match sap_text(response) {
+                                        Some(text) => format!(
+                                            "REJECTED: PUT failed: HTTP {}: {text}",
+                                            response.status
+                                        ),
+                                        None => {
+                                            format!("REJECTED: PUT failed: HTTP {}", response.status)
+                                        }
+                                    }
+                                }
+                                _ => "REJECTED: the message class is unchanged after the PUT; check with read before retrying".to_owned(),
+                            };
+                            report.push(line);
+                            1
+                        } else {
+                            report.push("PARTIAL: the message class equals neither the file nor the first read; check with read before retrying".to_owned());
+                            report.extend(
+                                crate::operation::msag_report::report(
+                                    back_plan,
+                                    &Findings::default(),
+                                )
+                                .lines,
+                            );
+                            1
+                        }
+                    }
+                };
+                let mut end = stop(String::new(), code);
                 append_note(&mut end.stderr, close_note);
+                append_note(&mut end.stderr, extra_note);
                 Ok(end)
             };
             let mut end = check().unwrap_or_else(|e| e);
@@ -136,8 +239,6 @@ pub fn deploy(
                 let note = format!("UNLOCK FAILED ({reason}); the lock on {name} may remain");
                 append_note(&mut end.stderr, Some(note));
                 end.code = 1;
-            } else if let Some(line) = transport_line {
-                report.push(line);
             }
             end
         }
@@ -145,6 +246,33 @@ pub fn deploy(
     };
     append_note(&mut end.stderr, end_session(&mut *b));
     exit_with(&head, report, &end.stderr, end.code)
+}
+fn no_stateful_session(conn: &Connection) -> &'static str {
+    if conn.rfc.is_some() {
+        "STOP: ADT HTTP keeps no stateful session; deploy needs --backend rfc"
+    } else {
+        "STOP: ADT HTTP keeps no stateful session; deploy needs an RFC connection, none is configured"
+    }
+}
+fn preview_reason(error: PreviewError) -> String {
+    match error {
+        PreviewError::Refused(message) | PreviewError::Rejected(message) => message,
+        PreviewError::Failed { message, .. } => message,
+    }
+}
+fn read_back(
+    transport: &mut dyn SadtTransport,
+    name: &str,
+    file: &ParsedFile,
+    backend: BackendKind,
+    master: &str,
+) -> Result<(Plan, String), String> {
+    let class = read_class(transport, name).map_err(preview_reason)?;
+    check_language(&class, master, backend).map_err(preview_reason)?;
+    let back = plan(file, &class)?;
+    let hash = render(&class)?;
+
+    Ok((back, hash.hash))
 }
 fn choose_request(lock: &LockInfo, tr: Option<&str>) -> Result<Option<String>, End> {
     let corrnr = lock.corrnr.as_str();
