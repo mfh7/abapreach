@@ -2,6 +2,7 @@
 
 use crate::backend::Failure;
 use crate::operation::dictionary::PreviewError;
+use crate::operation::locks::UserLock;
 use crate::operation::read_table::TableData;
 use crate::operation::tr_objects::{group_candidate, is_name};
 use crate::operation::transport_check::{
@@ -10,6 +11,7 @@ use crate::operation::transport_check::{
 use crate::operation::transport_inactive::inactive_objects;
 use crate::policy::Policies;
 use crate::transport::SadtTransport;
+use clap::ValueEnum;
 use std::collections::BTreeMap;
 
 const LISTED: &str = "INACTIVE: listed in SAP's list of inactive objects (DWINACTIV)";
@@ -20,15 +22,23 @@ const TOKENS: [&str; 8] = [
 const SRC: &str = "SELECT PROGNAME, R3STATE, UNAM, UDAT, UTIME FROM REPOSRC WHERE PROGNAME";
 
 /// The object types `status` reads.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum Kind {
+    #[value(name = "PROG")]
     Prog,
+    #[value(name = "FUNC")]
     Func,
+    #[value(name = "CLAS")]
     Clas,
+    #[value(name = "INTF")]
     Intf,
+    #[value(name = "DOMA")]
     Doma,
+    #[value(name = "DTEL")]
     Dtel,
+    #[value(name = "TABL")]
     Tabl,
+    #[value(name = "TTYP")]
     Ttyp,
 }
 
@@ -37,6 +47,52 @@ pub enum Kind {
 pub struct ObjectState {
     pub inactive: Vec<String>,
     pub last_change: Vec<String>,
+}
+
+/// The lock line when `list_all` answered with no entry whose argument matches.
+pub const NONE_SEEN: &str =
+    "LOCK: none seen (not proof that there is no lock: the lock argument layout is not proven)";
+
+/// The `LOCK:` lines for the holders `list_all` returned, or [`NONE_SEEN`] when there are none.
+pub fn lock_lines(locks: &[UserLock]) -> Vec<String> {
+    if locks.is_empty() {
+        return vec![NONE_SEEN.to_owned()];
+    }
+
+    locks
+        .iter()
+        .map(|lock| {
+            printable(&format!(
+                "LOCK: {} user {} client {}",
+                lock.entry.line(),
+                lock.user,
+                lock.client
+            ))
+        })
+        .collect()
+}
+
+/// The `LOCK: UNKNOWN:` line of a lock read that could not answer.
+pub fn lock_unknown(reason: &str) -> String {
+    printable(&format!("LOCK: UNKNOWN: {reason}"))
+}
+
+/// The report lines: the lock lines first, then the inactive and last-change lines of `state`.
+pub fn report(lock: &[String], state: &ObjectState) -> Vec<String> {
+    lock.iter()
+        .chain(state.inactive.iter())
+        .chain(state.last_change.iter())
+        .cloned()
+        .collect()
+}
+
+/// True when a report line says that a lock, the inactive entry or the last change is unknown.
+pub fn has_unknown(lines: &[String]) -> bool {
+    lines.iter().any(|line| {
+        line.starts_with("LOCK: UNKNOWN: ")
+            || line.starts_with("INACTIVE: UNKNOWN: ")
+            || line.starts_with("LAST CHANGE: UNKNOWN: ")
+    })
 }
 
 fn checked(error: CheckError) -> PreviewError {

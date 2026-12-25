@@ -82,6 +82,7 @@ pub enum OperationKind {
     WhereUsed,
     TransportLog,
     Gate,
+    Status,
     Fields,
     Delete,
     /// `run`: the class, report or snippet an operation executes.
@@ -112,6 +113,7 @@ impl fmt::Display for OperationKind {
             Self::WhereUsed => write!(formatter, "where-used"),
             Self::TransportLog => write!(formatter, "transport-log"),
             Self::Gate => write!(formatter, "gate"),
+            Self::Status => write!(formatter, "status"),
             Self::Fields => write!(formatter, "fields"),
             Self::Delete => write!(formatter, "delete"),
             Self::Run => write!(formatter, "run"),

@@ -1,0 +1,12 @@
+Shows the inactive entry, the last change and the lock holders of one object; it reads only and cannot prove that a run has finished
+
+Usage: abapreach status [OPTIONS] --conn <CONN> <KIND> <NAME>
+
+Arguments:
+  <KIND>  [possible values: PROG, FUNC, CLAS, INTF, DOMA, DTEL, TABL, TTYP]
+  <NAME>  
+
+Options:
+      --backend <BACKEND>  [possible values: adt, rfc]
+      --conn <CONN>        
+  -h, --help               Print help

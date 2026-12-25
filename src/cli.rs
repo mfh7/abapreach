@@ -384,6 +384,16 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Shows the inactive entry, the last change and the lock holders of one object; it reads only
+    /// and cannot prove that a run has finished
+    Status {
+        kind: crate::operation::status::Kind,
+        name: String,
+        #[arg(long)]
+        backend: Option<Backend>,
+        #[arg(long)]
+        conn: String,
+    },
     /// Prints the field list of a table or structure
     Fields {
         /// The table or structure name

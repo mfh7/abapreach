@@ -56,6 +56,7 @@ use crate::operation::search::{self, Query as SearchQuery};
 use crate::operation::session_renewal::RenewingSession;
 use crate::operation::simulate_ddic::{self, DdicSimulate, Simulation};
 use crate::operation::sql::{self, Query as SqlQuery, TEXT_MAX};
+use crate::operation::status;
 use crate::operation::tran_preview;
 use crate::operation::transport_check::CheckError;
 use crate::operation::transport_log;
@@ -452,6 +453,76 @@ pub(crate) fn run_locks(
     }
 }
 
+/// `status`: the lock holders, the inactive entry and the last change of one object. The object
+/// is read first through the router; the lock read runs once after it answered, over RFC whenever
+/// the connection has one.
+pub(crate) fn run_status(
+    connection: &Connection,
+    kind: status::Kind,
+    name: &str,
+    backend: Option<BackendKind>,
+    factories: &mut dyn Factories,
+) -> Exit {
+    let mut state = None;
+    let mut exit = route(
+        OperationKind::Status,
+        backend,
+        false,
+        connection,
+        factories,
+        |transport, _, _, _| {
+            let read = status::object_state(transport, kind, name, &connection.policies);
+            let note = end_session(transport);
+            let attempt = match read {
+                Ok(object) => {
+                    state = Some(object);
+                    text_attempt(Ok(String::new()))
+                }
+                Err(error) => preview_error_attempt(error),
+            };
+
+            attempt.noted(note)
+        },
+    );
+    let Some(state) = state else {
+        return exit;
+    };
+    let lock = read_all_locks(connection, name, factories);
+    let report = status::report(&lock, &state);
+
+    exit.code = i32::from(status::has_unknown(&report));
+    exit.stdout = report.join("\n");
+
+    exit
+}
+
+/// The `LOCK:` lines of the lock read of `status`: the entries of every user, one line each, or
+/// the one line that says why the read could not answer.
+fn read_all_locks(
+    connection: &Connection,
+    name: &str,
+    factories: &mut dyn Factories,
+) -> Vec<String> {
+    let unknown = |reason: String| vec![status::lock_unknown(&reason)];
+    if connection.rfc.is_none() {
+        return unknown(format!(
+            "connection {} has no RFC connection",
+            connection.id
+        ));
+    }
+    if let Err(reason) = factories.rfc_library(connection) {
+        return unknown(format!("the SAP RFC library is not available: {reason}"));
+    }
+    let mut api = match factories.function_api(connection) {
+        Ok(api) => api,
+        Err(error) => return unknown(error.to_string()),
+    };
+    match locks::list_all(&mut *api, name) {
+        Ok(locks) => status::lock_lines(&locks),
+        Err(error) => unknown(error.to_string()),
+    }
+}
+
 /// `transport-log`: the request line and the log action lines of one transport request. The CLI
 /// command and the `abap_transport_log` MCP tool both call this, so the request check, the
 /// routing, the RFC fallback and the STOP and ERROR texts are the same. `trkorr` is checked
@@ -600,6 +671,7 @@ fn connection_id(command: &Command) -> Option<&str> {
         | Command::TransportLog { conn, .. }
         | Command::Gate { conn, .. }
         | Command::Locks { conn, .. }
+        | Command::Status { conn, .. }
         | Command::Fields { conn, .. }
         | Command::Delete { conn, .. }
         | Command::Inactive { conn, .. }
@@ -1556,6 +1628,18 @@ fn execute(
             factories,
         ),
         Command::Locks { name, .. } => run_locks(connection, name.as_deref(), factories, &mut None),
+        Command::Status {
+            kind,
+            name,
+            backend,
+            ..
+        } => run_status(
+            connection,
+            kind,
+            &name,
+            backend.map(backend_kind),
+            factories,
+        ),
         Command::Fields { name, backend, .. } => {
             let name = match identifier("table", &name) {
                 Ok(name) => name,
