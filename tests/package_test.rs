@@ -89,8 +89,8 @@ fn package_listing_reads_tdevc_tadir_and_tfdir_and_returns_it_sorted() {
             ("PROG", "ZPROG_A"),
             ("CLAS", "ZCL_A"),
             ("MSAG", "ZMSG"),
-            ("DTEL", "ZDTEL1"),
             ("DTEL", "ZDTEL2"),
+            ("DTEL", "ZDTEL1"),
             ("DOMA", "ZDOMA"),
             ("TABL", "ZTABL"),
             ("TTYP", "ZTTYP"),
@@ -116,10 +116,13 @@ fn package_listing_reads_tdevc_tadir_and_tfdir_and_returns_it_sorted() {
             ],
             failed: Vec::new(),
             ddic: BTreeMap::from([
-                ("DOMA".to_owned(), 1),
-                ("DTEL".to_owned(), 2),
-                ("TABL".to_owned(), 1),
-                ("TTYP".to_owned(), 1),
+                ("DOMA".to_owned(), vec!["ZDOMA".to_owned()]),
+                (
+                    "DTEL".to_owned(),
+                    vec!["ZDTEL1".to_owned(), "ZDTEL2".to_owned()],
+                ),
+                ("TABL".to_owned(), vec!["ZTABL".to_owned()]),
+                ("TTYP".to_owned(), vec!["ZTTYP".to_owned()]),
             ]),
             other: BTreeMap::from([("ENQU".to_owned(), 1), ("VIEW".to_owned(), 1)]),
             groups: 2,
@@ -186,11 +189,15 @@ fn package_listing_refuses_a_repeated_row_instead_of_looping() {
 fn package_listing_lists_refused_names_as_failed_and_never_drops_them() {
     let long_function = format!("Z{}", "F".repeat(30));
     let long_message = "ZMSGCLASS123456789012";
+    let long_dtel = format!("Z{}", "D".repeat(30));
+    let good_dtel = format!("Z{}", "D".repeat(29));
     let mut transport = package_replies(vec![
         tadir(&[
             ("PROG", "ZGOOD"),
             ("PROG", "Z BAD"),
             ("PROG", "Z\tBAD"),
+            ("DTEL", long_dtel.as_str()),
+            ("DTEL", good_dtel.as_str()),
             ("MSAG", long_message),
             ("FUGR", "/NS/ZFG"),
         ]),
@@ -201,6 +208,10 @@ fn package_listing_lists_refused_names_as_failed_and_never_drops_them() {
     let listing = list(&mut transport, "ZPKG", &Policies::default()).unwrap();
 
     assert_eq!(listing.objects, [object("PROG", "ZGOOD", None)]);
+    assert_eq!(
+        listing.ddic,
+        BTreeMap::from([("DTEL".to_owned(), vec![good_dtel.clone()])])
+    );
     let failed: Vec<(&str, &str)> = listing
         .failed
         .iter()
@@ -209,6 +220,7 @@ fn package_listing_lists_refused_names_as_failed_and_never_drops_them() {
     assert_eq!(
         failed,
         [
+            ("DTEL", long_dtel.as_str()),
             ("FUNC", long_function.as_str()),
             ("MSAG", long_message),
             ("PROG", "Z BAD"),

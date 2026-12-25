@@ -35,13 +35,13 @@ pub struct Failed {
     pub reason: String,
 }
 
-/// The objects of one package. Every list is sorted, and both counts are keyed by `TADIR` type.
+/// The objects of one package. Every list is sorted, and both maps are keyed by `TADIR` type.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Listing {
     pub objects: Vec<Object>,
     pub failed: Vec<Failed>,
-    /// The `DTEL`, `DOMA`, `TABL` and `TTYP` entries per type.
-    pub ddic: BTreeMap<String, usize>,
+    /// The `DTEL`, `DOMA`, `TABL` and `TTYP` names per type.
+    pub ddic: BTreeMap<String, Vec<String>>,
     /// Every other `TADIR` type per type: no readable type, no `FUGR` and no DDIC type.
     pub other: BTreeMap<String, usize>,
     /// Every `FUGR` row: a function group is not itself an object.
@@ -63,7 +63,7 @@ pub fn list(
 
     let mut objects = BTreeSet::new();
     let mut failed = BTreeSet::new();
-    let mut ddic: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ddic: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut other: BTreeMap<String, usize> = BTreeMap::new();
     let mut groups: BTreeSet<String> = BTreeSet::new();
     let mut group_count = 0usize;
@@ -91,7 +91,9 @@ pub fn list(
                 }
             }
             "DTEL" | "DOMA" | "TABL" | "TTYP" => {
-                *ddic.entry(object).or_default() += 1;
+                if name_check(&object, &name, OBJECT_MAX, &mut failed) {
+                    ddic.entry(object).or_default().insert(name);
+                }
             }
             _ => {
                 *other.entry(object).or_default() += 1;
@@ -109,6 +111,11 @@ pub fn list(
             });
         }
     }
+
+    let ddic: BTreeMap<String, Vec<String>> = ddic
+        .into_iter()
+        .map(|(object, names)| (object, names.into_iter().collect()))
+        .collect();
 
     Ok(Listing {
         objects: objects.into_iter().collect(),
