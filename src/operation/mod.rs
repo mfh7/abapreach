@@ -23,6 +23,7 @@ pub mod inactive;
 pub mod include;
 pub mod language;
 pub mod locks;
+pub mod manifest;
 pub mod mirror;
 pub mod msag;
 pub mod msag_deploy;
