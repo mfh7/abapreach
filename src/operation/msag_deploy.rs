@@ -12,10 +12,10 @@ use crate::operation::msag::{check_language, open_language_session, read_message
 use crate::operation::msag_lookup::{Findings, lookup};
 use crate::operation::msag_plan::{ParsedFile, Plan, plan};
 use crate::operation::msag_put::put_body;
-use crate::operation::msag_simulate::first_session;
+use crate::operation::msag_simulate::{Pass, first_session};
 use crate::operation::text::squeeze;
 use crate::operation::transport_request::check_open_request;
-use crate::transport::{Request, SadtTransport};
+use crate::transport::{Request, Response, SadtTransport, TransportError};
 const CHANGED: &str = "STOP: the message class, its translations or its long texts changed since the first read: nothing was written";
 const BEFORE: &str = "CANCELED: interrupted before the lock was taken";
 const HELD: &str = "CANCELED: interrupted while the lock was held";
@@ -147,91 +147,28 @@ pub fn deploy(
                     "application/vnd.sap.adt.mc.messageclass+xml".to_owned(),
                 );
                 put.headers.insert("Accept".to_owned(), "*/*".to_owned());
-                let sent = match b.request(put) {
-                    Ok(response) => Some(response),
-                    Err(error) if error.was_sent() => None,
-                    Err(error) => {
-                        let mut end = stop(format!("ERROR: {error}"), 1);
-                        append_note(&mut end.stderr, close_note);
+                let written =
+                    match send_and_read_back(&mut *b, conn, factories, name, file, &pass, put) {
+                        Ok(written) => written,
+                        Err(error) => {
+                            let mut end = stop(format!("ERROR: {error}"), 1);
+                            append_note(&mut end.stderr, close_note);
 
-                        return Err(end);
-                    }
-                };
+                            return Err(end);
+                        }
+                    };
                 if let Some(line) = transport_line {
                     report.push(line);
                 }
-                let mut extra_note = None;
-                let back = match &sent {
-                    Some(_) => read_back(&mut *b, name, file, pass.backend, &pass.master),
-                    None => {
-                        match open_language_session(pass.backend, &pass.master, conn, factories) {
-                            Ok(mut c) => {
-                                let back =
-                                    read_back(&mut *c, name, file, pass.backend, &pass.master);
-                                extra_note = end_session(&mut *c);
-
-                                back
-                            }
-                            Err(error) => Err(error.to_string()),
-                        }
-                    }
-                };
-                let code = match &back {
-                    Err(reason) => {
-                        report.push(format!(
-                            "PARTIAL: outcome unknown, the message class cannot be read back ({reason}); check with read before retrying"
-                        ));
-                        1
-                    }
-                    Ok((back_plan, hash)) => {
-                        if *back_plan == Plan::default() {
-                            report.push(if sent
-                                .as_ref()
-                                .is_some_and(|response| (200..300).contains(&response.status))
-                            {
-                                "ACTIVE".to_owned()
-                            } else {
-                                "ACTIVE (reconciled): the message class equals the file; check with read before retrying".to_owned()
-                            });
-                            report.push(format!("hash {hash}"));
-                            i32::from(
-                                !sent
-                                    .as_ref()
-                                    .is_some_and(|response| (200..300).contains(&response.status)),
-                            )
-                        } else if hash == &pass.live_hash {
-                            let line = match &sent {
-                                Some(response) if !(200..300).contains(&response.status) => {
-                                    match sap_text(response) {
-                                        Some(text) => format!(
-                                            "REJECTED: PUT failed: HTTP {}: {text}",
-                                            response.status
-                                        ),
-                                        None => {
-                                            format!("REJECTED: PUT failed: HTTP {}", response.status)
-                                        }
-                                    }
-                                }
-                                _ => "REJECTED: the message class is unchanged after the PUT; check with read before retrying".to_owned(),
-                            };
-                            report.push(line);
-                            1
-                        } else {
-                            report.push("PARTIAL: the message class equals neither the file nor the first read; check with read before retrying".to_owned());
-                            report.extend(
-                                crate::operation::msag_report::report(
-                                    back_plan,
-                                    &Findings::default(),
-                                )
-                                .lines,
-                            );
-                            1
-                        }
-                    }
-                };
+                let code = result_lines(
+                    &mut report,
+                    written.sent.as_ref(),
+                    &written.back,
+                    &pass.live_hash,
+                );
                 let mut end = stop(String::new(), code);
                 append_note(&mut end.stderr, close_note);
-                append_note(&mut end.stderr, extra_note);
+                append_note(&mut end.stderr, written.extra_note);
                 Ok(end)
             };
             let mut end = check().unwrap_or_else(|e| e);
@@ -258,6 +195,92 @@ fn preview_reason(error: PreviewError) -> String {
     match error {
         PreviewError::Refused(message) | PreviewError::Rejected(message) => message,
         PreviewError::Failed { message, .. } => message,
+    }
+}
+struct Written {
+    sent: Option<Response>,
+    back: Result<(Plan, String), String>,
+    extra_note: Option<String>,
+}
+fn send_and_read_back(
+    transport: &mut dyn SadtTransport,
+    conn: &Connection,
+    factories: &mut dyn Factories,
+    name: &str,
+    file: &ParsedFile,
+    pass: &Pass,
+    put: Request,
+) -> Result<Written, TransportError> {
+    let sent = match transport.request(put) {
+        Ok(response) => Some(response),
+        Err(error) if error.was_sent() => None,
+        Err(error) => return Err(error),
+    };
+    let mut extra_note = None;
+    let back = match &sent {
+        Some(_) => read_back(transport, name, file, pass.backend, &pass.master),
+        None => match open_language_session(pass.backend, &pass.master, conn, factories) {
+            Ok(mut c) => {
+                let back = read_back(&mut *c, name, file, pass.backend, &pass.master);
+                extra_note = end_session(&mut *c);
+
+                back
+            }
+            Err(error) => Err(error.to_string()),
+        },
+    };
+
+    Ok(Written {
+        sent,
+        back,
+        extra_note,
+    })
+}
+fn result_lines(
+    report: &mut Vec<String>,
+    sent: Option<&Response>,
+    back: &Result<(Plan, String), String>,
+    live_hash: &str,
+) -> i32 {
+    match back {
+        Err(reason) => {
+            report.push(format!(
+                "PARTIAL: outcome unknown, the message class cannot be read back ({reason}); check with read before retrying"
+            ));
+            1
+        }
+        Ok((back_plan, hash)) => {
+            if *back_plan == Plan::default() {
+                report.push(if sent.is_some_and(|response| (200..300).contains(&response.status)) {
+                    "ACTIVE".to_owned()
+                } else {
+                    "ACTIVE (reconciled): the message class equals the file; check with read before retrying".to_owned()
+                });
+                report.push(format!("hash {hash}"));
+                i32::from(!sent.is_some_and(|response| (200..300).contains(&response.status)))
+            } else if hash == live_hash {
+                let line = match sent {
+                    Some(response) if !(200..300).contains(&response.status) => {
+                        match sap_text(response) {
+                            Some(text) => format!(
+                                "REJECTED: PUT failed: HTTP {}: {text}",
+                                response.status
+                            ),
+                            None => format!("REJECTED: PUT failed: HTTP {}", response.status),
+                        }
+                    }
+                    _ => "REJECTED: the message class is unchanged after the PUT; check with read before retrying".to_owned(),
+                };
+                report.push(line);
+                1
+            } else {
+                report.push("PARTIAL: the message class equals neither the file nor the first read; check with read before retrying".to_owned());
+                report.extend(
+                    crate::operation::msag_report::report(back_plan, &Findings::default()).lines,
+                );
+                1
+            }
+        }
     }
 }
 fn read_back(
