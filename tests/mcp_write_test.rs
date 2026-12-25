@@ -8,7 +8,7 @@ mod replay;
 use abapreach::backend::BackendKind;
 use abapreach::config::{Config, ConfigPaths, Connection};
 use abapreach::mcp::{
-    Answer, Form, Server, Session, ToolHandler, ToolResult, serve, tool_list_for,
+    Answer, Form, NoTools, Server, Session, ToolHandler, ToolResult, serve, tool_list_for,
 };
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{Limits, McpTools, Operation, Ticket, TokenGate, WriteGate};
@@ -469,6 +469,98 @@ fn write_tools_are_listed_with_the_connections_that_may_write() {
             !is_write && tool["name"] != "abap_read_source" && tool["name"] != "abap_transport_log"
         );
         assert_eq!(tool["annotations"]["destructiveHint"], is_write);
+    }
+}
+
+#[test]
+fn the_tool_list_offers_no_executing_tool_without_a_writable_connection() {
+    let simulate = [
+        "abap_simulate",
+        "abap_create_simulate",
+        "abap_delete_simulate",
+        "abap_activate_simulate",
+    ];
+    let executing = ["abap_deploy", "abap_create", "abap_delete", "abap_activate"];
+    let list = |rig: &Rig| {
+        let config = rig.config();
+        let policies = config.mcp_policies();
+        let mut server = Server::new(NoTools, policies.write_offered())
+            .with_writable(config.mcp_writable())
+            .with_executing(policies.executing_offered());
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+        let output = Capture::default();
+        let mut log = Vec::new();
+
+        serve(
+            &mut server,
+            std::io::Cursor::new(format!("{request}\n").into_bytes()),
+            output.clone(),
+            &mut log,
+        )
+        .unwrap();
+
+        let printed = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let frame: Value = serde_json::from_str(printed.lines().next().unwrap()).unwrap();
+
+        frame["result"]["tools"].as_array().unwrap().clone()
+    };
+
+    // All connections have `write: off`: the simulate tools stay, the executing ones do not.
+    let rig = rig_with(&servers(
+        r#"{"mcp_write":"token","write":"off"}"#,
+        r#"{"mcp_write":"token","write":"off"}"#,
+    ));
+
+    assert!(rig.config().mcp_writable().is_empty());
+
+    let tools = list(&rig);
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+
+    assert_eq!(names.len(), 11 + 4);
+    for tool in simulate {
+        assert!(names.contains(&tool), "{tool}");
+    }
+    for tool in executing {
+        assert!(!names.contains(&tool), "{tool}");
+    }
+    for tool in &tools {
+        assert!(
+            !tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("Writable connections"),
+            "{tool}"
+        );
+    }
+
+    // One connection with `write: on` and one with `write: off`: all eight tools, only one named.
+    let rig = rig_with(&servers(
+        r#"{"mcp_write":"token"}"#,
+        r#"{"mcp_write":"token","write":"off"}"#,
+    ));
+
+    assert_eq!(rig.config().mcp_writable(), ["DEV_100"]);
+
+    let tools = list(&rig);
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+
+    assert_eq!(names.len(), 19);
+    for tool in WRITE_TOOLS {
+        let listed = tools
+            .iter()
+            .find(|entry| entry["name"].as_str() == Some(tool))
+            .unwrap_or_else(|| panic!("{tool} not listed"));
+        let description = listed["description"].as_str().unwrap();
+
+        assert!(description.contains("DEV_100"), "{tool}");
+        assert!(!description.contains("RFC_100"), "{tool}");
+        assert!(!description.contains("QAS_100"), "{tool}");
     }
 }
 

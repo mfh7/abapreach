@@ -1,6 +1,7 @@
 use crate::operation::runner::{DEFAULT_RUNNER_PREFIX, validate_runner_prefix};
 use crate::policy::{
-    DEFAULT_READ_TABLE_DENIED, McpRun, McpRunSnippet, McpWrite, Policies, PolicyDocument, RunPolicy,
+    DEFAULT_READ_TABLE_DENIED, McpRun, McpRunSnippet, McpWrite, Policies, PolicyDocument,
+    RunPolicy, WritePolicy,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -261,16 +262,25 @@ impl SaprouterSource {
 pub struct McpPolicies {
     by_system: BTreeMap<String, Policies>,
     /// What a server absent at start gets: the top-level policies of the start with `mcp_write`
-    /// off and the deny list widened by the built-in tables.
+    /// and `write` off and the deny list widened by the built-in tables.
     absent: Policies,
 }
 
 impl McpPolicies {
-    /// Whether any server allows MCP writes; only then does `tools/list` offer the write tools.
+    /// Whether any server allows MCP writes; only then does `tools/list` offer the simulate
+    /// tools.
     pub fn write_offered(&self) -> bool {
         self.by_system
             .values()
             .any(|policies| policies.mcp_write != McpWrite::Off)
+    }
+
+    /// Whether any server allows MCP writes and has `write` on; only then does `tools/list`
+    /// offer the four executing write tools.
+    pub fn executing_offered(&self) -> bool {
+        self.by_system.values().any(|policies| {
+            policies.mcp_write != McpWrite::Off && policies.write != WritePolicy::Off
+        })
     }
 
     /// Whether any server allows MCP runs; only then does `tools/list` offer `abap_run`.
@@ -403,6 +413,7 @@ impl Config {
         let mut absent = self.policies.for_mcp();
 
         absent.mcp_write = McpWrite::Off;
+        absent.write = WritePolicy::Off;
         absent.mcp_run = McpRun::Off;
         absent.mcp_run_allow.clear();
         absent.mcp_run_snippet = McpRunSnippet::Off;
@@ -428,12 +439,16 @@ impl Config {
         }
     }
 
-    /// The ids (`<prefix>_client`) of the connections whose server allows MCP writes, in
-    /// configuration order; the write tool descriptions name them.
+    /// The ids (`<prefix>_client`) of the connections whose server allows MCP writes and has
+    /// `write` on, in configuration order; the write tool descriptions name them.
     pub fn mcp_writable(&self) -> Vec<String> {
         self.servers
             .iter()
-            .filter(|server| self.effective_policies(server).mcp_write != McpWrite::Off)
+            .filter(|server| {
+                let policies = self.effective_policies(server);
+
+                policies.mcp_write != McpWrite::Off && policies.write != WritePolicy::Off
+            })
             .flat_map(|server| {
                 server
                     .clients

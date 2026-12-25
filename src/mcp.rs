@@ -220,8 +220,11 @@ impl ToolHandler for NoTools {
 
 pub struct Server<H> {
     handler: H,
-    /// Whether any server allows MCP writes; only then do the write tools exist.
+    /// Whether any server allows MCP writes; only then do the write tools exist, the simulate
+    /// ones always and the executing ones when `executing_offered`.
     write_offered: bool,
+    /// Whether the four write tools that send a repository write exist.
+    executing_offered: bool,
     /// The connections that may write; the write tool descriptions name them.
     writable: Vec<String>,
     /// The connections that may run code; `abap_run` exists exactly when there is one.
@@ -239,6 +242,7 @@ impl<H: ToolHandler> Server<H> {
         Self {
             handler,
             write_offered,
+            executing_offered: write_offered,
             writable: Vec::new(),
             runnable: Vec::new(),
             elicitation: false,
@@ -261,10 +265,20 @@ impl<H: ToolHandler> Server<H> {
         self
     }
 
-    /// Offers the write tools exactly when `writable` is not empty, and names those connections.
+    /// Offers the write tools when `write_offered` was set at [`Server::new`] or `writable` is
+    /// not empty, and names those connections.
     pub fn with_writable(mut self, writable: Vec<String>) -> Self {
-        self.write_offered = !writable.is_empty();
+        self.write_offered |= !writable.is_empty();
+        self.executing_offered = self.write_offered;
         self.writable = writable;
+
+        self
+    }
+
+    /// Offers the four tools that send a repository write when `executing`; the four simulate
+    /// tools follow `write_offered` alone.
+    pub fn with_executing(mut self, executing: bool) -> Self {
+        self.executing_offered = executing;
 
         self
     }
@@ -339,6 +353,7 @@ impl<H: ToolHandler> Server<H> {
     fn tools(&self) -> Vec<Value> {
         build_tools(
             self.write_offered,
+            self.executing_offered,
             &self.writable,
             &self.runnable,
             &self.kinds,
@@ -900,18 +915,30 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 /// The tools `tools/list` returns. Annotations are hints for the client; the server enforces
 /// every write itself.
 pub fn tool_list(write_offered: bool) -> Vec<Value> {
-    build_tools(write_offered, &[], &[], &[])
+    build_tools(write_offered, write_offered, &[], &[], &[])
 }
 
 /// The tools for a server whose `writable` connections may write: none, and only the read tools
 /// exist; otherwise every write tool names them.
 pub fn tool_list_for(writable: &[String]) -> Vec<Value> {
-    build_tools(!writable.is_empty(), writable, &[], &[])
+    build_tools(
+        !writable.is_empty(),
+        !writable.is_empty(),
+        writable,
+        &[],
+        &[],
+    )
 }
 
 /// [`tool_list_for`] for a server with the types of an extension.
 pub fn tool_list_with(writable: &[String], kinds: &[ExtensionKind]) -> Vec<Value> {
-    build_tools(!writable.is_empty(), writable, &[], kinds)
+    build_tools(
+        !writable.is_empty(),
+        !writable.is_empty(),
+        writable,
+        &[],
+        kinds,
+    )
 }
 
 /// [`tool_list_with`] for a server whose `runnable` connections may run code.
@@ -920,7 +947,13 @@ pub fn tool_list_running(
     runnable: &[String],
     kinds: &[ExtensionKind],
 ) -> Vec<Value> {
-    build_tools(!writable.is_empty(), writable, runnable, kinds)
+    build_tools(
+        !writable.is_empty(),
+        !writable.is_empty(),
+        writable,
+        runnable,
+        kinds,
+    )
 }
 
 /// The `abap_run` tool; `runnable` are the connections whose server opted in with `mcp_run`.
@@ -980,6 +1013,7 @@ pub fn run_tool(runnable: &[String]) -> Value {
 
 fn build_tools(
     write_offered: bool,
+    executing_offered: bool,
     writable: &[String],
     runnable: &[String],
     kinds: &[ExtensionKind],
@@ -1288,6 +1322,14 @@ fn build_tools(
                 &["conn", "objects", "plan_token"],
             ),
         ]);
+        if !executing_offered {
+            tools.retain(|tool| {
+                !matches!(
+                    tool["name"].as_str(),
+                    Some("abap_deploy" | "abap_create" | "abap_delete" | "abap_activate")
+                )
+            });
+        }
     }
 
     if !runnable.is_empty() {

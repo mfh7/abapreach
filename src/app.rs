@@ -1177,7 +1177,10 @@ fn mcp(env: BTreeMap<String, String>, factories: &mut dyn Factories, registry: &
 
     match loaded {
         Ok((config, paths)) => {
+            let policies = config.mcp_policies();
             let writable = config.mcp_writable();
+            let write_offered = policies.write_offered();
+            let executing_offered = policies.executing_offered();
             let runnable = config.mcp_runnable();
             // The flag a signal handler sets: it ends the server once a write has settled.
             let cancel = factories.cancel();
@@ -1186,8 +1189,9 @@ fn mcp(env: BTreeMap<String, String>, factories: &mut dyn Factories, registry: &
                 TokenGate::new(),
             )
             .with_registry(registry);
-            let mut server = Server::new(tools, false)
+            let mut server = Server::new(tools, write_offered)
                 .with_writable(writable)
+                .with_executing(executing_offered)
                 .with_runnable(runnable)
                 .with_kinds(registry.kinds().collect())
                 .with_version(registry.version_text());

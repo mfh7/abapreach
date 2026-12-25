@@ -110,8 +110,8 @@ impl<'a> ReadTools<'a> {
 
     /// Re-reads the connection files on every call to resolve the connection, so a connection
     /// added while the server runs resolves. The policies stay the ones `config` holds now: an
-    /// edit of the file during a session cannot loosen them. A server that was absent at start
-    /// runs with the strictest policies (`mcp_write` off) until the next start.
+    /// edit of the file during a session cannot loosen them. A connection that was absent at
+    /// start runs with the strictest policies (`mcp_write` and `write` off) until the next start.
     #[must_use]
     pub fn with_reload(mut self, paths: ConfigPaths) -> Self {
         self.reload = Some(Reload {
@@ -183,8 +183,8 @@ impl<'a> ReadTools<'a> {
         };
         // The policies of a connection of the start are the frozen ones of its server; any other
         // connection, a new server, a new client of a known server or a second entry with the
-        // same system id, gets the strictest set the start allows: no MCP write, and a deny list
-        // that is the start list plus the built-in tables.
+        // same system id, gets the strictest set the start allows: no MCP write, no repository
+        // write, and a deny list that is the start list plus the built-in tables.
         let fresh_policies = fresh
             .resolve(id, &self.env)
             .map_or_else(|_| connection.policies.clone(), |now| now.policies);
@@ -192,11 +192,16 @@ impl<'a> ReadTools<'a> {
             reload.start.get(connection.prefix())
         } else {
             None
-        }
-        .unwrap_or_else(|| reload.start.absent())
-        .clone();
+        };
+        let forced_write = frozen.is_none();
+        let frozen = frozen.unwrap_or_else(|| reload.start.absent()).clone();
+        let mut compared = fresh_policies.for_mcp();
 
-        if fresh_policies.for_mcp() != frozen {
+        // The forced `write: off` of a connection absent at start is not a file change.
+        if forced_write {
+            compared.write = frozen.write;
+        }
+        if compared != frozen {
             self.warnings.borrow_mut().push(POLICIES_CHANGED.to_owned());
         }
 

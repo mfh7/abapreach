@@ -8,13 +8,16 @@ use abapreach::mcp::{Answer, Form, Session, ToolHandler, ToolResult};
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{McpTools, TokenGate};
 use abapreach::operation::deploy::CancelFlag;
+use abapreach::policy::WritePolicy;
 use abapreach::transport::{Response, SadtTransport, TransportError};
 use abapreach::{Factories, RfcLibraryInfo};
 use common::ScriptedTransport;
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 const WARNING: &str =
@@ -25,10 +28,12 @@ type Opened = Result<Box<dyn SadtTransport>, TransportError>;
 #[derive(Default)]
 struct Fake {
     adt: VecDeque<Opened>,
+    write_seen: Rc<RefCell<Vec<WritePolicy>>>,
 }
 
 impl Factories for Fake {
-    fn adt(&mut self, _: &Connection) -> Opened {
+    fn adt(&mut self, connection: &Connection) -> Opened {
+        self.write_seen.borrow_mut().push(connection.policies.write);
         self.adt.pop_front().expect("unexpected ADT connect")
     }
 
@@ -263,6 +268,83 @@ fn a_new_server_with_default_policies_logs_nothing_and_keeps_the_default_deny_li
 
     assert!(result.is_error);
     assert!(result.text.contains("read_table_denied"), "{}", result.text);
+    assert!(session.lines.is_empty(), "{:?}", session.lines);
+}
+
+#[test]
+fn a_connection_added_after_start_is_write_off_without_a_warning() {
+    // A new server whose file entry says `write: on`.
+    let write_seen = Rc::new(RefCell::new(Vec::new()));
+    let first = rig(&[entry("DEV", "")], "");
+    let mut fake = Fake {
+        write_seen: write_seen.clone(),
+        ..Fake::default()
+    };
+
+    fake.adt.push_back(source(PROGRAM));
+
+    let mut tools = first.tools(&mut fake);
+    let mut session = Logging::default();
+
+    first.write(
+        &[
+            entry("DEV", ""),
+            entry("NEW", r#","policies":{"write":"on"}"#),
+        ],
+        "",
+    );
+
+    let result = call(
+        &mut tools,
+        &mut session,
+        "abap_read_source",
+        json!({"conn": "NEW_100", "type": "PROG", "name": "YTEST"}),
+    );
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(*write_seen.borrow(), [WritePolicy::Off]);
+    assert!(session.lines.is_empty(), "{:?}", session.lines);
+
+    // A new client of a server that was `write: off` at start; the file now says `write: on`.
+    let write_seen = Rc::new(RefCell::new(Vec::new()));
+    let second = rig(
+        &[clients(
+            "DEV",
+            "example.com",
+            r#""100""#,
+            r#","policies":{"write":"off"}"#,
+        )],
+        "",
+    );
+    let mut fake = Fake {
+        write_seen: write_seen.clone(),
+        ..Fake::default()
+    };
+
+    fake.adt.push_back(source(PROGRAM));
+
+    let mut tools = second.tools(&mut fake);
+    let mut session = Logging::default();
+
+    second.write(
+        &[clients(
+            "DEV",
+            "example.com",
+            r#""100","200""#,
+            r#","policies":{"write":"on"}"#,
+        )],
+        "",
+    );
+
+    let result = call(
+        &mut tools,
+        &mut session,
+        "abap_read_source",
+        json!({"conn": "DEV_200", "type": "PROG", "name": "YTEST"}),
+    );
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(*write_seen.borrow(), [WritePolicy::Off]);
     assert!(session.lines.is_empty(), "{:?}", session.lines);
 }
 
