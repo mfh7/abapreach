@@ -2359,11 +2359,13 @@ pub struct TypedFunction {
     pub parameters: Vec<TypedParameter>,
 }
 
-/// A value sent to or read from a typed parameter.
+/// A value sent to or read from a typed parameter, structure or table line.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TypedValue {
     Text(String),
     Bytes(Vec<u8>),
+    Structure(Vec<(String, TypedValue)>),
+    Table(Vec<Vec<(String, TypedValue)>>),
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -2668,10 +2670,19 @@ fn validate_typed_call<'a>(
         if matches!(parameter.abap_type, AbapType::Other(_)) {
             return refuse(format!("{name} has an unsupported type"));
         }
-        if matches!(parameter.abap_type, AbapType::Structure | AbapType::Table) {
-            return refuse(format!(
-                "{name} is a structure or table output, which is not served yet"
-            ));
+        for field in &parameter.fields {
+            if field.name.is_empty() {
+                return refuse(format!("{name} has an unnamed field"));
+            }
+            if matches!(
+                field.abap_type,
+                AbapType::Structure | AbapType::Table | AbapType::Other(_)
+            ) {
+                return refuse(format!(
+                    "{name} field {} has an unsupported type",
+                    field.name
+                ));
+            }
         }
         outputs.push(parameter);
     }
@@ -2994,6 +3005,74 @@ impl DynamicRfcApi {
             Cell::Int(value) => TypedValue::Text(value.to_string()),
         })
     }
+    fn typed_fields(
+        &self,
+        read: &TypedRead<'_>,
+        container: RfcHandle,
+        fields: &[FieldType],
+    ) -> Result<Vec<(String, TypedValue)>, TransportError> {
+        let mut values = Vec::with_capacity(fields.len());
+        for field in fields {
+            let value =
+                self.typed_field(read, container, &field.name, field.abap_type, field.length)?;
+            values.push((field.name.clone(), value));
+        }
+        Ok(values)
+    }
+    fn typed_value(
+        &self,
+        read: &TypedRead<'_>,
+        function: RfcHandle,
+        parameter: &TypedParameter,
+    ) -> Result<TypedValue, TransportError> {
+        match parameter.abap_type {
+            AbapType::Structure => {
+                let handle = self.structure(RfcPhase::Invoke, function, &parameter.name)?;
+                Ok(TypedValue::Structure(self.typed_fields(
+                    read,
+                    handle,
+                    &parameter.fields,
+                )?))
+            }
+            AbapType::Table => {
+                let table = self.table(RfcPhase::Invoke, function, &parameter.name)?;
+                let mut count: c_uint = 0;
+                let mut error = RfcErrorInfo::default();
+                // SAFETY: `table` is a live table handle of this call; `count` and `error` outlive the call.
+                let result = unsafe { (read.symbols.get_row_count)(table, &mut count, &mut error) };
+                self.invoke_check("RfcGetRowCount", result, &error)?;
+                if count as usize > MAX_CALL_ROWS {
+                    return Err(TransportError::PostSendUncertain(format!(
+                        "RFC call: table {} returned {count} rows; the limit is {MAX_CALL_ROWS}",
+                        parameter.name
+                    )));
+                }
+                let mut rows = Vec::with_capacity(count as usize);
+                for index in 0..count {
+                    let mut error = RfcErrorInfo::default();
+                    // SAFETY: `table` is a live table handle of this call, `index` is below its row count,
+                    // and `error` outlives the call.
+                    let result = unsafe { (read.symbols.move_to)(table, index, &mut error) };
+                    self.invoke_check("RfcMoveTo", result, &error)?;
+                    // SAFETY: `table` is a live table handle moved to a row; `error` outlives the call.
+                    let row = unsafe { (read.symbols.get_current_row)(table, &mut error) };
+                    if row.is_null() {
+                        return Err(function_error(
+                            self.width,
+                            RfcPhase::Invoke,
+                            "RfcGetCurrentRow",
+                            &error,
+                        ));
+                    }
+                    rows.push(self.typed_fields(read, row, &parameter.fields)?);
+                }
+                Ok(TypedValue::Table(rows))
+            }
+            abap_type => {
+                self.typed_field(read, function, &parameter.name, abap_type, parameter.length)
+            }
+        }
+    }
     fn run_typed_function(
         &self,
         symbols: &FunctionSymbols,
@@ -3019,13 +3098,7 @@ impl DynamicRfcApi {
             .map(|parameter| {
                 Ok((
                     parameter.name.clone(),
-                    self.typed_field(
-                        &read,
-                        function,
-                        &parameter.name,
-                        parameter.abap_type,
-                        parameter.length,
-                    )?,
+                    self.typed_value(&read, function, parameter)?,
                 ))
             })
             .collect::<Result<Vec<_>, TransportError>>()?;

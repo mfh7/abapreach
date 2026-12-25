@@ -52,13 +52,14 @@ const FN_SYSINFO: usize = 0x80;
 const FN_TYPED: usize = 0x90;
 const FN_TYPED_MANY: usize = 0xa0;
 const FN_SCALARS: usize = 0xb0;
+const FN_COMPOSITE: usize = 0xc0;
 const FN_REFUSED: usize = 0xd0;
 const FN_LIMITS: usize = 0xe0;
 
-/// The functions the typed-call tests call: every scalar type, the refused descriptions and the
-/// over-limit outputs.
+/// The four functions the typed-call tests call: every scalar type, a structure and a table, the
+/// refused descriptions and the over-limit outputs.
 fn typed_function(function: usize) -> bool {
-    matches!(function, FN_SCALARS | FN_REFUSED | FN_LIMITS)
+    matches!(function, FN_SCALARS | FN_COMPOSITE | FN_REFUSED | FN_LIMITS)
 }
 
 unsafe fn read(pointer: *const c_void) -> String {
@@ -177,6 +178,7 @@ pub unsafe extern "C" fn RfcGetFunctionDesc(_: *mut c_void, name: *const c_void,
         "YTEST_TYPED_FUNCTION" => FN_TYPED as *mut c_void,
         "YTEST_TYPED_MANY" => FN_TYPED_MANY as *mut c_void,
         "YTEST_SCALARS" => FN_SCALARS as *mut c_void,
+        "YTEST_COMPOSITE" => FN_COMPOSITE as *mut c_void,
         "YTEST_REFUSED" => FN_REFUSED as *mut c_void,
         "YTEST_LIMITS" => FN_LIMITS as *mut c_void,
         "MISSING_FM" => { fail_key(info, 5, "FU_NOT_FOUND", "function module not found"); std::ptr::null_mut() }
@@ -209,6 +211,8 @@ pub unsafe extern "C" fn RfcGetStructure(container: *mut c_void, name: *const c_
             None => return fail(info, 20, "structure read before the invoke"),
         }
     }
+    if typed_function(parent.function) { if parent.kind != 0 { return fail(info, 20, "bad structure"); }
+        return match parent.children.get(&name) { Some(child) => { *out = *child as *mut c_void; 0 }, None => fail(info, 20, "structure read before the invoke") }; }
     if parent.kind > 1 || strict(parent.function) {
         return fail(info, 20, "bad structure");
     }
@@ -222,6 +226,8 @@ pub unsafe extern "C" fn RfcGetStructure(container: *mut c_void, name: *const c_
 pub unsafe extern "C" fn RfcGetTable(container: *mut c_void, name: *const c_void, out: *mut *mut c_void, info: *mut c_void) -> c_int {
     let parent = at(container);
     let name = read(name);
+    if typed_function(parent.function) { if parent.kind != 0 { return fail(info, 20, "bad table"); }
+        return match parent.children.get(&name) { Some(child) => { *out = *child as *mut c_void; 0 }, None => fail(info, 20, "table read before the invoke") }; }
     let allowed = if parent.function == FN_READ_TABLE {
         parent.kind == 0 && matches!(name.as_str(), "FIELDS" | "OPTIONS" | "DATA")
     } else if strict(parent.function) {
@@ -462,7 +468,19 @@ pub unsafe extern "C" fn RfcInvoke(_: *mut c_void, function: *mut c_void, info: 
             ] { function.fields.insert(name.into(), value); }
             0
         }
+        FN_COMPOSITE => {
+            let header = node(1, FN_COMPOSITE);
+            for (name, value) in [("NAME", Value::Text("header".into())), ("CREATED", Value::Text("20260102".into())), ("AMOUNT", Value::Text("99.50".into())), ("BLOB", Value::Bytes(vec![0xaa, 0xbb, 0xcc])), ("COUNT", Value::Int(42))] { at(header).fields.insert(name.into(), value); }
+            function.children.insert("EV_HEADER".into(), header as *mut Node);
+            let items = node(2, FN_COMPOSITE);
+            for (line, qty, bin) in [("first", 2i32, [1u8, 2u8]), ("second", 300, [3, 4])] {
+                let row = node(3, FN_COMPOSITE);
+                at(row).fields.insert("LINE".into(), Value::Text(line.into())); at(row).fields.insert("QTY".into(), Value::Int(qty)); at(row).fields.insert("BIN".into(), Value::Bytes(bin.to_vec())); at(items).rows.push(row as *mut Node);
+            }
+            function.children.insert("ET_ITEMS".into(), items as *mut Node); 0
+        }
         FN_REFUSED => { function.fields.insert("EV_GOOD".into(), Value::Text("ok".into())); 0 }
+        FN_LIMITS => { let table = node(2, FN_LIMITS) as *mut Node; at(table as *mut c_void).huge = true; function.children.insert("ET_HUGE".into(), table); 0 }
         _ => 0,
     }
 }
@@ -572,7 +590,7 @@ pub unsafe extern "C" fn RfcSetChars(container: *mut c_void, name: *const c_void
     let name = read(name);
     // The length counts characters, not bytes.
     let text = chars_of(value, length as usize);
-    let typed = match target.function { FN_SCALARS => matches!(name.as_str(), "IV_TEXT" | "CV_CHANGE"), FN_REFUSED => name == "IV_CHAR", _ => false };
+    let typed = match target.function { FN_SCALARS => matches!(name.as_str(), "IV_TEXT" | "CV_CHANGE"), FN_COMPOSITE => name == "IV_ID", FN_REFUSED => name == "IV_CHAR", _ => false };
     let allowed = match target.kind {
         0 => matches!(name.as_str(), "IV_OBJECT_TYPE" | "IV_OBJECT_NAME" | "IV_MODE" | "IV_PACKAGE" | "IV_TEXT")
             || typed
@@ -597,7 +615,7 @@ pub unsafe extern "C" fn RfcSetChars(container: *mut c_void, name: *const c_void
         r#"
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetParameterCount(descriptor: *mut c_void, count: *mut c_uint, info: *mut c_void) -> c_int {
-    *count = match descriptor as usize { FN_TYPED => 3, FN_TYPED_MANY => 1, FN_SCALARS => 17, FN_REFUSED => 6, FN_LIMITS => 2, FN_YFM => 4, _ => return fail(info, 20, "bad descriptor") };
+    *count = match descriptor as usize { FN_TYPED => 3, FN_TYPED_MANY => 1, FN_SCALARS => 17, FN_COMPOSITE => 3, FN_REFUSED => 8, FN_LIMITS => 3, FN_YFM => 4, _ => return fail(info, 20, "bad descriptor") };
     0
 }
 "#,
@@ -607,7 +625,7 @@ pub unsafe extern "C" fn RfcGetParameterCount(descriptor: *mut c_void, count: *m
         r#"
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetParameterDescByIndex(descriptor: *mut c_void, index: c_uint, out: *mut c_void, info: *mut c_void) -> c_int {
-    if matches!(descriptor as usize, FN_TYPED | FN_TYPED_MANY | FN_SCALARS | FN_REFUSED | FN_LIMITS) {
+    if matches!(descriptor as usize, FN_TYPED | FN_TYPED_MANY | FN_SCALARS | FN_COMPOSITE | FN_REFUSED | FN_LIMITS) {
         // (name, RFCTYPE, RFC_DIRECTION, nucLength, ucLength, optional, decimals, typeDescHandle)
         let rows: &[(&str, u32, u32, u32, u32, u8, u32, u64)] = match descriptor as usize {
             FN_TYPED => &[("IV_AMOUNT", 2, 1, 8, 16, 0, 2, 0), ("EV_STATUS", 17, 2, 40, 80, 0, 0, 0x100), ("IT_ELEMENTARY", 5, 7, 30, 60, 0, 0, 0x300)],
@@ -619,11 +637,12 @@ pub unsafe extern "C" fn RfcGetParameterDescByIndex(descriptor: *mut c_void, ind
                 ("EV_DEC16", 23, 2, 16, 32, 0, 0, 0), ("EV_DEC34", 24, 2, 34, 68, 0, 0, 0), ("EV_STRING", 29, 2, 0, 0, 0, 0, 0), ("EV_XSTRING", 30, 2, 0, 0, 0, 0, 0),
                 ("EV_RAW", 4, 2, 4, 8, 0, 0, 0),
             ],
+            FN_COMPOSITE => &[("IV_ID", 0, 1, 4, 8, 0, 0, 0), ("EV_HEADER", 17, 2, 20, 40, 0, 0, 0x200), ("ET_ITEMS", 5, 7, 30, 60, 0, 0, 0x210)],
             FN_REFUSED => &[
                 ("IV_CHAR", 0, 1, 4, 8, 0, 0, 0), ("IV_NUM", 8, 1, 4, 8, 0, 0, 0), ("EV_GOOD", 0, 2, 4, 8, 0, 0, 0), ("EV_OTHER", 99, 2, 4, 8, 0, 0, 0),
-                ("EV_NESTED", 17, 2, 12, 24, 0, 0, 0x100), ("EV_UNNAMED", 5, 2, 10, 20, 0, 0, 0x300),
+                ("EV_NESTED", 17, 2, 12, 24, 0, 0, 0x100), ("EV_UNNAMED", 5, 2, 10, 20, 0, 0, 0x300), ("EV_TABLEFIELD", 17, 2, 8, 16, 0, 0, 0x220), ("EV_OTHERFIELD", 17, 2, 8, 16, 0, 0, 0x230),
             ],
-            _ => &[("EV_STRING", 29, 2, 0, 0, 0, 0, 0), ("EV_XSTRING", 30, 2, 0, 0, 0, 0, 0)],
+            _ => &[("EV_STRING", 29, 2, 0, 0, 0, 0, 0), ("EV_XSTRING", 30, 2, 0, 0, 0, 0, 0), ("ET_HUGE", 5, 7, 10, 20, 0, 0, 0x240)],
         };
         let Some(&(name, kind, direction, nuc, uc, optional, decimals, handle)) = rows.get(index as usize) else {
             return fail(info, 20, "bad parameter");
@@ -672,7 +691,7 @@ pub unsafe extern "C" fn RfcGetParameterDescByIndex(descriptor: *mut c_void, ind
         r#"
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetFieldCount(handle: *mut c_void, count: *mut c_uint, info: *mut c_void) -> c_int {
-    *count = match handle as usize { 0x100 => 4, 0x300 => 1, 0x400 => 1025, _ => return fail(info, 20, "bad field handle") };
+    *count = match handle as usize { 0x100 => 4, 0x200 => 5, 0x210 => 3, 0x220 => 1, 0x230 => 1, 0x240 => 1, 0x300 => 1, 0x400 => 1025, _ => return fail(info, 20, "bad field handle") };
     0
 }
 "#,
@@ -690,7 +709,9 @@ pub unsafe extern "C" fn RfcGetFieldDescByIndex(handle: *mut c_void, index: c_ui
             ("AMOUNT", 2, 9, 2),
             ("NESTED", 17, 12, 0),
         ],
-        0x300 => &[("", 0, 10, 0)],
+        0x200 => &[("NAME", 0, 10, 0), ("CREATED", 1, 8, 0), ("AMOUNT", 2, 9, 2), ("BLOB", 30, 0, 0), ("COUNT", 8, 4, 0)],
+        0x210 => &[("LINE", 0, 12, 0), ("QTY", 9, 2, 0), ("BIN", 4, 2, 0)],
+        0x220 => &[("ROWS", 5, 4, 0)], 0x230 => &[("ODD", 99, 4, 0)], 0x240 => &[("LINE", 0, 10, 0)], 0x300 => &[("", 0, 10, 0)],
         _ => return fail(info, 20, "bad field handle"),
     };
     let Some(&(name, kind, nuc, decimals)) = rows.get(index as usize) else {
@@ -1908,6 +1929,53 @@ fn a_typed_call_reads_each_scalar_type_in_either_width() {
 }
 
 #[test]
+fn a_typed_call_reads_structures_and_tables_by_the_fields_of_the_description() {
+    let row = |line: &str, qty: &str, bin: &[u8]| {
+        vec![
+            pair("LINE", tv_text(line)),
+            pair("QTY", tv_text(qty)),
+            pair("BIN", tv_bytes(bin)),
+        ]
+    };
+    let expected = vec![
+        pair(
+            "ET_ITEMS",
+            TypedValue::Table(vec![
+                row("first", "2", &[1, 2]),
+                row("second", "300", &[3, 4]),
+            ]),
+        ),
+        pair(
+            "EV_HEADER",
+            TypedValue::Structure(vec![
+                pair("NAME", tv_text("header")),
+                pair("CREATED", tv_text("20260102")),
+                pair("AMOUNT", tv_text("99.50")),
+                pair("BLOB", tv_bytes(&[0xaa, 0xbb, 0xcc])),
+                pair("COUNT", tv_text("42")),
+            ]),
+        ),
+    ];
+
+    for wide in WIDTHS {
+        let mut fixture = Fixture::new(wide, &[]);
+        let call = tcall(
+            "YTEST_COMPOSITE",
+            &[("IV_ID", tv_text("ID01"))],
+            &["ET_ITEMS", "EV_HEADER"],
+        );
+        let result = fixture
+            .api
+            .call_function_typed(&call)
+            .unwrap_or_else(|error| panic!("wide {wide}: {error}"));
+
+        assert_eq!(result.outputs, expected, "wide: {wide}");
+        assert_eq!(fixture.counter(b"fake_creates\0"), 1, "wide: {wide}");
+        assert_eq!(fixture.counter(b"fake_destroys\0"), 1, "wide: {wide}");
+    }
+}
+
+#[test]
 fn a_typed_call_that_cannot_be_served_is_refused_before_anything_is_created() {
     let mut fixture = Fixture::new(true, &[]);
     let missing = TypedCall {
@@ -1926,8 +1994,10 @@ fn a_typed_call_that_cannot_be_served_is_refused_before_anything_is_created() {
         (r(&[("IV_NUM", tv_text("1"))], &[]), vec!["IV_NUM"]),
         (r(&[("IV_CHAR", tv_text("12345"))], &[]), vec!["IV_CHAR"]),
         (r(&[], &["EV_OTHER"]), vec!["EV_OTHER"]),
-        (r(&[], &["EV_NESTED"]), vec!["EV_NESTED"]),
-        (r(&[], &["EV_UNNAMED"]), vec!["EV_UNNAMED"]),
+        (r(&[], &["EV_NESTED"]), vec!["EV_NESTED", "NESTED"]),
+        (r(&[], &["EV_UNNAMED"]), vec!["EV_UNNAMED", "unnamed"]),
+        (r(&[], &["EV_TABLEFIELD"]), vec!["EV_TABLEFIELD", "ROWS"]),
+        (r(&[], &["EV_OTHERFIELD"]), vec!["EV_OTHERFIELD", "ODD"]),
     ];
 
     for (call, needles) in cases {
@@ -1958,7 +2028,11 @@ fn a_typed_call_that_cannot_be_served_is_refused_before_anything_is_created() {
 #[test]
 fn a_typed_output_over_a_limit_is_an_uncertain_error_not_an_allocation() {
     for wide in WIDTHS {
-        for (output, needle) in [("EV_STRING", "1048576"), ("EV_XSTRING", "1048576")] {
+        for (output, needle) in [
+            ("EV_STRING", "1048576"),
+            ("EV_XSTRING", "1048576"),
+            ("ET_HUGE", "1000000"),
+        ] {
             let mut fixture = Fixture::new(wide, &[]);
             let call = tcall("YTEST_LIMITS", &[], &[output]);
             let error = fixture.api.call_function_typed(&call).unwrap_err();
