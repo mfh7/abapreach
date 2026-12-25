@@ -1,7 +1,9 @@
 //! The `locks` operation on the typed function layer: the `ENQUEUE_READ` call, the rows, the
 //! name filter and the line text, against a fake that records the call.
 
-use abapreach::config::Connection;
+use abapreach::config::{Config, ConfigPaths, Connection};
+use abapreach::mcp::{READ_TOOLS, ToolHandler, ToolResult};
+use abapreach::mcp_read::ReadTools;
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::locks::{ENQUEUE_READ, LockEntry, list};
 use abapreach::transport::TransportError;
@@ -9,6 +11,7 @@ use abapreach::transport::rfc::{
     FunctionApi, FunctionCall, FunctionInfo, FunctionResult, TypedCall, TypedResult, TypedValue,
 };
 use abapreach::{Exit, Factories, Opened, RfcLibraryIdentity, RfcLibraryInfo, run};
+use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -477,4 +480,262 @@ fn locks_command_failed_logon_or_call_is_an_error_not_an_empty_list() {
         (0, 0, 1, 1)
     );
     assert_eq!(api.borrow().calls.len(), 1);
+}
+
+fn mcp_call(
+    name: &str,
+    arguments: Value,
+    directory: &Path,
+    factories: &mut FakeFactories,
+) -> ToolResult {
+    let env = env(directory);
+    let config = Config::load(ConfigPaths::from_env(&env).unwrap(), &env).unwrap();
+    let mut tools = ReadTools::new(config, env, factories);
+
+    tools.call(name, arguments.as_object().unwrap())
+}
+
+fn no_secret(result: &ToolResult) {
+    let output = format!("{}\n{}", result.text, result.structured);
+
+    assert!(!output.contains("secret-pw"), "{output}");
+}
+
+#[test]
+fn abap_locks_returns_the_entries_as_text_and_data_over_rfc_and_opens_no_adt_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let api = Rc::new(RefCell::new(FakeApi::new(reply(vec![
+        entry("ZPROG", "ZPROG", "E", "SE38", "20261225", "123456"),
+        entry("MARA", "MARA", "S", "", "20260102", "010203"),
+    ]))));
+    let mut fake = factories(Some(Ok(api.clone())), library());
+    let result = mcp_call(
+        "abap_locks",
+        json!({"conn": "DEV_100"}),
+        directory.path(),
+        &mut fake,
+    );
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(
+        result.text,
+        "ZPROG ZPROG mode E transaction SE38 since 2026-12-25 12:34:56\n\
+         MARA MARA mode S transaction - since 2026-01-02 01:02:03"
+    );
+    assert_eq!(result.structured["count"], 2);
+    let locks = result.structured["locks"].as_array().unwrap();
+
+    assert_eq!(locks.len(), 2);
+    assert_eq!(locks[0]["object"], "ZPROG");
+    assert_eq!(locks[0]["argument"], "ZPROG");
+    assert_eq!(locks[0]["mode"], "E");
+    assert_eq!(locks[0]["transaction"], "SE38");
+    assert_eq!(locks[0]["date"], "20261225");
+    assert_eq!(locks[0]["time"], "123456");
+    assert_eq!(locks[1]["transaction"], "");
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 1)
+    );
+    assert_eq!(api.borrow().calls.len(), 1);
+    assert_eq!(api.borrow().calls[0].function, ENQUEUE_READ);
+    assert!(api.borrow().calls[0].inputs.is_empty());
+    assert!(READ_TOOLS.contains(&"abap_locks"));
+}
+
+#[test]
+fn abap_locks_with_no_match_prints_no_locks_and_count_0() {
+    let directory = tempfile::tempdir().unwrap();
+    let api = Rc::new(RefCell::new(FakeApi::new(reply(vec![
+        entry("ZPROG", "ZTEST_PROG", "E", "", "20260101", "000000"),
+        entry("ZSHORT", "SHORT", "E", "", "20260101", "000000"),
+    ]))));
+    let mut fake = factories(Some(Ok(api.clone())), library());
+    let result = mcp_call(
+        "abap_locks",
+        json!({"conn": "DEV_100", "name": "zmissing"}),
+        directory.path(),
+        &mut fake,
+    );
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.text, "NO LOCKS");
+    assert_eq!(result.structured["count"], 0);
+    assert_eq!(result.structured["locks"], json!([]));
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 1)
+    );
+    assert_eq!(api.borrow().calls.len(), 1);
+}
+
+#[test]
+fn abap_locks_without_an_rfc_connection_or_library_stops_before_any_logon() {
+    let directory = tempfile::tempdir().unwrap();
+    let api = Rc::new(RefCell::new(FakeApi::new(reply(Vec::new()))));
+    let mut fake = factories(Some(Ok(api.clone())), library());
+    let result = mcp_call(
+        "abap_locks",
+        json!({"conn": "NORFC_100"}),
+        directory.path(),
+        &mut fake,
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: locks needs an RFC connection; connection NORFC_100 has none"
+    );
+    assert!(result.structured.get("locks").is_none());
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 0, 0)
+    );
+
+    let mut fake = factories(
+        Some(Ok(api.clone())),
+        Err("libsapnwrfc.so not found".to_owned()),
+    );
+    let result = mcp_call(
+        "abap_locks",
+        json!({"conn": "DEV_100"}),
+        directory.path(),
+        &mut fake,
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: locks needs the SAP RFC library: libsapnwrfc.so not found"
+    );
+    assert!(result.structured.get("locks").is_none());
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 0)
+    );
+    assert!(api.borrow().calls.is_empty());
+}
+
+#[test]
+fn abap_locks_failed_logon_or_call_is_an_error_without_a_locks_field_or_a_secret() {
+    let directory = tempfile::tempdir().unwrap();
+    let error = TransportError::Authorization("bad password secret-pw".to_owned());
+    let mut fake = factories(Some(Err(error.clone())), library());
+    let result = mcp_call(
+        "abap_locks",
+        json!({"conn": "DEV_100"}),
+        directory.path(),
+        &mut fake,
+    );
+
+    assert!(result.is_error);
+    assert!(result.text.starts_with("ERROR: "), "{}", result.text);
+    assert!(result.structured.get("locks").is_none());
+    no_secret(&result);
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 1)
+    );
+
+    let failed = TransportError::NoResponse("connection closed".to_owned());
+    let api = Rc::new(RefCell::new(FakeApi::new(Err(failed.clone()))));
+    let mut fake = factories(Some(Ok(api.clone())), library());
+    let result = mcp_call(
+        "abap_locks",
+        json!({"conn": "DEV_100"}),
+        directory.path(),
+        &mut fake,
+    );
+
+    assert!(result.is_error);
+    assert_eq!(result.text, format!("ERROR: {failed}"));
+    assert!(result.structured.get("locks").is_none());
+    no_secret(&result);
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 1)
+    );
+    assert_eq!(api.borrow().calls.len(), 1);
+
+    // A payload that holds a secret is refused, so it never reaches text or structure.
+    let api = Rc::new(RefCell::new(FakeApi::new(reply(vec![entry(
+        "ZPROG",
+        "secret-pw",
+        "E",
+        "",
+        "20260101",
+        "000000",
+    )]))));
+    let mut fake = factories(Some(Ok(api.clone())), library());
+    let result = mcp_call(
+        "abap_locks",
+        json!({"conn": "DEV_100"}),
+        directory.path(),
+        &mut fake,
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "REJECTED: payload contains a configured secret"
+    );
+    assert!(result.structured.get("locks").is_none());
+    no_secret(&result);
+}
+
+#[test]
+fn abap_locks_refuses_a_name_that_is_not_a_string_before_any_logon() {
+    let directory = tempfile::tempdir().unwrap();
+    let api = Rc::new(RefCell::new(FakeApi::new(reply(Vec::new()))));
+    let mut fake = factories(Some(Ok(api.clone())), library());
+    let result = mcp_call(
+        "abap_locks",
+        json!({"conn": "DEV_100", "name": 7}),
+        directory.path(),
+        &mut fake,
+    );
+
+    assert!(result.is_error);
+    assert_eq!(result.text, "STOP: name must be a string");
+    assert!(result.structured.get("locks").is_none());
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 0, 0)
+    );
+    assert!(api.borrow().calls.is_empty());
 }

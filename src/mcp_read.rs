@@ -5,7 +5,7 @@
 
 mod features;
 
-use crate::app::{Attempt, Factories, done, end_session, read_attempt, route};
+use crate::app::{Attempt, Factories, done, end_session, read_attempt, route, run_locks};
 use crate::backend::OperationKind;
 use crate::cli::{IncludeKind, LineRange, ObjectKind};
 use crate::config::{Config, ConfigPaths, Connection, McpPolicies, scrub};
@@ -547,6 +547,59 @@ impl ReadTools<'_> {
             is_error: false,
         })
     }
+
+    fn locks(&mut self, arguments: &Map<String, Value>) -> Result<ToolResult, String> {
+        let name = optional(arguments, "name")?;
+        let connection = self.connection(arguments)?;
+        let mut found = None;
+        let exit = run_locks(&connection, name, &mut *self.factories, &mut found);
+        let notes = diagnostic(&connection, &exit.stderr);
+
+        let Some(entries) = found.filter(|_| exit.code == 0) else {
+            return Ok(ToolResult::error(notes));
+        };
+        let mut text = exit.stdout;
+        let secret = holds_secret(&connection, &text)
+            || entries.iter().any(|entry| {
+                [
+                    &entry.object,
+                    &entry.argument,
+                    &entry.mode,
+                    &entry.transaction,
+                    &entry.date,
+                    &entry.time,
+                ]
+                .into_iter()
+                .any(|value| holds_secret(&connection, value))
+            });
+
+        if secret {
+            return Ok(ToolResult::error(SECRET_REJECTED.to_owned()));
+        }
+
+        let locks: Vec<Value> = entries
+            .iter()
+            .map(|entry| {
+                json!({
+                    "object": entry.object,
+                    "argument": entry.argument,
+                    "mode": entry.mode,
+                    "transaction": entry.transaction,
+                    "date": entry.date,
+                    "time": entry.time,
+                })
+            })
+            .collect();
+        let mut structured = json!({"locks": locks, "count": locks.len()});
+
+        add_notes(&mut text, &mut structured, &notes);
+
+        Ok(ToolResult {
+            text,
+            structured,
+            is_error: false,
+        })
+    }
 }
 
 impl ToolHandler for ReadTools<'_> {
@@ -563,6 +616,7 @@ impl ToolHandler for ReadTools<'_> {
             "abap_dumps" => self.dumps(arguments),
             "abap_dump" => self.dump(arguments),
             "abap_ping" => self.ping(arguments),
+            "abap_locks" => self.locks(arguments),
             _ => {
                 return ToolResult::error(format!(
                     "ERROR: {name} is not available in this build yet"

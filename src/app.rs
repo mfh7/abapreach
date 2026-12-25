@@ -401,6 +401,54 @@ fn locks_error(error: TransportError) -> Exit {
     }
 }
 
+/// `locks`: the logon user's own SM12 entries. The CLI command and the `abap_locks` MCP tool both
+/// call this, so the checks and the STOP and ERROR texts are the same; `found` receives the
+/// entries.
+pub(crate) fn run_locks(
+    connection: &Connection,
+    name: Option<&str>,
+    factories: &mut dyn Factories,
+    found: &mut Option<Vec<locks::LockEntry>>,
+) -> Exit {
+    if connection.rfc.is_none() {
+        return stop(format!(
+            "locks needs an RFC connection; connection {} has none",
+            connection.id
+        ));
+    }
+
+    if let Err(reason) = factories.rfc_library(connection) {
+        return stop(format!("locks needs the SAP RFC library: {reason}"));
+    }
+
+    let mut api = match factories.function_api(connection) {
+        Ok(api) => api,
+        Err(error) => return locks_error(error),
+    };
+    let entries = match locks::list(&mut *api, name) {
+        Ok(entries) => entries,
+        Err(error) => return locks_error(error),
+    };
+
+    let stdout = if entries.is_empty() {
+        "NO LOCKS".to_owned()
+    } else {
+        entries
+            .iter()
+            .map(locks::LockEntry::line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    *found = Some(entries);
+
+    Exit {
+        code: 0,
+        stdout,
+        stderr: String::new(),
+    }
+}
+
 /// The STOP of the rule a DDIC or transaction command broke; a command that passed its rules ran
 /// before this is reached, so a passed check here is a bug that stops instead of panicking.
 fn runner_exit(checked: Result<(), String>) -> Exit {
@@ -1371,45 +1419,7 @@ fn execute(
                 },
             )
         }
-        Command::Locks { name, .. } => {
-            if connection.rfc.is_none() {
-                return stop(format!(
-                    "locks needs an RFC connection; connection {} has none",
-                    connection.id
-                ));
-            }
-
-            if let Err(reason) = factories.rfc_library(connection) {
-                return stop(format!("locks needs the SAP RFC library: {reason}"));
-            }
-
-            let mut api = match factories.function_api(connection) {
-                Ok(api) => api,
-                Err(error) => return locks_error(error),
-            };
-            let entries = match locks::list(&mut *api, name.as_deref()) {
-                Ok(entries) => entries,
-                Err(error) => return locks_error(error),
-            };
-
-            if entries.is_empty() {
-                return Exit {
-                    code: 0,
-                    stdout: "NO LOCKS".to_owned(),
-                    stderr: String::new(),
-                };
-            }
-
-            Exit {
-                code: 0,
-                stdout: entries
-                    .iter()
-                    .map(|entry| entry.line())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                stderr: String::new(),
-            }
-        }
+        Command::Locks { name, .. } => run_locks(connection, name.as_deref(), factories, &mut None),
         Command::Fields { name, backend, .. } => {
             let name = match identifier("table", &name) {
                 Ok(name) => name,

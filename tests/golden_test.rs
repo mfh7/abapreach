@@ -239,7 +239,7 @@ fn minus_tran(old: &str) -> String {
 
 /// The tools that only read, by name: the hints are checked against this list, not against the
 /// list the server derives its own behavior from.
-const READ_ONLY_TOOLS: [&str; 8] = [
+const READ_ONLY_TOOLS: [&str; 9] = [
     "abap_read_table",
     "abap_inactive",
     "abap_sql",
@@ -248,6 +248,7 @@ const READ_ONLY_TOOLS: [&str; 8] = [
     "abap_dumps",
     "abap_dump",
     "abap_ping",
+    "abap_locks",
 ];
 /// The tools that write, by name. `abap_read_source` is neither: it can create a temporary class.
 const WRITE_TOOLS_LISTED: [&str; 8] = [
