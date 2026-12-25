@@ -4,8 +4,16 @@
 
 use crate::backend::Failure;
 use crate::cli::{IncludeKind, ObjectKind};
+use crate::hash::source_hash;
+use crate::operation::manifest;
+use crate::operation::mirror;
+use crate::operation::package::{self, Object};
 use crate::operation::read::{ReadError, ReadProg, ReadTarget, fetch_class_include};
+use crate::operation::session_renewal::RenewingSession;
+use crate::operation::transport_check::CheckError;
+use crate::policy::Policies;
 use crate::transport::SadtTransport;
+use std::collections::BTreeMap;
 
 /// One part of an object's source: the main source (`include: None`) or a class include. A
 /// failure carries the reason and does not end the read of the other parts.
@@ -73,4 +81,133 @@ fn fatal(error: &ReadError) -> bool {
         error.failure,
         Failure::Authorization | Failure::PreSendConnectivity | Failure::PostSendUncertain
     )
+}
+
+/// One package read into memory: its files, objects, failed and skipped entries, and the listing
+/// counts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Collected {
+    pub files: Vec<(String, Vec<u8>)>,
+    pub objects: BTreeMap<String, manifest::Entry>,
+    pub failed: BTreeMap<String, String>,
+    pub skipped: BTreeMap<String, String>,
+    pub other: BTreeMap<String, usize>,
+    pub groups: usize,
+}
+
+/// Why `collect` returned no collection: the listing failed, or a fatal read stopped the run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CollectError {
+    List(CheckError),
+    Read(ReadError),
+}
+
+/// Lists `package` and reads every object it can into memory with its source hash. It writes no
+/// file and sends no write. The command builds the renewing session, reports its `warnings` and
+/// ends it, as `gate` does.
+pub fn collect(
+    session: &mut RenewingSession<'_>,
+    package: &str,
+    policies: &Policies,
+) -> Result<Collected, CollectError> {
+    let listing = package::list(session, package, policies).map_err(CollectError::List)?;
+    let mut collected = Collected {
+        files: Vec::new(),
+        objects: BTreeMap::new(),
+        failed: BTreeMap::new(),
+        skipped: BTreeMap::new(),
+        other: listing.other,
+        groups: listing.groups,
+    };
+
+    for failed in &listing.failed {
+        collected.failed.insert(
+            format!("{} {}", failed.object, failed.name),
+            failed.reason.clone(),
+        );
+    }
+    for (object, names) in &listing.ddic {
+        for name in names {
+            collected
+                .skipped
+                .insert(format!("{object} {name}"), "not read yet".to_owned());
+        }
+    }
+
+    for object in &listing.objects {
+        let key = object_key(object, None);
+        if object.object == "MSAG" {
+            collected.failed.insert(key, "not read yet".to_owned());
+            continue;
+        }
+        if let Err(reason) = mirror::file_name(object, None) {
+            collected.failed.insert(key, reason);
+            continue;
+        }
+        let kind = match object.object.as_str() {
+            "PROG" => ObjectKind::Prog,
+            "INTF" => ObjectKind::Intf,
+            "CLAS" => ObjectKind::Clas,
+            "FUNC" => ObjectKind::Func,
+            _ => unreachable!("package::list gives only readable object types"),
+        };
+        let parts = read_object(session, kind, &object.name, object.group.as_deref());
+        if let Some(error) = session.failed_open() {
+            return Err(CollectError::Read(ReadError {
+                failure: Failure::from(error),
+                message: error.to_string(),
+                stop: false,
+            }));
+        }
+        let parts = match parts {
+            Ok(parts) => parts,
+            Err(error) => return Err(CollectError::Read(error)),
+        };
+        for part in parts {
+            let key = object_key(object, part.include);
+            match part.source {
+                Ok(lines) => {
+                    let file = match mirror::file_name(object, part.include) {
+                        Ok(file) => file,
+                        Err(reason) => {
+                            collected.failed.insert(key, reason);
+                            continue;
+                        }
+                    };
+                    collected.files.push((file.clone(), source_bytes(&lines)));
+                    collected.objects.insert(
+                        key,
+                        manifest::Entry {
+                            file,
+                            hash: source_hash(&lines),
+                        },
+                    );
+                }
+                Err(reason) => {
+                    collected.failed.insert(key, reason);
+                }
+            }
+        }
+    }
+
+    Ok(collected)
+}
+
+fn object_key(object: &Object, include: Option<IncludeKind>) -> String {
+    match include {
+        Some(include) => format!("{} {} {}", object.object, object.name, include.token()),
+        None => format!("{} {}", object.object, object.name),
+    }
+}
+
+/// The bytes `read` writes for these lines: LF between lines and one trailing LF, nothing when
+/// there is no line.
+fn source_bytes(lines: &[String]) -> Vec<u8> {
+    let mut text = lines.join("\n");
+
+    if !text.is_empty() {
+        text.push('\n');
+    }
+
+    text.into_bytes()
 }

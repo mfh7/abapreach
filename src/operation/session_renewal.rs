@@ -36,6 +36,10 @@ impl<'a> RenewingSession<'a> {
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
+    /// The error of a failed session open, kept and returned by every later request.
+    pub fn failed_open(&self) -> Option<&TransportError> {
+        self.failure.as_ref()
+    }
     fn live(&self) -> &dyn SadtTransport {
         self.renewed.as_deref().unwrap_or(&*self.first)
     }
