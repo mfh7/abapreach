@@ -17,6 +17,7 @@ pub mod doctor_runner;
 pub mod dumps;
 pub mod fields;
 mod func_source;
+pub mod gate;
 pub mod inactive;
 pub mod include;
 pub mod language;

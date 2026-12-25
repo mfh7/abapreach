@@ -4,9 +4,7 @@
 //! reported as not checked.
 
 use crate::operation::aunit::TRDIR_CHUNK;
-use crate::operation::read_table::CLI_MAX_ROWS;
-use crate::operation::sql;
-use crate::operation::transport_check::{CheckError, Request};
+use crate::operation::transport_check::{CheckError, Request, statement};
 use crate::policy::Policies;
 use crate::transport::SadtTransport;
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,14 +70,12 @@ fn read(
     let mut out = Vec::new();
     for chunk in values.chunks(TRDIR_CHUNK) {
         let list = format!("'{}'", chunk.join("', '"));
-        let q = sql::Query::new(&format!("{head} {list} )"), CLI_MAX_ROWS, CLI_MAX_ROWS, p)
-            .map_err(CheckError::Stop)?;
-        let data = sql::run(t, q, p).map_err(CheckError::Read)?;
-        if data.rows.len() >= CLI_MAX_ROWS as usize {
+        // `statement` reports the limit without the chunk; keep the chunk detail in its line.
+        let mut limit = Vec::new();
+        let data = statement(t, table, &format!("{head} {list} )"), p, &mut limit)?;
+        if let Some(line) = limit.pop() {
             let detail = chunk.join(", ");
-            inc.push(format!(
-                "{table}: the reply reached the {CLI_MAX_ROWS} row limit ({detail})"
-            ));
+            inc.push(format!("{line} ({detail})"));
         }
         let indexes = columns
             .iter()

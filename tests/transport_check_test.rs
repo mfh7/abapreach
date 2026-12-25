@@ -631,7 +631,8 @@ fn tadir(names: &[&str]) -> Vec<Reply> {
 
 fn run_bodies(request: &Request, replies: Vec<Reply>) -> (Conflicts, Vec<String>) {
     let mut transport = ScriptedTransport::replies(replies);
-    let result = object_conflicts(&mut transport, request, &Policies::default()).unwrap();
+    let placed = owners(&mut transport, request, &Policies::default()).unwrap();
+    let result = object_conflicts(&mut transport, request, &placed, &Policies::default()).unwrap();
     transport.assert_finished();
     (result, freestyle_bodies(&transport))
 }
@@ -877,7 +878,9 @@ fn conflicts_at_the_row_limit_are_incomplete_not_empty() {
         dd02l("E070"),
         Err(TransportError::Authorization("logon refused".to_owned())),
     ]);
-    let error = object_conflicts(&mut transport, &request, &Policies::default()).unwrap_err();
+    let placed = owners(&mut transport, &request, &Policies::default()).unwrap();
+    let error =
+        object_conflicts(&mut transport, &request, &placed, &Policies::default()).unwrap_err();
     match error {
         CheckError::Read(PreviewError::Failed { failure, .. }) => {
             assert_eq!(failure, Failure::Authorization)

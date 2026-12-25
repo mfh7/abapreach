@@ -753,23 +753,23 @@ pub(crate) fn group_modules(
 pub fn object_conflicts(
     transport: &mut dyn SadtTransport,
     request: &Request,
+    owners: &Owners,
     policies: &Policies,
 ) -> Result<Conflicts, CheckError> {
-    let owners = owners(transport, request, policies)?;
-    let mut inc = owners.incomplete;
-    let whole: BTreeSet<Owner> = owners.whole.into_iter().collect();
+    let mut inc = owners.incomplete.clone();
+    let whole: BTreeSet<Owner> = owners.whole.iter().cloned().collect();
     let mut all_owners = whole.clone();
     let mut parts = BTreeMap::new();
-    for part in owners.parts {
+    for part in &owners.parts {
         all_owners.insert(part.owner.clone());
-        parts.insert((part.object, part.name), part.owner);
+        parts.insert((part.object.clone(), part.name.clone()), part.owner.clone());
     }
     let whole_fugr: BTreeSet<String> = whole
         .iter()
         .filter(|o| o.object == "FUGR")
         .map(|o| o.name.clone())
         .collect();
-    let mut groups: BTreeSet<String> = owners.groups.into_iter().collect();
+    let mut groups: BTreeSet<String> = owners.groups.iter().cloned().collect();
     groups.extend(whole_fugr.iter().cloned());
 
     let modules = group_modules(transport, &whole_fugr, policies, &mut inc)?;
@@ -782,7 +782,7 @@ pub fn object_conflicts(
         groups: &groups,
         modules: &modules,
         lines: BTreeSet::new(),
-        not_checked: owners.not_checked.into_iter().collect(),
+        not_checked: owners.not_checked.iter().cloned().collect(),
     };
     let mut owner_names = Names::new();
     for owner in &all_owners {
