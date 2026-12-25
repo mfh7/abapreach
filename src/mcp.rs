@@ -69,7 +69,8 @@ pub fn is_runner_type(token: &str) -> bool {
 }
 
 /// Whether a call takes the single in-flight slot: a write tool, and a read of a DDIC,
-/// transaction or text pool type, which creates and deletes a temporary class.
+/// transaction or text pool type. TRAN is read by data preview and still takes the slot, because
+/// a refused preview falls back to the temporary class.
 pub fn holds_slot(name: &str, arguments: Option<&Map<String, Value>>) -> bool {
     WRITE_TOOLS.contains(&name)
         || RUN_TOOLS.contains(&name)
@@ -1114,7 +1115,7 @@ fn build_tools(
     let mut tools = vec![
         tool(
             "abap_read_source",
-            "Read live source and its hash. Read-only for PROG, FUNC, CLAS, INTF and MSAG; a message class is read in its master language, the file holds no translations, numbers that exist only in other languages or are not 3 digits, self-explanatory flags or long texts, and a `W:` note counts them or says `not checked`. For DTEL, DOMA, TABL, TTYP, TRAN and TEXT it creates and deletes a temporary class in $TMP on the SAP system (no definition is written), takes the single in-flight slot, and returns the XML (TRAN: six lines) and its hash.",
+            "Read live source and its hash. Read-only for PROG, FUNC, CLAS, INTF and MSAG; a message class is read in its master language, the file holds no translations, numbers that exist only in other languages or are not 3 digits, self-explanatory flags or long texts, and a `W:` note counts them or says `not checked`. For DTEL, DOMA, TABL, TTYP, TRAN and TEXT it takes the single in-flight slot and returns the XML (TRAN: six lines) and its hash: DTEL, DOMA, TABL, TTYP and TEXT create and delete a temporary class in $TMP on the SAP system (no definition is written), and TRAN is read by data preview and uses the class only when the preview is refused.",
             json!({
                 "conn": conn, "type": object_type(&read_kinds), "name": name,
                 "include": include, "fugr": fugr, "main": main, "owner": owner,

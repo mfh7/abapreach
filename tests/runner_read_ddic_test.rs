@@ -733,7 +733,7 @@ fn force_overwrites_an_existing_file() {
 
 #[test]
 fn a_read_with_no_write_is_refused_before_any_request() {
-    for (kind, name) in [("DTEL", "ZD"), ("TEXT", "ZPROG"), ("TRAN", "ZT")] {
+    for (kind, name) in [("DTEL", "ZD"), ("TEXT", "ZPROG")] {
         let directory = tempfile::tempdir().unwrap();
         let out = directory.path().join("out.xml");
         let args = [

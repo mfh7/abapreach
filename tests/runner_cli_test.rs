@@ -449,7 +449,8 @@ fn the_help_of_read_states_the_temporary_class() {
     assert!(
         text.contains(
             "DTEL, DOMA, TABL, TTYP, TRAN and TEXT are read through a temporary class that the \
-             command creates in $TMP and deletes again"
+             command creates in $TMP and deletes again. TRAN is read by data preview and uses the \
+             class only when the preview is refused."
         ),
         "{text}"
     );

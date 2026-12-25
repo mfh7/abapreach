@@ -24,7 +24,8 @@ pub enum Command {
     /// Reads one object (source, XML or text pool) into a file
     #[command(
         after_help = "DTEL, DOMA, TABL, TTYP, TRAN and TEXT are read through a temporary class \
-                      that the command creates in $TMP and deletes again."
+                      that the command creates in $TMP and deletes again. TRAN is read by data \
+                      preview and uses the class only when the preview is refused."
     )]
     Read {
         #[arg(value_parser = read_type::<ObjectKind>())]
@@ -69,7 +70,7 @@ pub enum Command {
         conn: String,
 
         /// Refuses a read that would create an object in SAP (DTEL, DOMA, TABL, TTYP, TRAN, TEXT
-        /// and extension types) before any request
+        /// and extension types); TRAN only when its data preview is refused
         #[arg(long)]
         no_write: bool,
     },

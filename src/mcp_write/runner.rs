@@ -26,6 +26,7 @@ use crate::operation::read_ddic::{self, DdicRead};
 use crate::operation::runner_route::random_nonce;
 use crate::operation::runner_tran::{self, TranCreate, TranRead};
 use crate::operation::simulate_ddic::{self, DdicSimulate, SECRET_STOP, Simulation};
+use crate::operation::tran_preview;
 use crate::policy::McpWrite;
 use crate::runner_cli::{self, CreateOptions, SourceOptions};
 use serde_json::{Map, Value, json};
@@ -210,7 +211,7 @@ impl<G: WriteGate> McpTools<'_, G> {
             .ok_or("type must be a DDIC, transaction or text pool type")?;
         let connection = self.read.connection(arguments)?;
 
-        if connection.policies.mcp_write == McpWrite::Off {
+        if connection.policies.mcp_write == McpWrite::Off && kind != Kind::Tran {
             return Err(format!(
                 "reading {} needs a temporary class; mcp_write is off for {}",
                 kind.token(),
@@ -234,11 +235,18 @@ impl<G: WriteGate> McpTools<'_, G> {
             opened: None,
         };
         let exit = if kind == Kind::Tran {
-            runner_tran::read(
+            let fallback = if connection.policies.mcp_write == McpWrite::Off {
+                tran_preview::Fallback::Off(&connection.id)
+            } else {
+                tran_preview::Fallback::Class
+            };
+
+            tran_preview::read(
                 &connection,
                 None,
                 &TranRead { name, out: &out },
                 &mut factories,
+                fallback,
             )
         } else {
             read_ddic::read(

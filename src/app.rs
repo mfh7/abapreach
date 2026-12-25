@@ -52,6 +52,7 @@ use crate::operation::runner_tran::{self, TranCreate, TranRead};
 use crate::operation::search::{self, Query as SearchQuery};
 use crate::operation::simulate_ddic::{self, DdicSimulate, Simulation};
 use crate::operation::sql::{self, Query as SqlQuery, TEXT_MAX};
+use crate::operation::tran_preview;
 use crate::operation::transport_log;
 use crate::operation::versions::{self, VersionRead};
 use crate::operation::where_used::{self, Query as WhereUsedQuery};
@@ -1556,25 +1557,31 @@ fn execute(
 
                     let checked = runner_cli::check_read(kind, &name, &out, force, lines, &options);
 
-                    if no_write && checked.is_ok() {
-                        return stop(format!(
-                            "read {} needs a temporary class in $TMP, which --no-write refuses",
-                            kind.token()
-                        ));
-                    }
-
                     if kind == Kind::Tran && checked.is_ok() {
                         let request = TranRead {
                             name: &name,
                             out: &out,
                         };
+                        let fallback = if no_write {
+                            tran_preview::Fallback::NoWrite
+                        } else {
+                            tran_preview::Fallback::Class
+                        };
 
-                        return runner_tran::read(
+                        return tran_preview::read(
                             connection,
                             backend.map(backend_kind),
                             &request,
                             factories,
+                            fallback,
                         );
+                    }
+
+                    if no_write && checked.is_ok() {
+                        return stop(format!(
+                            "read {} needs a temporary class in $TMP, which --no-write refuses",
+                            kind.token()
+                        ));
                     }
 
                     if kind != Kind::Tran && checked.is_ok() {

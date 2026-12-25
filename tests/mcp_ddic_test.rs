@@ -816,7 +816,7 @@ fn an_mcp_runner_read_prints_the_package_line_once_before_the_hash() {
 
 #[test]
 fn a_ddic_or_transaction_read_is_refused_under_off_with_the_reason_and_opens_nothing() {
-    for kind in ["DTEL", "DOMA", "TABL", "TTYP", "TRAN"] {
+    for kind in ["DTEL", "DOMA", "TABL", "TTYP"] {
         let mut lab = lab(OFF, present());
         let result = lab.plain(
             "abap_read_source",
@@ -878,9 +878,42 @@ fn a_read_runs_under_confirm_and_token_without_a_question_or_a_token() {
             "{}",
             tran.text
         );
-        assert_eq!((lab.posts(), lab.classes()), (2, 0));
+        assert_eq!((lab.posts(), lab.classes()), (1, 0));
         assert_eq!(session.asked(), 0);
     }
+}
+
+#[test]
+fn a_tran_read_under_off_reads_without_a_class() {
+    let mut lab = lab(OFF, present());
+    let arguments = json!({"conn":"DEV_100","type":"TRAN","name":TCODE});
+    let result = lab.plain("abap_read_source", arguments);
+    assert_ok(&result);
+    assert_eq!(result.structured["lines"], 6);
+    assert!(
+        result.text.contains("package $TMP\nhash "),
+        "{}",
+        result.text
+    );
+    assert_eq!((lab.posts(), lab.classes()), (0, 0));
+}
+
+#[test]
+fn a_missing_text_language_warns_with_the_languages_that_exist() {
+    let mut lab = lab(TOKEN, present());
+    lab.sessions.sap.borrow_mut().tstct_rows = vec![
+        ("D".to_owned(), "Text DE".to_owned()),
+        ("F".to_owned(), "Text FR".to_owned()),
+    ];
+    let arguments = json!({"conn":"DEV_100","type":"TRAN","name":TCODE});
+    let result = lab.plain("abap_read_source", arguments);
+    assert_ok(&result);
+    assert_eq!(result.structured["lines"], 6);
+    assert!(result.text.contains("hash "), "{}", result.text);
+    let warning = "W: no text in language EN; the transaction has texts in: D, F";
+    assert!(result.text.contains(warning), "{}", result.text);
+    assert_eq!(result.structured["notes"], warning);
+    assert_eq!((lab.posts(), lab.classes()), (0, 0));
 }
 
 #[test]

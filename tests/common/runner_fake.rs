@@ -100,6 +100,9 @@ pub struct Sap {
     pub includes: Vec<String>,
     /// Replaces `includes` when a classrun POST arrives, as when the snippet removed some.
     pub includes_after_post: Option<Vec<String>>,
+    pub tstc_present: bool,
+    pub tstct_rows: Vec<(String, String)>,
+    pub preview_refusal: Option<(String, u16)>,
 }
 
 /// Builds the output of a classrun POST from the class source it ran.
@@ -131,6 +134,9 @@ pub fn new_sap(stateful: bool, now: &Rc<Cell<Duration>>, evolution: Evolution) -
         programs_unreachable: false,
         includes: Vec::new(),
         includes_after_post: None,
+        tstc_present: true,
+        tstct_rows: vec![("E".to_owned(), "Demo transaction".to_owned())],
+        preview_refusal: None,
     }))
 }
 
@@ -185,7 +191,7 @@ impl Sap {
             ("GET", "/sap/bc/adt/discovery") => {
                 self.reply(Response::text(200, DISCOVERY_WITHOUT_CLASSRUN))
             }
-            ("POST", "/sap/bc/adt/datapreview/ddic") => {
+            ("POST", "/sap/bc/adt/datapreview/ddic" | "/sap/bc/adt/datapreview/freestyle") => {
                 let body = String::from_utf8_lossy(&request.body).into_owned();
 
                 self.preview(&body)
@@ -306,6 +312,11 @@ impl Sap {
         self.previews += 1;
         self.previewed.push(body.to_owned());
 
+        if let Some((needle, status)) = &self.preview_refusal
+            && body.contains(needle)
+        {
+            return Response::text(*status, "refused");
+        }
         let world = self.world();
         let none: &[Option<&str>] = &[];
         let table = body
@@ -313,11 +324,14 @@ impl Sap {
             .nth(1)
             .and_then(|rest| rest.split(' ').next())
             .unwrap_or_default();
-        let fields: Vec<&str> = body
+        let select = body
             .trim_start_matches("SELECT ")
             .split(" FROM ")
             .next()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let fields: Vec<&str> = select
+            .strip_prefix("DISTINCT ")
+            .unwrap_or(select)
             .split(", ")
             .collect();
         let quoted: Vec<&str> = body.split('\'').skip(1).step_by(2).collect();
@@ -329,6 +343,25 @@ impl Sap {
             return Response::text(500, "preview failed");
         }
 
+        if table == "TSTCT" {
+            let field = fields.first().copied().unwrap_or_default();
+            let lang = quoted.first().copied().unwrap_or_default();
+            let values: Vec<Option<&str>> = if !(world.definition && self.tstc_present) {
+                Vec::new()
+            } else if field == "SPRSL" {
+                self.tstct_rows
+                    .iter()
+                    .map(|(key, _)| Some(key.as_str()))
+                    .collect()
+            } else {
+                self.tstct_rows
+                    .iter()
+                    .filter(|(key, _)| key == lang)
+                    .map(|(_, text)| Some(text.as_str()))
+                    .collect()
+            };
+            return Response::text(200, preview(&[(field, &values)]));
+        }
         let (present, key) = match table {
             "T000" => {
                 return Response::text(
@@ -377,6 +410,10 @@ impl Sap {
                 );
             }
             "TADIR" => (world.directory, quoted.last().copied().unwrap_or_default()),
+            "TSTC" => (
+                world.definition && self.tstc_present,
+                quoted.first().copied().unwrap_or_default(),
+            ),
             "SEOCLASS" => (
                 self.classes
                     .contains_key(quoted.first().copied().unwrap_or_default()),
@@ -403,6 +440,10 @@ impl Sap {
                     "DELFLAG" if self.directory_flagged => "X",
                     "DELFLAG" => "",
                     "PGMNA" => "ZREPORT",
+                    "DYPNO" => "1000",
+                    "CINFO" => "80",
+                    "TABCLASS" => "TRANSP",
+                    "VIEWCLASS" => "",
                     _ => key,
                 };
 
