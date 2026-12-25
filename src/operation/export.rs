@@ -1,6 +1,6 @@
-//! Reading one object for the package export: its main source and, for a class, its local
-//! includes. Each part carries its own failure, so one unreadable include leaves the other parts
-//! in place.
+//! Reading one object for the package export and writing one export to disk: each object's main
+//! source and, for a class, its local includes, then the package's files and its manifest. Each
+//! part carries its own failure, so one unreadable include leaves the other parts in place.
 
 use crate::backend::Failure;
 use crate::cli::{IncludeKind, ObjectKind};
@@ -14,6 +14,7 @@ use crate::operation::transport_check::CheckError;
 use crate::policy::Policies;
 use crate::transport::SadtTransport;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 /// One part of an object's source: the main source (`include: None`) or a class include. A
 /// failure carries the reason and does not end the read of the other parts.
@@ -100,6 +101,27 @@ pub struct Collected {
 pub enum CollectError {
     List(CheckError),
     Read(ReadError),
+}
+
+/// One package export written to disk: its folder, its manifest, the listing counts, the warnings
+/// of the old manifest and whether every object read passed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Exported {
+    pub folder: PathBuf,
+    pub manifest: manifest::Manifest,
+    pub other: BTreeMap<String, usize>,
+    pub groups: usize,
+    pub warnings: Vec<String>,
+    pub passed: bool,
+}
+
+/// Why `export_package` wrote no export: the folder check failed, the collection failed, or a file
+/// or the manifest could not be written.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExportError {
+    Folder(String),
+    Collect(CollectError),
+    Write(String),
 }
 
 /// Lists `package` and reads every object it can into memory with its source hash. It writes no
@@ -191,6 +213,52 @@ pub fn collect(
     }
 
     Ok(collected)
+}
+
+/// Writes one export of `package` below `dir`: first the folder check, then the whole package read,
+/// then its files and manifest. A failed folder check sends no request and leaves the disk alone.
+/// A failed collection writes nothing, even with `force`, so an existing export stays as it was. A
+/// failed write leaves no manifest. `passed` is false exactly when an object failed.
+pub fn export_package(
+    session: &mut RenewingSession<'_>,
+    package: &str,
+    dir: &Path,
+    force: bool,
+    conn: &str,
+    exported_at: &str,
+    policies: &Policies,
+) -> Result<Exported, ExportError> {
+    let folder = mirror::folder(dir, package, force).map_err(ExportError::Folder)?;
+    let collected = collect(session, package, policies).map_err(ExportError::Collect)?;
+    let name = package::package_name(package).map_err(|error| match error {
+        CheckError::Stop(message) | CheckError::Unusable(message) => ExportError::Folder(message),
+        CheckError::Read(error) => {
+            ExportError::Folder(format!("package name is not valid: {error:?}"))
+        }
+    })?;
+    let passed = collected.failed.is_empty();
+    let manifest = manifest::Manifest {
+        format: 1,
+        conn: conn.to_owned(),
+        package: name,
+        exported_at: exported_at.to_owned(),
+        runner: false,
+        text: false,
+        objects: collected.objects,
+        failed: collected.failed,
+        skipped: collected.skipped,
+    };
+    let warnings =
+        manifest::write(&folder, &manifest, &collected.files).map_err(ExportError::Write)?;
+
+    Ok(Exported {
+        folder,
+        manifest,
+        other: collected.other,
+        groups: collected.groups,
+        warnings,
+        passed,
+    })
 }
 
 fn object_key(object: &Object, include: Option<IncludeKind>) -> String {
