@@ -52,6 +52,7 @@ use crate::operation::runner_tran::{self, TranCreate, TranRead};
 use crate::operation::search::{self, Query as SearchQuery};
 use crate::operation::simulate_ddic::{self, DdicSimulate, Simulation};
 use crate::operation::sql::{self, Query as SqlQuery, TEXT_MAX};
+use crate::operation::transport_log;
 use crate::operation::versions::{self, VersionRead};
 use crate::operation::where_used::{self, Query as WhereUsedQuery};
 use crate::policy::{RunPolicy, Terminal};
@@ -419,6 +420,7 @@ fn connection_id(command: &Command) -> Option<&str> {
         | Command::Dumps { conn, .. }
         | Command::Dump { conn, .. }
         | Command::WhereUsed { conn, .. }
+        | Command::TransportLog { conn, .. }
         | Command::Delete { conn, .. }
         | Command::Inactive { conn, .. }
         | Command::Activate { conn, .. }
@@ -1292,6 +1294,33 @@ fn execute(
                 };
 
             run_where_used(connection, factories, &query, &mut None)
+        }
+        Command::TransportLog {
+            trkorr, backend, ..
+        } => {
+            let request = match transport_log::normalize_request(&trkorr) {
+                Ok(request) => request,
+                Err(message) => return stop(message),
+            };
+            route(
+                OperationKind::TransportLog,
+                backend.map(backend_kind),
+                false,
+                connection,
+                factories,
+                |transport, selection, cancel, fresh| {
+                    let mut open = || fresh();
+                    let read = transport_log::run(
+                        transport,
+                        &mut open,
+                        connection,
+                        &request,
+                        selection.backend,
+                        cancel,
+                    );
+                    outcome_attempt(read).noted(end_session(transport))
+                },
+            )
         }
         Command::Delete {
             targets,

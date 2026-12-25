@@ -47,7 +47,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// File name, arguments, and whether the text is on stdout (help, version) or stderr (a STOP).
-const COMMANDS: [(&str, &[&str], bool); 23] = [
+const COMMANDS: [(&str, &[&str], bool); 24] = [
     ("help-top.txt", &["--help"], true),
     ("help-read.txt", &["read", "--help"], true),
     ("help-deploy.txt", &["deploy", "--help"], true),
@@ -59,6 +59,7 @@ const COMMANDS: [(&str, &[&str], bool); 23] = [
     ("help-dumps.txt", &["dumps", "--help"], true),
     ("help-dump.txt", &["dump", "--help"], true),
     ("help-where-used.txt", &["where-used", "--help"], true),
+    ("help-transport-log.txt", &["transport-log", "--help"], true),
     ("help-delete.txt", &["delete", "--help"], true),
     ("help-run.txt", &["run", "--help"], true),
     ("help-mcp.txt", &["mcp", "--help"], true),
@@ -159,6 +160,13 @@ fn the_cli_golden_texts_name_the_new_types_the_prog_option_and_the_footprint() {
 
                 if line.starts_with("  ") && described.contains(&first) {
                     format!("  {first}\n")
+                } else if line.starts_with("  ") {
+                    // The command column widens when a longer command joins; compare the words,
+                    // not the padding between them.
+                    format!(
+                        "  {}\n",
+                        line.split_whitespace().collect::<Vec<_>>().join(" ")
+                    )
                 } else {
                     format!("{line}\n")
                 }
@@ -172,6 +180,7 @@ fn the_cli_golden_texts_name_the_new_types_the_prog_option_and_the_footprint() {
         "dumps",
         "dump",
         "where-used",
+        "transport-log",
         "ping",
         "inactive",
         "activate",

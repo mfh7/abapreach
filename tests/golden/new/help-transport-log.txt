@@ -1,0 +1,13 @@
+Shows the request and the log steps of one transport request, from the connected system only
+
+Usage: abapreach transport-log [OPTIONS] --conn <CONN> <TRKORR>
+
+Arguments:
+  <TRKORR>  The transport request number, for example DEVK900001
+
+Options:
+      --backend <BACKEND>  [possible values: adt, rfc]
+      --conn <CONN>        
+  -h, --help               Print help
+
+Reads the log through a temporary class that the command creates in $TMP and deletes again.

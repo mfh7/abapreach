@@ -326,6 +326,20 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Shows the request and the log steps of one transport request, from the connected system
+    /// only.
+    #[command(
+        after_help = "Reads the log through a temporary class that the command creates in $TMP \
+                      and deletes again."
+    )]
+    TransportLog {
+        /// The transport request number, for example DEVK900001
+        trkorr: String,
+        #[arg(long)]
+        backend: Option<Backend>,
+        #[arg(long)]
+        conn: String,
+    },
     /// Deletes objects from a plan written by `--simulate`.
     Delete {
         #[arg(required = true, value_name = "TYPE:NAME")]
