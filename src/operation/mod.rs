@@ -14,6 +14,7 @@ pub mod deploy_ddic;
 pub mod dictionary;
 pub mod doctor;
 pub mod doctor_runner;
+pub mod drift;
 pub mod dumps;
 pub mod export;
 pub mod fields;
