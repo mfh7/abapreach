@@ -3,6 +3,12 @@
 //! `tests/golden/README.md` states the rule that relates the two.
 
 use abapreach::config::{Config, ConfigPaths, Connection};
+use abapreach::domain::Outcome;
+use abapreach::extension::{
+    Backend, Connection as ExtensionConnection, CreateRequest, Extension, ExtensionDelete,
+    ExtensionKind, ExtensionOp, KindSpec, Normalize, OptionSpec, ReadRequest, Registry, RunContext,
+    Verbs,
+};
 use abapreach::mcp::{NoTools, Server, ToolHandler, serve};
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{McpTools, TokenGate};
@@ -41,7 +47,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// File name, arguments, and whether the text is on stdout (help, version) or stderr (a STOP).
-const COMMANDS: [(&str, &[&str], bool); 22] = [
+const COMMANDS: [(&str, &[&str], bool); 23] = [
     ("help-top.txt", &["--help"], true),
     ("help-read.txt", &["read", "--help"], true),
     ("help-deploy.txt", &["deploy", "--help"], true),
@@ -58,6 +64,7 @@ const COMMANDS: [(&str, &[&str], bool); 22] = [
     ("help-mcp.txt", &["mcp", "--help"], true),
     ("help-doctor.txt", &["doctor", "--help"], true),
     ("help-ping.txt", &["ping", "--help"], true),
+    ("help-check.txt", &["check", "--help"], true),
     ("version.txt", &["--version"], true),
     (
         "err-read-unknown-type.txt",
@@ -126,7 +133,8 @@ fn the_cli_golden_texts_name_the_new_types_the_prog_option_and_the_footprint() {
 
     for file in ["err-delete-unknown-type.txt", "err-delete-bad-target.txt"] {
         assert!(
-            golden("new", file).contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN)"),
+            golden("new", file)
+                .contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT)"),
             "{file}"
         );
     }
@@ -141,8 +149,22 @@ fn the_cli_golden_texts_name_the_new_types_the_prog_option_and_the_footprint() {
     }
 
     assert!(golden("new", "help-read.txt").contains("temporary class"));
-    // Without the lines of the commands listed in `added`, the top level help equals the old text:
-    // the footprint sits in the help of the subcommands.
+    // The old help had no description for the `described` commands, so their lines are cut to the
+    // name; without the `added` lines the rest still equals the old text.
+    let described = ["read", "deploy", "create", "doctor"];
+    let name_only = |text: &str| -> String {
+        text.lines()
+            .map(|line| {
+                let first = line.split_whitespace().next().unwrap_or("");
+
+                if line.starts_with("  ") && described.contains(&first) {
+                    format!("  {first}\n")
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect()
+    };
     let added = [
         "sql",
         "search",
@@ -155,6 +177,7 @@ fn the_cli_golden_texts_name_the_new_types_the_prog_option_and_the_footprint() {
         "activate",
         "aunit",
         "run",
+        "check",
     ];
     let top = golden("new", "help-top.txt");
     let without: String = top
@@ -167,10 +190,22 @@ fn the_cli_golden_texts_name_the_new_types_the_prog_option_and_the_footprint() {
         .map(|line| format!("{line}\n"))
         .collect();
 
-    assert_eq!(minus_tran(&golden("old", "help-top.txt")), without);
+    assert_eq!(
+        name_only(&minus_tran(&golden("old", "help-top.txt"))),
+        name_only(&without)
+    );
 
     for name in added {
         assert!(top.contains(&format!("  {name} ")), "{name}");
+    }
+
+    for name in described {
+        assert!(
+            top.lines()
+                .any(|line| line.split_whitespace().next() == Some(name)
+                    && line.split_whitespace().count() > 1),
+            "{name} has a description"
+        );
     }
 }
 
@@ -312,6 +347,60 @@ fn the_mcp_tool_list_is_the_golden_schema_of_the_m6_contract() {
             "{name}"
         );
     }
+
+    // The TEXT deploy exception is on that tool only: a create binds tr, and a delete and an
+    // activate never take a request of their own.
+    let plain = "plan_token from the matching simulate call with identical arguments";
+
+    for name in ["abap_create", "abap_delete", "abap_activate"] {
+        assert_eq!(
+            find(name)["inputSchema"]["properties"]["plan_token"]["description"],
+            plain,
+            "{name}"
+        );
+    }
+
+    assert!(
+        find("abap_deploy")["inputSchema"]["properties"]["plan_token"]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{plain}. A TEXT deploy is the exception")),
+        "abap_deploy"
+    );
+}
+
+#[test]
+fn the_mcp_delete_descriptions_state_the_remains_footprint_and_the_run_off_refusal() {
+    let tools = tools_list(true);
+    let tools = tools.as_array().unwrap();
+    let description = |name: &str| {
+        tools.iter().find(|tool| tool["name"] == name).unwrap()["description"]
+            .as_str()
+            .unwrap()
+    };
+
+    let shared = ["With remains true", "run policy is off"];
+
+    for name in ["abap_delete_simulate", "abap_delete"] {
+        for needle in shared {
+            assert!(description(name).contains(needle), "{name}: {needle}");
+        }
+    }
+
+    let simulate = description("abap_delete_simulate");
+
+    for needle in [
+        "For DTEL, DOMA, TABL, TTYP and TRAN rows it creates and deletes a temporary class in $TMP per row",
+        "creates nothing",
+    ] {
+        assert!(simulate.contains(needle), "abap_delete_simulate: {needle}");
+    }
+
+    let delete = description("abap_delete");
+
+    for needle in ["temporary class in $TMP", "runs it and removes it"] {
+        assert!(delete.contains(needle), "abap_delete: {needle}");
+    }
 }
 
 // ---- the MCP type errors ------------------------------------------------------------------------
@@ -370,9 +459,9 @@ fn mcp_text(tool: &str, arguments: Value) -> (bool, String) {
 
 #[test]
 fn an_unknown_mcp_type_is_refused_with_the_list_that_names_the_ddic_and_transaction_types() {
-    let source = "STOP: type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN";
-    let create =
-        "STOP: type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN";
+    let source =
+        "STOP: type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT";
+    let create = "STOP: type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT";
 
     for (tool, arguments, expected) in [
         (
@@ -414,4 +503,115 @@ fn an_unknown_mcp_type_is_refused_with_the_list_that_names_the_ddic_and_transact
         ),
         "{message}"
     );
+
+    // The MCP write tool does not take `TEXT` yet.
+    let (is_error, message) = mcp_text(
+        "abap_delete_simulate",
+        json!({"conn": "DEV_100", "objects": ["TEXT:ZT"]}),
+    );
+
+    assert!(is_error);
+    assert!(message.ends_with("TTYP|TRAN): \"TEXT:ZT\""), "{message}");
+}
+
+// ---- the built-in owner of a TEXT create against the extension options --------------------------
+
+/// One option whose id is the built-in `owner` of a TEXT create.
+static OWNER_OPTION: [OptionSpec; 1] = [OptionSpec {
+    id: "owner",
+    long: "yowner",
+    value_name: "V",
+    help: "",
+    mcp_description: "",
+    normalize: Normalize::Verbatim,
+    misuse: "",
+}];
+
+static OWNER_KIND: KindSpec = KindSpec {
+    token: "YKIND",
+    help: "",
+    verbs: Verbs::CREATE,
+    deploy_refusal: None,
+    max_name: 20,
+    max_text: 36,
+    create_options: &OWNER_OPTION,
+    delete_rank: 0,
+    backend_label: "y (YKIND)",
+    plan_backend_optional: false,
+    is_self: None,
+    mcp_read_refusal: None,
+};
+
+static OWNER_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&OWNER_KIND)];
+
+struct OwnerExtension;
+
+impl Extension for OwnerExtension {
+    fn name(&self) -> &'static str {
+        "owner-taker"
+    }
+
+    fn kinds(&self) -> &'static [ExtensionKind] {
+        &OWNER_KINDS
+    }
+
+    fn preflight(
+        &self,
+        _: ExtensionOp,
+        _: ExtensionKind,
+        _: &ExtensionConnection,
+        _: Option<Backend>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn read(&self, _: ExtensionKind, _: &ReadRequest<'_>, _: RunContext<'_>) -> Outcome {
+        unreachable!()
+    }
+
+    fn create(&self, _: ExtensionKind, _: &CreateRequest<'_>, _: RunContext<'_>) -> Outcome {
+        unreachable!()
+    }
+
+    fn delete_backend<'r>(
+        &'r self,
+        _: RunContext<'r>,
+    ) -> Result<Box<dyn ExtensionDelete + 'r>, Outcome> {
+        unreachable!()
+    }
+}
+
+/// The collision rule of a TEXT create: an extension option that reuses a built-in key is refused
+/// at load with a text that names the extension and the option, and the built-in owner keeps its
+/// meaning and description in the create tools.
+#[test]
+fn an_extension_option_named_owner_is_refused_at_load_and_the_text_owner_keeps_its_description() {
+    let error = std::panic::catch_unwind(|| {
+        let _ = Registry::new().with(OwnerExtension);
+    })
+    .expect_err("an option id owner must be refused at load");
+    let message = error
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| error.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+
+    assert_eq!(
+        message, "extension owner-taker: option owner is a standard create argument",
+        "{message}"
+    );
+
+    // Without the extension, the built-in owner of a TEXT create is in both create tools with
+    // the description it has always had.
+    let tools = tools_list(true);
+    let tools = tools.as_array().unwrap();
+    let find = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
+
+    for name in ["abap_create_simulate", "abap_create"] {
+        assert_eq!(
+            find(name)["inputSchema"]["properties"]["owner"]["description"],
+            "TEXT only: the owner of the text pool when several objects share the name: PROG, CLAS or FUGR",
+            "{name}"
+        );
+    }
 }

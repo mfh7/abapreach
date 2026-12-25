@@ -21,6 +21,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Reads one object (source, XML or text pool) into a file
     #[command(
         after_help = "DTEL, DOMA, TABL, TTYP, TRAN and TEXT are read through a temporary class \
                       that the command creates in $TMP and deletes again."
@@ -51,20 +52,35 @@ pub enum Command {
         #[arg(long)]
         owner: Option<Owner>,
 
+        /// PROG, FUNC, CLAS and INTF: reads this version from the `versions` list (five digits)
+        /// instead of the active source; 99999 is the inactive version
+        #[arg(long, value_parser = version_id)]
+        version: Option<String>,
+
+        /// With `--version`: also prints a unified diff from that version to the active source;
+        /// OUT still gets the version
+        #[arg(long, requires = "version")]
+        diff: bool,
+
         #[arg(long)]
         backend: Option<Backend>,
 
         #[arg(long)]
         conn: String,
     },
+    /// Writes a file to one existing object; `--simulate` checks it and saves nothing
+    #[command(after_help = "TRAN has no deploy; use create or delete.")]
     Deploy {
-        #[arg(value_parser = standard_type::<ObjectKind>())]
+        #[arg(value_parser = read_type::<ObjectKind>())]
         kind: TypeArg<ObjectKind>,
         name: String,
         file: PathBuf,
 
-        /// For DTEL, DOMA, TABL, TTYP and TRAN a simulate still creates and deletes a temporary
-        /// class in $TMP.
+        /// PROG, FUNC, CLAS and INTF: runs the SAP syntax check (errors and warnings) on the file
+        /// and saves nothing; the object must exist. No check runs when the file equals the live
+        /// source, or when SAP reports the check of a `PROG` include at its first activation under
+        /// `--main` as not processed; that case gives a warning, not a rejection. For DTEL, DOMA,
+        /// TABL, TTYP and TEXT a simulate still creates and deletes a temporary class in $TMP.
         #[arg(long)]
         simulate: bool,
 
@@ -90,23 +106,34 @@ pub enum Command {
         #[arg(long)]
         main: Option<String>,
 
+        /// A `TEXT` deploy only: the owner of the pool when several objects share the name.
+        #[arg(long)]
+        owner: Option<Owner>,
+
         #[arg(long)]
         conn: String,
     },
+    /// Creates one object; a `PROG` create with a FILE then simulates a deploy of that file
     Create {
-        #[arg(value_parser = standard_type::<CreateKind>())]
+        #[arg(value_parser = create_type::<CreateKind>())]
         kind: TypeArg<CreateKind>,
-        name: String,
+        /// Every kind but `TR`: the name of the object; `TR` (a transport request) has none.
+        #[arg(required_if_eq_any = NAME_REQUIRED)]
+        name: Option<String>,
 
-        /// A `PROG` create only: the source a simulate deploy checks after `CREATE: ACTIVE`.
+        /// A `PROG` create: the source a simulate deploy checks after `CREATE: ACTIVE`. DTEL, DOMA, TABL, TTYP and TEXT: the XML file; for TEXT the shape `read TEXT` writes.
         file: Option<PathBuf>,
 
-        /// Required except for DTEL, DOMA, TABL and TTYP, whose description is in the XML file.
+        /// Required except for DTEL, DOMA, TABL and TTYP, whose description is in the XML file, and for TEXT, which takes none.
         #[arg(long, required_if_eq_any = TEXT_REQUIRED)]
         text: Option<String>,
 
         #[arg(long)]
         package: Option<String>,
+
+        /// A `TR` create only: a customizing request (W) instead of a workbench request (K).
+        #[arg(long)]
+        customizing: bool,
 
         #[arg(long)]
         fugr: Option<String>,
@@ -122,10 +149,34 @@ pub enum Command {
         #[arg(long)]
         tr: Option<String>,
 
-        /// For DTEL, DOMA, TABL, TTYP and TRAN a simulate still creates and deletes a temporary
-        /// class in $TMP.
+        /// For DTEL, DOMA, TABL, TTYP, TRAN and TEXT a simulate still creates and deletes a
+        /// temporary class in $TMP.
         #[arg(long)]
         simulate: bool,
+
+        #[arg(long)]
+        backend: Option<Backend>,
+
+        /// A `TEXT` create only: the owner of the pool when several objects share the name.
+        #[arg(long)]
+        owner: Option<Owner>,
+
+        #[arg(long)]
+        conn: String,
+    },
+    /// Syntax-checks every abapGit source file below a directory on the server, saving nothing
+    #[command(
+        after_help = "One line per file (OK, ERROR after its E/W lines, SKIPPED, UNCHECKED), then \
+                      SUMMARY. Exit 0: no error and nothing unchecked; 1: a syntax error; 2: a \
+                      refusal, or files left unchecked without an error."
+    )]
+    Check {
+        /// Every *.abap file below it; hidden directories are skipped
+        dir: PathBuf,
+
+        /// A file of '<path>.abap <KIND> <NAME> [<include>]' lines that says what files are
+        #[arg(long, value_name = "FILE")]
+        map: Option<PathBuf>,
 
         #[arg(long)]
         backend: Option<Backend>,
@@ -185,7 +236,8 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
-    /// Lists the version history of an object, newest first
+    /// Lists the version history of an object in the order SAP sends it (newest first on every
+    /// tested release)
     Versions {
         kind: ObjectKind,
         name: String,
@@ -265,8 +317,8 @@ pub enum Command {
         #[arg(required = true, value_name = "TYPE:NAME")]
         targets: Vec<DeleteTarget>,
 
-        /// For DTEL, DOMA, TABL, TTYP and TRAN a simulate still creates and deletes a temporary
-        /// class in $TMP.
+        /// For DTEL, DOMA, TABL, TTYP, TRAN and TEXT a simulate still creates and deletes a
+        /// temporary class in $TMP.
         #[arg(long)]
         simulate: bool,
 
@@ -275,6 +327,15 @@ pub enum Command {
 
         #[arg(long)]
         plan: PathBuf,
+
+        /// `TEXT` rows only: the owner of each pool when several objects share a name.
+        #[arg(long)]
+        owner: Option<Owner>,
+
+        /// `CLAS` and `PROG` rows only, one kind per command: removes the remains of a
+        /// half-deleted class or program
+        #[arg(long)]
+        remains: bool,
 
         #[arg(long)]
         conn: String,
@@ -393,6 +454,7 @@ pub enum Command {
     },
     /// Serves the MCP tools on stdio.
     Mcp,
+    /// Checks the configuration, the credentials and every path to one system
     Doctor {
         #[arg(long)]
         conn: String,
@@ -465,8 +527,8 @@ impl AlvColumns {
 /// lists them.
 pub const RUNNER_KINDS: [Kind; 5] = [Kind::Dtel, Kind::Doma, Kind::Tabl, Kind::Ttyp, Kind::Tran];
 
-/// The types `read` takes through the temporary class: [`RUNNER_KINDS`] and the text pool, which
-/// has no deploy, create or delete.
+/// The types `read` and `deploy` take through the temporary class: [`RUNNER_KINDS`] and the text
+/// pool.
 pub const READ_RUNNER_KINDS: [Kind; 6] = [
     Kind::Dtel,
     Kind::Doma,
@@ -475,6 +537,13 @@ pub const READ_RUNNER_KINDS: [Kind; 6] = [
     Kind::Tran,
     Kind::Text,
 ];
+
+/// The types `create` takes through the temporary class: [`RUNNER_KINDS`] and the text pool. The
+/// MCP create takes them all as well.
+pub const CREATE_RUNNER_KINDS: [Kind; 6] = READ_RUNNER_KINDS;
+
+/// The types the command line `delete` takes through the temporary class, as `create` does.
+pub const DELETE_RUNNER_KINDS: [Kind; 6] = READ_RUNNER_KINDS;
 
 /// The `kind` values of `create` that need `--text`: a DDIC object takes its description from the
 /// XML file, every other type has none.
@@ -485,6 +554,22 @@ const TEXT_REQUIRED: [(&str, &str); 6] = [
     ("kind", "CLAS"),
     ("kind", "INTF"),
     ("kind", "TRAN"),
+];
+
+/// The `kind` values of `create` that need a `name`: every built-in kind but `TR`, which SAP
+/// numbers. The types of an extension join this list in `command`, which knows their tokens.
+const NAME_REQUIRED: [(&str, &str); 11] = [
+    ("kind", "PROG"),
+    ("kind", "FUGR"),
+    ("kind", "FUNC"),
+    ("kind", "CLAS"),
+    ("kind", "INTF"),
+    ("kind", "DTEL"),
+    ("kind", "DOMA"),
+    ("kind", "TABL"),
+    ("kind", "TTYP"),
+    ("kind", "TRAN"),
+    ("kind", "TEXT"),
 ];
 
 /// The object kinds `delete` accepts: the standard ones, the DDIC and transaction types, and the
@@ -523,11 +608,11 @@ impl DeleteKind {
             })
     }
 
-    /// [`DeleteKind::parse`] for the command line, which also knows the DDIC and transaction types.
-    pub fn parse_cli(token: &str, extensions: &[ExtensionKind]) -> Option<Self> {
+    /// [`DeleteKind::parse`] that also knows the types of `runners`.
+    fn parse_with(token: &str, extensions: &[ExtensionKind], runners: &[Kind]) -> Option<Self> {
         Self::parse(token, &[])
             .or_else(|| {
-                RUNNER_KINDS
+                runners
                     .iter()
                     .find(|kind| kind.token() == token)
                     .map(|kind| Self::Runner(*kind))
@@ -546,22 +631,31 @@ pub struct DeleteTarget {
 impl DeleteTarget {
     /// `TYPE:NAME` for a standard type or one of `extensions`.
     pub fn parse(text: &str, extensions: &[ExtensionKind]) -> Result<Self, String> {
-        Self::parse_with(text, extensions, false)
+        Self::parse_with(text, extensions, &[])
     }
 
     /// [`DeleteTarget::parse`] for the command line, which also knows the DDIC and transaction
-    /// types.
+    /// types and `TEXT`.
     pub fn parse_cli(text: &str, extensions: &[ExtensionKind]) -> Result<Self, String> {
-        Self::parse_with(text, extensions, true)
+        Self::parse_with(text, extensions, &DELETE_RUNNER_KINDS)
     }
 
-    fn parse_with(text: &str, extensions: &[ExtensionKind], runners: bool) -> Result<Self, String> {
+    /// [`DeleteTarget::parse`] for the MCP write tool, which knows the DDIC and transaction types
+    /// but not `TEXT`.
+    pub fn parse_mcp(text: &str, extensions: &[ExtensionKind]) -> Result<Self, String> {
+        Self::parse_with(text, extensions, &RUNNER_KINDS)
+    }
+
+    fn parse_with(
+        text: &str,
+        extensions: &[ExtensionKind],
+        runners: &[Kind],
+    ) -> Result<Self, String> {
         let invalid = || {
-            let runner_tokens = RUNNER_KINDS.iter().map(|kind| kind.token());
             let types = DeleteKind::STANDARD
                 .iter()
                 .map(|(token, _)| *token)
-                .chain(runner_tokens.filter(|_| runners))
+                .chain(runners.iter().map(|kind| kind.token()))
                 .chain(extensions.iter().map(|kind| kind.token()))
                 .collect::<Vec<_>>()
                 .join("|");
@@ -569,12 +663,7 @@ impl DeleteTarget {
             format!("delete target must be TYPE:NAME ({types}): {text:?}")
         };
         let (kind, name) = text.split_once(':').ok_or_else(invalid)?;
-        let kind = if runners {
-            DeleteKind::parse_cli(kind, extensions)
-        } else {
-            DeleteKind::parse(kind, extensions)
-        }
-        .ok_or_else(invalid)?;
+        let kind = DeleteKind::parse_with(kind, extensions, runners).ok_or_else(invalid)?;
 
         if name.is_empty() {
             return Err(invalid());
@@ -610,13 +699,13 @@ impl<K: PartialEq> PartialEq<K> for TypeArg<K> {
     }
 }
 
-/// The standard types plus the DDIC and transaction types.
-fn standard_type<K: ValueEnum + Clone + Send + Sync + 'static>()
+/// The standard types plus the types of [`CREATE_RUNNER_KINDS`].
+fn create_type<K: ValueEnum + Clone + Send + Sync + 'static>()
 -> impl TypedValueParser<Value = TypeArg<K>> {
-    extended_type::<K>(&RUNNER_KINDS, Vec::new())
+    extended_type::<K>(&CREATE_RUNNER_KINDS, Vec::new())
 }
 
-/// [`standard_type`] for `read`, which also takes `TEXT`.
+/// The standard types plus the types of [`READ_RUNNER_KINDS`], for `read` and `deploy`.
 fn read_type<K: ValueEnum + Clone + Send + Sync + 'static>()
 -> impl TypedValueParser<Value = TypeArg<K>> {
     extended_type::<K>(&READ_RUNNER_KINDS, Vec::new())
@@ -703,13 +792,16 @@ pub fn command(registry: &Registry) -> clap::Command {
         .mut_subcommand("deploy", positional(["kind", "name", "file"]))
         .mut_subcommand("deploy", |sub| {
             sub.mut_arg("kind", |arg| {
-                arg.value_parser(extended_type::<ObjectKind>(&RUNNER_KINDS, deploys))
+                arg.value_parser(extended_type::<ObjectKind>(&READ_RUNNER_KINDS, deploys))
             })
         })
         .mut_subcommand("create", positional(["kind", "name", "file"]))
         .mut_subcommand("create", |sub| {
             sub.mut_arg("kind", |arg| {
-                arg.value_parser(extended_type::<CreateKind>(&RUNNER_KINDS, creates.clone()))
+                arg.value_parser(extended_type::<CreateKind>(
+                    &CREATE_RUNNER_KINDS,
+                    creates.clone(),
+                ))
             })
         })
         // An extension type has no XML description either: its create needs `--text`.
@@ -717,6 +809,14 @@ pub fn command(registry: &Registry) -> clap::Command {
             sub.mut_arg("text", |arg| {
                 arg.required_if_eq_any(creates.iter().map(|kind| ("kind", kind.token())))
             })
+        })
+        // Every kind but `TR` names an object: the types of an extension join the static
+        // `NAME_REQUIRED` list, which already holds every built-in kind.
+        .mut_subcommand("create", |sub| {
+            let named: Vec<(&str, &str)> =
+                creates.iter().map(|kind| ("kind", kind.token())).collect();
+
+            sub.mut_arg("name", |arg| arg.required_if_eq_any(named))
         })
         .mut_subcommand("delete", |sub| {
             sub.mut_arg("targets", |arg| {
@@ -804,6 +904,8 @@ pub enum CreateKind {
     Clas,
     #[value(name = "INTF")]
     Intf,
+    #[value(name = "TR")]
+    Tr,
 }
 
 /// `--subc` of a `PROG` create: a program (`1`, the default) or an include (`I`).
@@ -883,4 +985,13 @@ impl FromStr for LineRange {
 pub enum Backend {
     Adt,
     Rfc,
+}
+
+/// A version id as `versions` prints it: five digits.
+fn version_id(value: &str) -> Result<String, String> {
+    if value.len() == 5 && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        Ok(value.to_owned())
+    } else {
+        Err("a version is five digits as `versions` prints it, for example 00013".to_owned())
+    }
 }

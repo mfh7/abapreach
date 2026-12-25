@@ -29,6 +29,15 @@ stop, a rejected check, a failed PUT, and Ctrl-C. If the release fails or its
 result is unknown, the run stops before activation, names the lock that may
 remain, and exits 1.
 
+If SAP refuses the lock on ADT HTTP or RFC SADT, `deploy` and `deploy --simulate` exit 1 with
+`REJECTED: lock failed: HTTP <code>: <SAP text>`. ABAPReach closes the session without writing
+or unlocking. It collapses whitespace in SAP's `localizedMessage` to single spaces. It prints
+the whole text up to 200 characters; for longer text, it cuts before the last space in the first
+200. If character 200 or 201 is a space, it keeps the first 200 (trimmed). With no space at or
+before that boundary it prints `(message cut)`. An empty, non-XML, malformed or truncated body,
+or a missing or blank `localizedMessage`, gives `REJECTED: lock failed: HTTP <code>`. The line
+names the owner only if SAP's text does; ABAPReach does not look it up separately.
+
 ## Inactive versions owned by another user
 
 The `foreign_inactive` policy controls whether deploy may overwrite another
@@ -154,7 +163,7 @@ run there. The warning-only and error responses of that activation (`clas-activa
 
 ## Create
 
-`create` makes an empty object (a skeleton) without source. The source comes afterwards with
+For source objects, `create` makes an empty object (a skeleton). The source comes afterwards with
 `deploy`, after a simulation. `create ... --simulate` writes nothing and prints
 `CREATE_SIM: SIMULATED_OK`, exit 0 (matrix: `create-simulate`).
 
@@ -216,10 +225,44 @@ single program that the include's `mainprograms` lists.
   include where-used run over ADT HTTP and over RFC SADT. A transportable include delete over RFC
   SADT has fixture coverage only; the 0.15.0 matrix has no live run of it.
 
+## Create a transport request
+
+`create TR` sends the create POST once. On a CSRF-token refusal, ABAPReach fetches a fresh token
+and resends the same request once, as with any ADT HTTP request. For any other lost or broken reply,
+ABAPReach checks SAP in the same process without resending the create POST.
+
+ABAPReach reads `E070` before the POST, then compares that list with `E070` after the POST. It
+checks `E07T` for the description of any new requests. A match must be a modifiable request,
+not a task. The owner, type and description must match the logon user, requested type and supplied
+text. `CREATE: TR <number>` requires exactly one match and no refusal from SAP. A refusal with no
+match gives `CREATE: REJECTED`; other uncertain results give `CREATE: UNKNOWN`.
+
+ABAPReach uses a request number in the reply only as a check. If SAP has not refused the create
+and the read-back finds exactly one match, any number in the reply must equal that match. If the
+`Location` header or body names a different number, the verdict is `CREATE: UNKNOWN` and names
+both numbers. A reply number never decides the verdict by itself.
+
+Keep the description to 60 characters. A longer description or an initial read of 1,000 `E070`
+rows stops the command before the POST. If the read-back after the POST reaches 1,000 `E070`
+rows or 200 `E07T` rows, the verdict is `CREATE: UNKNOWN`.
+
+ABAPReach does not lock or deduplicate creates. If two creates by the same user produce two new
+matching numbers in the window both calls check, both report `CREATE: UNKNOWN` and list both
+numbers. Run one `create TR` per user and system at a time.
+
+If the process is killed between the POST and the verdict, it prints nothing. Before rerunning,
+check transaction `SE09` for a request created by the logon user, or use `abapreach read-table E070`
+and filter `AS4USER` to that user. A new process takes a fresh `E070` baseline, so it cannot tell
+whether the previous run created a request.
+
 ## Lost create and delete replies
 
-A `create` or `delete` whose reply is lost is settled by one read from a new
-connection. It is never sent again, and no rollback is attempted. Exit codes:
+For object creates and deletes, a lost reply is settled by one read from a new connection.
+ABAPReach does not resend the write after losing the reply and does not attempt a rollback.
+`create TEXT` and `delete TEXT` are exceptions: ABAPReach does not read from a new connection.
+A create reports `PARTIAL: reconciliation incomplete; ...` and a delete reports `PARTIAL` with
+`W:` lines, both with exit 1. See [Create a text pool](getting-started.md#create-a-text-pool) and
+[Delete a text pool](getting-started.md#delete-a-text-pool). Other exit codes:
 - `CREATE: PARTIAL` (exit 1): the object is found, or the read fails.
 - `DELETED (reconciled)` (exit 1): a new connection no longer finds the object.
 - `PARTIAL` (exit 1): the state is unknown.
@@ -253,11 +296,13 @@ the local file. Possible reports are `ACTIVE (reconciled)`, `INACTIVE`,
 `PARTIAL: outcome unknown`, `PARTIAL: unexpected state`, and
 `PARTIAL: reconciliation incomplete, inactive source unreadable (<reason>)`. **Every
 reconciliation result exits 1**, including `ACTIVE (reconciled)`, and tells
-you to check with `read` before retrying.
+you to check with `read` before retrying. ABAPReach never reconciles an uncertain `TEXT` deploy,
+create or delete; see [Text pool deploy](#text-pool-deploy).
 
-The same read-only rule applies to an uncertain create (`CREATE: PARTIAL` or `CREATE: REJECTED`,
-see [Create](#create)) and to an uncertain `--create-include` POST (see
-[Classes, local includes and interfaces](#classes-local-includes-and-interfaces)).
+For uncertain source object creates, see [Create](#create) for `CREATE: PARTIAL` and
+`CREATE: REJECTED`. For an uncertain `--create-include` POST, see
+[Classes, local includes and interfaces](#classes-local-includes-and-interfaces).
+`create TR` has its own [read-back and recovery rules](#create-a-transport-request).
 
 Do not automate a retry solely from the exit code. Re-read the object and
 inspect its active and inactive state in SAP. If an inactive version remains,
@@ -282,14 +327,32 @@ their transport request and where-used references; no object is changed.
     `check before retrying`, and the exit code is 1.
   - `PARTIAL`: the status is unknown. The object still exists, or the check failed. The message
     names a possible remaining lock. Read the object before any retry.
+  A TEXT row is the exception: ABAPReach does not read from a new session, reports `PARTIAL` with
+  the reason `a text pool cannot be settled from a new session`, and does not resend the delete.
   The objects after the uncertain one are `SKIPPED`; the batch stops.
 - **Half-deleted objects (0.18.3; interface 0.18.4).** If ADT does not find a class (`CLAS`),
   program (`PROG`) or interface (`INTF`), `delete --simulate` and `delete` check for its object
   directory entry in `TADIR` and source remnants in `REPOSRC` (for an interface also its `SEOCLASS`
   row). If the checks find either, the row reports `HALF_DELETED`, counts as `FAILED`, and makes
   the command exit with code 1. MCP reports the same status in `objects[].status`.
-  The checks are read-only: ABAPReach sends no delete request and writes nothing to SAP for that
-  row. It continues with the rest of the batch. ABAPReach cannot remove the remains yet. The error is:
+  With a normal delete (without `--remains`), the checks are read-only. ABAPReach removes nothing
+  for that row and continues with the batch. To clean up a class or program, see
+  [Remove leftover class or program data](#remove-leftover-class-or-program-data).
+  The error is, for a `CLAS` whose remains hold a complete list of class-pool includes and no
+  class definition row:
+
+  `ERROR: CLAS <NAME> is half-deleted: <remains>; delete CLAS:<NAME> --remains removes the class-pool includes`
+
+  For `PROG`, the error is:
+
+  `ERROR: PROG <NAME> is half-deleted: <remains>; delete PROG:<NAME> --remains removes its inactive-only source, and its directory entry if its package is $TMP`
+
+  The cleanup rules below also cover a program with only a directory entry, or with inactive
+  source outside `$TMP`.
+
+  `--remains` cannot clean up an `INTF`, a `CLAS` with only its `TADIR` entry, a `CLAS` whose
+  include list reached the row limit (`<n> or more class-pool includes`), or a `CLAS` with a class
+  definition row (`class definition row (SEOCLASS)`). The error for those rows is:
 
   `ERROR: <KIND> <NAME> is half-deleted: <remains>; ABAPReach cannot remove a half-deleted object yet; ask your SAP administrator to remove the remains`
 
@@ -324,6 +387,110 @@ their transport request and where-used references; no object is changed.
   object is not restored by ABAPReach; restore is in the [roadmap](roadmap.md#lifecycle-and-quality)
   (`Restore an old version`).
 
+### Remove leftover class or program data
+
+Use `--remains` when SAP has removed the class or program but left source or an object directory
+entry behind. Simulate first to write the plan, then use that plan to run the delete.
+
+#### Remove the remains of a half-deleted class
+
+A class must have no class definition in `SEOCLASS` and at least one class-pool include in
+`REPOSRC` or `TRDIR`. The include list must be complete. A `CLAS` with only its `TADIR` entry
+still reports `HALF_DELETED`; a class with nothing left reports `NOT_FOUND`.
+
+```text
+abapreach delete CLAS:ZCL_EXAMPLE --remains --simulate --plan remains.plan --conn A4H_001
+abapreach delete CLAS:ZCL_EXAMPLE --remains --plan remains.plan --conn A4H_001
+```
+
+The simulation reads `TADIR`, `SEOCLASS`, `REPOSRC` and `TRDIR`. A failed read rejects that row.
+The simulation lists `WILL REMOVE <include>` for each include. If it finds a directory entry, it
+then lists `WILL REMOVE TADIR entry of <NAME> if its package is $TMP`. Without that line, the
+cleanup does not touch the entry. The simulation accepts only include names that start with the
+class name padded to 30 characters with `=` and end in a class-pool include suffix.
+If the class still exists, the row is `REJECTED`:
+`CLAS <NAME> still exists; --remains removes only the remains of a half-deleted class; delete it without --remains`.
+
+During cleanup, ABAPReach calls `RS_DELETE_PROGRAM` with `force_delete_used_includes = 'X'` for
+each listed include. If SAP reports `sy-subrc 2` (not found), ABAPReach tries to delete the inactive
+version. That can remove an include that exists only as inactive source.
+
+#### Remove the remains of a half-deleted program
+
+Use `PROG:<NAME>` in place of `CLAS:<NAME>` in both commands. The simulation reads the object
+entry (`TADIR`), source (`REPOSRC`) and program directory (`TRDIR`). With no `TRDIR` row, it can
+plan removal of inactive-only source, a `TADIR` entry, or both. It rejects a row if `TRDIR` still
+has an entry, if any source is in another state, or if a read fails. If nothing is left, it
+reports `NOT_FOUND`. It prints `WILL REMOVE <NAME>` for inactive source and
+`WILL REMOVE TADIR entry of <NAME> if its package is $TMP` for a directory entry.
+
+#### Batch limits and recovery
+
+For both kinds, ABAPReach removes inactive source regardless of package. It removes the object
+directory entry (`TADIR`) only if the package is `$TMP` and no planned source removal failed.
+A `TADIR` row marked `DELFLAG = X` does not count as a remnant.
+
+- The command takes one kind per batch (`CLAS` or `PROG`). The limit is 8 rows that pass the
+  name and protected-object checks. Other kinds, names outside the `Z` or `Y` scope and the tool's
+  own objects (including its protected `YCL` classes) do not count. A larger batch stops with
+  `STOP: --remains takes at most 8 rows per command; split the batch`. A batch with both kinds
+  after those checks stops with
+  `STOP: --remains takes rows of one kind per command (CLAS or PROG); split the batch`.
+  Both stop with exit code 2 before reading object data.
+- A row of another kind that passes the name and protected-object checks prints this error and
+  `DELETE_SIM: REJECTED`:
+  `ERROR: cannot read <KIND> <NAME>: --remains removes only the remains of a half-deleted CLAS or PROG; <KIND> <NAME> is not a CLAS or PROG row`.
+  The plan holds only rows the simulation could prepare. If you pass the original batch with
+  an omitted row (`REJECTED`, `HALF_DELETED` or `NOT_FOUND`) to the delete, it stops with:
+  `STOP: plan does not match the arguments (conn/objects/--tr); simulate again`
+  Simulate again with just the rows you intend to delete and use exactly those rows and the same
+  connection for the delete. `--tr` is accepted and has no effect on the run. The plan records it,
+  so repeat the same `--tr` if you supplied one in the simulate.
+- The delete reads the plan file before checking any object. If the file is missing or malformed,
+  it stops with `STOP: plan file cannot be read: <path>: <error>`.
+- ABAPReach checks one ABAP snippet for all planned rows without running it. Every planned row
+  stores the same hash of the snippet.
+- Before running the snippet, the delete reads the same tables again for each row.
+  If any read fails or the check rejects a row for another reason, every row is `REJECTED` with:
+  `the check before the run failed for <KIND> <NAME>: <reason>; nothing ran`
+  If a row is no longer eligible for removal or any row's hash differs from the new snippet's
+  hash, every row is `REJECTED` with `Plan changed since simulate; simulate again`. Neither case
+  runs the snippet. In both the simulate and the delete, the batch stays on its backend after the
+  first read. A failed ADT HTTP read does not trigger a retry of the batch over RFC.
+- ABAPReach runs one snippet per batch in a temporary class in `$TMP`, as with `run SNIPPET`.
+  It sends the classrun POST once. Over ADT HTTP, a CSRF-token refusal is the exception: the
+  transport fetches a fresh token and resends the same request once. Any other lost or broken
+  reply does not trigger a resend. The ADT HTTP classrun POST has a 600-second limit. The RFC
+  library has no call timeout, so the command waits for SAP. If the run is refused before the
+  snippet starts, every row is `REJECTED` with the run's reason.
+- After the run, ABAPReach opens a new session. For `CLAS` it reads `TADIR`, `SEOCLASS`, `REPOSRC`
+  and `TRDIR`; for `PROG` it reads only `TADIR` and `REPOSRC`. It stops at the first read failure.
+  A row prints any `REMOVED` or `NOT_REMOVED` messages before its status. For example,
+  `REMOVED <name>: inactive version` and `REMOVED <name>: TADIR entry` report those steps separately.
+  If `NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 ...` is followed by
+  `REMOVED <include>: inactive version` for the same include, the first call did not remove the
+  include, and the fallback deleted its inactive version. These lines do not show whether
+  anything is left. The read after the run determines the row status.
+  A lost or timed-out reply after sending the POST gives `RUN_UNKNOWN`. If the run ended
+  `RUN_FAILED` or `RUN_UNKNOWN`, ABAPReach adds this warning to each row it reports from the read:
+  `W: the snippet run ended <verdict>; the answer comes from the read after the run`
+  - `DELETED`: the read found no remnants.
+  - `HALF_DELETED`: the error names what is left. If only a `TADIR` entry remains outside `$TMP`,
+    remove it in SE03 (Change Object Directory Entries) or ask your SAP administrator.
+  - `PARTIAL`: the read failed. The row reports:
+    `status unknown: the read after the run failed for <KIND> <NAME>: <reason>; the run verdict was <verdict>; the batch members were <list>`
+    Later rows are `SKIPPED` and have no verdict. ABAPReach sent the snippet for the whole batch,
+    so inspect the skipped rows in SAP too.
+- The snippet commits each removal step separately. If the process stops during the run, some
+  remnants may already be gone. A temporary class may also be left in `$TMP`; see
+  [runner cleanup](#ddic-and-tran). After a crash or `PARTIAL`, inspect SAP and simulate again
+  with `--remains` to see what is left. Do not reuse the old plan.
+- No batch lock prevents two commands from passing the checks and running against the same
+  objects. Run one `--remains` batch per system at a time.
+
+Over MCP, `abap_delete_simulate` and `abap_delete` take the boolean `remains` for the same cleanup.
+See [MCP tools](mcp.md#tools) for tokens, confirmation, the refusal under `run: off`, and time limits.
+
 ## DDIC and TRAN
 
 This section covers the data elements (`DTEL`), domains (`DOMA`), tables (`TABL`: transparent tables
@@ -345,10 +512,26 @@ source programs). The output depends on what the checks find:
 - **Directory entry only.** The text still prints both commands, but they do not remove a directory
   entry on its own. The hint says:
   `hint: only the object directory entry (TADIR) is left; remove it in SE03 (Change Object Directory Entries) or SE80`
-- **Half-deleted class.** The text prints no delete command and lists up to eight include names:
-  `hint: the class is half-deleted: its object directory entry (TADIR) and <count> class-pool includes remain<list>; ABAPReach cannot remove a half-deleted class yet; ask your SAP administrator to remove them`
+- **Half-deleted class, include list complete.** The text prints the two `--remains` commands and
+  a hint that lists up to eight include names:
+
+  ```text
+  abapreach delete --simulate CLAS:<NAME> --remains --plan <FILE> --conn <ID>
+  abapreach delete CLAS:<NAME> --remains --plan <FILE> --conn <ID>
+  ```
+
+  `hint: the class is half-deleted: its object directory entry (TADIR) and <count> class-pool includes remain<list>; the two commands remove the class-pool includes`
+
+  For a connection `id` that starts with `-`, the commands print `--conn=<id>` with the full
+  connection ID after the `=`. The commands can remove the listed includes and the `$TMP`
+  directory entry, so the row can end `DELETED`. See
+  [class remains cleanup](#remove-the-remains-of-a-half-deleted-class).
   The warning is `W: runner cleanup proof: <n> class-pool includes remain without the class`.
-  At the row limit, the count in the hint is `<n> or more`, and the warning is
+- **Half-deleted class, row limit reached.** The count in the hint is `<n> or more`. The text
+  prints no delete command, because `delete CLAS:<NAME> --remains` refuses an include list that
+  reached the row limit. The hint is:
+  `hint: the class is half-deleted: its object directory entry (TADIR) and <n> or more class-pool includes remain<list>; ABAPReach cannot remove a half-deleted class yet; ask your SAP administrator to remove them`
+  The warning is
   `W: runner cleanup proof: class-pool includes remain without the class (row limit 100 reached, <n> names seen)`.
 - **Includes unknown.** If the include check cannot tell what remains, the text prints no delete
   command. The warning `W: runner cleanup proof failed: <reason>` gives the `REPOSRC` error.
@@ -358,9 +541,11 @@ source programs). The output depends on what the checks find:
 **One class for a command (0.18.4).** The CLI shares one temporary class where one command makes
 several runs: a `deploy` uses one class for both runs, and a `delete` or `delete --simulate` batch
 with two or more DDIC or `TRAN` rows uses one class for all of its runs. The first run creates the
-class, each later run rewrites and activates it under the same name, and the end of the command
-removes it and proves it gone. The exception is a retired class (see "Uncertain run"), which the
-command never removes. `read`, `create`, `simulate`, a delete of one DDIC or `TRAN` row and
+class, each later run rewrites and activates it under the same name, unless a retry replaced the
+class (see the [runner retries in Behavior differences](behavior-differences.md#sap-740-runner-creation)),
+and the end of the command removes it and proves it gone. If a retry replaces the class, the
+command removes the replacement class at its end. The exception is a retired class (see
+"Uncertain run"), which the command never removes. `read`, `create`, `simulate`, a delete of one DDIC or `TRAN` row and
 every MCP call keep a class for each run. What a shared class prints:
 
 - **Name before create.** The command prints this line on stderr before the create request, so a
@@ -382,8 +567,9 @@ every MCP call keep a class for each run. What a shared class prints:
   more to the class, never removes it, and reports it as `RUNNER_LEFTOVER` with the hint
   `hint: the classrun of this class may still be in progress; delete the class only after that run has ended`
   and no delete command. The `RUNNER:` line of that run ends with `retired, left in SAP`.
-- **Leftover reports.** A class that stays is `RUNNER_LEFTOVER`, as above. The command exits 1,
-  also when the write succeeded. A signal still gives 130. The printed status does not change.
+- <a name="leftover-reports"></a>**Leftover reports.** A class that stays is `RUNNER_LEFTOVER`,
+  as above. The command exits 1, also when the write succeeded. A signal still gives 130.
+  The printed status does not change.
 - **When the reports print.** The command prints every report on stderr as soon as it closes the
   class, in the order the classes were left. The `I:` line that named the class was printed
   before the create request, so it comes first. The other stderr lines of the command are held
@@ -426,6 +612,46 @@ active definition. The master language fields (`DTELMASTER`, `DOMMASTER`, `MASTE
 that check when the file leaves them empty; SAP fills them, and the result carries the note
 `W: active definition differs from the file (SAP canonical); run read again before the next edit`.
 Read the object again before the next edit, so the file holds the canonical form.
+
+<a name="text-pool-deploy"></a>
+
+**Text pool deploy (0.19.0).** Review the diff and `live hash` in a separate `--simulate`. The CLI
+runs both deploy steps without pausing. Pass the reviewed hash as `--base`; ABAPReach checks it
+after run 1 and again under the program lock. Use `--owner` if several objects share the name.
+Only the write takes `--tr`; simulation refuses it. For a transportable package, the runner
+records the pool with object class `ABAP` and the program as the key, then checks `E071` after the
+insert for `LIMU REPT` of the program or `R3TR` of the owner. Other languages stay unchanged when
+the write replaces the logon-language pool. Since no live check has measured an empty insert,
+the CLI refuses it before connecting, with `STOP: XML file is empty` or
+`STOP: the file has no text rows; use delete TEXT to remove the pool`.
+
+The write prints `read-back hash <hash>` and `ACTIVE` only if the file hash and read-back hash each
+contain exactly 64 hex digits and match ignoring case. If that proof fails, the CLI exits 1 and
+prints this on stderr:
+
+```text
+ERROR: deploy TEXT <NAME>: the read-back text pool does not match the file (file hash <hash>, read-back hash <hash>); check with read before retrying
+```
+
+If class cleanup fails after a verified write, `ACTIVE` still prints, with exit 1 and a
+`RUNNER_LEFTOVER` report. A rejection in run 2 does not prove nothing was written: the request
+check follows `INSERT TEXTPOOL`. Read the pool with `read TEXT` into a new file before retrying.
+If the write reply is lost, the CLI exits 1 without resending or reconciling the write:
+
+```text
+PARTIAL: reconciliation incomplete; the reply of the write was lost and a text pool cannot be settled; check with read before retrying
+```
+
+See [Deploy a text pool](getting-started.md#deploy-a-text-pool) for the commands and recovery steps.
+
+**Gap:** Offline runner and client fixtures cover the write on both backends. No live SAP run has
+exercised the write yet. The following are to be covered by the release checks on ADT HTTP, RFC-GUI
+and RFC-SDK: writes for a program, a class and a function group on a test request, the `LIMU REPT`
+request entry, a write in `$TMP`, a changed base and an ambiguous owner. The checks also cover what
+SAP does with an empty `INSERT TEXTPOOL`, which informs whether the refusal stays in later releases.
+They cover killing the CLI before the POST, during run 2 and after the reply, then checking the
+pool with `read TEXT`, the request entries and `doctor`. A killed CLI cannot print
+`RUNNER_LEFTOVER`, and SAP may still commit the write.
 
 **Conversion.** The verdict is the one SAP activation takes (`DD_DECIDE`), printed as a
 `CONVERSION` line in the simulate output. A change SAP applies directly, such as a new field, is
@@ -517,6 +743,8 @@ reads with the authorizations of the logon user.
 | :--- | :---: | :--- |
 | `ACTIVE`, `SIMULATED_OK`, `no changes` | 0 | done |
 | `CREATE: ACTIVE`, `CREATE_SIM: SIMULATED_OK` | 0 | created, or simulated without a write |
+| `CREATE: TR <number>`, `WILL CREATE TR` | 0 | request confirmed by read-back, or simulated without a POST |
+| `CREATE: UNKNOWN` | 1 | request outcome uncertain; check SAP before rerunning |
 | `INACTIVE`, `REJECTED`, `PARTIAL` | 1 | inspect the SAP state |
 | `CREATE: REJECTED`, `CREATE: PARTIAL` | 1 | inspect the SAP state; read before retrying |
 | `INCLUDE_MISSING: ...` | 1 | the class include does not exist; nothing written |
@@ -525,7 +753,7 @@ reads with the authorizations of the logon user.
 | `ACTIVE (reconciled)` | 1 | file is active; verify with `read` |
 | `STOP: ...` | 2 | input, configuration, or guard |
 | interrupt (Ctrl-C, or SIGTERM or SIGHUP on Unix) | 130 | a deploy that holds the lock releases it first, and exits 1 if the release fails; an interrupt after the activation started reports the real result; SIGKILL is not caught; see [Cancellation and SIGKILL](#cancellation-and-sigkill) and [Trace files and interrupts](getting-started.md#trace-files-and-interrupts) |
-| reply of `run CLAS`, `RAN` of `run PROG` and `run SNIPPET` | 0 | the code ran and answered |
+| `run CLAS` reply; `run PROG` and `run SNIPPET`: CLI stderr ends in `RAN` | 0 | code ran and answered |
 | `RUN_FAILED`, `RUN_UNKNOWN` | 1 | the code ended in a runtime error or an exception, or the reply was lost; see [Run](#run) |
 | `SNIPPET_ERROR: line <n>: ...` | 2 | the snippet does not compile; nothing ran |
 

@@ -4,6 +4,7 @@ use abapreach::config::Connection;
 use abapreach::hash::{normalize, source_hash};
 use abapreach::object::{
     check_create, check_deploy_options, check_deploy_source, check_group_match, check_read,
+    check_versions,
 };
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::transport::{SadtTransport, TransportError};
@@ -98,13 +99,43 @@ fn a_function_module_uri_needs_its_group() {
 }
 
 #[test]
-fn namespaced_source_paths_are_refused_for_the_new_kinds_only() {
-    for kind in [ObjectKind::Func, ObjectKind::Clas, ObjectKind::Intf] {
+fn a_malformed_namespaced_class_name_has_no_read_uri() {
+    let too_long = format!("/NS/{}", "Z".repeat(27));
+
+    for name in ["/NS/", "/NS/ZC-L", too_long.as_str()] {
+        assert!(
+            ObjectKind::Clas.source_uri(name, None, None).is_err(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn namespaced_source_paths_are_refused_except_for_prog_and_a_class_read() {
+    for kind in [ObjectKind::Func, ObjectKind::Intf] {
         let error = kind.source_uri("/NS/ZNAME", Some("ZFG"), None).unwrap_err();
 
         assert!(error.contains("namespaced"), "{error}");
         assert!(kind.versions_uri("/NS/ZNAME", Some("ZFG"), None).is_err());
     }
+
+    // Probe #37: the class resource with `/` as `%2f`; the version feed and the write URI stay
+    // refused.
+    let class = ObjectKind::Clas;
+    assert_eq!(
+        class
+            .source_uri("/UI5/CL_UI5_APP_INDEX", None, None)
+            .unwrap(),
+        "/sap/bc/adt/oo/classes/%2fui5%2fcl_ui5_app_index/source/main"
+    );
+    assert_eq!(
+        class
+            .source_uri("/NS/ZCL", None, Some(IncludeKind::Ccimp))
+            .unwrap(),
+        "/sap/bc/adt/oo/classes/%2fns%2fzcl/includes/implementations"
+    );
+    assert!(class.versions_uri("/NS/ZCL", None, None).is_err());
+    assert!(class.object_uri("/NS/ZCL", None).is_err());
 
     assert!(ObjectKind::Func.object_uri("ZFM", Some("/NS/ZFG")).is_err());
     assert_eq!(
@@ -337,11 +368,21 @@ fn create_include_needs_clas_with_include() {
 }
 
 #[test]
-fn namespaced_read_and_deploy_stop_for_the_new_kinds_but_not_for_prog() {
-    for kind in [ObjectKind::Func, ObjectKind::Clas, ObjectKind::Intf] {
+fn namespaced_read_and_deploy_stop_for_the_new_kinds_but_not_for_prog_or_a_class_read() {
+    for kind in [ObjectKind::Func, ObjectKind::Intf] {
         assert!(check_read(kind, "/NS/ZX", stdout(), None, None, None, None).is_err());
-        assert!(check_deploy_options(kind, "/NS/ZX", None, false, None, None).is_err());
     }
+
+    for kind in [ObjectKind::Func, ObjectKind::Clas, ObjectKind::Intf] {
+        assert!(check_deploy_options(kind, "/NS/ZX", None, false, None, None).is_err());
+        assert!(check_versions(kind, "/NS/ZX", None, None).is_err());
+    }
+
+    let class = ObjectKind::Clas;
+    let include = Some(IncludeKind::Ccau);
+    assert!(check_read(class, "/NS/ZX", stdout(), None, None, None, None).is_ok());
+    assert!(check_read(class, "/NS/ZX", stdout(), include, None, None, None).is_ok());
+    assert!(check_read(class, "/NS/ZX", stdout(), None, Some("ZFG"), None, None).is_err());
 
     assert!(
         check_read(
@@ -626,7 +667,7 @@ fn cli_parses_the_m3_commands() {
             ..
         } => {
             assert_eq!(kind, CreateKind::Func);
-            assert_eq!(name, "ZFM");
+            assert_eq!(name.as_deref(), Some("ZFM"));
             assert_eq!(text.as_deref(), Some("A text"));
             assert_eq!(package, None);
             assert_eq!(fugr.as_deref(), Some("ZFG"));
@@ -871,7 +912,9 @@ fn invalid_combinations_stop_with_exit_2_before_any_transport_is_opened() {
         vec!["read", "CLAS", "ZCL_X", "o", "--fugr", "ZFG"],
         vec!["read", "INTF", "ZIF_X", "o", "--lines", "1-2"],
         vec!["read", "CLAS", &toolong, "o"],
-        vec!["read", "CLAS", "/NS/ZCL_X", "o"],
+        vec!["read", "INTF", "/NS/ZIF_X", "o"],
+        vec!["versions", "CLAS", "/NS/ZCL_X"],
+        vec!["deploy", "CLAS", "/NS/ZCL_X", file],
         vec!["read", "PROG", "ZP", "o", "--lines", "5-3"],
         vec!["deploy", "INTF", "ZIF_X", file, "--include", "CCDEF"],
         vec!["deploy", "CLAS", "ZCL_X", file, "--fugr", "ZFG"],
@@ -961,7 +1004,7 @@ fn create_prog_and_trans_parse_the_m5_grammar() {
             ..
         } => {
             assert_eq!(kind, CreateKind::Prog);
-            assert_eq!(name, "YTEST_ABAPREACH_P1");
+            assert_eq!(name.as_deref(), Some("YTEST_ABAPREACH_P1"));
             assert_eq!(file, Some(PathBuf::from("source.abap")));
             assert_eq!(subc, Some(Subc::Include));
         }

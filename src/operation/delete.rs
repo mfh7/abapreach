@@ -18,7 +18,7 @@ use std::fmt;
 use std::path::Path;
 
 const NO_ACTIVE: &str = "NO_ACTIVE";
-const PLAN_CHANGED: &str = "Plan changed since simulate; simulate again";
+pub(crate) const PLAN_CHANGED: &str = "Plan changed since simulate; simulate again";
 const LOCK_MAY_REMAIN: &str = "W: a lock may remain on the object";
 const GUARDS_ACTIVE: &str = "guards active: Z/Y scope, self-guard, lock request agreement at execute, \
 request owner when the lock names it, foreign_inactive (policy {policy}), plan hash";
@@ -65,14 +65,12 @@ impl DeleteKind {
             Self::Intf => 3,
             Self::Prog => 4,
             Self::Fugr => 5,
-            Self::Runner(Kind::Tran) => 0,
+            // A text pool goes before its owner.
+            Self::Runner(Kind::Tran | Kind::Text) => 0,
             Self::Runner(Kind::Ttyp) => 6,
             Self::Runner(Kind::Tabl) => 7,
             Self::Runner(Kind::Dtel) => 8,
             Self::Runner(Kind::Doma) => 9,
-            // TEXT is not a delete type, so `Runner(Kind::Text)` is never built; the arm only
-            // keeps the match exhaustive.
-            Self::Runner(Kind::Text) => unreachable!("TEXT has no delete"),
             Self::Extension(kind) => kind.spec().delete_rank,
         }
     }
@@ -187,6 +185,9 @@ pub enum RowPlan {
     /// The reason, as the run reported it.
     Rejected(String),
     NotFound,
+    /// The object is gone and what remains of it, one line: the row prints the normal
+    /// `HALF_DELETED` answer and is not planned.
+    HalfDeleted(String),
     Ready {
         /// The hash of the live definition: the plan hash of the row, which the delete sends back.
         hash: String,
@@ -271,6 +272,13 @@ pub trait DeleteBackend {
     ) -> DeleteReply {
         self.delete(kind, name, tr)
     }
+
+    /// The plan hash of every row for which [`Self::plans_in_run`] is true, as
+    /// `(kind, name, hash)`, given once after `begin` and before the first `delete_planned`, so a
+    /// backend that runs the whole batch at its first row can compare every row before anything
+    /// runs. The strings are borrowed from the plan; a backend keeps only what it needs, bounded
+    /// by its own batch.
+    fn preflight_hashes(&mut self, _rows: &[(DeleteKind, &str, &str)]) {}
 
     /// What the backend printed for the row it handled last (taken once): printed after the row
     /// header and before the plan lines or the status.
@@ -424,7 +432,7 @@ pub(crate) fn prepare(
 
 /// The `check_delete_self` baseline plus the spec's `YFM_UTILS_*` function modules. `group` is
 /// the function group of a FUNC, once known.
-fn is_self(kind: DeleteKind, name: &str, group: Option<&str>) -> bool {
+pub(crate) fn is_self(kind: DeleteKind, name: &str, group: Option<&str>) -> bool {
     let class = || {
         SELF_CLASS_PREFIXES
             .iter()
@@ -483,7 +491,7 @@ fn where_used_line(entry: &str) -> String {
     }
 }
 
-fn in_scope(name: &str) -> bool {
+pub(crate) fn in_scope(name: &str) -> bool {
     name.starts_with(['Z', 'Y'])
 }
 
@@ -536,10 +544,30 @@ fn remains_of(
 }
 
 fn half_deleted_reason(kind: DeleteKind, name: &str, remains: &str) -> String {
-    format!(
-        "{kind} {name} is half-deleted: {remains}; ABAPReach cannot remove a half-deleted object \
-         yet; ask your SAP administrator to remove the remains"
-    )
+    // `--remains` removes only the class-pool includes of a class, and it refuses three shapes:
+    // a row-limit include read, a class that still has its definition row, and a directory entry
+    // alone, which it reports as half-deleted itself. So only a complete include read of a class
+    // may name the command; the other shapes must not promise a cleanup that is refused.
+    let removable = kind == DeleteKind::Clas
+        && remains.contains("class-pool includes")
+        && !remains.contains(" or more class-pool includes")
+        && !remains.contains("class definition row (SEOCLASS)");
+
+    if removable {
+        format!(
+            "{kind} {name} is half-deleted: {remains}; delete CLAS:{name} --remains removes the \
+             class-pool includes"
+        )
+    } else if kind == DeleteKind::Prog {
+        format!(
+            "{kind} {name} is half-deleted: {remains}; delete PROG:{name} --remains removes its \
+             inactive-only source, and its directory entry if its package is $TMP"
+        )
+    } else {
+        format!(
+            "{kind} {name} is half-deleted: {remains}; ABAPReach cannot remove a half-deleted object yet; ask your SAP administrator to remove the remains"
+        )
+    }
 }
 
 struct Ready {
@@ -549,7 +577,7 @@ struct Ready {
     contents: Vec<String>,
 }
 
-fn self_rejection(kind: DeleteKind, name: &str) -> String {
+pub(crate) fn self_rejection(kind: DeleteKind, name: &str) -> String {
     format!("Self-guard: {kind} {name} belongs to this deploy tool; delete rejected")
 }
 
@@ -667,6 +695,7 @@ fn evaluate(
         return match backend.plan_row(kind, name, tr) {
             RowPlan::Rejected(reason) => Eval::Rejected(reason),
             RowPlan::NotFound => Eval::NotFound,
+            RowPlan::HalfDeleted(remains) => Eval::HalfDeleted(remains),
             RowPlan::Ready { hash, tr, lines } => Eval::Ready(Ready {
                 lines,
                 hash,
@@ -1033,6 +1062,20 @@ pub fn execute_until(
 
     backend.begin(&rows, tr.as_deref())?;
     programs_before_includes(backend, &mut rows);
+
+    let mut hashes: Vec<(DeleteKind, &str, &str)> = Vec::new();
+    for (kind, name) in &rows {
+        if !backend.plans_in_run(*kind) {
+            continue;
+        }
+        let hash = plan
+            .objects
+            .iter()
+            .find(|(planned, planned_name, _)| planned == kind.token() && *planned_name == *name)
+            .map_or("", |(_, _, hash)| hash.as_str());
+        hashes.push((*kind, name.as_str(), hash));
+    }
+    backend.preflight_hashes(&hashes);
 
     let mixed = has_extension(&rows);
 

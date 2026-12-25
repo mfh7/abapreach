@@ -1,15 +1,21 @@
 //! The `delete` command with DDIC rows through the whole application: the router, the runner
 //! backend, the plan file, and the exit. A fake SAP answers the classrun POSTs. No SAP.
+//! The three C-1c tests run a `--remains` batch through the same path; the last two pin the run
+//! policy `off` on a delete batch, with and without `--remains`.
+//! A probe pins an unsent preview failure in `--remains`: rejected, no retry, no RFC fallback.
 
 mod common;
 
 use abapreach::config::Connection;
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::transport::TransportError;
+use abapreach::transport::{Request, Response, SadtTransport};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
 use common::runner_fake::{Opened, PostReply, Shared, World, http_session, new_sap, rfc_session};
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
@@ -412,6 +418,10 @@ fn payload_mode(source: &str) -> String {
 }
 
 fn payload_value(source: &str, key: &str) -> String {
+    payload_line(source, key).expect("a key in the payload")
+}
+
+fn payload_line(source: &str, key: &str) -> Option<String> {
     let encoded: String = source
         .lines()
         .filter_map(|line| {
@@ -423,7 +433,121 @@ fn payload_value(source: &str, key: &str) -> String {
     base64_decode(&encoded)
         .lines()
         .find_map(|line| line.strip_prefix(key).map(str::to_owned))
-        .expect("a key in the payload")
+}
+
+#[test]
+fn a_text_row_takes_the_owner_of_the_command_and_a_ddic_row_takes_none() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan_arg = directory.path().join("plan.json").display().to_string();
+    let sap = sap_with(true);
+
+    answering_tran(&sap);
+
+    let mut sessions = Sessions {
+        sap: sap.clone(),
+        adt_ok: usize::MAX,
+        adt_calls: 0,
+        rfc_calls: 0,
+        cancel: CancelFlag::new(),
+        adt_error: None,
+    };
+    let rows = [
+        "TEXT:zprog",
+        "DTEL:zdtel",
+        "--owner",
+        "CLAS",
+        "--plan",
+        &plan_arg,
+    ];
+
+    for simulate in [true, false] {
+        let mut args = rows.to_vec();
+
+        if simulate {
+            args.insert(0, "--simulate");
+        }
+
+        let done = run_delete(&mut sessions, directory.path(), false, &args);
+
+        assert_eq!(done.code, 0, "{} {}", done.stdout, done.stderr);
+    }
+
+    let owners: Vec<(String, String, Option<String>)> = sap
+        .borrow()
+        .posted
+        .iter()
+        .map(|source| {
+            (
+                payload_value(source, "MODE="),
+                payload_value(source, "TYPE="),
+                payload_line(source, "OWNER="),
+            )
+        })
+        .collect();
+    let clas = Some("CLAS".to_owned());
+
+    assert_eq!(
+        owners,
+        [
+            ("DELETE_SIM".to_owned(), "TEXT".to_owned(), clas.clone()),
+            ("DELETE_SIM".to_owned(), "DTEL".to_owned(), None),
+            ("DELETE".to_owned(), "TEXT".to_owned(), clas),
+            ("DELETE".to_owned(), "DTEL".to_owned(), None),
+        ]
+    );
+}
+
+#[test]
+fn a_text_delete_under_another_owner_than_its_plan_sends_that_owner_and_the_plan_hash_unchanged() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan_arg = directory.path().join("plan.json").display().to_string();
+    let sap = sap_with(true);
+
+    // The class hashes the owner's program with the rows, so only the planned owner matches.
+    sap.borrow_mut().reply_with = Some(Box::new(|source: &str| {
+        let nonce = nonce_of(source);
+        let facts = [format!("FACT:HASH:{}", hex(HASH))];
+
+        if payload_mode(source) == "DELETE_SIM" {
+            output(&nonce, "DELETE_SIM", &facts, "SIMULATED_OK")
+        } else if payload_value(source, "OWNER=") == "CLAS" {
+            output(&nonce, "DELETE", &[], "DELETED")
+        } else {
+            output(&nonce, "DELETE", &[], "REJECTED")
+        }
+    }));
+
+    let mut sessions = Sessions {
+        sap: sap.clone(),
+        adt_ok: usize::MAX,
+        adt_calls: 0,
+        rfc_calls: 0,
+        cancel: CancelFlag::new(),
+        adt_error: None,
+    };
+    let dir = directory.path();
+    let sim = [
+        "--simulate",
+        "TEXT:zprog",
+        "--owner",
+        "CLAS",
+        "--plan",
+        &plan_arg,
+    ];
+    let run = ["TEXT:zprog", "--owner", "FUGR", "--plan", &plan_arg];
+
+    assert_eq!(run_delete(&mut sessions, dir, false, &sim).code, 0);
+
+    let real = run_delete(&mut sessions, dir, false, &run);
+
+    assert_eq!(real.code, 1, "{}", real.stdout);
+    assert!(real.stdout.contains("DELETE: REJECTED"), "{}", real.stdout);
+    assert!(!real.stdout.contains("PARTIAL"), "{}", real.stdout);
+
+    let posted = sap.borrow().posted.clone();
+
+    assert_eq!(payload_value(&posted[1], "OWNER="), "FUGR");
+    assert_eq!(payload_value(&posted[1], "PLAN="), HASH);
 }
 
 #[test]
@@ -636,4 +760,712 @@ fn a_mixed_batch_whose_runner_row_ran_is_never_replayed_over_rfc() {
         "the batch keeps its own report: {}",
         exit.stdout
     );
+}
+
+// The `--remains` batch on the same fake: the command line, the router, the plan file, the
+// runner cycle and the read after the run.
+
+fn method_include(class: &str) -> String {
+    format!("{class:=<30}CM001")
+}
+
+/// A stateful fake whose `REPOSRC` and `TRDIR` previews answer the includes of `classes`, whose
+/// classrun POST leaves the includes of `kept`, and whose classrun reply prints `lines` and ends
+/// `RAN`.
+fn remains_sap(classes: &[&str], kept: &[&str], lines: &[String]) -> (Shared, Sessions) {
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    let sap = new_sap(true, &now, Box::new(|_| World::default()));
+    let includes: Vec<String> = classes.iter().map(|class| method_include(class)).collect();
+    let after: Vec<String> = kept.iter().map(|class| method_include(class)).collect();
+    let body: Vec<String> = lines
+        .iter()
+        .map(|line| format!("LINE:{}", hex(line)))
+        .collect();
+
+    {
+        let mut state = sap.borrow_mut();
+
+        state.includes = includes;
+        state.includes_after_post = Some(after);
+        state.reply_with = Some(Box::new(move |source: &str| {
+            output(&nonce_of(source), "RUN_SNIPPET", &body, "RAN")
+        }));
+    }
+
+    let sessions = Sessions {
+        sap: sap.clone(),
+        adt_ok: usize::MAX,
+        adt_calls: 0,
+        rfc_calls: 0,
+        cancel: CancelFlag::new(),
+        adt_error: None,
+    };
+
+    (sap, sessions)
+}
+
+/// The lines of one row section of a delete report: its header up to the next header or summary.
+fn row_output(stdout: &str, name: &str) -> String {
+    let header = format!(" {name} ==");
+    let mut lines = stdout
+        .lines()
+        .skip_while(|line| !(line.starts_with("== ") && line.ends_with(&header)));
+
+    lines.next();
+
+    lines
+        .take_while(|line| !line.starts_with("== ") && !line.starts_with("SUMMARY:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_remains_batch_runs_once_and_prints_the_run_lines_and_the_remains_of_each_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.display().to_string();
+    let (inc_a, inc_b) = (method_include("ZCL_A"), method_include("ZCL_B"));
+    let lines = vec![
+        format!("REMOVED {inc_a}"),
+        format!("NOT_REMOVED {inc_b}: RS_DELETE_PROGRAM sy-subrc 4 message SR 001"),
+    ];
+    let (sap, mut sessions) = remains_sap(&["ZCL_A", "ZCL_B"], &["ZCL_B"], &lines);
+    let simulated = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &[
+            "--simulate",
+            "CLAS:zcl_a",
+            "CLAS:zcl_b",
+            "--remains",
+            "--plan",
+            &plan_arg,
+        ],
+    );
+
+    assert_eq!(
+        simulated.code, 0,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+    assert!(
+        simulated.stdout.contains(&format!("WILL REMOVE {inc_a}")),
+        "{}",
+        simulated.stdout
+    );
+    assert_eq!(sap.borrow().posts, 0, "a simulate sends no POST");
+
+    let real = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &["CLAS:zcl_a", "CLAS:zcl_b", "--remains", "--plan", &plan_arg],
+    );
+
+    assert_eq!(real.code, 1, "{} {}", real.stdout, real.stderr);
+    assert_eq!(sap.borrow().posts, 1, "one classrun POST");
+    let row_a = row_output(&real.stdout, "ZCL_A");
+    let row_b = row_output(&real.stdout, "ZCL_B");
+
+    assert!(
+        row_a.contains(&format!("REMOVED {inc_a}")) && row_a.contains("DELETE: DELETED"),
+        "{row_a}"
+    );
+    assert!(!row_a.contains(&inc_b), "{row_a}");
+    assert!(
+        row_b.contains(&format!("NOT_REMOVED {inc_b}"))
+            && row_b.contains(&format!(
+                "CLAS ZCL_B is half-deleted: 1 class-pool includes ({inc_b})"
+            )),
+        "{row_b}"
+    );
+}
+
+#[test]
+fn a_remains_plan_with_a_changed_second_row_hash_runs_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.display().to_string();
+    let (sap, mut sessions) = remains_sap(&["ZCL_A", "ZCL_B"], &[], &[]);
+    let simulated = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &[
+            "--simulate",
+            "CLAS:zcl_a",
+            "CLAS:zcl_b",
+            "--remains",
+            "--plan",
+            &plan_arg,
+        ],
+    );
+
+    assert_eq!(
+        simulated.code, 0,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+
+    let text = fs::read_to_string(&plan).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let hash = parsed["objects"][0][2].as_str().unwrap().to_owned();
+    let at = text.rfind(&hash).expect("the batch hash in the plan");
+    let changed = format!(
+        "{}{}{}",
+        &text[..at],
+        "b".repeat(64),
+        &text[at + hash.len()..]
+    );
+
+    fs::write(&plan, changed).unwrap();
+
+    let real = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &["CLAS:zcl_a", "CLAS:zcl_b", "--remains", "--plan", &plan_arg],
+    );
+
+    assert_eq!(real.code, 1, "{} {}", real.stdout, real.stderr);
+    assert_eq!(sap.borrow().posts, 0, "a changed row hash runs nothing");
+    let row_a = row_output(&real.stdout, "ZCL_A");
+
+    assert!(
+        row_a.contains("Plan changed since simulate; simulate again"),
+        "{row_a}"
+    );
+}
+
+#[test]
+fn remains_refuses_a_row_that_is_not_clas_in_the_simulate_and_the_plan_in_the_delete() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.display().to_string();
+    let inc_a = method_include("ZCL_A");
+    let (sap, mut sessions) = remains_sap(&["ZCL_A"], &[], &[]);
+    let simulated = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &[
+            "--simulate",
+            "CLAS:zcl_a",
+            "INTF:zif_x",
+            "--remains",
+            "--plan",
+            &plan_arg,
+        ],
+    );
+
+    assert_eq!(
+        simulated.code, 1,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+    let expected = "== INTF ZIF_X ==\nERROR: cannot read INTF ZIF_X: --remains removes only \
+                    the remains of a half-deleted CLAS or PROG; INTF ZIF_X is not a CLAS or PROG \
+                    row\nDELETE_SIM: REJECTED\n";
+
+    assert!(simulated.stdout.contains(expected), "{}", simulated.stdout);
+    assert!(
+        simulated.stdout.contains(&format!("WILL REMOVE {inc_a}")),
+        "{}",
+        simulated.stdout
+    );
+    assert_eq!(sap.borrow().posts, 0);
+
+    // The same simulate without the non-CLAS row: the batch sends exactly the same requests.
+    let baseline_dir = tempfile::tempdir().unwrap();
+    let baseline_plan = baseline_dir.path().join("plan.json").display().to_string();
+    let (baseline_sap, mut baseline_sessions) = remains_sap(&["ZCL_A"], &[], &[]);
+    let baseline = run_delete(
+        &mut baseline_sessions,
+        baseline_dir.path(),
+        false,
+        &[
+            "--simulate",
+            "CLAS:zcl_a",
+            "--remains",
+            "--plan",
+            &baseline_plan,
+        ],
+    );
+
+    assert_eq!(baseline.code, 0, "{} {}", baseline.stdout, baseline.stderr);
+    assert_eq!(baseline_sap.borrow().posts, 0);
+    assert_eq!(
+        sap.borrow().log.len(),
+        baseline_sap.borrow().log.len(),
+        "the non-CLAS row adds no request"
+    );
+    assert_eq!(
+        sap.borrow().previewed,
+        baseline_sap.borrow().previewed,
+        "the non-CLAS row adds no preview"
+    );
+    assert_eq!(
+        sessions.adt_calls, baseline_sessions.adt_calls,
+        "the non-CLAS row opens no ADT session"
+    );
+
+    let logged = sap.borrow().log.len();
+    let previews = sap.borrow().previews;
+    let real = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &["CLAS:zcl_a", "INTF:zif_x", "--remains", "--plan", &plan_arg],
+    );
+
+    assert_eq!(real.code, 2, "{} {}", real.stdout, real.stderr);
+    assert_eq!(
+        real.stderr.trim_end(),
+        "STOP: plan does not match the arguments (conn/objects/--tr); simulate again"
+    );
+    assert_eq!(real.stdout, "");
+    assert_eq!(sap.borrow().posts, 0);
+    assert_eq!(
+        sap.borrow().log.len(),
+        logged,
+        "the real delete adds no request"
+    );
+    assert_eq!(
+        sap.borrow().previews,
+        previews,
+        "the real delete adds no preview"
+    );
+
+    // After both calls, no request, preview or classrun source names the non-CLAS row in any case.
+    for (_, line) in &sap.borrow().log {
+        assert!(
+            !line.to_ascii_uppercase().contains("ZIF_X"),
+            "no request names the non-CLAS row: {line}"
+        );
+    }
+    for body in &sap.borrow().previewed {
+        assert!(
+            !body.to_ascii_uppercase().contains("ZIF_X"),
+            "no preview names the non-CLAS row: {body}"
+        );
+    }
+    for source in &sap.borrow().posted {
+        assert!(
+            !source.to_ascii_uppercase().contains("ZIF_X"),
+            "no classrun source names the non-CLAS row"
+        );
+    }
+}
+
+/// A transport whose data previews fail before they leave the process while `down` is set, as
+/// when the route is down; every other request reaches the fake.
+struct UnsentPreviews {
+    inner: Box<dyn SadtTransport>,
+    down: Rc<Cell<bool>>,
+    unsent: Rc<RefCell<Vec<String>>>,
+}
+
+impl UnsentPreviews {
+    fn refuse_preview(&mut self, request: &Request) -> Option<Result<Response, TransportError>> {
+        if !self.down.get() || !request.uri.starts_with("/sap/bc/adt/datapreview") {
+            return None;
+        }
+
+        self.unsent
+            .borrow_mut()
+            .push(String::from_utf8_lossy(&request.body).into_owned());
+
+        Some(Err(TransportError::PreSendConnectivity(
+            "route down (probe)".to_owned(),
+        )))
+    }
+}
+
+impl SadtTransport for UnsentPreviews {
+    fn request(&mut self, request: Request) -> Result<Response, TransportError> {
+        if let Some(refused) = self.refuse_preview(&request) {
+            return refused;
+        }
+
+        self.inner.request(request)
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        self.inner.close()
+    }
+
+    // The fake SAP is stateful (`new_sap(true, ...)`), but its preview replies lack the marker
+    // HttpTransport reads; the test transport states the capability directly.
+    fn stateful_supported(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    fn supports_request_timeout(&self) -> bool {
+        self.inner.supports_request_timeout()
+    }
+
+    fn request_within(
+        &mut self,
+        request: Request,
+        limit: Duration,
+    ) -> Result<Response, TransportError> {
+        if let Some(refused) = self.refuse_preview(&request) {
+            return refused;
+        }
+
+        self.inner.request_within(request, limit)
+    }
+}
+
+/// Factories that count the ADT and RFC opens and share the preview failure switch and bodies.
+struct UnsentSessions {
+    sap: Shared,
+    down: Rc<Cell<bool>>,
+    unsent: Rc<RefCell<Vec<String>>>,
+    adt_calls: usize,
+    rfc_calls: usize,
+    cancel: CancelFlag,
+}
+
+impl Factories for UnsentSessions {
+    fn adt(&mut self, _: &Connection) -> Opened {
+        self.adt_calls += 1;
+
+        Ok(Box::new(UnsentPreviews {
+            inner: http_session(&self.sap)?,
+            down: self.down.clone(),
+            unsent: self.unsent.clone(),
+        }))
+    }
+
+    fn rfc(&mut self, _: &Connection) -> Opened {
+        self.rfc_calls += 1;
+
+        rfc_session(&self.sap)
+    }
+
+    fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
+        panic!("a delete probes no library")
+    }
+
+    fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> {
+        panic!("a delete pings nothing")
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        self.cancel.clone()
+    }
+}
+
+/// `run_delete` on these factories, over a connection that carries ADT and RFC parameters.
+fn run_unsent(sessions: &mut UnsentSessions, directory: &Path, args: &[&str]) -> Exit {
+    let mut full = vec!["abapreach".to_owned(), "delete".to_owned()];
+
+    full.extend(args.iter().map(|argument| (*argument).to_owned()));
+    full.extend(["--conn".to_owned(), "DEV_100".to_owned()]);
+
+    run(full, env(directory, true), sessions)
+}
+
+/// The four gate previews that failed before leaving the process: each one once, the TADIR read
+/// first.
+fn assert_unsent_previews(unsent: &[String]) {
+    assert_eq!(unsent.len(), 4, "four gate previews: {unsent:?}");
+
+    let distinct: BTreeSet<&str> = unsent.iter().map(String::as_str).collect();
+
+    assert_eq!(distinct.len(), 4, "no preview is sent twice: {unsent:?}");
+    assert!(
+        unsent[0].contains(" FROM TADIR WHERE "),
+        "the TADIR read comes first: {}",
+        unsent[0]
+    );
+}
+
+#[test]
+fn a_remains_preview_that_never_left_the_process_rejects_the_row_and_never_falls_back_to_rfc() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.display().to_string();
+    let plan2 = directory.path().join("plan2.json");
+    let plan2_arg = plan2.display().to_string();
+    let (sap, _) = remains_sap(&["ZCL_A"], &[], &[]);
+    let down = Rc::new(Cell::new(false));
+    let unsent = Rc::new(RefCell::new(Vec::new()));
+    let mut sessions = UnsentSessions {
+        sap: sap.clone(),
+        down: down.clone(),
+        unsent: unsent.clone(),
+        adt_calls: 0,
+        rfc_calls: 0,
+        cancel: CancelFlag::new(),
+    };
+    let healthy = run_unsent(
+        &mut sessions,
+        directory.path(),
+        &["--simulate", "CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+    );
+
+    assert_eq!(healthy.code, 0, "{} {}", healthy.stdout, healthy.stderr);
+    assert!(plan.exists(), "a valid plan file exists");
+
+    down.set(true);
+
+    // The real delete runs the gate again; every preview fails before it is sent.
+    let adt_before = sessions.adt_calls;
+    let previews_before = sap.borrow().previews;
+
+    unsent.borrow_mut().clear();
+
+    let real = run_unsent(
+        &mut sessions,
+        directory.path(),
+        &["CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+    );
+
+    assert_eq!(real.code, 1, "{} {}", real.stdout, real.stderr);
+
+    let expected = "== CLAS ZCL_A ==\nERROR: the check before the run failed for CLAS ZCL_A: \
+                    TADIR pre-send connectivity failure: route down (probe); nothing ran\n\
+                    DELETE: REJECTED\n";
+
+    assert!(real.stdout.contains(expected), "{}", real.stdout);
+    assert_eq!(sessions.adt_calls, adt_before + 1, "one ADT session open");
+    assert_eq!(sessions.rfc_calls, 0, "no RFC fallback over RFC parameters");
+    assert_eq!(sap.borrow().posts, 0, "no classrun POST");
+    assert_eq!(
+        sap.borrow().previews,
+        previews_before,
+        "no preview reaches the fake"
+    );
+    assert!(!real.stderr.contains("NOTE:"), "{}", real.stderr);
+    assert_unsent_previews(&unsent.borrow());
+
+    // The simulate reads the gate from the start and rejects the same row.
+    let adt_before = sessions.adt_calls;
+    let previews_before = sap.borrow().previews;
+
+    unsent.borrow_mut().clear();
+
+    let simulated = run_unsent(
+        &mut sessions,
+        directory.path(),
+        &[
+            "--simulate",
+            "CLAS:zcl_a",
+            "--remains",
+            "--plan",
+            &plan2_arg,
+        ],
+    );
+
+    assert_eq!(
+        simulated.code, 1,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+
+    let expected = "== CLAS ZCL_A ==\nERROR: TADIR pre-send connectivity failure: route down \
+                    (probe)\nDELETE_SIM: REJECTED\n";
+
+    assert!(simulated.stdout.contains(expected), "{}", simulated.stdout);
+    assert_eq!(sessions.adt_calls, adt_before + 1, "one ADT session open");
+    assert_eq!(sessions.rfc_calls, 0, "no RFC fallback over RFC parameters");
+    assert_eq!(sap.borrow().posts, 0, "no classrun POST");
+    assert_eq!(
+        sap.borrow().previews,
+        previews_before,
+        "no preview reaches the fake"
+    );
+    assert!(!simulated.stderr.contains("NOTE:"), "{}", simulated.stderr);
+    assert_unsent_previews(&unsent.borrow());
+}
+
+// The run policy of the connection: a `--remains` batch is refused before the option rules and
+// before any connection, while a delete without `--remains` keeps its path.
+
+/// The same server as `env`, with the run policy off.
+fn run_delete_run_off(sessions: &mut Sessions, directory: &Path, args: &[&str]) -> Exit {
+    run_delete_run_off_with(sessions, directory, args, false)
+}
+
+/// As `run_delete_run_off`, with `insecure` adding the ADT flag whose warning a command on this
+/// connection prints.
+fn run_delete_run_off_with(
+    sessions: &mut Sessions,
+    directory: &Path,
+    args: &[&str],
+    insecure: bool,
+) -> Exit {
+    let environment = env(directory, false);
+    let path = directory.join("connections.json");
+    let adt = if insecure {
+        r#","adt":{"insecure":true}"#
+    } else {
+        ""
+    };
+
+    fs::write(
+        &path,
+        format!(
+            r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"runner_prefix":"YTEST_ABAPREACH_RUN_"{adt},"policies":{{"run":"off"}}}}]}}"#
+        ),
+    )
+    .unwrap();
+
+    let mut full = vec!["abapreach".to_owned(), "delete".to_owned()];
+
+    full.extend(args.iter().map(|argument| (*argument).to_owned()));
+    full.extend(["--conn".to_owned(), "DEV_100".to_owned()]);
+
+    run(full, environment, sessions)
+}
+
+#[test]
+fn remains_with_run_off_stops_the_simulate_and_the_delete_before_any_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.display().to_string();
+    let missing = directory.path().join("missing.json");
+    let missing_arg = missing.display().to_string();
+    let broken = directory.path().join("broken.json");
+    let broken_arg = broken.display().to_string();
+    let (sap, mut sessions) = remains_sap(&["ZCL_A"], &[], &[]);
+
+    fs::write(&broken, "{not json").unwrap();
+
+    let simulated = run_delete(
+        &mut sessions,
+        directory.path(),
+        false,
+        &["--simulate", "CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+    );
+
+    assert_eq!(
+        simulated.code, 0,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+    assert!(plan.exists(), "a valid plan file exists");
+
+    let bytes = fs::read(&plan).unwrap();
+    let adt_calls = sessions.adt_calls;
+    let logged = sap.borrow().log.len();
+    let nine_rows: Vec<String> = (1..=9).map(|index| format!("CLAS:zcl_{index}")).collect();
+    let mut nine: Vec<&str> = nine_rows.iter().map(String::as_str).collect();
+
+    nine.extend(["--remains", "--plan", plan_arg.as_str()]);
+
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["--simulate", "CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+        vec!["CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+        vec![
+            "CLAS:zcl_a",
+            "--remains",
+            "--owner",
+            "CLAS",
+            "--plan",
+            &plan_arg,
+        ],
+        nine,
+        vec!["CLAS:zcl_a", "--remains", "--plan", &missing_arg],
+        vec!["CLAS:zcl_a", "--remains", "--plan", &broken_arg],
+    ];
+
+    for case in &cases {
+        for attempt in 1..=2 {
+            let exit = run_delete_run_off(&mut sessions, directory.path(), case);
+
+            assert_eq!(
+                exit.code, 2,
+                "{case:?} attempt {attempt}: {} {}",
+                exit.stdout, exit.stderr
+            );
+            assert_eq!(
+                exit.stderr.trim_end(),
+                "STOP: run is off for DEV_100 (policy run)",
+                "{case:?} attempt {attempt}"
+            );
+            assert_eq!(exit.stdout, "", "{case:?} attempt {attempt}");
+        }
+    }
+
+    for case in [
+        vec!["--simulate", "CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+        vec!["CLAS:zcl_a", "--remains", "--plan", &plan_arg],
+    ] {
+        let insecure = run_delete_run_off_with(&mut sessions, directory.path(), &case, true);
+
+        assert_eq!(
+            insecure.code, 2,
+            "{case:?}: {} {}",
+            insecure.stdout, insecure.stderr
+        );
+        assert_eq!(
+            insecure.stderr.trim_end(),
+            "STOP: run is off for DEV_100 (policy run)",
+            "{case:?}"
+        );
+        assert_eq!(
+            insecure.stdout, "",
+            "{case:?}: the insecure connection warning stays off"
+        );
+    }
+
+    assert_eq!(sessions.adt_calls, adt_calls, "no ADT session opened");
+    assert_eq!(sessions.rfc_calls, 0, "no RFC session opened");
+    assert_eq!(sap.borrow().log.len(), logged, "no SAP request sent");
+    assert_eq!(sap.borrow().posts, 0, "no classrun POST");
+    assert_eq!(
+        fs::read(&plan).unwrap(),
+        bytes,
+        "the plan file is untouched"
+    );
+    assert!(!missing.exists(), "no plan file is written");
+}
+
+#[test]
+fn a_delete_without_remains_keeps_its_path_when_run_is_off() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.display().to_string();
+    let sap = sap_with(true);
+
+    answering_tran(&sap);
+
+    let mut sessions = Sessions {
+        sap: sap.clone(),
+        adt_ok: usize::MAX,
+        adt_calls: 0,
+        rfc_calls: 0,
+        cancel: CancelFlag::new(),
+        adt_error: None,
+    };
+    let simulated = run_delete_run_off(
+        &mut sessions,
+        directory.path(),
+        &["--simulate", "DTEL:zdtel", "--plan", &plan_arg],
+    );
+
+    assert_eq!(
+        simulated.code, 0,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+    assert!(
+        simulated.stdout.contains("DELETE_SIM: SIMULATED_OK"),
+        "{}",
+        simulated.stdout
+    );
+
+    let real = run_delete_run_off(
+        &mut sessions,
+        directory.path(),
+        &["DTEL:zdtel", "--plan", &plan_arg],
+    );
+
+    assert_eq!(real.code, 0, "{} {}", real.stdout, real.stderr);
+    assert!(real.stdout.contains("DELETE: DELETED"), "{}", real.stdout);
+    assert_eq!(sap.borrow().posts, 2, "one classrun POST per command");
 }

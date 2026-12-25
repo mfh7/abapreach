@@ -272,6 +272,9 @@ A4H_001
  +------ SID: servers[].systemId, in upper case
 ```
 
+`<SID>` is the `id` of the server when it has one, and `systemId` otherwise; see
+[Two systems with the same SID](#two-systems-with-the-same-sid).
+
 `--conn` accepts the SID in either case; `systemId` in the file must be upper case. An entry
 that is not upper case, such as `dev` or `Dev`, stops the load at that entry. For example, the
 CLI exits with code 2 and prints:
@@ -280,8 +283,10 @@ CLI exits with code 2 and prints:
 STOP: /example/connections.json: systemId dev in servers[1] must be upper case
 ```
 
-Each `systemId` must also be unique, so ABAPReach stops loading the file at the second entry
-with the same `systemId`. For example:
+The `id` of each server, or its `systemId` when it has no `id`, must also be unique, so
+ABAPReach stops loading the file at the second entry with the same one. Two servers with the
+same SID need an `id`; see [Two systems with the same SID](#two-systems-with-the-same-sid).
+For example:
 
 ```text
 STOP: /example/connections.json: duplicate systemId DEV in servers[0] and servers[1]
@@ -289,6 +294,51 @@ STOP: /example/connections.json: duplicate systemId DEV in servers[0] and server
 
 The MCP server re-reads the file and returns the same `STOP:` message on the next call
 that looks up a connection.
+
+### Two systems with the same SID
+
+Two landscapes can each have a system with the same SID. To keep both in one file, give one of
+the servers an `id`. The `id` takes the place of `systemId` in the connection ID, in the
+credential keys and in the SAProuter key. It also names the server in the MCP policies and in
+the connection lists of the MCP tools. `systemId` stays the SID of the system:
+
+```json
+{
+  "servers": [
+    {
+      "systemId": "S4D",
+      "host": "s4d.example.com",
+      "port": 443,
+      "clients": ["100"],
+      "rfc": {"ashost": "s4d.example.com", "sysnr": "00"}
+    },
+    {
+      "systemId": "S4D",
+      "id": "BSIM-S4D",
+      "host": "s4d.bsim.example.com",
+      "port": 443,
+      "clients": ["100"],
+      "rfc": {"ashost": "s4d.bsim.example.com", "sysnr": "00"}
+    }
+  ]
+}
+```
+
+The second server is `--conn BSIM-S4D_100`, with the keys `BSIM-S4D_100_USER`,
+`BSIM-S4D_100_PASS` and `BSIM-S4D_SAPROUTER`. An `id` is one or more upper-case letters,
+digits, `_` and `-`; any other value stops the load. `"id": null` is the same as no `id`. The
+`id` of each server, or its `systemId` when it has no `id`, must be unique, so an `"id": "S4D"`
+next to the first server above stops the load:
+
+```text
+STOP: /example/connections.json: duplicate id or systemId S4D in servers[0] and servers[1]
+```
+
+A POSIX shell cannot export a key with `-`: zsh, sh and bash refuse the name in `export`. Put
+the credentials of such a server in `connections.local.json`. Windows was not checked.
+
+For an `id` that starts with `-`, use `--conn=-ALT_100`, because `--conn -ALT_100` reads as a
+flag without its value. The cleanup commands ABAPReach prints use that form for such an ID.
 
 Example `connections.json` for an ADT HTTP and RFC-capable system:
 
@@ -457,6 +507,8 @@ refuses to overwrite an existing output file unless you add `--force`. Keep
 that hash for a later `--base` check. The hash is ABAPReach's normalized
 content hash; do not substitute a hash produced by an unrelated file utility.
 
+Use `read <KIND> <NAME> <OUT> --version <id>` to [read an old version](#read-an-old-version).
+
 The successful output has this shape (values below are illustrative):
 
 ```text
@@ -490,8 +542,9 @@ permissions of its own.
 
 ## Syntax check
 
-`deploy --simulate` is the ABAPReach syntax check. It sends your source to the SAP syntax check,
-saves nothing and then tries to release the lock. ABAPReach has no separate check command.
+`deploy --simulate` checks one source file against one existing object in SAP. It saves nothing
+and then tries to release the lock. Use [`check <DIR>`](#check-a-directory) to check the
+source files below a directory.
 
 ```sh
 ./target/release/abapreach deploy PROG ZDEMO ./ZDEMO.abap --simulate --conn A4H_001
@@ -598,6 +651,190 @@ ADT HTTP and RFC run the same check and print the same lines. A deploy without `
 the messages of the activation in the same form (`E row N: <text>`). For the DDIC types and `TRAN`,
 `--simulate` works another way: it creates and deletes a temporary class in `$TMP`; see
 [DDIC objects and transaction codes](#ddic-objects-and-transaction-codes).
+
+### Check a directory
+
+`check` sends local `.abap` files to SAP for a syntax check. It takes no lock, writes no source
+and creates no object, so you can use it as a test command in a CI job or for a coding agent.
+
+```sh
+abapreach check ./src --conn A4H_001
+```
+
+The command walks the directory and its subdirectories. It does not enter subdirectories whose
+names start with `.` or follow symbolic links to files or directories. It considers only names
+ending in lowercase `.abap`. Files such as `x.prog.ABAP` and `.xml` files are not read or counted.
+
+| File name | SAP source |
+| :--- | :--- |
+| `<name>.prog.abap` | Program |
+| `<name>.intf.abap` | Interface |
+| `<name>.clas.abap` | Main source of a class |
+| `<name>.clas.locals_def.abap` | Local definitions include |
+| `<name>.clas.locals_imp.abap` | Local implementations include |
+| `<name>.clas.macros.abap` | Macros include |
+| `<name>.clas.testclasses.abap` | Test classes include |
+
+The suffixes in the table must be lowercase. `<name>` can be in any case: ABAPReach converts it to
+uppercase and replaces `#` with `/`. The object must already exist in SAP. ABAPReach sends all
+files for one class in one request. It assigns a message to the file whose SAP source URI is a
+prefix of the message location. Without a match, the message goes to the main source, or to the
+first file in path order if there is no main source file.
+
+For other `.abap` names, ABAPReach reads the source to find a declaration: `REPORT` or `PROGRAM`,
+`CLASS <name> DEFINITION PUBLIC` (the main source of a global class), `INTERFACE <name> PUBLIC`,
+or `FUNCTION <name>`. Without a map entry, a `<fg>.fugr.<...>.abap` file must declare a function
+module; other objects in these files are skipped. ABAPReach checks a function module under the
+function group found in SAP and converts its `*"` header in memory, leaving the local file alone.
+For a `<fg>.fugr.<fm>.abap` file, the function group in the name must match SAP's.
+
+`SKIPPED <file>: <reason>` means no check is attempted for that file:
+
+- `cannot tell the object from the source; a class include or an include program needs --map`
+  means there is no suitable declaration for the file. `the source declares more than one object`
+  means there is more than one distinct object, so the command cannot choose one.
+- `cannot read: <error>` means a file with an unrecognized abapGit name could not be read as UTF-8.
+- `file name is not UTF-8` applies to a non-UTF-8 directory name or a non-UTF-8 name ending in
+  `.abap`. Each counts as one file. ABAPReach does not enter that directory and ignores other
+  non-UTF-8 names that do not end in `.abap`.
+
+#### Map a file to an object
+
+Use `abapreach check ./src --map objects.txt --conn A4H_001` to override how a file is matched to
+an object. Write one entry per line in the UTF-8 map file:
+
+```text
+<path>.abap <KIND> <NAME> [<include>]
+```
+
+Use `PROG`, `CLAS`, `INTF` or `FUNC`. Only `CLAS` takes `<include>`: `CCDEF`, `CCIMP`, `CCMAC`
+or `CCAU` for local definitions, local implementations, macros or test classes, respectively.
+Blank lines are ignored. Use the exact path on disk relative to the checked directory, with `/`
+as the separator, not the path as printed in the output. A map entry cannot name a path that is
+not UTF-8, contains a line feed, starts with whitespace, or contains `.abap` followed by
+whitespace before the end of the path. A bad line stops the command with exit 2 before it connects.
+
+#### Check an include program
+
+For a `.prog.abap` file or a file mapped as `PROG` without a `REPORT` or `PROGRAM` declaration,
+ABAPReach makes up to three extra GET requests before the syntax check to identify the object and
+look up an include's context. It checks the include under the first usable program in name order,
+or, if there is none, the first usable function group in name order. Names must contain only
+`A-Z`, `0-9` and `_` after conversion to uppercase. If neither is usable, the file is `UNCHECKED`.
+`check` has no `--main` option.
+
+For a namespaced include, `check` sends no request, marks the file `UNCHECKED`, and continues
+with the other files.
+
+#### Read the directory results
+
+Stdout has one block per file, sorted by relative path, with `/` as the separator. For a checked
+file, SAP messages come before `OK <file>` or `ERROR <file>`. The message formats are
+`E row N: <text>`, `W row N: <text>` and `I row N: <text>`; see [Read the result](#read-the-result)
+for `N`. Only an `E` makes a file `ERROR`. The messages come from SAP, so even an unchanged SAP
+standard object can show `ERROR`.
+
+When checking an include program, ABAPReach omits `W` and `I` messages from other objects. An
+error from another object prints as `E <OBJECT> row N: <text>` and makes the include file `ERROR`.
+This rule applies only when the message location contains a `/source/main` path for another object.
+Messages without such a path use the usual format.
+
+After 100 messages for a file, the line `... <n> more messages not shown` stands for the rest.
+Omitted errors still make the file fail.
+ABAPReach replaces control characters and Unicode line and paragraph separators with spaces in
+per-file output. It displays invalid UTF-8 in names as `U+FFFD`. The last line counts skipped
+files too: `SUMMARY: <n> files, <e> with errors, <u> unchecked`.
+
+```text
+OK report-copy.abap
+E ZEXAMPLE row 4: <text>
+ERROR zexample_top.prog.abap
+SKIPPED zexample_top_copy.abap: cannot tell the object from the source; a class include or an include program needs --map
+UNCHECKED zorphan.prog.abap: the include has no main program
+SUMMARY: 4 files, 1 with errors, 1 unchecked
+```
+
+`UNCHECKED <file>: <reason>` means the file has no syntax verdict. If a file cannot be sent, the
+command leaves all files for its object unchecked so SAP does not check a class with a part missing.
+
+| Reason before sending a request | When it applies |
+| :--- | :--- |
+| `cannot read: <error>` | ABAPReach could not read a file matched by an abapGit name or a map entry as UTF-8. |
+| `source file is empty` | Nothing remains after normalizing the source. |
+| `line <n> length <length> > 255 characters (no automatic wrap)` | A line exceeds 255 characters after removing its trailing carriage return and spaces. |
+| `same object file as <path>` | Another file maps to the same source or include. |
+| `<path> of the same object is not checked` | Another file for this object cannot be sent. |
+| `a namespaced CLAS name has no verified source path yet: <NAME>` | The class is namespaced. Interfaces and function modules give the same reason with `INTF` or `FUNC`. |
+| `a namespaced include has no verified source path yet: <NAME>` | A program file or a `PROG` map entry has a namespaced name, and its source does not identify one program: it has no `REPORT` or `PROGRAM` declaration, or it declares more than one object. |
+
+An invalid or too-long object name also leaves the object unchecked. Once SAP answers, the reason
+can be one of these:
+
+| Reason after a reply | When it applies |
+| :--- | :--- |
+| `object does not exist` | SAP marks the check `notProcessed` and its reason contains `does not exist`. ABAPReach does not create a temporary object. |
+| `not processed: <text>` | SAP reports that it did not process the check for another reason. |
+| `the check answered HTTP <n>` | The reply had a status other than 200. The command continues checking other objects. |
+| `unreadable reply` | The include context reply or syntax check reply did not pass the XML checks. A syntax check reply must have at least one report, with status `processed` or `notProcessed`, and every message must be `E`, `W` or `I`. |
+| `the reply is larger than 4194304 bytes` | ABAPReach reads the whole reply before applying this limit to parsing. |
+| `cannot resolve the function group of <NAME>: HTTP <n>` or `cannot resolve the function group of <NAME>: the search returned no reference` | SAP did not return a usable function group. |
+| `search response is not UTF-8: <error>` or `cannot parse the search response: <error>` | ABAPReach could not read the function group search reply. |
+| `the file name says function group <FG>, but <NAME> is in <GROUP>` | The name of the function module file disagrees with SAP. |
+| `cannot resolve PROG <NAME>: HTTP <n>` or `cannot read the main programs of include <NAME>: HTTP <n>` | SAP returned an unexpected status during an include lookup. |
+| `the include has no main program` or `the include has no usable main program` | SAP returned no context references, or none that `check` can use. |
+
+| Reason when a request stops the run | When it applies |
+| :--- | :--- |
+| `the check failed: <reason>` | A syntax check request failed after sending or after an earlier reply. The reason is `no answer`, `not authorized`, `HTTP <n>` or `request failed`. |
+| `the check failed: the include lookup failed` | An include lookup request fails and stops the run. A lost GET reply always stops the run; a failure before sending can allow fallback as described below. |
+| `the check failed: the function group search failed` | The search request fails and stops the run, for example if the reply is lost after an earlier reply. |
+| `the check failed: not authorized` | A lookup fails authorization after an earlier reply. |
+| `not checked: the connection failed` | A failed request stopped the run before this object could be sent. |
+
+When a failed request stops the run, the command does not resend it or switch backends. Files
+that need no request keep their own reason, and the run still prints its summary.
+
+| Exit | Meaning |
+| :---: | :--- |
+| 0 | No `ERROR` or `UNCHECKED` files. `SKIPPED` never changes the exit code. An empty directory prints `SUMMARY: 0 files, 0 with errors, 0 unchecked`. |
+| 1 | At least one `ERROR`, even if other files are `UNCHECKED`. |
+| 2 | At least one `UNCHECKED` and no `ERROR`, a command-line usage error, a refusal before checking, or backend attempts that end without a result. |
+
+Since 0.19.1, files without a recognized abapGit name can be matched by their contents. A run that
+used to exit 0 can now exit 1 or 2 if one of those files gets `ERROR` or `UNCHECKED`. If such a
+file's contents aren't UTF-8, it still reports `SKIPPED` and does not affect the exit code.
+
+For example, an unreadable starting directory gives `STOP: cannot read <DIR>/: <error>` on stderr.
+This line shows the path without replacing control characters. When there is an object to send and
+ABAPReach refuses the backend before any request, stderr starts with `STOP: <message>`.
+
+If ADT HTTP is configured, ABAPReach tries it first. Otherwise it uses RFC SADT if configured.
+If RFC SADT is available, ABAPReach can fall back when ADT HTTP cannot connect or when the first
+syntax check request fails with a connectivity error before sending and no earlier request got
+a reply. An include lookup GET that fails with a connectivity error before sending also allows
+fallback if no earlier object got a reply. Replies to earlier GETs in the same lookup do not
+prevent it. For a function group search over ADT HTTP, a lost reply before any SAP answer also
+allows fallback. Stderr prints
+`NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT`.
+`--backend adt|rfc` selects one backend and disables fallback.
+
+When backend attempts produce no result, stdout has no `SUMMARY:` line. Stderr has
+`ERROR: <reason>` and the exit code is 2. This includes both backends failing before a result, a
+pinned backend failing before a result, or an authorization failure before the transport reports
+sending the first request. For example, a connection failure with `--backend adt` gives:
+
+```text
+ERROR: pre-send connectivity failure: <cause>
+NOTE: check cannot fall back after pre-send connectivity: --backend pins the backend
+```
+
+If no object needs a request, ABAPReach opens no SAP connection. This includes an empty directory or
+one with only skipped files and files that are unchecked before sending. The command keeps results
+in memory and prints them at the end. It saves no checkpoint, so a new run walks the directory
+again. An abrupt kill before cleanup prints no results and may leave a session open. Two runs can
+go at the same time: each uses its own session if needed and takes no lock.
+Beyond the source line and reply limits above, the command sets no limit on file count or tree size.
+The MCP server has no `check` tool.
 
 ## Other source objects
 
@@ -740,8 +977,74 @@ entry with a blank or missing id is skipped and counted in one stderr line, for 
   `rfc` block has no fallback: the command ends with the ADT `ERROR:` line,
   `NOTE: RFC SADT is not available for versions` and exit 1. `--backend adt` or `--backend rfc`
   pins one backend, and a pinned backend never falls back.
-- `versions` is a CLI command; the MCP server has no tool for it. It lists versions but does not
-  read the source of an old one; that is on the [roadmap](roadmap.md).
+- `versions` is a CLI command; the MCP server has no tool for it. Use `read --version` to
+  [read one of the listed versions](#read-an-old-version).
+
+## Read an old version
+
+`read <KIND> <NAME> <OUT> --version <id> --conn <ID>` writes the selected version from the
+`versions` list to `<OUT>` instead of the active source. For example, if the list for `ZDEMO`
+contains `00013`:
+
+```sh
+abapreach read PROG ZDEMO ./ZDEMO-00013.abap --version 00013 --conn A4H_001
+abapreach read PROG ZDEMO ./ZDEMO-00013.abap --version 00013 --diff --conn A4H_001 --force
+```
+
+The command reads the version list, then sends one `GET` for the selected source. It takes no lock
+and writes nothing to SAP. As with an active read, stdout shows `<n> lines -> <OUT>` followed by
+`hash <hash>`, here the hash of the version source. Use `--include` and `--fugr` as with `versions`.
+The same backend rules apply; see [List the versions of an object](#list-the-versions-of-an-object).
+
+`--version 99999` writes the inactive source and prints this warning on stderr, even with `--diff`:
+`W: version 99999 is the inactive version (not activated yet)`. The `versions` entry ends in
+` inactive`.
+
+- Copy the five-digit ID from `versions`. Other values get exit 2 with
+  `` a version is five digits as `versions` prints it, for example 00013 ``.
+- For types other than `PROG`, `FUNC`, `CLAS` and `INTF`, the command stops before connecting:
+  `STOP: --version applies only to PROG, FUNC, CLAS and INTF`.
+- `--lines` or `--main` stops before connecting:
+  `STOP: --version reads the whole source; it takes no --lines or --main`.
+- If `<OUT>` already exists, the command stops before connecting unless you use `--force`:
+  `STOP: <OUT> already exists; use --force to overwrite`.
+- If the version is not in the list, the command exits 1:
+  `ERROR: version <id> is not in the version list of <KIND> <NAME>`.
+  With `--include`, the label at the end is `<KIND> <NAME> <include>`.
+
+`--diff` requires `--version`. On its own it is a usage error (exit 2), before any connection or
+file write. With both options, stdout shows the two read lines, then a unified diff from the
+selected version to the active source, with headers `--- version <id>` and `+++ active` and
+three lines of context:
+
+```text
+--- version 00013
++++ active
+@@ -1,4 +1,4 @@
+-a
++A
+ b
+ c
+ d
+```
+
+If the sources match, the diff line is `DIFF: none`. The comparison ignores the same differences
+as the hash: a carriage return and trailing blanks at the end of a line, and empty lines at the
+end of the source. Either result exits 0 and writes the same version source to `<OUT>` as a read
+without `--diff`.
+
+If the active read fails, the command leaves `<OUT>` untouched and prints no diff. A `PROG`,
+`FUNC` or `INTF` source read that fails with an HTTP status error exits 1 with
+`ERROR: read <KIND> <NAME>: HTTP <status>`. If a `CLAS` source returns HTTP 500, ABAPReach reads the
+class structure. The command exits 1 and, if the structure returns 200, prints:
+`ERROR: read CLAS <NAME>: source unavailable (HTTP 500); the class exists but has no readable source yet (structure read: 200)`.
+With `--include`, that message has ` <include>` after the name.
+If the structure read returns HTTP 401, the message is `ERROR: authorization failed: HTTP 401`.
+For a status other than 200 and 401 the message is
+`ERROR: read CLAS <NAME>: object not found (source 500, structure <status>)`.
+
+The version and active reads use the same session over ADT HTTP or RFC SADT. `--diff` is a CLI
+option, and the MCP `abap_read_source` tool has no `version` argument.
 
 ## Read a table and delete objects
 
@@ -772,6 +1075,19 @@ abapreach delete PROG:ZEXAMPLE --plan delete.plan --conn A4H_001
 
 Add `--tr TRKORR` when the object is transportable. Delete has a reconciliation and recovery
 path; see [Deploy safety: Delete](deploy-safety.md#delete).
+
+To clean up a half-deleted class or program, simulate with `--remains` first. Use one kind
+(`CLAS` or `PROG`) per command, with up to 8 rows that pass the name and protected-object checks.
+Cleanup can remove inactive-only source in any package. It deletes a leftover object directory
+entry (`TADIR`) only in `$TMP` and only after the planned source cleanup succeeds. A class with
+just its directory entry is not supported. See
+[Remove leftover class or program data](deploy-safety.md#remove-leftover-class-or-program-data)
+for the checks and recovery steps.
+
+```text
+abapreach delete CLAS:ZCL_EXAMPLE --remains --simulate --plan remains.plan --conn A4H_001
+abapreach delete CLAS:ZCL_EXAMPLE --remains --plan remains.plan --conn A4H_001
+```
 
 To use ABAPReach from an AI assistant, see [MCP server](mcp.md).
 
@@ -1043,18 +1359,43 @@ session, so it includes the TLS connect and the logon, and the line says
 `(includes logon)`. Over RFC it is the time of the function call alone. Exit 0 when the system
 answered; otherwise the usual connection failure.
 
+`ping` and `doctor` compare the configured `systemId` with the SID the system reports, ignoring
+case. On a mismatch, `ping` prints `ERROR: systemId <configured> but the system answers <real>` on
+stderr and exits 1. `abap_ping` returns that line as an error result. With no SID, `ping` prints
+`W: SID not checked: <reason>` on stderr without changing its exit code. The reason is
+`no system id in the reply` or the reason the reading failed, such as
+`no /system/information on this release`. `doctor` puts the same error or warning on stdout after
+its `instance` line. A mismatch makes `doctor` exit 1; a missing SID does not fail the check. If
+the reading fails, `doctor` prints `instance unknown (<reason>)` before the warning.
+
 The 7.40 system has no `/system/information` (HTTP 404). `ping` over ADT HTTP then prints
 `instance unknown (no /system/information on this release)` and still exits 0; use
 `--backend rfc` to see the instance. HTTP 406 gives `instance unknown (HTTP 406)`. The host address
 and the database server of the reply are never printed.
 
-`ping` prints the instance name in clear, exactly as SAP reports it (`<host>_<SID>_<NN>`, with the
-host). `doctor` prints the same reading from the one session that answered, with the host masked:
+`ping` prints the instance name with the host, as SAP reports it (`<host>_<SID>_<NN>`).
+`doctor` prints the same reading from the one session that answered, with the host masked:
 `instance ***_<SID>_<NN>`, or `instance ***` for a name that does not have that form. A failed
 reading shows `instance unknown (<reason>)` in both and does not change the verdict of `doctor`.
 The reason is one of a fixed set: `no /system/information on this release`, `HTTP 406`, `HTTP <status>`, `request failed`, `no answer`, `not authorized` or `unreadable reply`; it is never the text
-of an error. Over MCP, `abap_ping` prints the name in clear like `ping`; see
+of an error. Over MCP, `abap_ping` prints the name with the host like `ping`; see
 [MCP](mcp.md#new-read-tools-0180).
+
+ABAPReach hides a configured secret (the password or the SAProuter route) in the values that
+`ping`, `doctor` and `abap_ping` print. Three rules apply:
+
+- A secret inside a value is replaced in place by `***` when the letter case matches exactly:
+  a kernel text `a secret-pw b` prints `kernel a *** b`.
+- A value that is a secret, or a part of one, prints as `***`, letter case ignored: `release ***`.
+  The host and the SID of the instance name follow this rule on their own. They also print `***`
+  when they overlap an occurrence of a secret in the name. A SID that is part of the password
+  gives `instance appx_***_00` and `system id ***`. The instance number is not tested on its own,
+  but the scrub of rule 1 still runs on the whole line. `doctor` already masks the host; when the
+  SID is masked too, its line is `instance ***`.
+- A value is cut at 64 characters after the scrub, so a name longer than that loses its end,
+  which can hold the SID and the number.
+
+The SID check above is not affected: it compares the SID as SAP reported it, before any masking.
 
 ## Inactive objects, activation and ABAP Unit
 
@@ -1131,6 +1472,33 @@ session may answer 404 for an object that exists, so with `--backend adt` (or wi
 way; `run CLAS` needs no stateful session and stays on ADT HTTP. The plan file of a run records the
 backend its simulate used, and the run keeps to it.
 
+## Create a transport request
+
+Use `create TR` to open a transport request for the SAP logon user over ADT HTTP. SAP assigns
+the request number. The command is available on the CLI only; the MCP create tool does not accept `TR`.
+
+```text
+abapreach create TR --text '<description>' --conn <id> (--package <pkg> | --customizing) [--simulate]
+```
+
+Replace `<id>` with your connection ID and use a description of at most 60 characters. Pass
+exactly one of `--package <pkg>` or `--customizing`. A workbench request needs `--package <pkg>`
+to name its package. A customizing request uses `--customizing` and takes no package.
+
+Start with `--simulate`. It prints `WILL CREATE TR` with the request type, owner and description,
+and sends no POST. Remove `--simulate` to create the request. A confirmed create prints
+`CREATE: TR <number> (workbench)` or `CREATE: TR <number> (customizing)` and exits 0.
+
+The CLI stops with `STOP` and exit 2 if you pass `--tr`, combine `--package` with `--customizing`,
+or supply an object name, `--fugr`, `--subc` or a `FILE` argument to `create TR`. Using
+`--customizing` with any other create kind also gives `STOP` and exit 2. If you pass neither
+`--package` nor `--customizing`, the CLI stops with `STOP: a workbench request needs --package <package>`
+and exits 2. The CLI checks for the missing option before sending any request, even with `--simulate`.
+
+`CREATE: REJECTED` and `CREATE: UNKNOWN` both exit 1. If the result is unknown or the command stops
+after sending the POST without printing a verdict, check SAP before rerunning. See
+[Deploy safety](deploy-safety.md#create-a-transport-request) for the recovery steps.
+
 ## DDIC objects and transaction codes
 
 Data elements (`DTEL`), domains (`DOMA`), tables (`TABL`: transparent tables and structures), table
@@ -1164,10 +1532,14 @@ abapreach read TEXT ZCL_DEMO ./ZCL_DEMO_TEXT.xml --owner CLAS --conn A4H_001
 
 ABAPReach looks for a program, a class and a function group of that name. If more than one exists,
 `read` stops with `TEXT <NAME> names more than one owner: <list>; give --owner`. `--owner PROG`,
-`CLAS` or `FUGR` picks one; it applies to a `TEXT` read only (`STOP: --owner applies only to TEXT`).
-If no object of that name exists, the result is `NOT_FOUND`. An existing object whose text pool is
-empty is not an error. `TEXT` is read only: `deploy`, `create` and `delete` refuse it, and the MCP
-server does not take it. The runner rules above apply to this read.
+`CLAS` or `FUGR` picks one; the flag applies only to `read TEXT`, `deploy TEXT --simulate`,
+`deploy TEXT`, `create TEXT` and `delete TEXT`. For other types, the CLI gives
+`STOP: --owner applies only to TEXT`. If no such object exists, `read TEXT` gives `NOT_FOUND`.
+An existing object whose text pool is empty is not an error. The runner rules above apply to this
+read. The MCP tools `abap_read_source`, `abap_simulate`, `abap_deploy`, `abap_create_simulate` and
+`abap_create` take [`TEXT`](mcp.md#text-pool-text), while the MCP delete tools refuse it.
+See [Deploy a text pool](#deploy-a-text-pool),
+[Create a text pool](#create-a-text-pool) and [Delete a text pool](#delete-a-text-pool).
 
 Starting with ABAPReach 0.18.2, if runner creation over RFC fails with
 `protocol error: RfcInvoke: An exception has occurred that was not caught. (RFC code 3)`,
@@ -1180,6 +1552,373 @@ If the same error happens twice, the rejection reason is
 [rejection output for each command](behavior-differences.md#sap-740-runner-creation).
 You no longer need to run commands one at a time to work around this error. Rerun the command only
 if it ends in a rejection.
+
+### Deploy a text pool
+
+`deploy TEXT <NAME> <FILE>` replaces the logon-language pool of the named program, class or
+function group. It removes rows absent from the file and leaves other languages alone.
+
+```sh
+abapreach read TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --conn A4H_001
+abapreach deploy TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --simulate --base HASH_FROM_READ --conn A4H_001
+abapreach deploy TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --base HASH_FROM_READ --tr DEVK900001 --conn A4H_001
+```
+
+Edit `ZEXAMPLE_REPORT_TEXT.xml`: change, add or remove `TEXTPOOL` rows. Keep the `abapGit` envelope
+and the eight leading blanks in a selection text. Use the `HASH` from `read TEXT` as
+`HASH_FROM_READ`. The simulation prints the hash of the same live rows as `live hash`.
+
+The `abapGit` envelope wraps `asx:abap`, with one `TEXTPOOL` element per row inside `TPOOL`.
+The row fields are `ID`, `KEY`, `ENTRY` and `LENGTH`. SAP looks up `<NAME>` as for `read TEXT`;
+the file names no object. A duplicate `ID` and `KEY` pair gives this rejection:
+`TEXT file has more than one row with the same ID and KEY`.
+
+`read TEXT` has no `Z` or `Y` prefix requirement. `deploy TEXT` uppercases the name and accepts
+only names starting with `Z` or `Y`. `deploy TEXT /UI2/SDTX FILE --simulate` exits 2 before connecting:
+
+```text
+STOP: write and delete accept only Z and Y names: /UI2/SDTX
+```
+
+Both modes refuse a file with no text rows before connecting (exit 2). A zero-byte file or one with
+only blank lines gives `STOP: XML file is empty`. XML with an empty pool, such as `<TPOOL/>` inside
+the `abapGit` envelope, gives:
+
+```text
+STOP: the file has no text rows; use delete TEXT to remove the pool
+```
+
+A row counts only at `ABAPGIT/ABAP/VALUES/TPOOL/TEXTPOOL` or `ABAP/VALUES/TPOOL/TEXTPOOL`, from the
+XML root. Stray `TEXTPOOL` elements and pools under an extra outer element do not count. No live
+SAP check has measured an empty `INSERT TEXTPOOL`, so deploy cannot remove a whole pool. The
+message names `delete TEXT`, which removes the pool; see [Delete a text pool](#delete-a-text-pool).
+
+`--simulate` stops after run 1 and writes no pool. Its unified diff compares the live rows with the
+file rows. A live row missing from the file appears as a `-` line:
+
+```text
+--- live
++++ file
+...
+live hash <hash>
+TEXT ZPROG: 1 row for program ZPROG in the logon language
+SIMULATED_OK
+```
+
+The info line uses `rows` for plural counts. An unchanged file prints `live hash <hash>` and
+`no changes`. Both results exit 0 if class cleanup succeeds. A program or class without a pool is
+compared with an empty pool. Simulation resolves no package or request; `--tr` stops it before
+connecting (exit 2):
+
+```text
+STOP: --tr does not apply to this operation
+```
+
+If `--base` differs from the current hash, the simulation stops after run 1 with exit 2:
+
+```text
+STOP: live changed: live hash <live> != --base <base>
+```
+
+A deploy that writes makes two runs in one temporary class without a pause. The CLI prints run 1's
+diff and `live hash` with the result of run 2 when the command ends. Review the diff with a separate
+`deploy TEXT <NAME> <FILE> --simulate`, then pass its `live hash` as `--base` on the deploy. Run 1
+repeats the simulation. A base mismatch gives the same `STOP:` line and prevents run 2. Without
+`--base`, the hash from run 1 becomes the base. An unchanged file ends run 1 without a write.
+
+Run 2 locks the program and, for a transportable package, records the pool on the request. It reads
+the pool under the lock and checks the base before `INSERT TEXTPOOL`. It reads the pool back and
+compares it with the file. A changed base stops the write before the insert (exit 2):
+
+```text
+STOP: Base changed since the diff was shown; run deploy again
+```
+
+A lock held by an edit in SE38 or SE80 prevents the write. A failed lock gives
+`Lock of TEXT <NAME> failed (rc=<n>): <SAP text>`. If no object has the name, the output is
+`REJECTED: TEXT <NAME>: no program, class or function group of that name`.
+Both `REJECTED: <reason>` and `PARTIAL: <reason>` print on stdout with exit 1.
+
+Use `--tr` only on the write. The owner's object directory entry (`TADIR`) gives its package.
+A package starting with `$` is local and takes no request. For a transportable package, supply a
+modifiable workbench request that you own or that contains a modifiable task of yours. Run 2
+checks these rules before locking or writing. The package rejections are:
+
+```text
+Package <package> is local: a request does not apply
+Package <package> is transportable: a request is required
+```
+
+For a transportable package, the runner records the pool with object class `ABAP` and the program
+as the key. After the insert and read-back, it checks the request and its tasks in `E071` for either
+`LIMU REPT` for the program or `R3TR` for the owner. If neither is there, the rejection reason is
+`Text pool <program> is not recorded in <request>; nothing was written`. A run-2 rejection does
+not prove that nothing was written. The insert can fail, and the read-back comparison and request
+check follow the insert. If run 2 ends without `ACTIVE`, follow the recovery steps below.
+
+When a program, class or function group shares the name with another owner, use
+`--owner PROG|CLAS|FUGR` on both the separate simulation and the deploy. The CLI passes the chosen
+owner to both runs of the deploy. The ambiguity message is the same as for `read TEXT`.
+
+For a successful write, the runner reports the file hash (`FILE_HASH`) and the hash of the pool it
+read back (`RESULT_HASH`). Each must contain exactly 64 hex digits in the reply, with no surrounding
+blanks, and they must match ignoring case. Only then does the CLI print `read-back hash <hash>`
+followed by `ACTIVE`. There is no definition table to check in a new session. If the checks fail,
+the CLI omits both lines, exits 1 and prints this on stderr (`missing` for an absent hash):
+
+```text
+ERROR: deploy TEXT <NAME>: the read-back text pool does not match the file (file hash <hash>, read-back hash <hash>); check with read before retrying
+```
+
+A verified write exits 0 if class cleanup succeeds. If the class cannot be removed, the pool was
+still written: the status remains `ACTIVE`, but the command exits 1 with a `RUNNER_LEFTOVER` report
+on stderr. See [Leftover reports](deploy-safety.md#leftover-reports).
+
+If the reply to run 2 is lost, broken or cut short, the CLI does not resend the write or check its
+outcome from a new session. It exits 1 and prints this on stdout:
+
+```text
+PARTIAL: reconciliation incomplete; the reply of the write was lost and a text pool cannot be settled; check with read before retrying
+```
+
+The write warns on stderr, for example `W: runner POST failed: post-send outcome uncertain: reply lost`.
+ABAPReach retires the class as for any uncertain run, without a reconciliation notice.
+
+Before retrying, run `read TEXT <NAME> <NEW_FILE>` with the same connection and owner, if specified.
+Choose a new path: `read TEXT` refuses an existing file with
+`<path> already exists; use --force to overwrite`. Using `--force` on the deployed file would
+overwrite your edits. Compare the new file with the deployed file. If another write is needed,
+edit either file and use the hash from the recovery read as the new `--base`.
+
+As with `read TEXT`, both runs need a system that allows repository changes and developer access
+for the class. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran) and
+[Text pool deploy](deploy-safety.md#text-pool-deploy).
+
+### Create a text pool
+
+`create TEXT <NAME> <FILE>` writes the whole file as the first text pool in the logon language of
+an existing program, class or function group. Use `deploy TEXT` if that pool exists. Other languages
+stay unchanged. Use the XML from `read TEXT`: `TEXTPOOL` rows in `TPOOL` inside `abapGit`. The file
+names no object, so you can edit a file read from another program and use it here.
+
+```sh
+abapreach create TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --simulate --tr DEVK900001 --conn A4H_001
+abapreach create TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --tr DEVK900001 --conn A4H_001
+```
+
+Before connecting, the CLI checks the `--tr` format and stops with exit 2 for errors such as:
+
+- `STOP: create TEXT needs FILE (XML)`
+- `STOP: a created name must start with Z or Y: <name>`
+- `STOP: --text and --package do not apply to TEXT: the owner decides`
+- `STOP: --owner applies only to TEXT`
+
+A pool takes its owner's package and has no description of its own. Empty files and XML with no
+text rows give the same `STOP:` messages as in [Deploy a text pool](#deploy-a-text-pool). There is
+no `--base` because there is no live pool to compare.
+
+`--simulate` runs once and writes no pool, but it creates and removes a temporary class in `$TMP`.
+It accepts `--tr` (unlike a deploy simulation) and needs it for a transportable owner. The plan
+comes first, then a unified diff against an empty pool. Each XML line starts with `+` in the diff:
+
+```text
+CREATE TEXT <NAME> program <program> package <package> TR <request>
+--- live
++++ file
+@@ -0,0 +1,<n> @@
++<file line>
+WILL CREATE TEXT <NAME> in package <package> (request <request>)
+CREATE_SIM: SIMULATED_OK
+validated; nothing was written
+```
+
+Without a request, the plan shows `TR -` and `WILL CREATE` omits the parentheses. A successful
+simulation exits 0 if the class is removed, or 1 with `RUNNER_LEFTOVER` on stderr if it stays.
+Both modes use the owner's package (`TADIR`) and the request rules and package rejections in
+[Deploy a text pool](#deploy-a-text-pool): a local package (starting with `$`) takes no request;
+a transportable one needs `--tr` with a modifiable workbench request you own or that contains
+one of your modifiable tasks.
+
+If objects share the name, use `--owner PROG|CLAS|FUGR` as for `read TEXT`, with the same ambiguity
+message. If no object has the name, `create` rejects it with the same reason as deploy:
+`TEXT <NAME>: no program, class or function group of that name`.
+
+An empty pool counts as no pool. With a nonempty pool in the logon language, either mode exits 1
+without writing a pool. A create rejection prints `CREATE: REJECTED` and its reason on stdout:
+
+```text
+CREATE: REJECTED
+<NAME> already has a text pool in <language>; use deploy TEXT
+```
+
+`<language>` is the one-character SAP key for the logon language, such as `E`. The write locks
+the program and records the owner on any request before reading the pool again. A failed lock
+(`Lock of TEXT <NAME> failed (rc=<n>): <SAP text>`) or request check can stop it before that read.
+If a pool appeared after the simulation, the check under the lock rejects it with the same
+message. None of these failures replaces a pool, and a rejection ends without a commit.
+
+A successful write prints the plan and then:
+
+```text
+read-back hash <hash>
+CREATE: ACTIVE
+TEXT <NAME> created (request <request>)
+```
+
+Without `--tr`, the last line omits the parentheses. As in
+[Deploy a text pool](#deploy-a-text-pool), `FILE_HASH` and `RESULT_HASH` must each be exactly 64 hex
+digits in the reply and match ignoring case. There is no definition table to check from a second
+session. If the runner reports `ACTIVE` but the hash check fails, the CLI exits 1 and prints this
+on stdout instead of `read-back hash` (`missing` for an absent hash):
+
+```text
+CREATE: PARTIAL
+the run reported ACTIVE but the read-back text pool does not match the file (file hash <hash>, read-back hash <hash>); check with read before retrying
+```
+
+A successful write exits 0 only if the class is removed. If the class stays, the command exits 1
+with `RUNNER_LEFTOVER` on stderr even though the pool was written. A signal gives exit 130.
+
+A lost, cut or broken write reply, a timeout after sending (ADT HTTP allows 60 seconds per request),
+or an HTTP 5xx status leaves the outcome uncertain. The CLI neither resends the write nor checks
+from a new session. It prints this on stdout and exits 1 even if the class stays (130 on interrupt):
+
+```text
+PARTIAL: reconciliation incomplete; the reply of the create was lost and a text pool cannot be settled; check with read before retrying
+```
+
+A lost reply and a timeout after sending add these respective lines on stderr. A broken or empty
+body or an HTTP 500 response adds no `W:` line for the reply itself.
+
+```text
+W: runner POST failed: post-send outcome uncertain: reply lost
+W: runner POST failed: post-send outcome uncertain: HTTP timeout after request send
+```
+
+SAP may still be running the create after a lost reply. Wait for it to finish, then run
+`read TEXT <NAME> <NEW_FILE>` with the same connection, owner and logon language. Use a new path
+as in [Deploy a text pool](#deploy-a-text-pool) and compare the rows with the input file. Another
+user may have created the pool. If the rows match, use `deploy TEXT` for further changes. If no
+pool exists, the create did not take effect and you can retry. A hard kill can leave a class that
+`abapreach doctor` may list; see [Leftover reports](deploy-safety.md#leftover-reports).
+
+`create TEXT` runs once through the temporary class and follows the runner rules above, like
+`read TEXT` and `deploy TEXT`. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran).
+
+### Delete a text pool
+
+`delete TEXT:<NAME>` removes the whole text pool in the logon language of a program, class or
+function group. The owner and other languages stay. Run `--simulate` first to write the plan.
+
+```sh
+abapreach delete --simulate TEXT:ZEXAMPLE_REPORT --plan delete.plan --tr DEVK900001 --conn A4H_001
+abapreach delete TEXT:ZEXAMPLE_REPORT --plan delete.plan --tr DEVK900001 --conn A4H_001
+```
+
+The CLI checks `TYPE:NAME` and the `--tr` format before connecting. These errors exit 2:
+
+- `STOP: write and delete accept only Z and Y names: <NAME>`
+- `STOP: --owner applies only to TEXT` (the batch contains no `TEXT` row)
+- `STOP: a TEXT row cannot share a batch with an extension type; delete the pool in its own command`
+
+`--simulate` runs once and does not change the pool. It creates and removes a temporary class in
+`$TMP` and checks the package and request, so a transportable owner needs `--tr`. For one pool:
+
+```text
+== TEXT <NAME> ==
+DELETE TEXT <NAME> program <program> package <package> TR <request>
+SOURCE TEXTPOOL <hash>
+ROW <id> <key> <entry>
+plan hash <hash>
+DELETE_SIM: SIMULATED_OK
+SUMMARY: 1 OK, 0 FAILED, 0 SKIPPED
+plan -> <file>
+```
+
+Without a request, the plan line shows `TR -`. After up to 50 `ROW` lines, the preview adds
+`<n> rows, the first 50 are listed` if there are more. The hash covers every row. The plan stores
+one hash per object, so its size does not depend on the pool. Success exits 0 if the class is
+removed, or 1 with `RUNNER_LEFTOVER` on stderr if it stays.
+
+A missing owner or empty pool gives `DELETE_SIM: NOT_FOUND` and `FAILED TEXT <NAME>: NOT_FOUND`
+with exit 1. A lost or broken simulation reply gives `REJECTED` with
+`the simulation status is uncertain: <reason>`. The CLI still writes a plan, with only ready rows.
+
+As in [Deploy a text pool](#deploy-a-text-pool), the owner's package decides: local (`$` prefix)
+takes no request; transportable needs a modifiable workbench request you own or that holds one of
+your modifiable tasks. Supply `--tr` to both commands when required. The package errors are
+`Package <package> is local: a request does not apply` and
+`Package <package> is transportable: a request is required`.
+Use the same connection, objects and `--tr` in both commands. Naming an omitted row or changing
+those arguments gives `STOP: plan does not match the arguments (conn/objects/--tr); simulate again`.
+
+For a shared name, use `--owner PROG|CLAS|FUGR` as for `read TEXT`, with the same ambiguity message.
+Give it to both commands: the plan does not store it. Choosing another program fails the hash check,
+or gives `NOT_FOUND` if that owner has no pool.
+
+The class reads the pool first. If it is gone, the CLI exits 1 with `DELETE: NOT_FOUND` before
+locking. The class checks the package and request, locks the program and, for a transportable
+owner, records the pool on the `--tr` request. A failed check stops the write before the second
+read. A refused lock gives `Lock of TEXT <NAME> failed (rc=<n>): <SAP text>`.
+
+Under the lock, the class reads the pool again and hashes the program, logon language and all rows.
+If this differs from the plan, even if the pool is now empty, the class rejects the write with
+`Plan changed since simulate; simulate again`. If the owner disappears under the lock, the reason
+is `TEXT <NAME>: no program, class or function group of that name`. A single rejected write exits 1:
+
+```text
+ERROR: <reason>
+DELETE: REJECTED
+SUMMARY: 0 OK, 1 FAILED, 0 SKIPPED
+FAILED TEXT <NAME>: <reason>
+```
+
+The class checks the `DELETE TEXTPOOL` return code, then reads the pool again. For a transportable
+owner, it checks the request and its tasks for the program's `LIMU REPT` or the owner's `R3TR`
+entry. A different program on either locked read also stops the write. Rejection reasons include:
+
+```text
+DELETE TEXTPOOL <program> failed (rc=<n>)
+The owner of TEXT <NAME> resolved to another program during the delete; nothing was deleted
+The text pool of <program> is still there after the delete; nothing was deleted
+Text pool <program> is not recorded in <request>; nothing was deleted
+```
+
+A rejected write ends without a commit. On success, the class reads back an empty pool in that run.
+There is no definition table to check from a second session and no `read-back hash` line. For a
+single success the CLI prints `DELETE: DELETED` and `SUMMARY: 1 OK, 0 FAILED, 0 SKIPPED`. It exits
+0 if the class is removed, or 1 with `RUNNER_LEFTOVER` on stderr if it stays despite the deletion.
+A signal gives exit 130. See [Leftover reports](deploy-safety.md#leftover-reports).
+
+The reply failures in [Create a text pool](#create-a-text-pool) also leave a delete uncertain.
+The CLI does not resend the delete or check from a new session. It exits 1, marks the rest of the
+batch `SKIPPED` and prints these lines on stdout:
+
+```text
+W: status unknown: reply lost (<reason>); the check failed: a text pool cannot be settled from a new session; check with read before retrying
+W: a lock may remain on the object
+DELETE: PARTIAL
+```
+
+For a lost reply, `<reason>` can be `post-send outcome uncertain: reply lost`, with stderr line
+`W: runner POST failed: post-send outcome uncertain: reply lost`. HTTP 500 adds no such warning.
+
+Wait for the run to end in SAP. Run `read TEXT <NAME> <NEW_FILE>` with a new path and the same
+connection, owner and logon language. A file with no rows means the pool is gone, though another
+user may have removed it. If rows remain, run `--simulate` again and delete from the new plan.
+
+Each `TEXT` row runs once through the temporary class, under the runner rules above. In a batch,
+the pool runs before its owner and `--owner` applies to every `TEXT` row. The MCP delete tools still
+refuse `TEXT`. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran) and
+[Deploy safety: Delete](deploy-safety.md#delete).
+
+`--simulate` writes directly to `--plan`, replacing a plan at that path. Use separate paths for
+concurrent simulations. The file errors are `plan file cannot be written: <path>: <error>` and
+`plan file cannot be read: <path>: <error>` (also for a parse error). The CLI checks the arguments
+and hash, not the plan's age. After a crash or kill during simulation, simulate again: the file
+may be old or incomplete. After a sent write, read the pool first. A kill can leave a class that
+`abapreach doctor` may list; see [Leftover reports](deploy-safety.md#leftover-reports).
+ADT HTTP times out after 60 seconds per request. After sending, a timeout leaves the run uncertain.
 
 ## Run a class, a report or a snippet
 
@@ -1296,6 +2035,14 @@ print( |count: { lv_count }| ).
 
 - The only output is `print( iv_text )`, which takes a string and prints one line. Do not use `out`:
   its type differs between releases. A classic `WRITE` is not captured.
+- If `run SNIPPET --simulate` passes and finds a `WRITE` statement, it prints one line on stderr:
+  `W: snippet line <n>: WRITE output is not captured; use print( ) to return text`.
+  `<n>` is the line in the snippet file where the first `WRITE` starts. The check ignores case
+  and recognizes colon syntax such as `write: / 'a'.`. It skips comments, text literals, string
+  templates, method calls like `lo_out->write( 'a' )` and names such as `WRITE_TEXT` or `lv_write`.
+  It checks the first word of each statement, so an assignment like `write = 1.` also warns.
+  The warning changes neither the snippet nor the simulation's stdout, exit code or plan, and it
+  does not block the run.
 - Every statement ends with a period; the snippet is the body of one method. Refused before
   anything is sent, statement by statement (colon chains and several statements on one line
   included): `METHOD`, `ENDMETHOD`, `METHODS`, `CLASS`, `ENDCLASS`, `INTERFACE`, `ENDINTERFACE`,
@@ -1347,7 +2094,7 @@ for every runner operation.
 
 | Result | Exit | Meaning |
 | :--- | :---: | :--- |
-| output printed (class: the reply as is; report and snippet: `RAN`) | 0 | the code ran to its end; ABAPReach does not roll back (as SA38) |
+| class reply as is; report and snippet: CLI stderr ends in `RAN` | 0 | ran to its end; no rollback, as in SA38 |
 | `RUN_FAILED: exception <class>: <text>` | 1 | a catchable exception reached the runner (snippet); ABAPReach rolled back the work since the last `COMMIT WORK` |
 | `RUN_FAILED: runtime error; see ST22 (dumps)` | 1 | the server answered an ABAP runtime error (HTTP 500 with a dump page) or the call failed with a runtime failure (RFC); also a report that sends a screen (dump `DYNPRO_SEND_IN_BACKGROUND`) when the reply carries the English short text `Screen output without connection to user`; rolled back by the server to its last commit |
 | `RUN_UNKNOWN: the reply was lost; the code may have run` | 1 | any other HTTP 5xx (an ICM timeout can answer while the work process still runs), a timeout, a lost connection, or a reply without a status line; look at the effects in SAP before running again |
@@ -1357,7 +2104,10 @@ for every runner operation.
 
 No outcome of a report or snippet is reconciled afterwards (there is no object state to compare);
 the cleanup and its proof run after every outcome. A `W:` line on the stderr carries the cut note,
-messages of the runner and the runner name.
+messages of the runner and the runner name. When a report or snippet runs to its end, the CLI
+prints `RAN` as the last stderr line, after any `RUNNER:`, `W:` and `I:` lines. A class run
+keeps its reply and prints no `RAN`. No other outcome prints `RAN`. Stdout, exit codes and the
+MCP result are unchanged.
 
 Ctrl-C while the run is in flight: the first one prints `I: run in progress on the server; waiting
 for the reply (Ctrl-C again to leave)` for a class, and `I: run in progress on the server; waiting
@@ -1604,6 +2354,66 @@ and Windows x64 (the [release run](https://github.com/mfh7/abapreach/actions/run
 live SAP matrix ran on rc.1 and was not rerun on rc.2.
 
 See [Behavior differences: 0.18.4 release checks](behavior-differences.md#0184-release-checks-rc1).
+
+### Results of the 0.19.0 release checks
+
+The checks ran selected test groups on `v0.19.0-rc.4` (commit `f07133b`), in two halves per
+access path. Each half ran as one lane. The counts are per cell, meaning one test scenario on
+one path. For the 7.40 system, entries are `PASS` / `UNSUPPORTED` / `FAIL`. The 758 and 7.50
+runs did not record `UNSUPPORTED`, so their entries give `PASS` and `FAIL` only.
+
+| System | Host OS | Path | Results |
+| :--- | :--- | :--- | :--- |
+| SAP 7.40 system | macOS arm64 | `adt` | Half 1: 10 / 57 / 0; half 2: 10 / 57 / 0 |
+| SAP 7.40 system | macOS arm64 | `rfc-gui` | Half 1: 59 / 8 / 1; half 2: 59 / 7 / 1 |
+| SAP 7.40 system | macOS arm64 | `rfc-sdk` | Half 1: 60 / 8 / 0; half 2: 59 / 7 / 1 |
+| SAP 758 system | Linux x64 | All three paths | 356 `PASS`, 4 `FAIL` across six lanes |
+| SAP 7.50 system | Windows x64 native | `adt` | Half 1: 65 / 1; half 2: 48 / 17 |
+| SAP 7.50 system | Windows x64 native | `rfc-gui` | Half 1: 66 / 1; half 2: 46 / 20 |
+| SAP 7.50 system | Windows x64 native | `rfc-sdk` | Half 1: 66 / 1; half 2: 49 / 17 |
+
+- Most second-half `FAIL` cells on the 7.50 system did not run after an earlier cell ended the
+  lane. The failed cells that did run passed when rerun one at a time, except `m8-dump-show`
+  on the 7.40 and 758 systems, where the test found no short dump to read.
+- The matrix left one half-deleted runner class on the 7.50 system after a lock failure. The
+  7.40 and 758 systems had no leftovers.
+
+See [Behavior differences: 0.19.0 release checks](behavior-differences.md#0190-release-checks-rc4)
+for the serial reruns and the runner activation stress check.
+
+### Results of the 0.19.1 release checks
+
+Selected groups from the test matrix ran on the 758 system only, using the `v0.19.1-rc.1`
+binaries (commit `7529de3`) on Linux x64. The smoke test recorded 48 `PASS` and 3 `UNSUPPORTED`.
+The matrix counts combine both halves of each access path:
+
+| Path | `PASS` | `UNSUPPORTED` | `PENDING` | `FAIL` |
+| :--- | ---: | ---: | ---: | ---: |
+| `adt` | 164 | 51 | 0 | 0 |
+| `rfc-gui` | 176 | 37 | 1 | 0 |
+| `rfc-sdk` | 177 | 37 | 0 | 0 |
+| Total | 517 | 125 | 1 | 0 |
+
+The final cleanup check on one `rfc-gui` run reached the listing's 1000-row limit. A complete
+listing after all runs found no live test object. The cell stays `PENDING`; no cell was rerun.
+
+The following checks used a local build of `7529de3`; only the matrix used the rc.1 release
+binaries:
+
+- `check` on include programs: a report include and a function group include returned `OK`
+  (exit 0) unchanged and `E` on the affected row (exit 1) after adding an unknown type. This ran
+  on all three paths on the 758 system and over ADT HTTP on the 7.40 system.
+- A namespaced include file next to an ordinary file: `check` returned `UNCHECKED` and `OK`,
+  respectively, and exited 2 on the 758 system over RFC SDK and RFC GUI.
+- Live `delete --remains` checks on the 758 system removed leftover class-pool includes and
+  program data in `$TMP` over ADT HTTP and RFC SDK. No row remained after any real removal. The
+  command refused to remove a program that still existed and left it unchanged. These checks did
+  not use RFC through the SAP GUI library.
+
+The matrix did not run on the 7.40 or 7.50 system. Only the include program check ran on the 7.40
+system, over ADT HTTP. No checks on `7529de3` ran over RFC on the 7.40 system or at all on the
+7.50 system. See [Behavior differences: 0.19.1 release checks](behavior-differences.md#0191-release-checks-rc1)
+for the groups, the reasons for `UNSUPPORTED`, and the full cleanup results.
 
 ### Unsupported cells
 

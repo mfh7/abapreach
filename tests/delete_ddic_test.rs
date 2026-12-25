@@ -2729,3 +2729,180 @@ fn a_class_a_cycle_could_not_remove_is_printed_under_the_guard_and_only_once() {
     // A Ctrl-C after the guard ended leaves the process at once, and the report is out already.
     assert_eq!(cancel.on_interrupt(), InterruptAction::ExitNow);
 }
+
+/// The body of a successful `DELETE_SIM` of a text pool: package, program, request, hash, a row.
+fn text_sim() -> String {
+    let body = [
+        fact("PACKAGE", "ZPACK"),
+        fact("PROGRAM", "ZPROG"),
+        fact("REQUEST", "DEVK900001"),
+        fact("HASH", HASH_A),
+        msg("I", "ROW S 001         Material"),
+    ];
+
+    output("DELETE_SIM", &body, "SIMULATED_OK")
+}
+
+fn text_plan(rows: &[(&str, &str, &str)]) -> Plan {
+    Plan {
+        conn: "dev".to_owned(),
+        tr: Some("DEVK900001".to_owned()),
+        objects: rows
+            .iter()
+            .map(|(kind, name, hash)| ((*kind).to_owned(), (*name).to_owned(), (*hash).to_owned()))
+            .collect(),
+        backends: Vec::new(),
+    }
+}
+
+/// The tables the requests after the last classrun POST read.
+fn read_after_post(rig: &Rig) -> Vec<String> {
+    let sap = rig.sap.borrow();
+    let at = sap
+        .log
+        .iter()
+        .rposition(|(_, line)| line.starts_with("POST /sap/bc/adt/oo/classrun/"))
+        .expect("a classrun POST");
+
+    sap.log[at + 1..]
+        .iter()
+        .filter_map(|(_, line)| line.split("ddicEntityName=").nth(1).map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn a_text_simulate_prints_the_program_the_rows_and_the_plan_hash() {
+    let rig = rig(constant(present()), vec![PostReply::Output(text_sim())]);
+    let done = simulate_batch(&rig, Backend::Rfc, &["TEXT:zprog"], Some("devk900001"));
+    let out = &done.outcome.stdout;
+
+    assert_eq!(done.outcome.exit, 0, "{out}");
+    assert_eq!(done.outcome.stderr, "");
+
+    for expected in [
+        "== TEXT ZPROG ==",
+        "DELETE TEXT ZPROG program ZPROG package ZPACK TR DEVK900001",
+        &format!("SOURCE TEXTPOOL {HASH_A}"),
+        "ROW S 001 Material",
+        &format!("plan hash {HASH_A}"),
+        "DELETE_SIM: SIMULATED_OK",
+    ] {
+        assert!(out.contains(expected), "{expected} in {out}");
+    }
+
+    assert!(
+        !out.contains("author") && !out.contains("guards active"),
+        "{out}"
+    );
+    assert_eq!(
+        plan_of(&done).objects,
+        [("TEXT".to_owned(), "ZPROG".to_owned(), HASH_A.to_owned())]
+    );
+
+    let payloads = posted(&rig);
+
+    assert_eq!(value(&payloads[0], "MODE"), Some("DELETE_SIM"));
+    assert_eq!(value(&payloads[0], "TYPE"), Some("TEXT"));
+    assert_eq!(value(&payloads[0], "TR"), Some("DEVK900001"));
+    clean(&rig);
+}
+
+#[test]
+fn a_text_delete_sends_the_plan_hash_and_the_request_and_asks_no_new_session() {
+    let rig = rig(constant(present()), vec![PostReply::Output(deleted())]);
+    let plan = text_plan(&[("TEXT", "ZPROG", HASH_A)]);
+    let done = delete_batch(
+        &rig,
+        Backend::Rfc,
+        &["TEXT:ZPROG"],
+        Some("DEVK900001"),
+        &plan,
+    );
+    let payloads = posted(&rig);
+
+    assert_eq!(done.outcome.exit, 0, "{}", done.outcome.stdout);
+    assert!(done.outcome.stdout.contains("DELETE: DELETED"));
+    assert_eq!(value(&payloads[0], "MODE"), Some("DELETE"));
+    assert_eq!(value(&payloads[0], "PLAN"), Some(HASH_A));
+    assert_eq!(value(&payloads[0], "TR"), Some("DEVK900001"));
+    // The read-back of the run is the proof: a text pool has no definition table to read.
+    assert_eq!(read_after_post(&rig), ["TADIR"]);
+    clean(&rig);
+}
+
+#[test]
+fn a_text_row_without_a_pool_is_not_found_as_a_missing_ddic_object_is() {
+    for text in ["TEXT:ZPROG", "TABL:ZPROG"] {
+        let body = output("DELETE_SIM", &[msg("E", "no pool")], "NOT_FOUND");
+        let rig = rig(constant(present()), vec![PostReply::Output(body)]);
+        let done = simulate_batch(&rig, Backend::Rfc, &[text], None);
+        let out = &done.outcome.stdout;
+        let (kind, name) = text.split_once(':').unwrap();
+
+        assert_eq!(done.outcome.exit, 1, "{out}");
+        assert!(out.contains("DELETE_SIM: NOT_FOUND"), "{out}");
+        assert!(out.contains("SUMMARY: 0 OK, 1 FAILED, 0 SKIPPED"), "{out}");
+        assert!(
+            out.contains(&format!("FAILED {kind} {name}: NOT_FOUND")),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn a_lost_reply_of_a_text_delete_is_never_settled_or_resent() {
+    for (reply, stderr) in [
+        (
+            PostReply::Lost,
+            "W: runner POST failed: post-send outcome uncertain: reply lost",
+        ),
+        (PostReply::Status(500, String::new()), ""),
+    ] {
+        let rig = rig(constant(present()), vec![reply]);
+        let plan = text_plan(&[("TEXT", "ZPROG", HASH_A), ("DTEL", "ZD", HASH_B)]);
+        let rows = ["TEXT:ZPROG", "DTEL:ZD"];
+        let done = delete_batch(&rig, Backend::Rfc, &rows, Some("DEVK900001"), &plan);
+        let out = &done.outcome.stdout;
+
+        assert_eq!(done.outcome.exit, 1, "{out}");
+        assert_eq!(done.outcome.stderr, stderr);
+        assert!(out.contains("DELETE: PARTIAL"), "{out}");
+        assert!(
+            out.contains(
+                "the check failed: a text pool cannot be settled from a new session; \
+                 check with read before retrying"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("SKIPPED DTEL ZD") && !out.contains("reconciling"),
+            "{out}"
+        );
+        assert_eq!(rig.sap.borrow().posts, 1, "the POST is never resent");
+        assert_eq!(read_after_post(&rig), ["TADIR"]);
+    }
+}
+
+#[test]
+fn a_text_row_runs_before_its_owner_and_is_no_entry_of_any_batch_list() {
+    let replies = vec![
+        PostReply::Output(text_sim()),
+        PostReply::Output(sim_ok(HASH_B)),
+    ];
+    let rig = rig(constant(present()), replies);
+    let done = simulate_batch(&rig, Backend::Rfc, &["DTEL:ZD", "TEXT:ZPROG"], None);
+    let payloads = posted(&rig);
+
+    assert_eq!(done.outcome.exit, 0, "{}", done.outcome.stdout);
+    assert_eq!(value(&payloads[0], "TYPE"), Some("TEXT"));
+    assert_eq!(value(&payloads[1], "TYPE"), Some("DTEL"));
+    assert_eq!(batch_of(&payloads[0]), ["DTEL:ZD"]);
+    assert_eq!(batch_of(&payloads[1]), ["DTEL:ZD"]);
+
+    // The owner objects of a pool rank after it, so the engine plans and deletes the pool first.
+    let text = DeleteKind::Runner(Kind::Text).rank();
+
+    for owner in [DeleteKind::Prog, DeleteKind::Clas, DeleteKind::Fugr] {
+        assert!(text < owner.rank(), "{owner:?}");
+    }
+}

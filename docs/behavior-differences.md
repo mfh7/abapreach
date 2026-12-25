@@ -119,7 +119,7 @@ element and `DD04L` for a domain), tags the line with the table (`via=<table>`) 
 on stderr. A `TABL` takes the `tables` or the `structures` collection by its table class. The line
 format is the reference one (`USED-BY <TYPE> <NAME> package=<P>`, sorted, each once, then
 `WHERE-USED: <n>`) with the added `via=` field. It lists objects only, not lines of code. `MSAG`
-(planned for 0.19.0) and `TRAN` stop, and a reply over 64 MiB is refused. `delete --simulate` keeps its own where-used (difference 11).
+(planned for 0.20.0) and `TRAN` stop, and a reply over 64 MiB is refused. `delete --simulate` keeps its own where-used (difference 11).
 Matrix: `m8-where-used-func`, `m8-where-used-dtel` and `m8-where-used-struct` ran on `v0.18.0-rc.3` on the
 7.50 and 7.40 systems (macOS arm64, Linux x64, Linux arm64, Windows x64 native, Windows x64 emulated on
 arm64) and on the 758 system (macOS arm64, Linux x64), on ADT HTTP, RFC through the SAP GUI library and RFC
@@ -200,23 +200,105 @@ entries. An entry without an id is skipped, and one `W:` line counts the skipped
 field is printed as one line of text: control characters and invisible format characters are
 removed, and each run of whitespace becomes one space, so the `<id>` is the text of the `id`
 element after that cleanup. A field that SAP leaves out prints as `-`, and the title of the
-transport request, when SAP gives one, follows the `<request>`. It only lists: reading the source of
-an old version, and its diff, are planned for 0.19.0, and `versions` has no MCP tool. The roadmap
+transport request, when SAP gives one, follows the `<request>`. In 0.19.0, `read --version` reads
+one version's source and `--diff` compares it with the active source. See
+[Read an old version](getting-started.md#read-an-old-version). Neither `versions` nor
+`read --version` has an MCP tool; `abap_read_source` has no `version` argument. The roadmap
 names `rfc-read versions` as the reference command, and `rfc-read version` for reading one version.
 This repository does not describe the output of those commands, so this entry states what
 ABAPReach prints and makes no field-by-field comparison.
 
-### 17. `read TEXT` goes through a temporary class (0.18.4)
+### 17. Text pool commands use a temporary class (0.18.4, 0.19.0)
 
 `read TEXT <NAME> <OUT>` reads the active text pool of a program, a class or a function group in the
 logon language through a temporary runner class in `$TMP`, so it needs developer authorization
 for that class and follows the runner rules of the DDIC types. It writes the rows as XML to the
 output file and prints their hash. If more than one object has the name, `--owner PROG|CLAS|FUGR`
-picks one. `TEXT` is read only: `deploy`, `create` and `delete` refuse it (#27), and the MCP tool
-`abap_read_source` takes no `TEXT`. The roadmap names `rfc-deploy read TEXT` as the reference
-command, and lists the text pool deploy as planned for 0.19.0. This repository does not describe
-the output of the reference command, so this entry states what ABAPReach does and makes no
-field-by-field comparison.
+picks one. In 0.19.0, `abap_read_source`, `abap_simulate`, `abap_deploy`, `abap_create_simulate`
+and `abap_create` take [`TEXT`](mcp.md#text-pool-text); the MCP delete tools do not.
+In 0.19.0, `deploy TEXT <NAME> <FILE>` writes the file as the pool in the logon language.
+`create TEXT <NAME> <FILE>` writes the first pool and refuses an owner with one in that language.
+`delete TEXT:<NAME>` removes the pool in the logon language from a plan written by `--simulate`
+and does not read the pool from a new session after the delete.
+Use a separate `--simulate` to see the diff before deploying. The roadmap names
+`rfc-deploy read TEXT` as the reference for the read. This repository does not describe the
+reference command for the write or the output of the reference command for the read, so this entry
+states what ABAPReach does and makes no field-by-field comparison.
+
+Deploy and create take the same routes as `read TEXT`, with no fallback from ADT HTTP to RFC once
+the first run is sent. Both backends use the same text pool steps, and offline tests cover the same
+simulation and write cases on both. Live timing and any differences between ADT HTTP, RFC-GUI and
+RFC-SDK are for the release checks.
+
+### 18. `check <dir>` has a time limit over ADT HTTP only (0.19.0)
+
+ADT HTTP has a 60-second limit per HTTP exchange. A token refresh after a challenged POST is a
+separate exchange. If the check request times out after sending, that object's files get
+`UNCHECKED <file>: the check failed: no answer`. Files for later objects that would have been sent
+get `UNCHECKED <file>: not checked: the connection failed`. Files already unchecked without a
+request keep their reason. The RFC library has no call timeout, so the check waits for SAP to reply.
+
+Both backends use the same check request, output format and exit codes. See
+[Check a directory](getting-started.md#check-a-directory). There is no earlier command to compare.
+Offline tests cover both backends. Live timing and any differences between ADT HTTP, RFC-GUI and
+RFC-SDK are for the release checks.
+
+### 19. Removing half-deleted class includes uses a temporary class (0.19.0)
+
+In a probe before the release, the 7.50, 7.40 and 758 systems all refused this ADT lock request
+with HTTP 403:
+
+```text
+POST /sap/bc/adt/programs/includes/<padded name>?_action=LOCK&accessMode=MODIFY
+```
+
+In the same probe, a snippet calling `RS_DELETE_PROGRAM` with `force_delete_used_includes = 'X'`
+removed a method include from a half-deleted test class on all three systems: 7.50 and 758 over
+ADT HTTP, and 7.40 over RFC SADT. Without that parameter, the 7.50 system returned `sy-subrc 1`
+and kept the include.
+
+The CLI uses data preview on the batch's backend to read the tables and one temporary class, as
+in `run SNIPPET`, to run the removal. This repository describes no reference command for this
+operation. Offline tests cover the CLI on a fake runner. The release plan calls for one live
+check per path (ADT HTTP, RFC-GUI and RFC-SDK). Live checks used a seeded half-deleted class to
+simulate and run `delete --remains` on all three paths on the 7.50 and 758 systems, and on
+`rfc-gui` and `rfc-sdk` on the 7.40 system, where the runner does not run over ADT HTTP. Each
+real run ended `DELETED`, and the table scan found nothing left.
+The `remains` argument in `abap_delete_simulate` and `abap_delete` uses the same removal backend
+and transport paths as the CLI. One live check on the 7.50 system over ADT HTTP used an MCP
+client to simulate the deletion and run it through the confirmation form. The real run printed
+`REMOVED` and ended `DELETED`.
+
+In 0.19.0, cleanup could leave an inactive-only class-pool include behind. In one check after a
+lock failure, the plan listed the `CS` include as `WILL REMOVE <include>`, but the run printed
+`NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 message E4 035` and ended `HALF_DELETED`.
+A second run left the same include and directory entry in place.
+
+In 0.19.1, when `RS_DELETE_PROGRAM` reports `sy-subrc 2`, cleanup also tries to remove the
+inactive version. If source cleanup succeeds, it can remove the leftover `TADIR` entry in
+`$TMP`. For a program with no `TRDIR` entry, `--remains` can remove inactive-only source,
+a `$TMP` directory entry, or both. See
+[Remove leftover class or program data](deploy-safety.md#remove-leftover-class-or-program-data).
+
+Live `delete --remains` checks used test leftovers in `$TMP` on the 758 system and a local build
+of `7529de3`:
+
+| Leftover or object | Access path | Result |
+| :--- | :--- | :--- |
+| `CLAS`: active class-pool include with a directory entry | ADT HTTP, RFC SDK | `DELETED`; also removed the entry |
+| `CLAS`: active class-pool include without a directory entry | ADT HTTP | `DELETED`; no entry to remove |
+| `CLAS`: inactive-only include with a directory entry | ADT HTTP, RFC SDK | `NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 ...`, then `REMOVED <include>: inactive version`; removed the entry and ended `DELETED` |
+| `PROG`: inactive source only | ADT HTTP | `DELETED` |
+| `PROG`: directory entry only | ADT HTTP | `DELETED` |
+| `PROG`: inactive source and directory entry | ADT HTTP, RFC SDK | `DELETED` |
+| `PROG`: program still exists | ADT HTTP | `--remains` refused; program unchanged |
+
+The read after each real removal found no row left. These checks did not use RFC through the
+SAP GUI library.
+
+On the 7.50 system, a 0.19.1 build from before rc.1 ran the inactive-only include removal and
+directory entry steps once on a leftover runner class. `PROG --remains` has not run on the
+7.50 system.
 
 ## `create PROG` grammar (0.15.0)
 
@@ -259,8 +341,11 @@ the 0.16.0 contract settled. Operations and their footprint are in
 - **f. Leftover runner class.** When the temporary class cannot be removed, the result carries the
   token `RUNNER_LEFTOVER` and exits 1. The text prints both delete commands if the class still
   exists, if cleanup could not check the class or its directory entry, or if only the directory
-  entry remains. A half-deleted class or a class whose includes could not be checked gets a hint
-  without a command; see [runner cleanup in Deploy safety](deploy-safety.md#ddic-and-tran). A class
+  entry remains. The normal delete commands do not remove a directory entry on its own.
+  A half-deleted class gets the two `--remains` commands and a hint when at least one include
+  remains and the list is complete; a half-deleted class whose include list reached the
+  row limit and a class whose includes could not be checked get a hint without a command; see
+  [runner cleanup in Deploy safety](deploy-safety.md#ddic-and-tran). A class
   shared by one CLI command prints its report as soon as the command closes the class. The `I:`
   line that named the class was printed before the create request. The `W:` notes and the `STOP:`
   line of the command are held until the result is printed, so the report comes before them.
@@ -611,6 +696,97 @@ and 14 UNSUPPORTED. All of them ran on rc.3. The per-difference results are unde
   library loader (7).
 - The 758 system ran on macOS arm64 and Linux x64 only; Linux arm64 and Windows x64 had no run on it.
 
+### 0.19.1 release checks (rc.1)
+
+The matrix used the `v0.19.1-rc.1` release binaries (commit `7529de3`) on the 758 system
+(SAP_BASIS 758), with Linux x64 as the only host platform. The
+[release CI run](https://github.com/mfh7/abapreach/actions/runs/51210906884) passed.
+
+The run covered selected groups, not the full matrix: `core`, `create-prog`, `include`, `m5-mcp`,
+`fault`, `delete`, `m6-ddic`, `m6-delete`, `m6-tran`, `m6-runner` and `m6-mcp`. The smoke test
+before the matrix recorded 48 `PASS` and 3 `UNSUPPORTED`. Each of the three access paths ran in
+two halves, for six runs in all. A cell is one test scenario on one access path. No cell was rerun.
+
+| Path | `PASS` | `UNSUPPORTED` | `PENDING` | `FAIL` |
+| :--- | ---: | ---: | ---: | ---: |
+| `adt` (ADT HTTP) | 164 | 51 | 0 | 0 |
+| `rfc-gui` (RFC through the SAP GUI library) | 176 | 37 | 1 | 0 |
+| `rfc-sdk` (RFC through the SAP NetWeaver RFC SDK) | 177 | 37 | 0 | 0 |
+| Total | 517 | 125 | 1 | 0 |
+
+The `PENDING` cell was the final cleanup check (`sweep-end`) of one `rfc-gui` run. Its object
+listing reached the 1000-row limit while other runs were still in progress. After all six
+finished, a complete listing found no live test object. The original cell stays `PENDING`.
+
+`UNSUPPORTED` cells had one of these reasons: the 758 system takes only `$TMP` objects, so the
+run used no transportable objects; there was no second developer user; only the offline fake
+could produce the fault; or the access path or SAP release could not run the test.
+
+Only the matrix used the rc.1 release binaries. The two `check` tests below and the
+[live `delete --remains` checks](#19-removing-half-deleted-class-includes-uses-a-temporary-class-0190)
+used a local build of `7529de3`:
+
+- `check` on include programs: a report include and a function group include each returned
+  `OK` with exit 0 for unchanged source. Adding an unknown type gave `E` on the affected row
+  and exit 1. This ran on the 758 system over ADT HTTP, RFC SDK and RFC GUI, and on the 7.40
+  system over ADT HTTP.
+- A namespaced include file next to an ordinary file: `check` reported `UNCHECKED` for the
+  namespaced include and `OK` for the ordinary file, with exit 2. This ran on the 758 system
+  over RFC SDK and RFC GUI.
+
+The matrix did not run on the 7.40 or 7.50 system. On the 7.40 system, only the include program
+check ran, over ADT HTTP; nothing ran there over RFC on `7529de3`. Nothing ran on the 7.50 system
+on `7529de3`.
+
+### 0.19.0 release checks (rc.4)
+
+The matrix ran on `v0.19.0-rc.4` (commit `f07133b`) on three SAP systems over ADT HTTP (`adt`),
+RFC through the SAP GUI library (`rfc-gui`), and RFC through the NW RFC SDK (`rfc-sdk`). The checks
+ran selected test groups in two halves per path, with each half running as one lane. A cell is one
+test scenario on one access path. The [release CI run 50624450338](https://github.com/mfh7/abapreach/actions/runs/50624450338)
+passed for the same tag.
+
+For the 7.40 system, the order is `PASS` / `UNSUPPORTED` / `FAIL`. The 758 and 7.50 runs did not
+record `UNSUPPORTED`; their counts are `PASS` and `FAIL` only.
+
+| System | Host OS | Path | Results |
+| :--- | :--- | :--- | :--- |
+| 7.40 | macOS arm64 | `adt` | Half 1: 10 / 57 / 0; half 2: 10 / 57 / 0 |
+| 7.40 | macOS arm64 | `rfc-gui` | Half 1: 59 / 8 / 1; half 2: 59 / 7 / 1 |
+| 7.40 | macOS arm64 | `rfc-sdk` | Half 1: 60 / 8 / 0; half 2: 59 / 7 / 1 |
+| 758 | Linux x64 | All three paths | 356 `PASS`, 4 `FAIL` across six lanes |
+| 7.50 | Windows x64 native | `adt` | Half 1: 65 / 1; half 2: 48 / 17 |
+| 7.50 | Windows x64 native | `rfc-gui` | Half 1: 66 / 1; half 2: 46 / 20 |
+| 7.50 | Windows x64 native | `rfc-sdk` | Half 1: 66 / 1; half 2: 49 / 17 |
+
+Most second-half `FAIL` cells on the 7.50 system did not run because an earlier cell ended the
+lane. Of the failed cells that did run, all passed on serial rerun except `m8-dump-show`. That
+cell found no short dump to read on the 7.40 system (`rfc-gui` and `rfc-sdk`) or on the 758
+system (4 cells, with the same result on the serial rerun). These are limits of the test setup.
+
+- On the 7.40 system, the serial rerun of `rfc-gui` half 1 recorded 5 `PASS`. The reruns of
+  `rfc-gui` half 2 and `rfc-sdk` half 2 each recorded 4 `PASS` and 1 `FAIL`.
+  `m8-edit-clas-ccimp` failed only in parallel and passed serially, as on rc.2.
+- On the 7.50 system, `m6-runner-leftover` passed serially on all three paths, as did
+  `delete-plan-stale` on `rfc-gui`, `m6-delete-users-first` on `rfc-sdk`, and `m6-mcp-ddic-cycle`
+  on `adt`. These failures came from the test harness or timing under six parallel lanes.
+  `m6-runner-leftover` failed the same way on rc.3, before the fresh-name retry. The `rfc-gui`
+  test helper also had one `RfcInvoke rc=3` error.
+- The leftover check found nothing on the 7.40 and 758 systems. On the 7.50 system, only a
+  half-deleted runner class remained after a lock failure. Its `CS` include is the
+  [inactive-only include that cleanup could not remove in 0.19.0](#19-removing-half-deleted-class-includes-uses-a-temporary-class-0190).
+
+The runner activation stress check on the 7.50 system ran six `adt` lanes at once. Each lane
+repeated `create DOMA` followed by `delete DOMA` in `$TMP`. The check ran twice for 15 minutes
+each. Across 69 deletes, 0 ended `failed after 3 retries` and 0 ended `runner lock failed`.
+One run printed `Method "ACTION_ALLOWED" is not declared or inherited in class "<runner class>"`
+once and succeeded on `retry 1 of 3`. Under the same load on rc.3, 4 of 39 deletes failed: 3
+with that method message after 3 retries and 1 with `runner lock failed: HTTP 404`.
+
+A network interruption in the first rc.4 stress run caused 6 creates to fail at once with a
+connection error. The scan after the stress runs found one runner class left by the
+interruption. After `delete` removed it, a second scan found none.
+
 ### 0.18.4 release checks (rc.1)
 
 The full matrix ran on `v0.18.4-rc.1` (commit `8c5aa92`), on three systems and all three access
@@ -785,9 +961,9 @@ From 0.18.3, that same retry also covers an activation message that says the run
 does not contain `IF_OO_ADT_CLASSRUN`. One retry may not be enough under heavy parallel load.
 
 From 0.18.4, a run whose creation needed no retry retries such a write or activation failure up to
-three times, under the same class name. The three retries are one budget for the source check
-(`source check (inactive)`) and the activation (`activate`) together. The pause before a retry
-grows: 1 to 3 seconds, then 2 to 4, then 3 to 5. Each retry prints
+three times, under the same class name, with the one exception below. The three retries are one
+budget for the source check (`source check (inactive)`) and the activation (`activate`) together.
+The pause before a retry grows: 1 to 3 seconds, then 2 to 4, then 3 to 5. Each retry prints
 `W: runner <stage> retry <n> of 3: <reason>`. If the third retry fails too, the operation is
 rejected with `runner <stage> failed after 3 retries: <reason>`. If a retry needs a new session and
 none can be opened, the reason is
@@ -795,6 +971,22 @@ none can be opened, the reason is
 The one retry of runner creation is unchanged. A run whose creation used that retry has no retry
 left for a write or activation failure: the operation is rejected at once with
 `runner <stage> failed after one retry: <reason>`, as described above.
+
+From 0.19.0, if a failed `source check (inactive)` or activation returns
+`Method "<X>" is not declared or inherited in class "<name>"` for the runner's own class,
+ABAPReach removes the old class and verifies that it is gone. It then opens a new session,
+creates a runner class under a new name, writes its source and activates it. The match ignores
+letter case. A message naming a different class does not trigger replacement, and all other
+retried failures keep the same class name. The retry uses the same budget of 3, the same pause
+and the same `W: runner <stage> retry <n> of 3: <reason>` line. If ABAPReach cannot verify that
+the old class is gone, the row ends with
+`runner <stage> failed at retry <n> of 3: <reason>; the runner class <OLD> could not be proven gone: <detail>`.
+ABAPReach reports the old class as `RUNNER_LEFTOVER` without trying cleanup a second time. If
+it cannot open the new session, the row ends with
+`runner <stage> failed at retry <n> of 3: <reason>; a new session could not be opened: <error>`.
+A command that shares a class across runs prints
+`I: creating the temporary runner class <NAME> for this command ...` again with the new name
+and uses that class for its later runs.
 
 ##### What happened in 0.18.1
 
@@ -958,6 +1150,15 @@ reference side for the same reason as above.
   final `ENDCLASS` of a class (`Active source content ... changed when inactive was discarded`).
   ABAPReach deploys it and reports `ACTIVE` only after the active class source it reads back equals
   the file. A reread with either tool afterwards shows the appended text in the active source.
+
+## Transport requests
+
+[`create TR`](getting-started.md#create-a-transport-request) uses ADT HTTP to create workbench
+and customizing requests. Both RFC paths (the SAP GUI library and the SAP NetWeaver RFC SDK)
+use the RFC SADT tunnel, which refuses the create POST before sending it to SAP.
+
+The release test plan calls for about five real transport requests per system per release
+candidate. That is planned coverage, not a measured count.
 
 ## Transport requests, inactive versions and related behavior
 

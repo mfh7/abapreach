@@ -1,6 +1,7 @@
 use crate::adt::{ActivationBody, classify_activation, discovery_collections, parse_messages};
 use crate::backend::{BackendKind, Failure};
 use crate::cli::{CreateKind, Subc};
+use crate::config::conn_arg;
 use crate::domain::Origin;
 use crate::hash::{local_source_lines, source_hash};
 use crate::object::PackageScope;
@@ -477,8 +478,9 @@ impl RunnerRun {
 pub fn leftover_lines(name: &str, conn: &str, directory_only: bool) -> String {
     format!(
         "RUNNER_LEFTOVER: {name}\n\
-         abapreach delete --simulate CLAS:{name} --plan <FILE> --conn {conn}\n\
-         abapreach delete CLAS:{name} --plan <FILE> --conn {conn}{hint}",
+         abapreach delete --simulate CLAS:{name} --plan <FILE> {conn}\n\
+         abapreach delete CLAS:{name} --plan <FILE> {conn}{hint}",
+        conn = conn_arg(conn),
         hint = if directory_only { DIRECTORY_HINT } else { "" }
     )
 }
@@ -494,15 +496,19 @@ fn remains_text(name: &str, conn: &str, remains: &Remains) -> String {
     match remains {
         Remains::Class => leftover_lines(name, conn, false),
         Remains::DirectoryOnly => leftover_lines(name, conn, true),
-        Remains::HalfDeleted { names, complete } => half_deleted_lines(name, names, *complete),
+        Remains::HalfDeleted { names, complete } => {
+            half_deleted_lines(name, conn, names, *complete)
+        }
         Remains::DirectoryUnknownIncludes(reason) => unknown_includes_lines(name, reason),
         Remains::Retired => retired_lines(name),
     }
 }
 
-/// `RUNNER_LEFTOVER` and what a half-deleted class leaves: no command, because `abapreach delete`
-/// refuses a class whose `SEOCLASS` row is gone. At most [`INCLUDE_NAMES_SHOWN`] names are listed.
-fn half_deleted_lines(name: &str, names: &[String], complete: bool) -> String {
+/// `RUNNER_LEFTOVER` and what a half-deleted class leaves. A complete include read gets the two
+/// `--remains` commands, because that is what removes the class-pool includes; a row-limit read
+/// gets no command, because `--remains` refuses a list that is not exact. At most
+/// [`INCLUDE_NAMES_SHOWN`] names are listed.
+fn half_deleted_lines(name: &str, conn: &str, names: &[String], complete: bool) -> String {
     let count = if complete {
         names.len().to_string()
     } else {
@@ -520,12 +526,26 @@ fn half_deleted_lines(name: &str, names: &[String], complete: bool) -> String {
         format!(" ({shown})")
     };
 
-    format!(
-        "RUNNER_LEFTOVER: {name}\n\
-         hint: the class is half-deleted: its object directory entry (TADIR) and {count} \
-         class-pool includes remain{list}; ABAPReach cannot remove a half-deleted class yet; ask \
-         your SAP administrator to remove them"
-    )
+    let head = format!(
+        "hint: the class is half-deleted: its object directory entry (TADIR) and {count} \
+         class-pool includes remain{list}"
+    );
+
+    if complete {
+        format!(
+            "RUNNER_LEFTOVER: {name}\n\
+             abapreach delete --simulate CLAS:{name} --remains --plan <FILE> {conn}\n\
+             abapreach delete CLAS:{name} --remains --plan <FILE> {conn}\n\
+             {head}; the two commands remove the class-pool includes",
+            conn = conn_arg(conn)
+        )
+    } else {
+        format!(
+            "RUNNER_LEFTOVER: {name}\n\
+             {head}; ABAPReach cannot remove a half-deleted class yet; ask your SAP \
+             administrator to remove them"
+        )
+    }
 }
 
 /// `text` on one line: a SAP message can carry a newline, and a hint is two lines.
@@ -975,12 +995,10 @@ fn cycle_body(
         Class::Absent
     };
 
-    // Only a call that creates the class announces it. The scope keeps the announcer and a cold
-    // call only borrows it, because a later cold call of the same scope (after a failed call or
-    // after close) creates a class too and names it as well.
-    if cycle.name.is_none() {
-        cycle.announce = scope.as_deref_mut().and_then(|scope| scope.announce.take());
-    }
+    // The scope keeps the announcer and each call of the scope only borrows it: a cold call
+    // creates the class it names, and a warm call names a fresh class when a retry replaces its
+    // own.
+    cycle.announce = scope.as_deref_mut().and_then(|scope| scope.announce.take());
 
     let end = match cycle.steps(post, open) {
         Ok(end) | Err(end) => end,
@@ -1007,6 +1025,8 @@ fn cycle_body(
         true
     } else if retained {
         false
+    } else if cycle.left_stays {
+        true
     } else {
         cycle.cleanup(open)
     };
@@ -1084,7 +1104,11 @@ struct Cycle<'a> {
     create_retried: bool,
     /// The last error or phrase the cleanup met when it could not prove the class gone.
     proof_error: Option<String>,
-    /// Told the name of each class before its create request; only a scoped cold call has one.
+    /// A fresh-name retry proved the class stays: the end of the cycle records it as the
+    /// leftover and sends no second cleanup.
+    left_stays: bool,
+    /// Told the name of each class before its create request; a scoped call holds one and a call
+    /// that creates no class leaves it unused.
     announce: Option<Announce>,
 }
 
@@ -1112,6 +1136,9 @@ enum CreateStop {
 struct Retry {
     stage: &'static str,
     reason: String,
+    /// The SAP text says the runner's own class lost one of its methods: a same-name retry
+    /// cannot heal that, so the retry replaces the class under a fresh name.
+    fresh_name: bool,
 }
 
 impl<'a> Cycle<'a> {
@@ -1148,6 +1175,7 @@ impl<'a> Cycle<'a> {
             attempts: 0,
             create_retried: false,
             proof_error: None,
+            left_stays: false,
             announce: None,
         }
     }
@@ -1198,8 +1226,10 @@ impl<'a> Cycle<'a> {
     /// Writes the source and activates the class. A write or activation that a parallel session
     /// of the same user disturbed is repeated, under the same class name, after a pause that grows
     /// with each retry: `MAX_SETTLE_RETRIES` retries at most, one budget for both retryable stages.
-    /// The first failure that is no disturbance ends the row at once. A cycle that already retried
-    /// its create has no retry left here.
+    /// The one exception is a SAP text that says the runner's own class lost one of its methods:
+    /// a same-name retry cannot heal a class that stays broken, so that retry removes the class
+    /// and creates a fresh one under a new name first. The first failure that is no disturbance
+    /// ends the row at once. A cycle that already retried its create has no retry left here.
     fn settle(&mut self, open: &mut Opener<'_>) -> Result<(), RunnerEnd> {
         let mut retry = match self.attempt() {
             Ok(()) => return Ok(()),
@@ -1217,6 +1247,10 @@ impl<'a> Cycle<'a> {
         for retry_no in 1..=MAX_SETTLE_RETRIES {
             self.prepare_retry(Some(retry_no), &retry, open)?;
 
+            if retry.fresh_name {
+                self.replace_class(retry_no, &retry, open)?;
+            }
+
             match self.attempt() {
                 Ok(()) => return Ok(()),
                 Err(Fail::End(end)) => return Err(end),
@@ -1228,6 +1262,73 @@ impl<'a> Cycle<'a> {
             "runner {} failed after {MAX_SETTLE_RETRIES} retries: {}",
             retry.stage, retry.reason
         )))
+    }
+
+    /// One fresh-name retry: the old class is removed and proved gone, a new session is opened,
+    /// then a fresh class is armed, announced and created on it for the next attempt. A class
+    /// that cannot be proven gone ends the row with `left_stays`, so the end of the cycle records
+    /// the leftover without a second cleanup.
+    fn replace_class(
+        &mut self,
+        retry_no: u32,
+        retry: &Retry,
+        open: &mut Opener<'_>,
+    ) -> Result<(), RunnerEnd> {
+        self.checkpoint()?;
+
+        let old = self.name.clone().unwrap_or_default();
+
+        self.proof_error = None;
+
+        if self.cleanup(open) {
+            let why = self
+                .proof_error
+                .take()
+                .unwrap_or_else(|| "unknown".to_owned());
+
+            self.left_stays = true;
+
+            return Err(RunnerEnd::Rejected(format!(
+                "runner {} failed at retry {retry_no} of {MAX_SETTLE_RETRIES}: {}; \
+                 the runner class {old} could not be proven gone: {}",
+                retry.stage,
+                retry.reason,
+                self.mask(&why)
+            )));
+        }
+
+        // The fresh session opens while the old arm is still held. The old class is proven gone,
+        // so a failed open leaves nothing for the end of the cycle to clean up.
+        let fresh = match open() {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                self.class = Class::Absent;
+
+                return Err(RunnerEnd::Rejected(format!(
+                    "runner {} failed at retry {retry_no} of {MAX_SETTLE_RETRIES}: {}; \
+                     a new session could not be opened: {}",
+                    retry.stage,
+                    retry.reason,
+                    self.detail(&error)
+                )));
+            }
+        };
+
+        // The old name is gone; its arm must go before the fresh name is armed, and the cleanup
+        // state of the old name does not carry to the new one.
+        self.arm = None;
+        self.class = Class::Absent;
+        self.directory_left = false;
+        self.class_includes = None;
+        self.proof_error = None;
+
+        self.swap_session(fresh);
+
+        match self.create_once() {
+            Ok(()) => Ok(()),
+            Err(CreateStop::End(end)) => Err(end),
+            Err(CreateStop::Failed(error)) => Err(self.create_failure(&error)),
+        }
     }
 
     /// Lock, write, unlock, check the inactive source, activate.
@@ -1504,6 +1605,7 @@ impl<'a> Cycle<'a> {
         let retry = Retry {
             stage: "create",
             reason: self.one_line(&self.detail(&error)),
+            fresh_name: false,
         };
 
         self.prepare_retry(None, &retry, open)?;
@@ -1793,6 +1895,7 @@ impl<'a> Cycle<'a> {
             return Err(Fail::Retry(Retry {
                 stage: "activate",
                 reason: self.one_line(&disturbed.render()),
+                fresh_name: self.own_method_missing(&disturbed.text),
             }));
         }
 
@@ -1855,6 +1958,7 @@ impl<'a> Cycle<'a> {
                 return Err(Fail::Retry(Retry {
                     stage: INACTIVE_STAGE,
                     reason: "the class has no inactive source".to_owned(),
+                    fresh_name: false,
                 }));
             }
             Ok(response) => return Err(self.response_failure(INACTIVE_STAGE, &response)),
@@ -1869,6 +1973,7 @@ impl<'a> Cycle<'a> {
         Err(Fail::Retry(Retry {
             stage: INACTIVE_STAGE,
             reason: "the inactive class source differs from the generated source".to_owned(),
+            fresh_name: false,
         }))
     }
 
@@ -1889,21 +1994,11 @@ impl<'a> Cycle<'a> {
             return true;
         }
 
-        let own = self.name().to_ascii_lowercase();
-
-        // FED 7.40 reports a method the disturbed class lost as `Method "X" is not declared or
-        // inherited in class "NAME"`; only the runner's own class counts here.
-        let marker = " is not declared or inherited in class \"";
-        let own_method_missing = text.match_indices(marker).any(|(at, word)| {
-            standalone(&text[..at], "method ")
-                && text[at + word.len()..]
-                    .split_once('"')
-                    .is_some_and(|(name, _)| name == own)
-        });
-
-        if own_method_missing {
+        if self.own_method_missing(&text) {
             return true;
         }
+
+        let own = self.name().to_ascii_lowercase();
 
         // Under parallel load the activation sometimes reports the runner's own class without
         // the classrun interface, although the source was verified just before it.
@@ -1929,6 +2024,24 @@ impl<'a> Cycle<'a> {
             })
             .filter_map(|(at, word)| text[at + word.len()..].split_once(" does not exist"))
             .any(|(name, _)| name == own || (any_class && is_class_name(name)))
+    }
+
+    /// Whether a SAP text says the runner's own class lost one of its methods: FED 7.40 reports
+    /// it as `Method "X" is not declared or inherited in class "NAME"`, with a standalone
+    /// `method ` token and the quoted class name equal to the runner's class. A foreign class is
+    /// no disturbance of this run. The text is lower-cased here, as `is_disturbed` lower-cases
+    /// the text it gives it.
+    fn own_method_missing(&self, text: &str) -> bool {
+        let text = text.to_ascii_lowercase();
+        let own = self.name().to_ascii_lowercase();
+        let marker = " is not declared or inherited in class \"";
+
+        text.match_indices(marker).any(|(at, word)| {
+            standalone(&text[..at], "method ")
+                && text[at + word.len()..]
+                    .split_once('"')
+                    .is_some_and(|(name, _)| name == own)
+        })
     }
 
     /// Whether a failed create is the uncaught exception of the SAP class builder: RFC only, on
@@ -1959,9 +2072,12 @@ impl<'a> Cycle<'a> {
         let refused = response.status == 403 || response.authorization_failure().is_some();
 
         if !refused && self.is_disturbed(stage == "activate", &message) {
+            let fresh_name = self.own_method_missing(&message);
+
             return Fail::Retry(Retry {
                 stage,
                 reason: message,
+                fresh_name,
             });
         }
 
@@ -1976,9 +2092,12 @@ impl<'a> Cycle<'a> {
         if Failure::from(error) != Failure::Authorization
             && self.is_disturbed(stage == "activate", &text)
         {
+            let fresh_name = self.own_method_missing(&text);
+
             return Fail::Retry(Retry {
                 stage,
                 reason: self.one_line(&text),
+                fresh_name,
             });
         }
 

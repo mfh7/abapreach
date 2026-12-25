@@ -557,6 +557,7 @@ impl Case {
             package: None,
             text: None,
             tr: None,
+            owner: None,
         };
         let mut clock = FakeClock {
             now: Rc::new(Cell::new(Duration::ZERO)),

@@ -23,15 +23,16 @@
 
 use crate::app::{Exit, Factories, stop};
 use crate::backend::BackendKind;
+use crate::cli::Owner;
 use crate::config::Connection;
 use crate::object::DEFAULT_PACKAGE;
 use crate::operation::deploy::CancelFlag;
-use crate::operation::deploy_ddic::{disagreement, fact};
+use crate::operation::deploy_ddic::{disagreement, fact, read_back};
 use crate::operation::payload::{Kind, Mode, Request, encode};
 use crate::operation::read_ddic::template_of;
 use crate::operation::runner::RunnerRun;
 use crate::operation::runner_reconcile::{
-    Clock, Intent, ReadRun, Subject, SystemClock, reconcile, settle,
+    Clock, Intent, ReadRun, Subject, SystemClock, Verdict, reconcile, settle, uncertainty,
 };
 use crate::operation::runner_route::{random_nonce, route};
 use crate::operation::simulate_ddic::{
@@ -50,6 +51,8 @@ pub struct DdicCreate<'a> {
     pub package: Option<&'a str>,
     pub text: Option<&'a str>,
     pub tr: Option<&'a str>,
+    /// `TEXT` only: the owner of the text pool, when more than one object bears the name.
+    pub owner: Option<Owner>,
 }
 
 pub fn create(
@@ -98,6 +101,7 @@ pub fn create_with(
             package: request.package,
             text: request.text,
         },
+        owner: request.owner,
     };
     let operation = format!("create {}", request.kind.token());
 
@@ -130,6 +134,7 @@ fn payload(request: &DdicCreate<'_>, name: &str, nonce: &str) -> Result<Vec<Stri
     run.package = request.package;
     run.text = request.text;
     run.tr = request.tr;
+    run.owner = request.owner;
 
     encode(&run)
 }
@@ -158,12 +163,29 @@ fn attempt_create(
     };
     let mut run = run_lines(attempt, attempt.operation, &lines, attempt.cancel);
 
-    settle(&mut run, &parsed, RunMode::Create);
+    let text_pool = create.kind == Kind::Text;
+
+    if text_pool {
+        // A text pool is never reconciled: `settle` would announce a reconciliation that does not happen.
+        run.uncertain = uncertainty(&run.end, &parsed, RunMode::Create).is_some();
+    } else {
+        settle(&mut run, &parsed, RunMode::Create);
+    }
 
     let print = Print::start(attempt.selection, &run);
 
     match stage(&run, &parsed, RunMode::Create) {
-        Stage::Report(report) => created(attempt, create, &run, &report, print),
+        Stage::Report(report) => created(attempt, create, (&run, &parsed), &report, print),
+        Stage::Uncertain(_) if text_pool => {
+            let lost = "the reply of the create was lost and a text pool cannot be settled";
+            let mut print = print;
+
+            print
+                .stdout
+                .push(Verdict::Incomplete(lost.to_owned()).line());
+
+            print.finish(&run, 1)
+        }
         Stage::Uncertain(_) => reconcile_create(attempt, create, &run, (nonce, clock), print),
         other => print.ended(&run, other, attempt.request.simulation),
     }
@@ -173,7 +195,7 @@ fn attempt_create(
 fn created(
     attempt: &Attempt<'_>,
     create: &DdicCreate<'_>,
-    run: &RunnerRun,
+    (run, nonce): (&RunnerRun, &Nonce),
     report: &Report,
     mut print: Print,
 ) -> Done {
@@ -181,6 +203,9 @@ fn created(
     warnings(report, &mut print);
 
     let (token, detail) = match report.status {
+        RunStatus::Active if create.kind == Kind::Text => {
+            text_active(attempt, create, (run, nonce), report, &mut print)
+        }
         RunStatus::Active => active(attempt, create, run, report, &mut print),
         RunStatus::Inactive => (
             "INACTIVE",
@@ -237,6 +262,35 @@ fn active(
             attempt.name
         ),
     )
+}
+
+/// A text pool has no definition table for a new session to read: `ACTIVE` needs the read-back of
+/// the run, the same proof as a text deploy.
+fn text_active(
+    attempt: &Attempt<'_>,
+    create: &DdicCreate<'_>,
+    (run, nonce): (&RunnerRun, &Nonce),
+    report: &Report,
+    print: &mut Print,
+) -> (&'static str, String) {
+    match read_back(run, nonce, report) {
+        Ok(read) => {
+            let request = create.tr.map_or_else(String::new, |request| {
+                format!(" (request {})", request.to_ascii_uppercase())
+            });
+
+            print.stdout.push(format!("read-back hash {read}"));
+
+            ("ACTIVE", format!("TEXT {} created{request}", attempt.name))
+        }
+        Err(shown) => (
+            "PARTIAL",
+            format!(
+                "the run reported ACTIVE but the read-back text pool does not match the file \
+                 ({shown}); check with read before retrying"
+            ),
+        ),
+    }
 }
 
 // --- an uncertain run --------------------------------------------------------------------------

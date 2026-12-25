@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.18.4-blue" alt="version 0.18.4">
+  <img src="https://img.shields.io/badge/version-0.19.1-blue" alt="version 0.19.1">
   <img src="https://img.shields.io/badge/macOS_arm64-SAP_GUI_for_Java_8.10-2ea44f" alt="macOS arm64 SAP GUI for Java 8.10">
   <img src="https://img.shields.io/badge/Windows_x64-tested-2ea44f" alt="Windows x64 tested">
   <img src="https://img.shields.io/badge/Linux_x64_%7C_arm64-tested-2ea44f" alt="Linux x64 and arm64 tested">
@@ -28,7 +28,7 @@
 
 **AI-assisted SAP exploration, with guardrails.** ABAPReach gives developers and AI
 assistants a controlled way to work with a real SAP system: read ABAP source and related
-objects, inspect configuration and data, test-run programs, and deploy changes - over
+objects, inspect configuration and data, test-run programs, and deploy changes, over
 ADT HTTP or RFC, including systems you can only reach through SAProuter. Use it as a
 command-line tool, or as an MCP server from your AI assistant.
 
@@ -58,7 +58,7 @@ ACTIVE
 
 - **Real context instead of copy-paste.** Through the MCP server, an AI assistant can
   follow program logic, read the configuration and data behind it, find data that fits a
-  test scenario, and test-run the program - instead of guessing from a pasted fragment.
+  test scenario, and test-run the program, instead of guessing from a pasted fragment.
   The workflow is **Reach, Explore, Analyze, Change**: test, change when needed, and
   verify, with human oversight throughout. MCP writes are off by default; enabling them
   requires a plan token or human confirmation, and deletes always need human
@@ -72,26 +72,36 @@ ACTIVE
 - **It does not guess.** The live source is hashed before and after the lock. Syntax is
   checked without saving. A write whose outcome is unknown is read back and reported, never
   retried. Another developer's inactive version is not overwritten unless you allow it.
-- **Same commands on both backends.** ADT HTTP is tried first. ABAPReach moves to RFC only
-  while nothing has been written, and never after an authorization error.
+- **Backend selection.** Where a command supports both backends, ABAPReach tries ADT HTTP
+  first. It moves to RFC only before sending a write and never after an authorization error.
 
 What it covers today:
 
 - **Source and DDIC objects.** Read, simulate, deploy, create and delete programs,
   program includes, function groups (create and delete only), function modules, classes
   with their local includes, interfaces, data elements, domains, tables and table types;
-  create and delete transaction codes; read text pools and version history.
+  create and delete transaction codes; read, deploy, create and delete text pools;
+  list version history, read and compare old versions, check a directory and create
+  transport requests.
 - **Run and test.** List inactive objects, activate your own inactive `Z` and `Y`
   objects, run ABAP Unit, and run a class, a report or a code snippet.
 - **Explore with evidence.** Read table data, run read-only SQL with joins, search
   objects, list where an object is used, show short dumps, and ping the system.
 - **AI assistants.** The MCP server exposes the operations as tools, except `versions`,
-  `read TEXT` and `doctor`, with writes off by default and human confirmation where it
-  matters.
+  `read --version`, `check`, `create TR`, `delete TEXT` and `doctor`, with writes off by
+  default and human confirmation where it matters. The read, simulate, deploy and create
+  tools take `TEXT`; the delete tools do not.
+
+The 0.19.0 command line adds [`create TR`](docs/getting-started.md#create-a-transport-request)
+for SAP transport requests, `delete --remains` for leftover class-pool includes,
+[`TEXT`](docs/getting-started.md#deploy-a-text-pool) deploy, create and delete,
+[`read --version`](docs/getting-started.md#read-an-old-version) with `--diff`, and
+[`check <dir>`](docs/getting-started.md#check-a-directory). In 0.19.1, `check` can identify
+files by their declarations or use `--map`, and `delete --remains` also handles
+[half-deleted programs](docs/deploy-safety.md#remove-the-remains-of-a-half-deleted-program).
 
 Every other feature of the earlier internal tool is scheduled for 1.0.0. Message
-classes, the text pool deploy and the read of an old version come first, in 0.19.0;
-see the [roadmap](#roadmap).
+classes come first, in 0.20.0; see the [roadmap](#roadmap).
 
 ## Quick start
 
@@ -124,7 +134,9 @@ see the [roadmap](#roadmap).
    `A4H_001_USER` and `A4H_001_PASS`, from the environment or from `connections.local.json`
    next to the file. Leave out `host` and `port` for an RFC-only system. Details:
    [Getting started](docs/getting-started.md#configure-a-connection); for a system behind a
-   router, [Connect through SAProuter](docs/getting-started.md#connect-through-saprouter).
+   router, [Connect through SAProuter](docs/getting-started.md#connect-through-saprouter); for
+   two systems with one SID,
+   [Two systems with the same SID](docs/getting-started.md#two-systems-with-the-same-sid).
 
 3. Check the connection and read a program:
 
@@ -152,8 +164,8 @@ for Claude Code, OpenCode, pi and Codex, and the write policies, are in
 
 Both backends run the same ADT operations, so a command gives the same result on either
 one, except where a footnote below says otherwise. They differ in what they need and
-where they reach. Every feature has a path on both backends; where they differ is in
-the footnotes.
+where they reach. Every feature has a path on both backends except `create TR`, which
+runs over ADT HTTP only.
 
 | Feature | ADT HTTP | RFC | Backend selection |
 | :--- | :---: | :---: | :--- |
@@ -170,13 +182,13 @@ the footnotes.
 | `read-table`, `sql`, `search`, `where-used` | ✓ | ✓ | automatic, no pin |
 | `dumps`, `dump` ⁶, `ping` | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `doctor` | probes it | probes it | every configured path |
-| MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read TEXT`, `doctor` |
+| MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read --version`, `check`, `create TR`, `delete TEXT`, `doctor` |
 
 ¹ DDIC, `TRAN` and `TEXT` operations, including `read`, use a runner: a temporary helper
 class ABAPReach creates in SAP in `$TMP` to run one step, then removes. Nothing is
 installed on the SAP system, but the user needs developer authorization for that class,
-and the system must allow repository changes. `TEXT` is read-only. See
-[Deploy safety: DDIC and TRAN](docs/deploy-safety.md#ddic-and-tran).
+and the system must allow repository changes. The CLI also deploys, creates and deletes `TEXT`.
+See [Deploy safety: DDIC and TRAN](docs/deploy-safety.md#ddic-and-tran).
 
 ² The runner needs a stateful ADT session. On the tested 7.50 and 758 systems ADT HTTP
 works; a 7.40 system that keeps no stateful session cannot run the runner over ADT HTTP,
@@ -230,14 +242,14 @@ or with no RFC backend, they stop with exit 2.
 RFC sends the ADT requests through `SADT_REST_RFC_ENDPOINT` and keeps lock, write and
 activation on one connection. The RFC library is loaded at run time and is not included
 in ABAPReach; installing and licensing it is up to you. A pinned backend never falls
-back. Commands without a pin start on ADT HTTP and move to RFC only while nothing has been
-written, and never after an authorization error. A connection without `host` and `port`
-runs on RFC only. The result of each path in the live test matrix is in
+back. Commands that support both backends and have no pin start on ADT HTTP and move to RFC
+only before sending a write and never after an authorization error. A connection without `host`
+and `port` runs on RFC only. The result of each path in the live test matrix is in
 [Getting started: Tested environment](docs/getting-started.md#tested-environment).
 
 ## Platforms
 
-Release 0.18.4 targets macOS arm64, Windows x64, Linux x64 and Linux arm64. The RFC
+Release 0.19.1 targets macOS arm64, Windows x64, Linux x64 and Linux arm64. The RFC
 library lookup per OS, the release file checks, the Linux glibc baseline and the
 credential file permission rules are in
 [Getting started: Platforms and release binaries](docs/getting-started.md#platforms-and-release-binaries).
@@ -246,12 +258,16 @@ ABAPReach is tested live against real SAP systems (SAP_BASIS 7.40, 7.50 and 758)
 three access paths: ADT HTTP, RFC with the SAP GUI library, and RFC with the SAP
 NetWeaver RFC SDK. A cell is one test scenario on one access path. The latest full
 matrix (0.18.4, run on rc.1; rc.2 has no product code change) recorded 1989 `PASS`,
-0 `FAIL` and 527 `UNSUPPORTED` in 2516 cells; every `UNSUPPORTED` cell has its reason
-listed, and every first-run `FAIL` came from the setup of a test host or from one
-Windows Update restart, and each passed on rerun or became `UNSUPPORTED`. Results by
-platform and system are in
+0 `FAIL` and 527 `UNSUPPORTED` in 2516 cells. Every `UNSUPPORTED` cell has its reason
+listed. Every first-run `FAIL` came from the setup of a test host or from one
+Windows Update restart, and each passed on rerun or became `UNSUPPORTED`.
+For 0.19.1, selected matrix groups ran on `v0.19.1-rc.1` (commit `7529de3`)
+on the 758 system only. The latest full matrix is still 0.18.4. See
+[Getting started: Results of the 0.19.1 release checks](docs/getting-started.md#results-of-the-0191-release-checks)
+and [Behavior differences: 0.19.1 release checks](docs/behavior-differences.md#0191-release-checks-rc1).
+Results by platform and system are in
 [Getting started: Tested environment](docs/getting-started.md#tested-environment). The
-full release-by-release check history, from 0.16.1 to 0.18.4, is in
+full release-by-release check history, from 0.16.1 to 0.19.1, is in
 [Behavior differences](docs/behavior-differences.md#0161-release-checks-0161-rc2-0161-rc4).
 
 An explicit `ABAPREACH_RFC_LIBRARY` that cannot be loaded stops the command with an
@@ -259,7 +275,7 @@ error. ABAPReach does not fall back to another library in that case.
 
 ## Safety
 
-Writes go through these guards on both backends. The plan row also covers `run` and
+Source deploys use these guards on both backends. The plan row also covers `run` and
 `aunit`; the secret guard applies to MCP deploys.
 
 <table>
@@ -307,9 +323,13 @@ Writes go through these guards on both backends. The plan row also covers `run` 
 
 `--base` is checked again after the lock, in the same session. `foreign_inactive` is `reject`
 by default and can be set to `ask` or `allow` per system. After a timeout the tool reads the
-active and inactive source and reports what it finds. Creating an object whose outcome is
-uncertain is handled the same way: a read-only check, no second POST, and no automatic rollback.
-[Deploy safety](docs/deploy-safety.md) has the details.
+active and inactive source and reports what it finds. If an object create loses its reply,
+ABAPReach checks for the object where supported. It does not resend the create or roll it back.
+
+`create TR` sends the create POST once. On a CSRF-token refusal, ABAPReach fetches a fresh token
+and resends the same request once, as with any ADT HTTP request. For any other lost or broken reply,
+ABAPReach checks SAP in the same process without resending the create POST.
+See [Deploy safety](docs/deploy-safety.md#create-a-transport-request) before rerunning.
 
 ### Exit codes
 
@@ -366,16 +386,25 @@ ABAPReach is a Rust CLI. It replaces an earlier internal tool that was used in d
 SAP development. 1.0.0 ships when every feature of that tool runs in the Rust binary,
 behaves the same, and passes a live test.
 
-Shipped through 0.18.4: programs, function modules, classes and interfaces (read,
+Shipped through 0.19.1: programs, function modules, classes and interfaces (read,
 deploy, create, delete); program includes; `doctor`; the MCP server; `read-table`;
 DDIC objects and transaction codes; inactive objects, activation, ABAP Unit and `run`;
 read-only SQL, object search, where-used, short dumps and ping; version history and
 text pool read; release binaries for macOS arm64, Windows x64, Linux x64 and Linux arm64.
 
-Planned for 0.19.0: message classes, text pool deploy, and reading an old version
-with its diff. Later, on the way to 1.0.0 (among others): CDS and enhancements; restore;
-ATC and a transport gate; export, drift and locks; `check` (#21); creating a transport
-request (#23).
+The CLI also deploys, creates and deletes the text pool of a program, class or function
+group in the logon language (`TEXT`). `read --version` reads an old version, and `--diff`
+compares it with the active source. `check <dir>` checks local `.abap` files without saving
+anything in SAP. `create TR` creates a transport request. `delete --remains` cleans up leftover
+class-pool includes. If a program is absent from the program directory (`TRDIR`), cleanup can
+remove inactive-only source, a `$TMP` object directory entry, or both. See the
+[cleanup rules](docs/deploy-safety.md#remove-leftover-class-or-program-data).
+The MCP delete tools take `remains` for the same cleanup. The read, simulate, deploy and create
+tools take `TEXT`; the delete tools do not. `abap_ping` returns an error if the system ID it
+receives differs from the configured one.
+
+Planned for 0.20.0: message classes. Later, on the way to 1.0.0 (among others):
+CDS and enhancements; restore; ATC and a transport gate; export, drift and locks.
 
 The full milestone list, with the path each feature uses, is in
 [docs/roadmap.md](docs/roadmap.md); what changed in each release is in the
@@ -386,14 +415,18 @@ The full milestone list, with the path each feature uses, is in
 ```text
 abapreach read PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT <NAME> <OUT_FILE> [--force]
     [--include CCIMP|CCDEF|CCMAC|CCAU] [--fugr <GROUP>] [--lines A-B] [--main <PROG>]
-    [--owner PROG|CLAS|FUGR] [--backend adt|rfc] --conn <SID>_<client>
-abapreach deploy PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP <NAME> <FILE> [--simulate] [--base <hash>]
-    [--tr <request>] [--include CCIMP|CCDEF|CCMAC|CCAU] [--create-include] [--fugr <GROUP>] [--main <PROG>]
+    [--owner PROG|CLAS|FUGR] [--version <id> [--diff]] [--backend adt|rfc] --conn <SID>_<client>
+abapreach deploy PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TEXT <NAME> <FILE> [--simulate]
+    [--base <hash>] [--tr <request>] [--include CCIMP|CCDEF|CCMAC|CCAU] [--create-include]
+    [--fugr <GROUP>] [--main <PROG>] [--owner PROG|CLAS|FUGR]
     [--backend adt|rfc] --conn <SID>_<client>
-abapreach create PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN <NAME> [FILE] [--text '<text>']
-    [--package <PACKAGE>] [--subc 1|I] [--fugr <GROUP>] [--prog <REPORT>] [--tr <request>] [--simulate]
-    [--backend adt|rfc] --conn <SID>_<client>
-abapreach delete TYPE:NAME... [--simulate] [--tr <request>] --plan <FILE> --conn <SID>_<client>
+abapreach create PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT <NAME> [FILE]
+    [--text '<text>'] [--package <PACKAGE>] [--subc 1|I] [--fugr <GROUP>] [--prog <REPORT>]
+    [--tr <request>] [--simulate] [--owner PROG|CLAS|FUGR] [--backend adt|rfc] --conn <SID>_<client>
+abapreach create TR --text '<description>' --conn <id> (--package <pkg> | --customizing) [--simulate]
+abapreach delete TYPE:NAME... [--remains] [--simulate] [--tr <request>] [--owner PROG|CLAS|FUGR]
+    --plan <FILE> --conn <SID>_<client>
+abapreach check <DIR> [--map <FILE>] [--backend adt|rfc] --conn <SID>_<client>
 abapreach run CLAS|PROG|SNIPPET <NAME|FILE> [--simulate] [--plan <FILE>] [--param NAME=VALUE]...
     [--variant <V>] [--alv on|off] [--alv-columns visible|all] [--allow-standard] [--timeout <s>]
     [--max-output <bytes>] [--backend adt|rfc] --conn <SID>_<client>
@@ -414,15 +447,35 @@ abapreach doctor --conn <SID>_<client>
 abapreach mcp
 ```
 
+In `--conn <SID>_<client>`, `<SID>` is the `id` of the server when the server has one; see
+[Two systems with the same SID](docs/getting-started.md#two-systems-with-the-same-sid).
+
 `read` refuses to overwrite an existing file unless `--force` is set; with `--lines`, the output
 must be `-` (stdout). `--base` and `--backend` both pin the backend, so a failed attempt never
 switches to the other one. `--include` and `--create-include` apply to `CLAS` only. `--main` applies to
 a `PROG` include only. `--subc` applies to `PROG` only. `--prog` is required for `TRAN` and applies to
 `TRAN` only. `--text` is required except for `DTEL`, `DOMA`, `TABL` and `TTYP`, whose description is in
-the XML file. `read TEXT` (0.18.4) reads the text pool of a program, class or function group;
-`--owner` applies to `TEXT` only, and `TEXT` has no deploy, create or delete (see
-[Getting started](docs/getting-started.md#ddic-objects-and-transaction-codes)). `versions` (0.18.4)
-lists the version history of an object; see
+the XML file, and for `TEXT`, which takes none. `read TEXT` (0.18.4) reads the text pool of a
+program, class or function group; see
+[Getting started](docs/getting-started.md#ddic-objects-and-transaction-codes). `--owner` applies to
+`TEXT` only.
+`deploy TEXT` (0.19.0) writes the pool in the logon language; see
+[Getting started](docs/getting-started.md#deploy-a-text-pool).
+`create TEXT` (0.19.0) writes the first pool of an owner that has none and refuses an owner that
+has one; see [Create a text pool](docs/getting-started.md#create-a-text-pool).
+`delete TEXT` (0.19.0) removes the pool of the logon language from a plan written by `--simulate`;
+see [Delete a text pool](docs/getting-started.md#delete-a-text-pool).
+With `--remains`, use a batch of either `CLAS` or `PROG` rows; see
+[cleanup rules](docs/deploy-safety.md#batch-limits-and-recovery).
+[`check`](docs/getting-started.md#check-a-directory) syntax-checks local `.abap` files below a
+directory without saving anything. It exits 1 if any file has an error, 2 for a refusal or for
+unchecked files with no errors, and 0 otherwise.
+
+`read --version <id>` (0.19.0) reads an old version of a `PROG`, `FUNC`, `CLAS` or `INTF`, and
+`--diff` compares it with the active source; see
+[Read an old version](docs/getting-started.md#read-an-old-version).
+
+`versions` (0.18.4) lists the version history of an object; see
 [Getting started](docs/getting-started.md#list-the-versions-of-an-object). `sql`, `search`,
 `where-used`, `dumps`, `dump` and `ping` (0.18.0) are read-only; see
 [Getting started](docs/getting-started.md#run-sql-with-joins). `inactive`, `activate` and `aunit` are described in

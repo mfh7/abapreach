@@ -190,6 +190,39 @@ fn allow_list_accepts_only_the_m1_program_requests() {
     assert_eq!(transport.api().counts(), (1, 0, allowed.len()));
 }
 
+/// `read --version` over RFC SADT: the source URI of a version entry has one shape below a feed
+/// the commands read, and nothing else under `/versions/` is admitted.
+#[test]
+fn the_source_of_a_version_is_admitted_only_in_its_feed_shape() {
+    let program = "/sap/bc/adt/programs/programs/z/source/main/versions";
+    let module = "/sap/bc/adt/functions/groups/zfg/fmodules/zfm/source/main/versions";
+    let class = "/sap/bc/adt/oo/classes/zcl_a/includes";
+    let allowed = [
+        format!("{program}/20240506070809/00000/content"),
+        format!("{module}/19700101031123/99999/content"),
+        format!("{class}/main/versions/20261030090000/00070/content"),
+        format!("{class}/implementations/versions/20261030090000/00070/content"),
+    ];
+    let denied = [
+        format!("{program}/2024050607080/00000/content"),
+        format!("{program}/20240506070809/0000/content"),
+        format!("{program}/20240506070809/00000/content?version=active"),
+        format!("{program}/20240506070809/00000/content/x"),
+        format!("{class}/other/versions/20261030090000/00070/content"),
+    ];
+    let mut transport = RfcTransport::new(FakeRfcApi::ok());
+
+    for uri in &allowed {
+        assert!(admits(&mut transport, &Request::get(uri.as_str())), "{uri}");
+    }
+    for uri in &denied {
+        assert!(
+            !admits(&mut transport, &Request::get(uri.as_str())),
+            "{uri}"
+        );
+    }
+}
+
 // ---- M3 admissibility boundary -------------------------------------------------------------
 
 const ACTIVATE_FIRST: &str = "/sap/bc/adt/activation?method=activate&preauditRequested=true";
@@ -962,9 +995,19 @@ fn traversal_empty_and_namespaced_paths_are_refused() {
         Request::get("/sap/bc/adt/functions/groups/../fmodules/zfm/source/main?version=active"),
         Request::get("/sap/bc/adt/functions/groups/zfg/fmodules/../source/main?version=active"),
         Request::get("/sap/bc/adt/oo/classes/zcl a/source/main?version=active"),
-        // Namespaced source paths have no verified form for the new kinds.
-        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/source/main?version=active"),
+        // Namespaced source paths have no verified form for the new kinds, except a class read.
         Request::get("/sap/bc/adt/oo/classes//ns/cl/source/main?version=active"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns/source/main?version=active"),
+        Request::get("/sap/bc/adt/oo/classes/%2f%2fcl/source/main?version=active"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fc-l/source/main?version=active"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/source/main?version=draft"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/source/main?version=inactive"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/includes/testclasses?version=inactive"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/includes/main/versions"),
+        Request::put(
+            "/sap/bc/adt/oo/classes/%2fns%2fcl/source/main?lockHandle=a",
+            Vec::new(),
+        ),
         Request::get("/sap/bc/adt/oo/interfaces/%2Fns%2Fif/source/main/versions"),
         Request::get(
             "/sap/bc/adt/functions/groups/%2fns%2ffg/fmodules/zfm/source/main?version=active",
@@ -978,10 +1021,15 @@ fn traversal_empty_and_namespaced_paths_are_refused() {
             Vec::new(),
         ),
     ]);
-    // The evidenced PROG namespace form is retained.
-    assert_admitted(&[Request::get(
-        "/sap/bc/adt/programs/programs/%2fns%2fprog/source/main?version=active",
-    )]);
+    // The evidenced PROG namespace form is retained, and a class is read in the form of probe #37.
+    assert_admitted(&[
+        Request::get("/sap/bc/adt/programs/programs/%2fns%2fprog/source/main?version=active"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/source/main?version=active"),
+        Request::get("/sap/bc/adt/oo/classes/%2fns%2fcl/includes/testclasses?version=active"),
+        Request::get(
+            "/sap/bc/adt/oo/classes/%2fns%2fcl/objectstructure?version=active&withShortDescriptions=true",
+        ),
+    ]);
     // M1 PROG names retain their legal `$` and `-` segment characters.
     assert_admitted(&[
         Request::get("/sap/bc/adt/programs/programs/z$include-1/source/main?version=active"),

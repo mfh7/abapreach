@@ -34,8 +34,11 @@ const INTERFACES: &str = "/sap/bc/adt/oo/interfaces";
 const PROGRAMS: &str = "/sap/bc/adt/programs/programs";
 const PROGRAM_INCLUDES: &str = "/sap/bc/adt/programs/includes";
 const PROGRAM_VALIDATION: &str = "/sap/bc/adt/programs/validation";
-/// The only `context` an include request carries: the encoded URI prefix of a main program.
+/// The `context` of an include request: the encoded URI prefix of a main program, or of a
+/// function group in a checkrun only. Activation stays program-only.
 const CONTEXT_PREFIX: &str = "context=%2Fsap%2Fbc%2Fadt%2Fprograms%2Fprograms%2F";
+/// The encoded URI prefix of a function group, the other context a checkrun body may carry.
+const GROUP_CONTEXT_PREFIX: &str = "context=%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2F";
 const DATA_PREVIEW: &str = "/sap/bc/adt/datapreview/ddic";
 /// The row limit of the 740 data preview.
 const MAX_PREVIEW_ROWS: u32 = 5000;
@@ -77,6 +80,8 @@ enum Part {
     Includes,
     IncludeSource,
     IncludeVersions,
+    /// `<feed>/<yyyymmddhhmmss>/<version>/content`: the source of one version, `read --version`.
+    VersionContent,
     Structure,
     /// `GET <include>/mainprograms`, the master programs of an include.
     MainPrograms,
@@ -576,11 +581,20 @@ fn activation_target(reference: &ObjectRef) -> Option<Path> {
     }
 }
 
-/// `context=<encoded /sap/bc/adt/programs/programs/<name>>`, the only query of a body URI.
+/// `context=<encoded /sap/bc/adt/programs/programs/<name>>`, the only query an activation
+/// reference may carry.
 fn is_context(query: &str) -> bool {
     query
         .strip_prefix(CONTEXT_PREFIX)
         .is_some_and(|name| is_name(name, false))
+}
+
+/// `context=<encoded /sap/bc/adt/functions/groups/<fg>>`, the other context a checkrun body may
+/// carry.
+fn is_group_context(query: &str) -> bool {
+    query
+        .strip_prefix(GROUP_CONTEXT_PREFIX)
+        .is_some_and(|group| is_name(group, false))
 }
 
 /// Whether `text` holds a query or fragment delimiter, raw or percent-encoded. An object name
@@ -598,8 +612,9 @@ fn mentions_context(text: &str) -> bool {
 }
 
 /// A checkrun body names objects by URI. Its `checkObject` of an include may carry the main
-/// program as `?context=`; no other URI of the body may carry a query, a fragment or a context,
-/// whichever element holds it. A body without any such URI is judged as before.
+/// program, or the function group in a checkrun only, as `?context=`; no other URI of the body
+/// may carry a query, a fragment or a context, whichever element holds it. A body without any
+/// such URI is judged as before.
 fn is_checkrun_body(body: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(body) else {
         return !mentions_context(&String::from_utf8_lossy(body));
@@ -651,12 +666,13 @@ fn attributes_are_clean(element: &BytesStart<'_>, is_check_object: bool) -> bool
     true
 }
 
-/// `<include>?context=<main program>`, the URI of an include checked or activated with context.
+/// `<include>?context=<main program or function group>`, the URI of an include checked with
+/// context.
 fn is_contextual_include(uri: &str) -> bool {
     let (path, query) = split_query(uri);
 
     parse_path(path).is_some_and(|parsed| parsed.kind == Kind::Incl && parsed.part == Part::Object)
-        && query.is_some_and(is_context)
+        && query.is_some_and(|query| is_context(query) || is_group_context(query))
 }
 
 /// The create body of a program or include names the endpoint's own object type and, for an
@@ -764,12 +780,24 @@ fn is_read(uri: &str, path: &str, query: Option<&str>) -> bool {
     }
 
     let Some(parsed) = parse_path(path) else {
-        return false;
+        return namespaced_class_part(path).is_some_and(|part| {
+            matches!(
+                (part, query),
+                (Part::Source | Part::IncludeSource, Some("version=active"))
+                    | (Part::Structure, Some(OBJECT_STRUCTURE))
+            )
+        });
     };
 
     match (parsed.part, query) {
         (Part::Source | Part::IncludeSource, Some("version=active" | "version=inactive")) => true,
-        (Part::SourceVersions | Part::IncludeVersions | Part::MainPrograms, None) => true,
+        (
+            Part::SourceVersions
+            | Part::IncludeVersions
+            | Part::VersionContent
+            | Part::MainPrograms,
+            None,
+        ) => true,
         (Part::Structure, Some(OBJECT_STRUCTURE)) => true,
         // The metadata the create reconciliation and the group package lookup read, and the
         // read that proves a delete (404 from a fresh session).
@@ -1294,6 +1322,33 @@ fn parse_path(path: &str) -> Option<Path> {
     })
 }
 
+/// `%2f<ns>%2f<name>` under the classes path; `is_read` admits only its active reads.
+fn namespaced_class_part(path: &str) -> Option<Part> {
+    let rest = path.strip_prefix(CLASSES)?.strip_prefix('/')?;
+    let (segment, tail) = split_segment(rest);
+    let (namespace, name) = segment.strip_prefix("%2f")?.split_once("%2f")?;
+
+    if !is_name(namespace, false) || !is_name(name, false) {
+        return None;
+    }
+
+    part_of(Kind::Clas, tail)
+}
+
+/// `<yyyymmddhhmmss>/<version>/content`, the tail of a version source URI in a version feed.
+fn is_version_content(tail: &str) -> bool {
+    let digits = |text: &str, len: usize| {
+        text.len() == len && text.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let mut parts = tail.split('/');
+
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(stamp), Some(version), Some("content"), None)
+            if digits(stamp, 14) && digits(version, 5)
+    )
+}
+
 /// The first path segment and the rest, which is empty or starts with `/`.
 fn split_segment(rest: &str) -> (&str, &str) {
     match rest.find('/') {
@@ -1310,6 +1365,13 @@ fn part_of(kind: Kind, tail: &str) -> Option<Part> {
         (Kind::Prog | Kind::Func | Kind::Intf | Kind::Incl, "/source/main/versions") => {
             Some(Part::SourceVersions)
         }
+        (Kind::Prog | Kind::Func | Kind::Intf | Kind::Incl, tail)
+            if tail
+                .strip_prefix("/source/main/versions/")
+                .is_some_and(is_version_content) =>
+        {
+            Some(Part::VersionContent)
+        }
         (Kind::Incl, "/mainprograms") => Some(Part::MainPrograms),
         (Kind::Incl, _) => None,
         (Kind::Clas, "/objectstructure") => Some(Part::Structure),
@@ -1319,6 +1381,12 @@ fn part_of(kind: Kind, tail: &str) -> Option<Part> {
 
             if INCLUDES.contains(&include) {
                 return Some(Part::IncludeSource);
+            }
+
+            if let Some((feed, version)) = include.split_once("/versions/") {
+                return ((feed == "main" || INCLUDES.contains(&feed))
+                    && is_version_content(version))
+                .then_some(Part::VersionContent);
             }
 
             let feed = include.strip_suffix("/versions")?;

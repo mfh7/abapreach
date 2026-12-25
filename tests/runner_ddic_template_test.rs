@@ -187,8 +187,13 @@ fn the_dispatcher_serves_all_seven_modes_and_refuses_tran() {
 #[test]
 fn every_mode_handler_ends_only_in_statuses_its_modes_accept() {
     // The sets are the statuses the parser accepts for the modes a handler serves.
-    let handlers: [(&str, &[&str]); 6] = [
+    let handlers: [(&str, &[&str]); 11] = [
         ("do_read", &["OK", "NOT_FOUND", "REJECTED"]),
+        ("simulate_text", &["SIMULATED_OK", "NO_CHANGES", "REJECTED"]),
+        ("create_text", &["SIMULATED_OK", "REJECTED"]),
+        ("write_text", &["ACTIVE", "REJECTED"]),
+        ("delete_text", &["SIMULATED_OK", "NOT_FOUND", "REJECTED"]),
+        ("drop_text", &["DELETED", "REJECTED"]),
         (
             "do_deploy",
             &[
@@ -234,6 +239,346 @@ fn every_mode_handler_ends_only_in_statuses_its_modes_accept() {
             }
         }
     }
+}
+
+#[test]
+fn a_text_simulate_reads_the_pool_parses_the_file_and_writes_nothing() {
+    let all = text("DTEL");
+    let simulate = body(&all, "simulate_text");
+    let pool = body(&all, "read_text_pool");
+
+    assert!(
+        body(&all, "run_type").contains(
+            "IF mv_type = `TEXT` AND ( mv_mode = `RUN_PROG` OR mv_mode = `RUN_SNIPPET` )."
+        )
+    );
+    assert_order(
+        &body(&all, "do_deploy"),
+        &["IF mv_type = `TEXT`.", "simulate_text( )", "read_live( )"],
+    );
+    assert_order(
+        &simulate,
+        &[
+            "read_live( )",
+            "iv_key = `HASH`",
+            "emit_rows( )",
+            "parse_file( )",
+            "rows_hash( lt_file )",
+            "finish( `NO_CHANGES` )",
+            "IF mv_mode = `DEPLOY`.",
+            "object_package( )",
+            "check_transport(",
+            "write_text( )",
+            "finish( `SIMULATED_OK` )",
+        ],
+    );
+    // A simulate of TEXT takes no package and no request: only the write resolves them.
+    assert_eq!(simulate.matches("object_package( )").count(), 1);
+    assert_eq!(simulate.matches("check_transport(").count(), 1);
+    // An empty pool is never written, and a simulate emits the live rows only in SIMULATE.
+    assert_order(
+        &simulate,
+        &["parse_file( )", "IF mt_file_tpool IS INITIAL.", "reject("],
+    );
+    assert!(simulate.contains("IF mv_mode = `SIMULATE` AND emit_rows( ) = abap_false."));
+
+    for write in [
+        "INSERT TEXTPOOL",
+        "DELETE TEXTPOOL",
+        "record_object(",
+        "lock_object(",
+        "COMMIT",
+    ] {
+        assert!(!simulate.contains(write), "{write}");
+    }
+
+    // No text pool is an empty one, and the info line counts its rows in the singular too.
+    assert_order(
+        &pool,
+        &[
+            "READ TEXTPOOL lv_program INTO mt_tpool",
+            "IF sy-subrc <> 0.",
+            "CLEAR mt_tpool.",
+        ],
+    );
+    assert!(simulate.contains("lv_unit = COND #( WHEN lv_count = 1 THEN `row` ELSE `rows` )."));
+
+    // Only a read and a delete end NOT_FOUND for a missing owner; a locked read in the delete rejects.
+    assert!(pool.contains("WHEN mv_text_locked = abap_false"));
+    assert!(pool.contains(
+        "AND ( mv_mode = `READ` OR mv_mode = `DELETE_SIM` OR mv_mode = `DELETE` ) THEN `NOT_FOUND`"
+    ));
+    assert!(!pool.contains("finish( `NOT_FOUND` )"));
+    assert_order(
+        &body(&all, "parse_file"),
+        &[
+            "RESULT tpool = mt_file_tpool",
+            "DELETE ADJACENT DUPLICATES FROM lt_keys COMPARING id key",
+            "TEXT file has more than one row with the same ID and KEY",
+        ],
+    );
+}
+
+#[test]
+fn a_text_deploy_records_the_request_writes_the_logon_language_and_proves_the_read_back() {
+    let all = text("DTEL");
+    let write = body(&all, "write_text");
+
+    // The lock and the request first, the base once more with it taken, then the write, the read-back, the
+    // proof in the request, and only then ACTIVE (any other ending rolls back).
+    assert_order(
+        &write,
+        &[
+            "lv_bound = mv_text_program.",
+            "lock_object( iv_object = |{ lv_bound }| iv_class = `ABAP` )",
+            "record_object( iv_devclass = |{ mv_devclass }| iv_mode = `` iv_key = |{ lv_bound }| )",
+            "read_live( )",
+            "mv_text_program <> lv_bound",
+            "check_base( mv_live_hash )",
+            "SORT lt_write BY id key.",
+            "lv_hash = rows_hash( mt_rows ).",
+            "INSERT TEXTPOOL lv_bound FROM lt_write LANGUAGE sy-langu STATE 'A'.",
+            "read_live( )",
+            "mv_text_program <> lv_bound",
+            "mv_live_hash <> lv_hash",
+            "text_recorded( )",
+            "iv_key = `FILE_HASH`",
+            "iv_key = `RESULT_HASH`",
+            "finish( `ACTIVE` )",
+        ],
+    );
+    assert!(write.contains("IF mv_local = abap_false"));
+    assert_order(
+        &body(&all, "text_recorded"),
+        &[
+            "IF mv_local = abap_true.",
+            "lv_program = mv_text_program.",
+            "pgmid = 'LIMU' AND object = 'REPT' AND obj_name = @lv_program",
+            "pgmid = 'R3TR' AND object = @lv_owner AND obj_name = @lv_objname",
+            "rv_ok = xsdbool( lv_recorded > 0 ).",
+        ],
+    );
+
+    // The program is bound before the lock: each read after it that resolves another program rejects.
+    assert_eq!(write.matches("mv_text_program <> lv_bound").count(), 2);
+    assert_eq!(
+        write
+            .matches("The owner of TEXT { mv_name } resolved to another program during the write; nothing was written")
+            .count(),
+        2
+    );
+    assert_eq!(write.matches("lv_bound = mv_text_program.").count(), 1);
+
+    // A read that fails after the lock or after the write ends the run with its own message, so the
+    // method adds a status only when no read did. A second message would follow END.
+    assert_eq!(write.matches("IF mv_text_done = abap_false.").count(), 2);
+    assert_order(
+        &write,
+        &[
+            "lock_object( iv_object =",
+            "read_live( )",
+            "IF mv_text_done = abap_false.",
+            "check_base( mv_live_hash )",
+        ],
+    );
+    assert_order(
+        &write,
+        &[
+            "INSERT TEXTPOOL lv_bound",
+            "read_live( )",
+            "IF mv_text_done = abap_false.",
+            "mv_live_hash <> lv_hash",
+        ],
+    );
+    assert!(!write.contains("cannot be read again before the write"));
+    assert!(!write.contains("cannot be read back after the write"));
+
+    // A text pool is recorded as an ABAP object under its program; the owner is the TADIR object.
+    assert_order(
+        &body(&all, "object_package"),
+        &[
+            "mv_type = `TEXT` THEN mv_text_owner ELSE mv_type",
+            "has no TADIR R3TR { lv_object }",
+        ],
+    );
+    assert!(body(&all, "read_text_pool").contains("mv_text_owner = lv_owner."));
+    assert_order(
+        &body(&all, "record_object"),
+        &[
+            "ELSEIF mv_type = `TEXT`.",
+            "lv_class = 'ABAP'.",
+            "lv_key = iv_key.",
+            "RS_CORR_INSERT",
+        ],
+    );
+
+    // Only the logon language is written, and nothing deletes a pool.
+    for other in ["DELETE TEXTPOOL", "COMMIT"] {
+        assert!(!write.contains(other), "{other}");
+    }
+}
+
+#[test]
+fn a_text_create_needs_an_owner_without_a_pool_and_writes_through_the_deploy_write() {
+    let all = text("DTEL");
+    let create = body(&all, "create_text");
+
+    assert_order(
+        &body(&all, "do_create"),
+        &[
+            "IF mv_type = `TEXT`.",
+            "create_text( )",
+            "create_package( )",
+        ],
+    );
+    assert_order(
+        &create,
+        &[
+            "read_live( )",
+            "IF mt_tpool IS NOT INITIAL.",
+            "already has a text pool in { sy-langu }; use deploy TEXT",
+            "parse_file( )",
+            "object_package( )",
+            "check_transport(",
+            "CREATE TEXT { mv_name } program { mv_text_program } package { mv_devclass } TR",
+            "IF mv_mode = `CREATE_SIM`.",
+            "finish( `SIMULATED_OK` )",
+            "write_text( )",
+        ],
+    );
+    assert!(
+        create.contains("finish( `SIMULATED_OK` ).\n      RETURN.\n    ENDIF.\n    write_text( ).")
+    );
+    // The write refuses a pool that appeared since the simulate, under the lock, before it replaces it.
+    assert_order(
+        &body(&all, "write_text"),
+        &[
+            "lock_object(",
+            "IF mv_mode = `CREATE` AND mt_tpool IS NOT INITIAL.",
+            "mt_tpool = lt_write.",
+            "INSERT TEXTPOOL",
+        ],
+    );
+
+    for write in [
+        "INSERT TEXTPOOL",
+        "lock_object(",
+        "record_object(",
+        "COMMIT",
+    ] {
+        assert!(!create.contains(write), "{write}");
+    }
+}
+
+#[test]
+fn a_text_delete_plans_the_pool_and_removes_the_logon_language_after_the_lock() {
+    let all = text("DTEL");
+    let plan = body(&all, "delete_text");
+    let drop = body(&all, "drop_text");
+
+    assert_order(
+        &body(&all, "do_delete"),
+        &["IF mv_type = `TEXT`.", "delete_text( )", "exists_object("],
+    );
+    assert!(body(&all, "check_values").contains(
+        "mv_mode = `RUN_PROG` OR mv_mode = `RUN_SNIPPET` OR value_of( `TYPE` ) <> `TEXT` )"
+    ));
+    assert_order(
+        &plan,
+        &[
+            "read_live( )",
+            "IF mt_tpool IS INITIAL.",
+            "has no text pool in { sy-langu }",
+            "finish( `NOT_FOUND` )",
+            "object_package( )",
+            "check_transport(",
+            "IF mv_mode = `DELETE`.",
+            "drop_text( )",
+            "iv_key = `PACKAGE`",
+            "iv_key = `PROGRAM`",
+            "iv_key = `REQUEST`",
+            "iv_key = `HASH` iv_text = text_plan_hash( )",
+            "LOOP AT mt_tpool INTO DATA(ls_row) TO 50.",
+            "finish( `SIMULATED_OK` )",
+        ],
+    );
+    assert!(plan.contains("drop_text( ).\n      RETURN.\n    ENDIF."));
+    // The plan reads and reports; only the write takes the lock, records the request and deletes.
+    for write in [
+        "DELETE TEXTPOOL",
+        "lock_object(",
+        "record_object(",
+        "COMMIT",
+    ] {
+        assert!(!plan.contains(write), "{write}");
+    }
+    assert_order(
+        &drop,
+        &[
+            "lv_bound = mv_text_program.",
+            "lock_object( iv_object = |{ lv_bound }| iv_class = `ABAP` )",
+            "record_object( iv_devclass = |{ mv_devclass }| iv_mode = `` iv_key = |{ lv_bound }| )",
+            "mv_text_locked = abap_true.",
+            "read_live( )",
+            "mv_text_program <> lv_bound",
+            "IF mv_plan <> text_plan_hash( ).",
+            "Plan changed since simulate; simulate again",
+            "DELETE TEXTPOOL lv_bound LANGUAGE sy-langu STATE 'A'.",
+            "read_live( )",
+            "mv_text_program <> lv_bound",
+            "IF mt_tpool IS NOT INITIAL.",
+            "is still there after the delete",
+            "text_recorded( )",
+            "finish( `DELETED` )",
+        ],
+    );
+    assert_eq!(
+        drop.matches("DELETE TEXTPOOL lv_bound LANGUAGE sy-langu STATE 'A'.")
+            .count(),
+        1
+    );
+    assert_eq!(drop.matches("IF mv_text_done = abap_false.").count(), 2);
+    assert_eq!(drop.matches("mv_text_program <> lv_bound").count(), 2);
+    // The plan hash names the program and the language; the row hash of read is not the plan hash.
+    assert_order(
+        &body(&all, "text_plan_hash"),
+        &[
+            "APPEND |PROGRAM { mv_text_program }| TO lt_bound.",
+            "APPEND |LANGUAGE { sy-langu }| TO lt_bound.",
+            "APPEND LINES OF mt_rows TO lt_bound.",
+            "rv_hash = rows_hash( lt_bound ).",
+        ],
+    );
+    assert!(!plan.contains("mv_live_hash") && !drop.contains("mv_live_hash"));
+}
+
+#[test]
+fn a_locked_text_read_rejects_an_owner_that_no_longer_resolves() {
+    let all = text("DTEL");
+    let pool = body(&all, "read_text_pool");
+    let drop = body(&all, "drop_text");
+
+    // The initial lookup may end NOT_FOUND; with the delete lock held a missing owner rejects.
+    assert!(pool.contains("WHEN mv_text_locked = abap_false"));
+    assert!(pool.contains(
+        "AND ( mv_mode = `READ` OR mv_mode = `DELETE_SIM` OR mv_mode = `DELETE` ) THEN `NOT_FOUND`"
+    ));
+    assert!(pool.contains("ELSE `REJECTED` )"));
+    assert!(pool.contains("finish( lv_missing )"));
+    assert_eq!(drop.matches("mv_text_locked = abap_true.").count(), 1);
+    assert_eq!(drop.matches("read_live( )").count(), 2);
+    assert_order(
+        &drop,
+        &[
+            "mv_text_locked = abap_true.",
+            "read_live( )",
+            "mv_text_program <> lv_bound",
+            "DELETE TEXTPOOL lv_bound LANGUAGE sy-langu STATE 'A'.",
+            "read_live( )",
+            "mv_text_program <> lv_bound",
+        ],
+    );
+    assert!(!drop.contains("NOT_FOUND"));
 }
 
 #[test]

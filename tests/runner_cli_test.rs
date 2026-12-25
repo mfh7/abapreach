@@ -329,15 +329,25 @@ fn delete_accepts_the_new_types_and_refuses_bad_names_before_a_connection() {
         "write and delete accept only Z and Y names: ADTEL",
     );
     assert_stop(
+        &["delete", "TEXT:ABC", "--plan", "p"],
+        "write and delete accept only Z and Y names: ABC",
+    );
+    assert_stop(
+        &[
+            "delete", "PROG:ZP", "DTEL:ZD", "--owner", "CLAS", "--plan", "p",
+        ],
+        "--owner applies only to TEXT",
+    );
+    assert_stop(
         &["delete", "DTEL", "--plan", "p"],
         "error: invalid value 'DTEL' for '<TYPE:NAME>...': delete target must be TYPE:NAME \
-         (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN): \"DTEL\"\n\n\
+         (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT): \"DTEL\"\n\n\
          For more information, try '--help'.",
     );
     assert_stop(
         &["delete", "VIEW:ZV", "--plan", "p"],
         "error: invalid value 'VIEW:ZV' for '<TYPE:NAME>...': delete target must be TYPE:NAME \
-         (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN): \"VIEW:ZV\"\n\n\
+         (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT): \"VIEW:ZV\"\n\n\
          For more information, try '--help'.",
     );
 }
@@ -351,11 +361,11 @@ fn an_unknown_type_lists_the_new_types() {
         ),
         (
             "deploy",
-            "PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN",
+            "PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT",
         ),
         (
             "create",
-            "PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN",
+            "PROG, FUGR, FUNC, CLAS, INTF, TR, DTEL, DOMA, TABL, TTYP, TRAN, TEXT",
         ),
     ] {
         let exit = exit_of(&[verb, "BOGUS", "x", "y"]);
@@ -366,6 +376,53 @@ fn an_unknown_type_lists_the_new_types() {
                 .contains(&format!("[possible values: {values}]")),
             "{verb}: {}",
             exit.stderr
+        );
+    }
+}
+
+/// `create TR` refuses every object argument through the real argv entry (`run`, no transport:
+/// `NoTransport` panics if one opens), and `--customizing` is refused on every non-TR kind.
+#[test]
+fn a_tr_grammar_refusal_stops_before_any_transport() {
+    assert_stop(
+        &["create", "TR", "ZNAME", "--text", "d"],
+        "a name does not apply to TR: SAP numbers the request",
+    );
+    assert_stop(
+        &["create", "TR", "--fugr", "ZFG", "--text", "d"],
+        "--fugr is only valid for FUNC",
+    );
+    assert_stop(
+        &["create", "TR", "--subc", "I", "--text", "d"],
+        "--subc only applies to PROG",
+    );
+    assert_stop(
+        &["create", "PROG", "ZPROG", "--customizing", "--text", "d"],
+        "--customizing only applies to TR",
+    );
+    assert_stop(
+        &[
+            "create",
+            "TEXT",
+            "zprog",
+            "--owner",
+            "PROG",
+            "--customizing",
+        ],
+        "--customizing only applies to TR",
+    );
+}
+
+/// A name is required for every built-in create kind but `TR`, and the requirement lives in the
+/// clap parser even without an extension, so the runner types and `TEXT` fail before the app.
+#[test]
+fn a_runner_or_text_create_without_a_name_is_refused_by_the_parser() {
+    for kind in ["DTEL", "TEXT"] {
+        assert_stop(
+            &["create", kind],
+            "error: the following required arguments were not provided:\n  <NAME>\n\n\
+             Usage: abapreach create --conn <CONN> <KIND> <NAME> [FILE]\n\n\
+             For more information, try '--help'.",
         );
     }
 }
@@ -400,16 +457,35 @@ fn the_help_of_read_states_the_temporary_class() {
 
 #[test]
 fn the_help_of_simulate_states_the_temporary_class() {
-    for verb in ["deploy", "create", "delete"] {
+    for (verb, types) in [
+        ("create", "DTEL, DOMA, TABL, TTYP, TRAN and TEXT"),
+        ("delete", "DTEL, DOMA, TABL, TTYP, TRAN and TEXT"),
+    ] {
         let text = help(&[verb, "--help"]);
 
         assert!(
-            text.contains(
-                "For DTEL, DOMA, TABL, TTYP and TRAN a simulate still creates and deletes a \
-                 temporary class in $TMP"
-            ),
+            text.contains(&format!(
+                "For {types} a simulate still creates and deletes a temporary class in $TMP"
+            )),
             "{verb}: {text}"
         );
+    }
+
+    // A missing class include passed with `--create-include` is still checked (deploy_object_test.rs),
+    // so the case with no check names a `PROG` include whose contextual check SAP did not process.
+    let text = help(&["deploy", "--help"]);
+
+    for part in [
+        "PROG, FUNC, CLAS and INTF: runs the SAP syntax check (errors and warnings) on the file and \
+         saves nothing; the object must exist.",
+        "No check runs when the file equals the live source, or when SAP reports the check of a \
+         `PROG` include at its first activation under `--main` as not processed; that case gives \
+         a warning, not a rejection.",
+        "For DTEL, DOMA, TABL, TTYP and TEXT a simulate still creates and deletes a temporary class \
+         in $TMP",
+        "TRAN has no deploy; use create or delete.",
+    ] {
+        assert!(text.contains(part), "deploy: {part}: {text}");
     }
 }
 

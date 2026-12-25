@@ -5,6 +5,8 @@
 use crate::adt::{parse_inactive_feed_refs, prog_uri, versions_uri};
 use crate::object::{include_uri, mainprograms_uri};
 use crate::transport::{Request, Response, SadtTransport, TransportError};
+use quick_xml::events::Event;
+use quick_xml::{Reader, XmlVersion};
 
 /// Whether a `PROG` name is a program (`subc 1`) or an include (`subc I`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,6 +180,148 @@ pub fn parse_main_programs(xml: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+/// What `<include>/mainprograms` offers a `check` as its context: the first usable program
+/// reference in name order, else the first usable function group reference in name order, or why
+/// there is none.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CheckContext {
+    Main(String),
+    Group(String),
+    NoReference,
+    NoUsableReference,
+    Unreadable,
+}
+
+/// Reads `<include>/mainprograms` for a `check` and picks the first usable program reference in
+/// name order; if there is none, the first usable function group reference in name order. A
+/// program reference is usable when its upper-cased name holds only A-Z, 0-9 and `_` and its URI
+/// is that program's URI, any case. A group reference is usable when its URI names a plain
+/// function group (see [`group_reference`]). Every other reference is ignored. `Err` is a failed
+/// request or an HTTP status other than 200.
+pub(crate) fn check_context(
+    transport: &mut dyn SadtTransport,
+    include: &str,
+) -> Result<CheckContext, ResolveError> {
+    let upper = include.to_ascii_uppercase();
+    let response = get(transport, &mainprograms_uri(include), "application/*")?;
+
+    if response.status != 200 {
+        return Err(ResolveError::Status {
+            what: format!("cannot read the main programs of include {upper}"),
+            status: response.status,
+        });
+    }
+
+    let text = String::from_utf8_lossy(&response.body);
+
+    if parse_inactive_feed_refs(&text).is_err() {
+        return Ok(CheckContext::Unreadable);
+    }
+
+    let Ok(references) = object_references(&text) else {
+        return Ok(CheckContext::Unreadable);
+    };
+
+    if references.is_empty() {
+        return Ok(CheckContext::NoReference);
+    }
+
+    let main = references
+        .iter()
+        .filter_map(|(reference_name, reference_uri)| {
+            let name = reference_name.to_ascii_uppercase();
+            let plain = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+
+            (plain && reference_uri.eq_ignore_ascii_case(&prog_uri(&name))).then_some(name)
+        })
+        .min();
+
+    if let Some(main) = main {
+        return Ok(CheckContext::Main(main));
+    }
+
+    let group = references
+        .iter()
+        .filter_map(|(_, reference_uri)| group_reference(reference_uri))
+        .min();
+
+    Ok(match group {
+        Some(group) => CheckContext::Group(group),
+        None => CheckContext::NoUsableReference,
+    })
+}
+
+/// The upper-cased group of a usable group reference URI: `/sap/bc/adt/functions/groups/<fg>`
+/// or that plus `/source/main`, `<fg>` of only A-Z, 0-9 and `_`, any case. The XML name of the
+/// reference is not read, and a namespaced group is not usable.
+fn group_reference(uri: &str) -> Option<String> {
+    const PREFIX: &str = "/sap/bc/adt/functions/groups/";
+    const SUFFIX: &str = "/source/main";
+
+    let rest = uri
+        .get(..PREFIX.len())
+        .filter(|head| head.eq_ignore_ascii_case(PREFIX))
+        .and_then(|_| uri.get(PREFIX.len()..))?;
+    let segment = match rest.len().checked_sub(SUFFIX.len()) {
+        Some(cut)
+            if rest
+                .get(cut..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(SUFFIX)) =>
+        {
+            rest.get(..cut)?
+        }
+        _ => rest,
+    };
+    let group = segment.to_ascii_uppercase();
+    let plain = !group.is_empty()
+        && group
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+
+    plain.then_some(group)
+}
+
+/// The `name` and `uri` of every `objectReference` element of `xml`; nested `object/ref` entries
+/// are not main program references of the include.
+fn object_references(xml: &str) -> Result<Vec<(String, String)>, String> {
+    let mut reader = Reader::from_str(xml);
+    let mut references = Vec::new();
+
+    loop {
+        match reader.read_event().map_err(|error| error.to_string())? {
+            Event::Start(element) | Event::Empty(element)
+                if element.local_name().into_inner() == "objectReference" =>
+            {
+                let mut name = String::new();
+                let mut uri = String::new();
+
+                for attribute in element.attributes() {
+                    let attribute = attribute.map_err(|error| error.to_string())?;
+                    let value = attribute
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .map_err(|error| error.to_string())?
+                        .into_owned();
+
+                    match attribute.key.local_name().into_inner() {
+                        "uri" => uri = value,
+                        "name" => name = value,
+                        _ => {}
+                    }
+                }
+
+                references.push((name, uri));
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(references)
+}
+
 /// Whether `source` holds the statement `INCLUDE <include>.`: case-insensitive, comments
 /// (`*` in column 1, `"` to the end of the line) and literals ignored.
 pub fn includes_statement(source: &[String], include: &str) -> bool {
@@ -192,7 +336,7 @@ pub fn includes_statement(source: &[String], include: &str) -> bool {
 
 /// The complete statements of an ABAP source as lists of blank-separated tokens. A literal stays
 /// one token, so a period inside it ends nothing.
-fn statements(source: &[String]) -> Vec<Vec<String>> {
+pub(crate) fn statements(source: &[String]) -> Vec<Vec<String>> {
     let mut done = Vec::new();
     let mut tokens: Vec<String> = Vec::new();
     let mut word = String::new();

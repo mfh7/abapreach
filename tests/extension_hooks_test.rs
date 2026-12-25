@@ -634,12 +634,12 @@ fn the_unknown_type_texts_list_the_extension_type() {
     );
     assert!(
         create.contains(
-            "[possible values: PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, XTEST]"
+            "[possible values: PROG, FUGR, FUNC, CLAS, INTF, TR, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, XTEST]"
         ),
         "{create}"
     );
     assert!(
-        delete.contains("delete target must be TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|XTEST)"),
+        delete.contains("delete target must be TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT|XTEST)"),
         "{delete}"
     );
 }
@@ -663,7 +663,7 @@ fn without_an_extension_the_type_is_an_unknown_type() {
         "{read}"
     );
     assert!(
-        delete.contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN)"),
+        delete.contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT)"),
         "{delete}"
     );
     assert!(option.contains("unexpected argument '--note'"), "{option}");
@@ -777,6 +777,70 @@ fn an_option_of_the_type_given_with_a_standard_type_is_refused_before_any_connec
 
     assert_eq!(message, "STOP: --note only applies to XTEST");
     assert!(state.borrow().runs.is_empty());
+}
+
+#[test]
+fn an_owner_of_a_text_row_stops_the_batch_before_the_extension_dispatches() {
+    let (registry, state) = registry();
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json").display().to_string();
+    let mut fake = Fake::default();
+    let exit = cli(
+        &[
+            "delete",
+            "XTEST:ZX",
+            "--simulate",
+            "--owner",
+            "CLAS",
+            "--plan",
+            &plan,
+            "--conn",
+            "dev_100",
+        ],
+        directory.path(),
+        &mut fake,
+        &registry,
+    );
+
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert_eq!(exit.stderr, "STOP: --owner applies only to TEXT");
+    assert_eq!(fake.opens(), (0, 0, 0, 0));
+    // The extension is never asked: the option rule comes before its preflight.
+    assert!(state.borrow().preflights.is_empty());
+    assert!(!directory.path().join("plan.json").exists());
+}
+
+#[test]
+fn a_text_row_and_an_extension_type_are_refused_before_a_backend_is_opened() {
+    let (registry, _) = registry();
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json").display().to_string();
+
+    let cases: [(&[&str], &[&str]); 3] = [
+        (&["XTEST:ZX", "TEXT:ZT"], &["--simulate"]),
+        (&["XTEST:ZX", "TEXT:ZT"], &["--simulate", "--owner", "CLAS"]),
+        (&["TEXT:ZT", "XTEST:ZX"], &[]),
+    ];
+
+    for (rows, extra) in cases {
+        let mut args = vec!["delete", rows[0], rows[1], "--plan", &plan];
+
+        args.extend(extra.iter().copied());
+        args.extend(["--conn", "dev_100"]);
+
+        let mut fake = Fake::default();
+        let exit = cli(&args, directory.path(), &mut fake, &registry);
+
+        assert_eq!(exit.code, 2, "{args:?}: {}", exit.stderr);
+        assert_eq!(
+            exit.stderr,
+            "STOP: a TEXT row cannot share a batch with an extension type; delete the pool in \
+             its own command",
+            "{args:?}"
+        );
+        assert_eq!(fake.opens(), (0, 0, 0, 0), "{args:?}");
+        assert!(!directory.path().join("plan.json").exists(), "{args:?}");
+    }
 }
 
 // ---- hook g: read and create outside the router ----------------------------------------------
@@ -1802,7 +1866,7 @@ fn the_tool_list_offers_the_type_and_the_option_where_the_hook_says() {
             properties["type"]["enum"],
             json!([
                 "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN",
-                "XTEST"
+                "TEXT", "XTEST"
             ]),
             "{name}"
         );
@@ -1829,7 +1893,7 @@ fn the_tool_list_offers_the_type_and_the_option_where_the_hook_says() {
         assert_eq!(
             find(name)["inputSchema"]["properties"]["type"]["enum"],
             json!([
-                "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN"
+                "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"
             ]),
             "{name}"
         );
@@ -1864,7 +1928,7 @@ fn the_unknown_type_texts_of_the_tools_list_the_extension_type() {
 
     assert_eq!(
         created.text,
-        "STOP: type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, XTEST"
+        "STOP: type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, XTEST"
     );
     assert!(
         deleted
@@ -1879,7 +1943,7 @@ fn the_unknown_type_texts_of_the_tools_list_the_extension_type() {
     );
     assert_eq!(
         unknown.text,
-        "STOP: type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN"
+        "STOP: type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT"
     );
     assert_eq!(rig.fake.opens(), (0, 0, 0, 0));
 }
@@ -1967,6 +2031,48 @@ fn a_refusal_of_the_type_comes_before_the_token_and_any_connection() {
         rig.state.borrow().preflights,
         ["create None", "create None", "delete None"]
     );
+}
+
+static TWIN_NOTES: [OptionSpec; 1] = [OptionSpec {
+    id: "note",
+    long: "note",
+    value_name: "NOTE",
+    help: "",
+    mcp_description: "XTWIN only: the other note",
+    normalize: Normalize::Upper,
+    misuse: "--note only applies to XTWIN",
+}];
+
+static XTWIN: KindSpec = KindSpec {
+    token: "XTWIN",
+    help: "",
+    verbs: Verbs::CREATE,
+    deploy_refusal: None,
+    max_name: 20,
+    max_text: 36,
+    create_options: &TWIN_NOTES,
+    delete_rank: 0,
+    backend_label: LABEL,
+    plan_backend_optional: true,
+    is_self: None,
+    mcp_read_refusal: None,
+};
+
+#[test]
+fn two_kinds_that_take_the_same_option_show_the_last_kinds_text() {
+    let kinds = [xtest(), ExtensionKind::new(&XTWIN)];
+    let tools = abapreach::mcp::tool_list_with(&["DEV_100".to_owned()], &kinds);
+    let find = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
+
+    // The kinds share the option but carry different texts: the last kind's text wins, as the
+    // discovery loop has always had it.
+    for name in ["abap_create_simulate", "abap_create"] {
+        assert_eq!(
+            find(name)["inputSchema"]["properties"]["note"]["description"],
+            "XTWIN only: the other note",
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -2430,10 +2536,12 @@ const fn spec(token: &'static str, label: &'static str) -> KindSpec {
 }
 
 static STANDARD_TOKEN: KindSpec = spec("PROG", "x");
+static TR_TOKEN: KindSpec = spec("TR", "x");
 static ADT_LABEL: KindSpec = spec("YKIND", "adt");
 static SADT_LABEL: KindSpec = spec("YKIND", "rfc (SADT)");
 static FINE: KindSpec = spec("YKIND", "y (YKIND)");
 static STANDARD_TOKEN_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&STANDARD_TOKEN)];
+static TR_TOKEN_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&TR_TOKEN)];
 static ADT_LABEL_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&ADT_LABEL)];
 static SADT_LABEL_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&SADT_LABEL)];
 static TWICE_KINDS: [ExtensionKind; 2] = [ExtensionKind::new(&FINE), ExtensionKind::new(&FINE)];
@@ -2444,6 +2552,15 @@ static FINE_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&FINE)];
 fn a_type_token_that_is_a_standard_token_is_refused() {
     let _ = Registry::new().with(Colliding {
         kinds: &STANDARD_TOKEN_KINDS,
+        faults: &[],
+    });
+}
+
+#[test]
+#[should_panic(expected = "extension type TR is a standard type")]
+fn the_tr_type_token_is_reserved_against_an_extension() {
+    let _ = Registry::new().with(Colliding {
+        kinds: &TR_TOKEN_KINDS,
         faults: &[],
     });
 }
@@ -2489,6 +2606,7 @@ const fn option(id: &'static str, long: &'static str) -> OptionSpec {
 
 static TEXT_ID: [OptionSpec; 1] = [option("text", "ytext")];
 static PACKAGE_LONG: [OptionSpec; 1] = [option("ypackage", "package")];
+static CUSTOMIZING_LONG: [OptionSpec; 1] = [option("ycustomizing", "customizing")];
 static SHARED_ID: [OptionSpec; 1] = [option("yopt", "other")];
 static SHARED_LONG: [OptionSpec; 1] = [option("yother", "yopt")];
 static YOPT: [OptionSpec; 1] = [option("yopt", "yopt")];
@@ -2504,12 +2622,14 @@ const fn spec_with(options: &'static [OptionSpec], token: &'static str) -> KindS
 static TEXT_ID_KIND: KindSpec = spec_with(&TEXT_ID, "YKIND");
 static SOURCE_ID_KIND: KindSpec = spec_with(&SOURCE_ID, "YKIND");
 static PACKAGE_LONG_KIND: KindSpec = spec_with(&PACKAGE_LONG, "YKIND");
+static CUSTOMIZING_LONG_KIND: KindSpec = spec_with(&CUSTOMIZING_LONG, "YKIND");
 static YOPT_KIND: KindSpec = spec_with(&YOPT, "YKIND");
 static SHARED_ID_KIND: KindSpec = spec_with(&SHARED_ID, "YOTHER");
 static SHARED_LONG_KIND: KindSpec = spec_with(&SHARED_LONG, "YOTHER");
 static TEXT_ID_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&TEXT_ID_KIND)];
 static SOURCE_ID_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&SOURCE_ID_KIND)];
 static PACKAGE_LONG_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&PACKAGE_LONG_KIND)];
+static CUSTOMIZING_LONG_KINDS: [ExtensionKind; 1] = [ExtensionKind::new(&CUSTOMIZING_LONG_KIND)];
 static SHARED_ID_KINDS: [ExtensionKind; 2] = [
     ExtensionKind::new(&YOPT_KIND),
     ExtensionKind::new(&SHARED_ID_KIND),
@@ -2525,7 +2645,7 @@ static SAME_OPTION_KINDS: [ExtensionKind; 2] = [
 static YOPT_KIND_B: KindSpec = spec_with(&YOPT, "YOTHER");
 
 #[test]
-#[should_panic(expected = "extension option text is a standard create argument")]
+#[should_panic(expected = "extension colliding: option text is a standard create argument")]
 fn an_option_id_that_is_a_standard_argument_is_refused() {
     let _ = Registry::new().with(Colliding {
         kinds: &TEXT_ID_KINDS,
@@ -2534,7 +2654,7 @@ fn an_option_id_that_is_a_standard_argument_is_refused() {
 }
 
 #[test]
-#[should_panic(expected = "extension option source is a standard create argument")]
+#[should_panic(expected = "extension colliding: option source is a standard create argument")]
 fn the_ddic_source_option_is_reserved_against_an_extension() {
     let _ = Registry::new().with(Colliding {
         kinds: &SOURCE_ID_KINDS,
@@ -2543,10 +2663,19 @@ fn the_ddic_source_option_is_reserved_against_an_extension() {
 }
 
 #[test]
-#[should_panic(expected = "extension option package is a standard create argument")]
+#[should_panic(expected = "extension colliding: option package is a standard create argument")]
 fn an_option_long_that_is_a_standard_argument_is_refused() {
     let _ = Registry::new().with(Colliding {
         kinds: &PACKAGE_LONG_KINDS,
+        faults: &[],
+    });
+}
+
+#[test]
+#[should_panic(expected = "extension colliding: option customizing is a standard create argument")]
+fn the_customizing_option_is_reserved_against_an_extension() {
+    let _ = Registry::new().with(Colliding {
+        kinds: &CUSTOMIZING_LONG_KINDS,
         faults: &[],
     });
 }
