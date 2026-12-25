@@ -49,16 +49,16 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
-/// The object types the standard grammar owns, among them the DDIC and transaction types built in
-/// since 0.16.0; an extension may not reuse one.
-const STANDARD_TOKENS: [&str; 11] = [
-    "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT",
+/// The type tokens the standard grammar owns, among them the DDIC and transaction types built in
+/// since 0.16.0 and the transport request `TR`; an extension may not reuse one.
+const STANDARD_TOKENS: [&str; 12] = [
+    "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT", "TR",
 ];
 /// The write targets of the standard fault grammar; an extension may not reuse one.
 const STANDARD_FAULT_TARGETS: [&str; 5] = ["PUT", "ACTIVATE", "CREATE", "DELETE", "CLASSRUN"];
-/// The ids and long flags of the standard create arguments and MCP properties; an extension
-/// option may not reuse one.
-const STANDARD_OPTION_NAMES: [&str; 16] = [
+/// The ids and long flags of the standard create arguments and MCP properties, the built-in
+/// `owner` of `TEXT` included; an extension option may not reuse one.
+const STANDARD_OPTION_NAMES: [&str; 18] = [
     "kind",
     "type",
     "name",
@@ -71,10 +71,12 @@ const STANDARD_OPTION_NAMES: [&str; 16] = [
     "subc",
     "tr",
     "simulate",
+    "customizing",
     "backend",
     "conn",
     "plan_token",
     "help",
+    "owner",
 ];
 const ONE_EXTENSION: &str = "only one extension per process";
 
@@ -432,7 +434,8 @@ impl Registry {
             for name in [option.id, option.long] {
                 assert!(
                     !STANDARD_OPTION_NAMES.contains(&name),
-                    "extension option {name} is a standard create argument"
+                    "extension {}: option {name} is a standard create argument",
+                    extension.name()
                 );
             }
 

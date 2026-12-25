@@ -109,7 +109,10 @@ impl ObjectKind {
         group: Option<&str>,
         include: Option<IncludeKind>,
     ) -> Result<String, String> {
-        let object = self.object_uri(name, group)?;
+        let object = match self {
+            Self::Clas if name.starts_with('/') => class_read_uri(name)?,
+            _ => self.object_uri(name, group)?,
+        };
 
         match (self, include) {
             (_, None) => Ok(format!("{object}/source/main")),
@@ -168,6 +171,8 @@ impl CreateKind {
             Self::Func => "FUNC",
             Self::Clas => "CLAS",
             Self::Intf => "INTF",
+            // Never asked of an object: `create TR` names no object.
+            Self::Tr => "TR",
         }
     }
 
@@ -176,6 +181,7 @@ impl CreateKind {
             Self::Prog => 40,
             Self::Fugr => MAX_GROUP,
             Self::Func | Self::Clas | Self::Intf => 30,
+            Self::Tr => 0,
         }
     }
 
@@ -186,12 +192,16 @@ impl CreateKind {
             Self::Fugr => 40,
             Self::Func => 74,
             Self::Clas | Self::Intf => 60,
+            // `create TR` checks its own text length before any object check runs.
+            Self::Tr => 60,
         }
     }
 
     /// The URI the create POST goes to. A FUNC is created inside its function group.
     pub fn creation_uri(self, group: Option<&str>) -> Result<String, String> {
         match self {
+            // Never asked: `create TR` posts through the transport service, not here.
+            Self::Tr => Err(self.not_created_here()),
             Self::Prog => Err(self.not_created_here()),
             Self::Fugr => Ok("/sap/bc/adt/functions/groups".to_owned()),
             Self::Clas => Ok("/sap/bc/adt/oo/classes".to_owned()),
@@ -225,7 +235,7 @@ impl CreateKind {
     /// The metadata URI of the created object, which the reconciliation of an uncertain create
     /// reads. A FUNC needs its function group.
     pub fn object_uri(self, name: &str, group: Option<&str>) -> Result<String, String> {
-        if self == Self::Prog {
+        if matches!(self, Self::Prog | Self::Tr) {
             return Err(self.not_created_here());
         }
 
@@ -233,7 +243,7 @@ impl CreateKind {
             Self::Fugr | Self::Func => ObjectKind::Func,
             Self::Clas => ObjectKind::Clas,
             Self::Intf => ObjectKind::Intf,
-            Self::Prog => unreachable!("returned above"),
+            Self::Prog | Self::Tr => unreachable!("returned above"),
         };
         let segment = path_segment(kind, name)?;
 
@@ -249,7 +259,7 @@ impl CreateKind {
                     path_segment(kind, group)?
                 ))
             }
-            Self::Prog => unreachable!("returned above"),
+            Self::Prog | Self::Tr => unreachable!("returned above"),
         }
     }
 
@@ -258,7 +268,7 @@ impl CreateKind {
     /// both the encoded and the literal form.
     pub fn validation_uri(self, name: &str, text: &str, scope: &str) -> Result<String, String> {
         let (path, object_type, scope_key) = match self {
-            Self::Prog => return Err(self.not_created_here()),
+            Self::Prog | Self::Tr => return Err(self.not_created_here()),
             Self::Fugr => ("/sap/bc/adt/functions/validation", "FUGR/F", "packagename"),
             Self::Func => ("/sap/bc/adt/functions/validation", "FUGR/FF", "fugrname"),
             Self::Clas => (
@@ -299,6 +309,16 @@ pub fn include_uri(name: &str) -> String {
     )
 }
 
+/// Read-only class resource (probe #37, 7.40): writes keep `object_uri`, which refuses `/NS/`.
+pub fn class_read_uri(name: &str) -> Result<String, String> {
+    validate_name_within(name, ObjectKind::Clas.max_name())?;
+
+    Ok(format!(
+        "/sap/bc/adt/oo/classes/{}",
+        name.to_ascii_lowercase().replace('/', "%2f")
+    ))
+}
+
 /// `GET` on this lists the main programs of an include.
 pub fn mainprograms_uri(name: &str) -> String {
     format!("{}/mainprograms", include_uri(name))
@@ -311,6 +331,19 @@ pub fn context_uri(include: &str, main: &str) -> String {
         "{}?context={}",
         include_uri(include),
         query_value(&prog_uri(main))
+    )
+}
+
+/// The URI an include is checked under when its context is a function group: the include itself
+/// with `?context=<encoded URI of the group>`, the group in lower case.
+pub fn group_context_uri(include: &str, group: &str) -> String {
+    format!(
+        "{}?context={}",
+        include_uri(include),
+        query_value(&format!(
+            "/sap/bc/adt/functions/groups/{}",
+            group.to_ascii_lowercase()
+        ))
     )
 }
 
@@ -381,6 +414,7 @@ fn check_scope(
     name: &str,
     include: Option<IncludeKind>,
     fugr: Option<&str>,
+    class_read: bool,
 ) -> Result<(), String> {
     scope_rules(
         Some(kind),
@@ -389,11 +423,13 @@ fn check_scope(
         name,
         include,
         fugr,
+        class_read,
     )
 }
 
 /// The scope rules for a standard kind (`Some`) or an extension type (`None`, with its own token
-/// and name limit): `--include`, `--fugr`, the name and the group.
+/// and name limit): `--include`, `--fugr`, the name and the group. `class_read` lets a namespaced
+/// CLAS name through, which only `read` has a verified path for.
 fn scope_rules(
     kind: Option<ObjectKind>,
     token: &str,
@@ -401,6 +437,7 @@ fn scope_rules(
     name: &str,
     include: Option<IncludeKind>,
     fugr: Option<&str>,
+    class_read: bool,
 ) -> Result<(), String> {
     if include.is_some() && kind != Some(ObjectKind::Clas) {
         return Err("--include is only valid for CLAS".to_owned());
@@ -412,7 +449,7 @@ fn scope_rules(
 
     validate_name_within(name, max_name)?;
 
-    if kind != Some(ObjectKind::Prog) {
+    if kind != Some(ObjectKind::Prog) && !(class_read && kind == Some(ObjectKind::Clas)) {
         segment_of(token, name)?;
     }
 
@@ -466,7 +503,7 @@ pub fn check_read(
     lines: Option<LineRange>,
     main: Option<&str>,
 ) -> Result<(), String> {
-    check_scope(kind, name, include, fugr)?;
+    check_scope(kind, name, include, fugr, true)?;
     check_main(kind, main)?;
 
     // A partial file must never be deployed as the full source.
@@ -475,6 +512,17 @@ pub fn check_read(
     }
 
     Ok(())
+}
+
+/// The local rules of `versions`: those of `read` without the namespaced class, whose version
+/// feed has no verified path yet.
+pub fn check_versions(
+    kind: ObjectKind,
+    name: &str,
+    include: Option<IncludeKind>,
+    fugr: Option<&str>,
+) -> Result<(), String> {
+    check_scope(kind, name, include, fugr, false)
 }
 
 /// The common local rules of `read` for an extension type, from its spec; the extension adds its
@@ -488,7 +536,7 @@ pub fn check_read_extension(
     lines: Option<LineRange>,
     main: Option<&str>,
 ) -> Result<(), String> {
-    scope_rules(None, spec.token, spec.max_name, name, include, fugr)?;
+    scope_rules(None, spec.token, spec.max_name, name, include, fugr, false)?;
     main_rule(None, main)?;
 
     if lines.is_some() && out != Path::new("-") {
@@ -506,7 +554,7 @@ pub fn check_deploy_options(
     fugr: Option<&str>,
     main: Option<&str>,
 ) -> Result<(), String> {
-    check_scope(kind, name, include, fugr)?;
+    check_scope(kind, name, include, fugr, false)?;
     check_main(kind, main)?;
 
     if create_include && (kind != ObjectKind::Clas || include.is_none()) {

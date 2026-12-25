@@ -709,6 +709,7 @@ impl Case {
             tr,
             base,
             origin,
+            owner: None,
         };
         let mut clock = FakeClock {
             now: Rc::new(Cell::new(Duration::ZERO)),

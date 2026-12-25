@@ -1,7 +1,9 @@
+use abapreach::config::conn_arg;
 use abapreach::operation::doctor_runner::{
     Leftover, SEARCH_LIMIT, age_label, epoch_seconds, leftovers_line, parse_runner_names,
     post_transport_line, search_uri,
 };
+use abapreach::operation::runner::leftover_lines;
 
 const PREFIX: &str = "YCL_ABAPREACH_RUN_";
 
@@ -140,6 +142,30 @@ fn leftovers_list_names_ages_and_the_stale_mark() {
          YCL_ABAPREACH_RUN_ZZ000000 10m stale, YCL_ABAPREACH_RUN_QQ111111 10m, \
          YCL_ABAPREACH_RUN_NO000000 age unknown; remove with abapreach delete --simulate \
          CLAS:<name> --plan <FILE> --conn DEV_100, then without --simulate)"
+    );
+}
+
+#[test]
+fn printed_commands_use_conn_equals_for_an_id_with_a_leading_hyphen() {
+    assert_eq!(conn_arg("DEV_100"), "--conn DEV_100");
+    assert_eq!(conn_arg("-ALT_100"), "--conn=-ALT_100");
+    let doctor = leftovers_line(
+        "-ALT_100",
+        &[entry("YCL_ABAPREACH_RUN_AB12CD34", Some(5))],
+        1,
+        SEARCH_LIMIT,
+    );
+
+    assert!(
+        doctor.contains("--plan <FILE> --conn=-ALT_100, then"),
+        "{doctor}"
+    );
+    let cleanup = leftover_lines("YCL_ABAPREACH_RUN_AB12CD34", "-ALT_100", false);
+
+    assert_eq!(
+        cleanup.matches("--plan <FILE> --conn=-ALT_100").count(),
+        2,
+        "{cleanup}"
     );
 }
 

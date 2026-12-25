@@ -483,7 +483,9 @@ fn tool_arguments_follow_the_contract() {
 
     assert_eq!(
         properties("abap_read_source"),
-        set(&["conn", "type", "name", "include", "fugr", "main", "lines"])
+        set(&[
+            "conn", "type", "name", "include", "fugr", "main", "owner", "lines"
+        ])
     );
     assert_eq!(
         properties("abap_read_table"),
@@ -503,18 +505,20 @@ fn tool_arguments_follow_the_contract() {
             "fugr",
             "create_include",
             "main",
+            "owner",
             "plan_token"
         ])
     );
     assert_eq!(
         properties("abap_create_simulate"),
         set(&[
-            "conn", "type", "name", "text", "source", "prog", "package", "tr", "fugr", "subc"
+            "conn", "type", "name", "text", "source", "prog", "package", "tr", "fugr", "owner",
+            "subc"
         ])
     );
     assert_eq!(
         properties("abap_delete"),
-        set(&["conn", "objects", "tr", "plan_token"])
+        set(&["conn", "objects", "tr", "plan_token", "remains"])
     );
     assert_eq!(
         (rows["minimum"].clone(), rows["maximum"].clone()),

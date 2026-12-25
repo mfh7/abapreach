@@ -4,17 +4,217 @@ All notable changes to ABAPReach are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-**Current Rust CLI:** version `0.18.4` supports `PROG`, `FUNC`, `CLAS` (including local
+**Current Rust CLI:** version `0.19.1` supports `PROG`, `FUNC`, `CLAS` (including local
 includes) and `INTF` objects, program includes, the DDIC types `DTEL`, `DOMA`, `TABL` and `TTYP`,
-and `TRAN`, and reads text pools (`TEXT`). Its commands are `read`, `deploy`, `create`, `delete`,
-`read-table`, `sql`, `search`, `where-used`, `dumps`, `dump`, `ping`, `versions`, `inactive`,
-`activate`, `aunit`, `run`, `doctor` and the MCP server. Earlier versions supported `PROG` only.
+and `TRAN`. It reads, deploys, creates and deletes text pools (`TEXT`). Its commands are `read`,
+`deploy`, `create`, `create TR`, `delete`, `check`, `read-table`, `sql`, `search`, `where-used`,
+`dumps`, `dump`, `ping`, `versions`, `inactive`, `activate`, `aunit`, `run`, `doctor` and the MCP
+server. Earlier versions supported `PROG` only.
 Versions `0.1.0` to `0.10.0` below describe the earlier Python implementation,
 not features available in the current Rust CLI. Their tags live in the
 internal repository where that implementation was developed. See the
 [roadmap](docs/roadmap.md) for the path to 1.0.0, which brings all of them to Rust.
 
 ## [Unreleased]
+
+## [0.19.1] - 2026-12-23
+
+The matrix for this release ran selected test groups on the 758 system only. On the 7.40
+system, only `check` on include programs ran, over ADT HTTP. This build was not checked on
+the 7.50 system. See [0.19.1 release checks](docs/behavior-differences.md#0191-release-checks-rc1).
+
+### Added
+- `check` reads `.abap` files without a recognized abapGit name and identifies programs, global
+  classes, global interfaces and function modules from their declarations. It checks function
+  modules under their SAP function group, including files named `<fg>.fugr.<fm>.abap`, and
+  converts the `*"` header in memory. A mismatched function group leaves the file `UNCHECKED`.
+  Use `--map <FILE>` to assign a file to an object explicitly. See
+  [Check a directory](docs/getting-started.md#check-a-directory). (#55)
+- `delete PROG:<NAME> --remains` can remove inactive-only source, a leftover object directory
+  entry (`TADIR`), or both. It refuses a program with a `TRDIR` entry or source in any other
+  state. Source cleanup works in any package; directory entry removal is limited to `$TMP`.
+  This also applies to `remains: true` in MCP. Use one kind (`CLAS` or `PROG`) per batch, with
+  up to 8 rows that pass the name and protected-object checks. See
+  [Remove leftover class or program data](docs/deploy-safety.md#remove-leftover-class-or-program-data). (#45)
+
+### Changed
+- A `check` run that exited 0 in 0.19.0 can now exit 1 (`ERROR`) or 2 (`UNCHECKED`) because
+  it checks files it used to skip by name. If such a file's contents aren't UTF-8, it still
+  reports `SKIPPED` and has no effect on the exit code. (#55)
+- 0.19.0 sent a namespaced include file, such as `#ns#inc.prog.abap`, to SAP as a program.
+  `check` now leaves it `UNCHECKED` without a request, so the run exits 2, or 1 if another file
+  has an `ERROR`. (#55)
+
+### Fixed
+- `check` checks an include under its main program or function group. In 0.19.0, checking
+  some includes on their own could report a false `ERROR` for unchanged source or miss a real
+  syntax error. When the location in a message identifies another object's `/source/main` path,
+  `check` omits warnings and information and prints the object name with errors. (#55)
+- `delete CLAS:<NAME> --remains` can now remove inactive-only class-pool includes. Once cleanup
+  removes the listed includes, it can also remove the class's `TADIR` entry if the package is
+  `$TMP`, so the class can end `DELETED`. A class with only its `TADIR` entry is still unsupported.
+  The MCP delete tools use the same cleanup. (#38)
+
+## [0.19.0] - 2026-12-17
+
+### Added
+- The MCP tools `abap_delete_simulate` and `abap_delete` take the optional boolean `remains` to
+  remove class-pool includes of a half-deleted class, as `delete --remains` does (#38). The
+  `plan_token` binds `remains`. With `run: off`, the server refuses `remains: true` before it
+  connects to SAP. The confirmation states that the delete creates a temporary class in `$TMP`.
+  Calls without `remains` are unchanged. See [MCP tools](docs/mcp.md#tools).
+- `abapreach delete CLAS:<NAME>... --remains --plan <FILE> --conn <ID>` removes the class-pool
+  includes of a half-deleted class (#38). Simulate first to see `WILL REMOVE <include>` for each
+  include. One snippet calls `RS_DELETE_PROGRAM` for the listed includes in a batch of up to 8
+  classes. After the run, one read per class determines `DELETED`, `HALF_DELETED` or `PARTIAL`.
+  Only `CLAS` rows are accepted and the `TADIR` entry is left in place. Delete without `--remains`
+  is unchanged. See
+  [the class remains rules](docs/deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
+- `abapreach create TR --text '<description>' --conn <id> (--package <pkg> | --customizing)` creates a
+  transport request over ADT HTTP (#23). Use `--customizing` for a customizing request. For a
+  workbench request, pass `--package`. Without it, the CLI prints `STOP` and exits 2.
+  `--simulate` prints `WILL CREATE TR` without sending a POST. The CLI confirms the new
+  request by reading it back from SAP. The MCP create tool does not accept `TR`. See
+  [Create a transport request](docs/getting-started.md#create-a-transport-request).
+- `abapreach deploy TEXT <NAME> <FILE> --conn <ID>` replaces the whole logon-language text pool
+  of a program, class or function group. Other languages stay unchanged. `--simulate` prints
+  the diff and `live hash` without writing the pool. Pass that hash as `--base` to refuse a write
+  if the pool changed. Use `--tr` only on the write and `--owner PROG|CLAS|FUGR` if the name is
+  ambiguous. An empty file is refused. `read-back hash <hash>` and `ACTIVE` require matching
+  file and read-back hashes. A lost write reply gives `PARTIAL: reconciliation incomplete; ...`
+  and exits 1 without resending the write. The MCP tools `abap_simulate` and `abap_deploy` take
+  `TEXT` and an optional `owner`; see [Text pool](docs/mcp.md#text-pool-text) (#27).
+  See [Deploy a text pool](docs/getting-started.md#deploy-a-text-pool).
+- `abapreach create TEXT <NAME> <FILE> --conn <ID>` writes the first text pool in the logon language
+  of a program, class or function group. If a pool exists, it prints `CREATE: REJECTED` and
+  `<NAME> already has a text pool in <language>; use deploy TEXT`. `--simulate` shows a diff against
+  an empty pool and the planned request without writing a pool. Use `--tr` for a transportable
+  owner and `--owner PROG|CLAS|FUGR` for an ambiguous name. It refuses `--package` and `--text`.
+  `read-back hash <hash>` and `CREATE: ACTIVE` require matching file and read-back hashes. A lost
+  reply gives `PARTIAL: reconciliation incomplete; ...` and exits 1 without resending (#27).
+  See [Create a text pool](docs/getting-started.md#create-a-text-pool).
+- `abapreach delete TEXT:<NAME> --plan <FILE> --conn <ID>` removes the logon-language text pool of
+  a program, class or function group. The owner and other languages stay. Run `--simulate` first
+  to write the plan and see the program, package, request, first 50 rows and plan hash. The hash
+  covers the program, logon language and all rows. A mismatch gives
+  `Plan changed since simulate; simulate again`. A pool missing on the first read gives `NOT_FOUND`.
+  In both runs, use `--tr` for transportable owners and `--owner PROG|CLAS|FUGR` for shared names.
+  A lost reply gives `PARTIAL` and exits 1 without resending (#27):
+  `a text pool cannot be settled from a new session; check with read before retrying`.
+  See [Delete a text pool](docs/getting-started.md#delete-a-text-pool).
+- `abapreach check <DIR> --conn <ID>` walks a directory and maps abapGit file names to programs,
+  interfaces, classes and class includes. It checks them in SAP without saving anything (#21).
+  Each file gets `OK`, `ERROR`, `SKIPPED` or `UNCHECKED`, followed at the end of the run by
+  `SUMMARY: <n> files, <e> with errors, <u> unchecked`. A missing object is `UNCHECKED`; a function
+  group file is `SKIPPED`. Exit 0 means no errors or unchecked files. Any syntax error gives 1,
+  even with unchecked files. Unchecked files without a syntax error, or a refusal, give 2.
+  If backend attempts produce no result, the exit is 2 with no `SUMMARY:` line. Use
+  `--backend adt|rfc` to select one backend. The MCP server has no `check` tool.
+  See [Check a directory](docs/getting-started.md#check-a-directory).
+- `abapreach read <KIND> <NAME> <OUT> --version <id> --conn <ID>` writes the selected version's
+  source instead of the active source. Use a five-digit ID from `versions`. The command reads
+  the version list over ADT HTTP or RFC, then sends one `GET` for the selected source. It refuses
+  an ID that is not in the list. The read does not write to SAP or take a lock. `--include` and
+  `--fugr` work as they do with `versions`.
+  `--version 99999` writes the inactive source and prints to stderr:
+  `W: version 99999 is the inactive version (not activated yet)`.
+  `versions` ends the inactive entry with ` inactive`. Before connecting to SAP, the command
+  checks the kind, options and output path. An existing `<OUT>` requires `--force`.
+  For an unsupported kind, the command stops with
+  `STOP: --version applies only to PROG, FUNC, CLAS and INTF`.
+  With `--lines` or `--main`, it stops with
+  `STOP: --version reads the whole source; it takes no --lines or --main`. (#30)
+- The MCP tools `abap_read_source`, `abap_simulate`, `abap_deploy`, `abap_create_simulate` and
+  `abap_create` take type `TEXT` and an optional `owner` (`PROG`, `CLAS` or `FUGR`). Both delete
+  tools refuse `TEXT`. These calls follow the CLI rules and use one temporary class per run.
+  A read returns the XML rows and their `hash`. It counts as a write for the single in-flight slot
+  and the `mcp_write` policy.
+  Deploy: only the write call takes `tr`. The `plan_token` binds the SHA-256 of the XML and the
+  `owner`, not `tr`. Under `confirm`, the question shows the owner and the request before the write.
+  Create: `source` is required, and `text` and `package` are refused. Both calls take the same
+  `owner` when one is needed, and the `plan_token` binds it.
+  See [Text pool](docs/mcp.md#text-pool-text). (#27)
+- An optional server `id` in `connections.json` takes the place of `systemId` in the connection ID,
+  credential keys, SAProuter key and MCP policy key so two servers with the same SID can share
+  one file. `systemId` stays the SID. An invalid `id` stops the file from loading with a message
+  ending in `must be one or more of A-Z, 0-9, _ and -`. `"id": null` is the same as no `id`.
+  Each `id`, or `systemId` when no `id` is set, must be unique. A collision involving an `id` gives
+  `duplicate id or systemId <KEY> in servers[<n>] and servers[<m>]`. For a server `id` starting with
+  `-`, printed commands use `--conn=<id>` with the full connection ID after `=`. See
+  [Two systems with the same SID](docs/getting-started.md#two-systems-with-the-same-sid). (#29)
+- `ping` compares the configured `systemId` with the SID SAP reports, ignoring case, and writes
+  `ERROR: systemId <configured> but the system answers <real>` to stderr on a mismatch (exit 1);
+  `abap_ping` returns that line as an error result. `doctor` makes the same comparison and prints
+  the error on stdout after the `instance` line (exit 1). With no SID, both print
+  `W: SID not checked: <reason>` on the same streams without changing the exit code; the reason
+  is `no system id in the reply` or the reason the reading failed, in which case `doctor` shows
+  `instance unknown (<reason>)` before the warning.
+  See [Ping the system](docs/getting-started.md#ping-the-system). (#29)
+- `read --version <id> --diff` adds a unified diff from the selected version to the active source
+  after the usual two stdout lines, with headers `--- version <id>` and `+++ active` and three
+  lines of context. It prints `DIFF: none` if the sources match after the same normalization used
+  for the hash. Both results exit 0, and `--diff` does not change the version source written to
+  `<OUT>` or suppress the inactive version warning. If the active read fails, the command leaves
+  `<OUT>` untouched and prints no diff. `--diff` without `--version` is a usage error (exit 2)
+  before any connection or file write. See
+  [Read an old version](docs/getting-started.md#read-an-old-version). (#30)
+
+### Changed
+
+- `read`, `deploy`, `create` and `doctor` have one-line descriptions in `--help`. `deploy --help`
+  says that the SAP syntax check in `--simulate` covers existing `PROG`, `FUNC`, `CLAS` and `INTF`
+  objects, and that `TRAN` has no deploy. `versions --help` says the list is in the order SAP sends
+  it (newest first on every tested release). (#21)
+- The `HALF_DELETED` error of `delete` and the `RUNNER_LEFTOVER` hint of a half-deleted class
+  point to `delete CLAS:<NAME> --remains` where it can remove the remains, instead of telling you
+  to ask your SAP administrator. The error says
+  `delete CLAS:<NAME> --remains removes the class-pool includes` for a class with a complete list
+  of class-pool includes and no class definition row. The hint prints the two `--remains` commands
+  when the include list is complete. A class with only its directory entry, a class whose include
+  list reached the row limit or that still has a class definition row, a program and an interface
+  keep the old text. See
+  [the class remains rules](docs/deploy-safety.md#remove-the-remains-of-a-half-deleted-class).
+  (#38)
+
+### Fixed
+
+- `run PROG` and `run SNIPPET` print `RAN` as the last stderr line when they run to their end.
+  Stdout, exit codes and the MCP result are unchanged. `run SNIPPET --simulate` warns once on
+  stderr after a successful check if it finds a `WRITE` statement, whose output is not captured:
+  `W: snippet line <n>: WRITE output is not captured; use print( ) to return text`.
+  The warning also appears when a statement starts with `write` for another reason, as in
+  `write = 1.`. See
+  [Run a snippet](docs/getting-started.md#run-a-snippet) and
+  [Results](docs/getting-started.md#results). (#43)
+- `deploy` and `deploy --simulate` print `REJECTED: lock failed: HTTP <code>: <SAP text>` and exit 1
+  when SAP refuses the lock over ADT HTTP or RFC SADT. ABAPReach closes the session without
+  writing source or unlocking. The line uses SAP's `localizedMessage`, with runs of whitespace
+  collapsed to single spaces, and prints it whole up to 200 characters. For longer text it cuts
+  before the last space in the first 200 characters, keeps the first 200 (trimmed) if character 200
+  or 201 is a space, or prints `(message cut)` if there is no such break. An empty, non-XML,
+  malformed or truncated body, or a missing or blank `localizedMessage`, gives the bare line
+  `REJECTED: lock failed: HTTP <code>`. The line names the owner only if SAP's text does; ABAPReach
+  does not look it up separately. See
+  [Recommended sequence](docs/deploy-safety.md#recommended-sequence). (#42)
+- `read CLAS /<NS>/<NAME>` reads the main source of a namespaced class over ADT HTTP and RFC, or a
+  local include with `--include`, where it previously stopped with
+  `a namespaced CLAS name has no verified source path yet`. `versions`, `read --version` and writes
+  still refuse namespaced class names. `check <dir>` still reports a namespaced class file as
+  `UNCHECKED`; see [Check a directory](docs/getting-started.md#check-a-directory). (#37)
+- `ping`, `doctor` and the MCP tool `abap_ping` print `***` for a whole value that is, or is part
+  of, a configured secret (the password or the SAProuter route; letter case ignored): the system
+  id, release, kernel, database, operating system, and the host and SID of the instance name,
+  each on its own. The host and the SID also print `***` when they overlap an occurrence of a
+  secret in the name. A SID that is part of the password gives `instance appx_***_00` and
+  `system id ***`. The instance number is not tested on its own, but the scrub of the whole line
+  still applies to it, and the SID check compares the SID as SAP reported it. See
+  [Ping the system](docs/getting-started.md#ping-the-system). (#29)
+- When SAP answers a runner activation with `Method "<X>" is not declared or inherited` and
+  names the runner's own class, ABAPReach removes that class and verifies that it is gone before
+  retrying under a fresh class name. This avoids spending all 3 retries on the same broken
+  class. The error occurred on the 7.50 system with six lanes running in parallel. In the rc.4
+  stress check, 0 of 69 deletes ended `failed after 3 retries`. See
+  [0.19.0 release checks](docs/behavior-differences.md#0190-release-checks-rc4).
 
 ## [0.18.4] - 2026-12-12
 

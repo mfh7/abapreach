@@ -578,3 +578,26 @@ fn a_lower_case_start_entry_is_refused_at_load() {
         "{error}"
     );
 }
+
+#[test]
+fn a_server_id_keys_the_frozen_policies_of_its_connection() {
+    let open = r#","policies":{"read_table_denied":[]}"#;
+    let named = r#"{"systemId":"DEV","id":"ALT","host":"example.com","port":443,"clients":["100"],"adt":{"insecure":true}}"#;
+    let mut rig = rig(&[entry("DEV", open), named.to_owned()], "");
+
+    rig.env.insert("ALT_100_USER".to_owned(), "user".to_owned());
+    rig.env
+        .insert("ALT_100_PASS".to_owned(), "secret-pw".to_owned());
+
+    let mut fake = Fake::default();
+    let mut tools = rig.tools(&mut fake);
+    let mut session = Logging::default();
+    let denied = json!({"conn": "ALT_100", "table": "USR02"});
+
+    // ALT shares the SID of DEV but keeps its own policies: USR02 stays on its deny list.
+    let result = call(&mut tools, &mut session, "abap_read_table", denied);
+
+    assert!(result.is_error);
+    assert!(result.text.contains("read_table_denied"), "{}", result.text);
+    assert!(session.lines.is_empty(), "{:?}", session.lines);
+}

@@ -1,5 +1,8 @@
 use crate::backend::{BackendKind, Failure, OperationKind, Router, Selection, SelectionReason};
-use crate::cli::{Backend, Command, DeleteKind, DeleteTarget, ObjectKind, Subc, TypeArg};
+use crate::cli::{
+    Backend, Command, CreateKind, DeleteKind, DeleteTarget, LineRange, ObjectKind, Owner, Subc,
+    TypeArg,
+};
 use crate::config::{
     Config, ConfigPaths, Connection, LocalCredentialsPermission, local_credentials_permission,
     scrub, tls_warning,
@@ -15,15 +18,18 @@ use crate::mcp_read::ReadTools;
 use crate::mcp_write::{McpTools, TokenGate};
 use crate::object::{
     check_create, check_create_extension, check_deploy_options, check_deploy_source, check_read,
-    check_read_extension,
+    check_read_extension, check_versions,
 };
 use crate::operation::activate::{self, ActivateInput};
 use crate::operation::aunit::{self, Scope};
+use crate::operation::check;
 use crate::operation::create::{CreateInput, CreateProg};
 use crate::operation::create_ddic::{self, DdicCreate};
+use crate::operation::create_tr::{self, CreateTrCli};
 use crate::operation::delete::{self, Context};
 use crate::operation::delete_adt::{AdtDelete, NO_STATEFUL_SESSION};
 use crate::operation::delete_ddic::{DdicDelete, DdicEnv, RunnerBatch, batch_unsent_failure};
+use crate::operation::delete_remains::{self, RemainsEnv};
 use crate::operation::deploy::{CancelFlag, DeployInput, DeployProg, DeployScope, DeploySource};
 use crate::operation::deploy_ddic::{self, DdicDeploy};
 use crate::operation::dictionary::PreviewError;
@@ -33,7 +39,7 @@ use crate::operation::inactive;
 use crate::operation::payload::Kind;
 use crate::operation::ping;
 use crate::operation::quality;
-use crate::operation::read::{ReadProg, ReadTarget};
+use crate::operation::read::{ReadError, ReadProg, ReadTarget};
 use crate::operation::read_ddic::{self, DdicRead};
 use crate::operation::read_table::{
     CLI_MAX_ROWS, MAX_OUTPUT_BYTES, Query, ReadTable, ReadTableRequest, TableData,
@@ -42,7 +48,7 @@ use crate::operation::runner_tran::{self, TranCreate, TranRead};
 use crate::operation::search::{self, Query as SearchQuery};
 use crate::operation::simulate_ddic::{self, DdicSimulate, Simulation};
 use crate::operation::sql::{self, Query as SqlQuery, TEXT_MAX};
-use crate::operation::versions;
+use crate::operation::versions::{self, VersionRead};
 use crate::operation::where_used::{self, Query as WhereUsedQuery};
 use crate::policy::{RunPolicy, Terminal};
 use crate::runner_cli::{self, CreateOptions, SourceOptions};
@@ -312,6 +318,10 @@ pub(crate) fn run_registered(
         Ok(resolved) => resolved,
         Err(message) => return with_warning(stop(message), warning.as_deref()),
     };
+    // A `--remains` delete refused by the run policy opens no session, so the warning about an
+    // insecure connection must not join its STOP; every other command keeps the warning.
+    let refused_remains = connection.policies.run == RunPolicy::Off
+        && matches!(&cli.command, Command::Delete { remains: true, .. });
     let exit = with_warning(
         execute(
             cli.command,
@@ -327,6 +337,7 @@ pub(crate) fn run_registered(
     let stderr = exit.stderr;
 
     if let Some(warning) = tls_warning(&connection)
+        && !refused_remains
         && !stdout.lines().any(|line| line == warning)
     {
         stdout = if stdout.is_empty() {
@@ -395,6 +406,7 @@ fn connection_id(command: &Command) -> Option<&str> {
         Command::Read { conn, .. }
         | Command::Deploy { conn, .. }
         | Command::Create { conn, .. }
+        | Command::Check { conn, .. }
         | Command::ReadTable { conn, .. }
         | Command::Sql { conn, .. }
         | Command::Search { conn, .. }
@@ -471,6 +483,62 @@ fn rejected_attempt(message: &str) -> Attempt {
         fallback_allowed: false,
         detail: None,
     }
+}
+
+/// The attempt of a read that holds no lock: an outcome, a `STOP` (exit 2) or a failure whose
+/// class decides the fallback.
+fn source_attempt(read: Result<Outcome, ReadError>) -> Attempt {
+    match read {
+        Ok(outcome) => Attempt {
+            outcome,
+            failure: None,
+            fallback_allowed: false,
+            detail: None,
+        },
+        Err(error) if error.stop => stop_attempt(&error.message),
+        Err(error) => Attempt::failed(error.message, error.failure),
+    }
+}
+
+/// `read --version`: the rules of `versions` plus those of a whole-file read, checked before any
+/// connection, then the feed and the content of the version on the `versions` route.
+fn read_version(
+    request: &VersionRead<'_>,
+    (force, lines, main): (bool, Option<LineRange>, Option<&str>),
+    backend: Option<Backend>,
+    connection: &Connection,
+    factories: &mut dyn Factories,
+) -> Exit {
+    if let Err(message) = check_versions(request.kind, request.name, request.include, request.group)
+    {
+        return stop(message);
+    }
+
+    if lines.is_some() || main.is_some() {
+        return stop("--version reads the whole source; it takes no --lines or --main");
+    }
+
+    if request.out.exists() && !force {
+        return stop(format!(
+            "{} already exists; use --force to overwrite",
+            request.out.display()
+        ));
+    }
+
+    route(
+        OperationKind::Versions,
+        backend.map(backend_kind),
+        false,
+        connection,
+        factories,
+        |transport, _, _, _| {
+            let read = versions::read(transport, request);
+            // A read holds no lock, so a failed session end is only a note.
+            let note = end_session(transport);
+
+            source_attempt(read).noted(note)
+        },
+    )
 }
 
 /// A rule the input broke: exit 2, no fallback.
@@ -676,7 +744,20 @@ pub(crate) fn run_ping(
                         backend: selection.backend,
                         reading,
                     };
-                    let outcome = pinged.reading.outcome(pinged.backend);
+                    let mut outcome = pinged.reading.outcome(pinged.backend);
+
+                    match pinged
+                        .reading
+                        .facts
+                        .check_sid(&connection.system_id, &connection.secrets())
+                    {
+                        ping::SidCheck::Same => {}
+                        ping::SidCheck::Mismatch(line) => {
+                            outcome.exit = 1;
+                            outcome.stderr = line;
+                        }
+                        ping::SidCheck::Unchecked(line) => outcome.stderr = line,
+                    }
 
                     *found = Some(pinged);
 
@@ -896,6 +977,55 @@ fn execute(
     registry: &Registry,
     options: &ExtensionOptions,
 ) -> Exit {
+    // A `--remains` batch runs a generated snippet, so a connection with the run policy off
+    // refuses it like the run command, simulate included; the delete keeps its own plan file.
+    if let Command::Delete { remains: true, .. } = &command
+        && connection.policies.run == RunPolicy::Off
+    {
+        return stop(format!("run is off for {} (policy run)", connection.id));
+    }
+
+    // The option rules of a delete batch come first: the extension path below dispatches a batch
+    // before the rows of the temporary class are checked.
+    if let Command::Delete { targets, owner, .. } = &command
+        && let Err(message) = runner_cli::check_delete_owner(targets, *owner)
+    {
+        return stop(message);
+    }
+
+    // `--remains` is an explicit mode: the whole batch goes to the remains backend, which answers
+    // a row that is not CLAS itself; no other delete path may ignore the flag.
+    if let Command::Delete {
+        targets,
+        simulate,
+        tr,
+        plan,
+        remains: true,
+        ..
+    } = &command
+    {
+        return route(
+            OperationKind::Delete,
+            None,
+            false,
+            connection,
+            factories,
+            |transport, selection, cancel, fresh| {
+                delete_remains_attempt(
+                    transport,
+                    selection,
+                    cancel,
+                    fresh,
+                    connection,
+                    targets,
+                    tr.as_deref(),
+                    *simulate,
+                    plan,
+                )
+            },
+        );
+    }
+
     // A batch with an extension type is refused by the extension before the first object, and
     // before any connection; its rows never run over ADT.
     if let Command::Delete {
@@ -908,15 +1038,22 @@ fn execute(
         && let Some(refusal) = extension_delete_refusal(targets, registry, connection)
     {
         return match refusal {
-            Ok(()) => delete_with_extension(
-                targets,
-                *simulate,
-                tr.as_deref(),
-                plan,
-                connection,
-                factories,
-                registry,
-            ),
+            Ok(()) => {
+                // A text pool runs in the temporary class, which the extension path does not hold.
+                if let Err(message) = runner_cli::check_delete_extension_batch(targets) {
+                    return stop(message);
+                }
+
+                delete_with_extension(
+                    targets,
+                    *simulate,
+                    tr.as_deref(),
+                    plan,
+                    connection,
+                    factories,
+                    registry,
+                )
+            }
             Err(message) => stop(message),
         };
     }
@@ -1016,15 +1153,7 @@ fn execute(
             backend,
             ..
         } => {
-            if let Err(message) = check_read(
-                kind,
-                &name,
-                Path::new("-"),
-                include,
-                fugr.as_deref(),
-                None,
-                None,
-            ) {
+            if let Err(message) = check_versions(kind, &name, include, fugr.as_deref()) {
                 return stop(message);
             }
 
@@ -1039,28 +1168,8 @@ fn execute(
 
                     // A read holds no lock, so a failed session end is only a note.
                     let note = end_session(transport);
-                    let attempt = match listed {
-                        Ok(outcome) => Attempt {
-                            outcome,
-                            failure: None,
-                            fallback_allowed: false,
-                            detail: None,
-                        },
-                        Err(error) if error.stop => Attempt {
-                            outcome: Outcome {
-                                status: None,
-                                exit: 2,
-                                stdout: String::new(),
-                                stderr: format!("STOP: {}", error.message),
-                            },
-                            failure: None,
-                            fallback_allowed: false,
-                            detail: None,
-                        },
-                        Err(error) => Attempt::failed(error.message, error.failure),
-                    };
 
-                    attempt.noted(note)
+                    source_attempt(listed).noted(note)
                 },
             )
         }
@@ -1130,6 +1239,7 @@ fn execute(
             simulate,
             tr,
             plan,
+            owner,
             ..
         } => route(
             OperationKind::Delete,
@@ -1149,6 +1259,7 @@ fn execute(
                         tr.as_deref(),
                         simulate,
                         &plan,
+                        owner,
                     );
                 }
 
@@ -1207,6 +1318,40 @@ fn execute(
                     quality::attempt(result, end_session(transport))
                 },
             )
+        }
+        Command::Check {
+            dir, backend, map, ..
+        } => {
+            let planned = match map {
+                Some(map) => check::plan_with_map(&dir, &map),
+                None => check::plan(&dir),
+            };
+            let plan = match planned {
+                Ok(plan) => plan,
+                Err(message) => return stop(message),
+            };
+
+            if let Some(outcome) = check::offline(&plan) {
+                return exit_of_outcome(outcome);
+            }
+
+            let exit = route(
+                OperationKind::Check,
+                backend.map(backend_kind),
+                false,
+                connection,
+                factories,
+                |transport, _, _, _| {
+                    quality::attempt(check::run(transport, &plan), end_session(transport))
+                },
+            );
+
+            // A route that ends without a result (no `SUMMARY:` line) is a refusal, not a syntax error.
+            if exit.code == 1 && !exit.stdout.lines().any(|line| line.starts_with("SUMMARY:")) {
+                return Exit { code: 2, ..exit };
+            }
+
+            exit
         }
         Command::Aunit {
             kind,
@@ -1282,12 +1427,18 @@ fn execute(
             lines,
             main,
             owner,
+            version,
+            diff,
             backend,
             ..
         } => {
             // Before the type split: standard, runner and extension types all refuse it.
             if owner.is_some() && !matches!(kind, TypeArg::Runner(Kind::Text)) {
                 return stop("--owner applies only to TEXT");
+            }
+
+            if version.is_some() && !matches!(kind, TypeArg::Standard(_)) {
+                return stop("--version applies only to PROG, FUNC, CLAS and INTF");
             }
 
             let kind = match kind {
@@ -1355,6 +1506,26 @@ fn execute(
                     );
                 }
             };
+
+            if let Some(version) = version.as_deref() {
+                let request = VersionRead {
+                    kind,
+                    name: &name,
+                    group: fugr.as_deref(),
+                    include,
+                    version,
+                    out: &out,
+                    diff,
+                };
+
+                return read_version(
+                    &request,
+                    (force, lines, main.as_deref()),
+                    backend,
+                    connection,
+                    factories,
+                );
+            }
 
             if let Err(message) = check_read(
                 kind,
@@ -1425,17 +1596,70 @@ fn execute(
             file,
             text,
             package,
+            customizing,
             fugr,
             prog,
             subc,
             tr,
             simulate,
             backend,
+            owner,
             ..
         } => {
             if prog.is_some() && !matches!(kind, TypeArg::Runner(Kind::Tran)) {
                 return stop(runner_cli::PROG_RULE);
             }
+
+            if owner.is_some() && !matches!(kind, TypeArg::Runner(Kind::Text)) {
+                return stop("--owner applies only to TEXT");
+            }
+
+            if customizing && !matches!(kind, TypeArg::Standard(CreateKind::Tr)) {
+                return stop("--customizing only applies to TR");
+            }
+
+            // `create TR` has no object name: SAP numbers the request. The kind is a standard
+            // one, so it arrives here and not in the runner branch below. Every object argument
+            // is refused before the transport opens.
+            if matches!(kind, TypeArg::Standard(CreateKind::Tr)) {
+                if name.is_some() {
+                    return stop("a name does not apply to TR: SAP numbers the request");
+                }
+
+                if file.is_some() {
+                    return stop("FILE does not apply to TR");
+                }
+
+                if fugr.is_some() {
+                    return stop("--fugr is only valid for FUNC");
+                }
+
+                if subc.is_some() {
+                    return stop("--subc only applies to PROG");
+                }
+
+                let Some(text) = text.as_deref() else {
+                    return stop("--text is required for TR");
+                };
+
+                return create_tr::create_command(
+                    connection,
+                    backend.map(backend_kind),
+                    &CreateTrCli {
+                        customizing,
+                        text,
+                        package: package.as_deref(),
+                        tr: tr.as_deref(),
+                        simulate,
+                    },
+                    factories,
+                );
+            }
+
+            let name = match name {
+                Some(name) => name,
+                None => return stop("a name is required for this kind"),
+            };
 
             let kind = match kind {
                 TypeArg::Standard(kind) => kind,
@@ -1486,6 +1710,7 @@ fn execute(
                                 package: package.as_deref(),
                                 text: text.as_deref(),
                                 tr: tr.as_deref(),
+                                owner,
                             };
 
                             return create_ddic::create(
@@ -1505,6 +1730,7 @@ fn execute(
                                 package: package.as_deref(),
                                 text: text.as_deref(),
                             },
+                            owner,
                         };
 
                         return simulate_ddic::simulate(
@@ -1625,8 +1851,14 @@ fn execute(
             create_include,
             fugr,
             main,
+            owner,
             ..
         } => {
+            // Before the type split, as for `read`.
+            if owner.is_some() && !matches!(kind, TypeArg::Runner(Kind::Text)) {
+                return stop("--owner applies only to TEXT");
+            }
+
             let kind = match kind {
                 TypeArg::Standard(kind) => kind,
                 TypeArg::Runner(kind) => {
@@ -1653,6 +1885,7 @@ fn execute(
                                 base: base.as_deref(),
                                 origin: Origin::Cli,
                             },
+                            owner,
                         };
 
                         return simulate_ddic::simulate(
@@ -1675,6 +1908,7 @@ fn execute(
                             tr: tr.as_deref(),
                             base: base.as_deref(),
                             origin: Origin::Cli,
+                            owner,
                         };
 
                         return deploy_ddic::deploy(
@@ -1901,6 +2135,7 @@ fn delete_runner_attempt(
     tr: Option<&str>,
     simulate: bool,
     plan: &Path,
+    owner: Option<Owner>,
 ) -> Attempt {
     // The ADT side needs a stateful session for its own rows and the runner cycle needs one on
     // ADT HTTP; a release without one runs the batch over RFC.
@@ -1948,6 +2183,7 @@ fn delete_runner_attempt(
             cancel.clone(),
         )
         .with_class_reuse()
+        .with_owner(owner)
         .with_announce(announce_on_stderr);
         let mut outcome = runner.guarded(targets, |runner| {
             let mut outcome = {
@@ -2001,6 +2237,73 @@ fn delete_runner_attempt(
         detail: None,
     }
     .noted(fresh_note)
+    .noted(note)
+}
+
+/// One attempt of a `--remains` delete batch: the whole batch runs on the remains backend, with
+/// the session opener the runner cycle and the read after the run use.
+#[allow(clippy::too_many_arguments)]
+fn delete_remains_attempt(
+    transport: &mut dyn SadtTransport,
+    selection: &Selection,
+    cancel: &CancelFlag,
+    fresh: &mut dyn FnMut() -> Opened,
+    connection: &Connection,
+    targets: &[DeleteTarget],
+    tr: Option<&str>,
+    simulate: bool,
+    plan: &Path,
+) -> Attempt {
+    // The gate and the runner cycle need a stateful session on ADT HTTP; a release without one
+    // runs the batch over RFC.
+    if transport.stateful_supported() == Some(false) {
+        let note = end_session(transport);
+
+        return Attempt {
+            fallback_allowed: true,
+            ..Attempt::failed(
+                NO_STATEFUL_SESSION.to_owned(),
+                Failure::CapabilityUnavailable,
+            )
+        }
+        .noted(note);
+    }
+
+    let context = Context {
+        conn: &connection.id,
+        user: &connection.user,
+        policies: &connection.policies,
+        confirmer: &Terminal,
+    };
+    let mut open = || fresh();
+    let mut outcome = {
+        let env = RemainsEnv::of(connection, selection.backend, cancel.clone());
+        let mut backend =
+            delete_remains::RemainsDelete::new(&mut *transport, env).with_open(&mut open);
+
+        delete::run_until(
+            &mut backend,
+            &context,
+            targets,
+            tr,
+            simulate,
+            plan,
+            &mut || cancel.is_set(),
+        )
+    };
+    if !simulate && cancel.is_set() {
+        outcome.exit = 130;
+    }
+
+    // The batch is over; a failed session end is only a note.
+    let note = end_session(transport);
+
+    Attempt {
+        outcome,
+        failure: None,
+        fallback_allowed: false,
+        detail: None,
+    }
     .noted(note)
 }
 

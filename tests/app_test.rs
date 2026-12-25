@@ -1331,6 +1331,9 @@ fn doctor_probes_both_backends_and_warns_once() {
     let mut replies = vec![Ok(Response::text(200, "<app:service/>"))];
 
     replies.extend(common::doctor_runner_replies());
+    // The instance read answers HD1 but this file configures DEV; a 404 leaves the SID unchecked.
+    replies.pop();
+    replies.push(Ok(Response::empty(404)));
     fake.adt.push_back(scripted(replies));
     fake.library.push_back(Ok(RfcLibraryInfo {
         identity: RfcLibraryIdentity {

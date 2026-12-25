@@ -246,7 +246,7 @@ fn seconds_ago(seconds: u64) -> String {
 
 fn adt_only_env(directory: &Path) -> BTreeMap<String, String> {
     let config = concat!(
-        r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"#,
+        r#"{"servers":[{"systemId":"HD1","id":"DEV","host":"example.com","port":443,"clients":["100"],"#,
         r#""adt":{"insecure":true}}]}"#,
     );
 
@@ -305,9 +305,19 @@ impl Factories for Fake {
 }
 
 fn env(directory: &Path) -> BTreeMap<String, String> {
-    let config = concat!(
-        r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"#,
-        r#""rfc":{"ashost":"example.com","sysnr":"00"},"adt":{"insecure":true}}]}"#,
+    env_with_sid(directory, "HD1", "secret-pw", None)
+}
+
+/// The `env` of `doctor` on `DEV_100`, configured as `system_id`, `password` and a SAProuter `route`.
+fn env_with_sid(
+    directory: &Path,
+    system_id: &str,
+    password: &str,
+    route: Option<&str>,
+) -> BTreeMap<String, String> {
+    let route = route.map_or(String::new(), |route| format!(r#","saprouter":"{route}""#));
+    let config = format!(
+        r#"{{"servers":[{{"systemId":"{system_id}","id":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{{"ashost":"example.com","sysnr":"00"{route}}},"adt":{{"insecure":true}}}}]}}"#
     );
 
     fs::write(directory.join("connections.json"), config).unwrap();
@@ -318,13 +328,13 @@ fn env(directory: &Path) -> BTreeMap<String, String> {
             directory.join("connections.json").display().to_string(),
         ),
         ("DEV_100_USER".to_owned(), "user".to_owned()),
-        ("DEV_100_PASS".to_owned(), "secret-pw".to_owned()),
+        ("DEV_100_PASS".to_owned(), password.to_owned()),
     ])
 }
 
 fn rfc_only_env(directory: &Path) -> BTreeMap<String, String> {
     let config = concat!(
-        r#"{"servers":[{"systemId":"QAS","clients":["100"],"#,
+        r#"{"servers":[{"systemId":"HD1","id":"QAS","clients":["100"],"#,
         r#""rfc":{"ashost":"example.com","sysnr":"02"}}]}"#,
     );
 
@@ -1078,7 +1088,7 @@ fn doctor_reports_a_sap_gui_family_library_named_by_the_override() {
 
 /// A connection whose ADT host and application server host are both unique strings.
 fn env_with_two_hosts(directory: &Path) -> BTreeMap<String, String> {
-    let config = r#"{"servers":[{"systemId":"DEV","host":"adt-host.example.net","port":8443,"clients":["100"],"rfc":{"ashost":"10.20.30.40","sysnr":"00"},"adt":{}}]}"#;
+    let config = r#"{"servers":[{"systemId":"HD1","id":"DEV","host":"adt-host.example.net","port":8443,"clients":["100"],"rfc":{"ashost":"10.20.30.40","sysnr":"00"},"adt":{}}]}"#;
 
     fs::write(directory.join("connections.json"), config).unwrap();
 
@@ -1173,7 +1183,7 @@ fn doctor_with_policies(policies: &str) -> Exit {
     let directory = tempfile::tempdir().unwrap();
     let config = format!(
         concat!(
-            r#"{{"policies":{policies},"servers":[{{"systemId":"QAS","clients":["100"],"#,
+            r#"{{"policies":{policies},"servers":[{{"systemId":"HD1","id":"QAS","clients":["100"],"#,
             r#""rfc":{{"ashost":"example.com","sysnr":"02"}}}}]}}"#,
         ),
         policies = policies
@@ -1833,6 +1843,16 @@ fn the_runner_probes_are_read_only_and_leak_neither_host_nor_secret() {
 
 /// A doctor run on an ADT session whose last reply is the one of the instance read.
 fn adt_doctor_with_instance(instance: Result<Response, TransportError>) -> Exit {
+    adt_doctor_configured(instance, "HD1", "secret-pw", None)
+}
+
+/// The same, with `DEV_100` configured as `system_id`, `password` and a SAProuter `route`.
+fn adt_doctor_configured(
+    instance: Result<Response, TransportError>,
+    system_id: &str,
+    password: &str,
+    route: Option<&str>,
+) -> Exit {
     let directory = tempfile::tempdir().unwrap();
     let mut fake = Fake::default();
     let mut replies = vec![Ok(Response::text(200, "<app:service/>"))];
@@ -1848,7 +1868,13 @@ fn adt_doctor_with_instance(instance: Result<Response, TransportError>) -> Exit 
     fake.library.push_back(library());
     fake.ping.push_back(Ok(()));
 
-    doctor(directory.path(), &mut fake)
+    run(
+        ["abapreach", "doctor", "--conn", "dev_100"]
+            .map(str::to_owned)
+            .to_vec(),
+        env_with_sid(directory.path(), system_id, password, route),
+        &mut fake,
+    )
 }
 
 fn instance_lines(exit: &Exit) -> Vec<&str> {
@@ -1860,12 +1886,20 @@ fn instance_lines(exit: &Exit) -> Vec<&str> {
 
 #[test]
 fn the_instance_line_follows_the_capability_lines_on_each_release() {
-    for (fixture, line) in [
-        ("sysinfo-750.xml", "instance ***_HD1_00"),
-        ("sysinfo-758.xml", "instance ***_S4D_11"),
+    // DEV_100 is configured as systemId HD1: S4D fails the doctor, a 404 leaves the SID unchecked.
+    for (fixture, line, sid, code) in [
+        ("sysinfo-750.xml", "instance ***_HD1_00", None, 0),
+        (
+            "sysinfo-758.xml",
+            "instance ***_S4D_11",
+            Some("ERROR: systemId HD1 but the system answers S4D"),
+            1,
+        ),
         (
             "sysinfo-740-404.xml",
             "instance unknown (no /system/information on this release)",
+            Some("W: SID not checked: no /system/information on this release"),
+            0,
         ),
     ] {
         let exit = adt_doctor_with_instance(common::sysinfo_reply(fixture));
@@ -1875,10 +1909,86 @@ fn the_instance_line_follows_the_capability_lines_on_each_release() {
             .position(|line| *line == "capability doctor: ADT HTTP, RFC SADT")
             .unwrap();
 
-        assert_eq!(exit.code, 0, "{fixture}: {}", exit.stdout);
+        assert_eq!(exit.code, code, "{fixture}: {}", exit.stdout);
         assert_eq!(lines[capability + 1], line, "{fixture}");
+        let check = lines
+            .iter()
+            .position(|l| l.contains("SID not") || l.contains("systemId"));
+
+        assert_eq!(
+            check.map(|at| (at, lines[at])),
+            sid.map(|sid| (capability + 2, sid))
+        );
         assert_eq!(instance_lines(&exit), [line], "{fixture}");
     }
+}
+
+#[test]
+fn a_format_character_inside_the_sid_still_fails_the_doctor_on_a_different_sid() {
+    // DEV_100 is configured as systemId HD1; the zero-width space is dropped before the SID is read.
+    let exit = adt_doctor_with_instance(feed("apphost_S\u{200B}4D_00"));
+
+    assert_eq!(exit.code, 1, "{}", exit.stdout);
+    assert!(
+        exit.stdout
+            .contains("\ninstance ***_S4D_00\nERROR: systemId HD1 but the system answers S4D\n"),
+        "{}",
+        exit.stdout
+    );
+
+    let exit = adt_doctor_with_instance(feed("apphost_H\u{200B}D1_00"));
+
+    assert_eq!(exit.code, 0, "{}", exit.stdout);
+    assert!(!exit.stdout.contains("SID not checked"), "{}", exit.stdout);
+
+    // 57 h and `_HD1_00X` is no instance name, whatever its 64-character printed form: no SID, no verdict change.
+    for sid in ["S4D", "HD1"] {
+        let name = format!("{}_HD1_00X", "h".repeat(57));
+        let exit = adt_doctor_configured(feed(&name), sid, "secret-pw", None);
+
+        assert_eq!(exit.code, 0, "{sid}: {}", exit.stdout);
+        assert!(
+            exit.stdout
+                .contains("\nW: SID not checked: no system id in the reply\n"),
+            "{}",
+            exit.stdout
+        );
+    }
+}
+
+#[test]
+fn a_sid_that_cleans_to_or_overlaps_a_secret_is_masked_in_the_error_line() {
+    // Both print `***`: HD1 (zero-width space dropped) is part of `t_HD1`, and H with `t_HD1` leaves `***D1`.
+    for (sid, password, route) in [
+        ("H\u{200B}D1", "t_HD1", None),
+        ("HD1", "H", Some("/H/t_HD1/S/3299")),
+    ] {
+        let exit = adt_doctor_configured(
+            common::sysinfo_reply("sysinfo-758.xml"),
+            sid,
+            password,
+            route,
+        );
+
+        assert_eq!(exit.code, 1, "{}", exit.stdout);
+        assert!(
+            exit.stdout.contains(
+                "\ninstance ***_S4D_11\nERROR: systemId *** but the system answers S4D\n"
+            ),
+            "{}",
+            exit.stdout
+        );
+    }
+}
+
+#[test]
+fn a_sid_that_a_secret_holds_in_another_case_is_masked_in_the_instance_line() {
+    // The password `t_hd1` holds the SID HD1 in lower case. A masked SID is `***`, not three upper-case
+    // letters or digits, so `apphost_***_00` has no shape for the doctor line and it is `instance ***`.
+    let exit = adt_doctor_configured(feed("apphost_HD1_00"), "HD1", "t_hd1", None);
+
+    assert_eq!(exit.code, 0, "{}", exit.stdout);
+    assert_eq!(instance_lines(&exit), ["instance ***"], "{}", exit.stdout);
 }
 
 #[test]
@@ -1904,6 +2014,10 @@ fn a_failed_instance_read_leaves_the_instance_unknown_and_the_verdict_unchanged(
         assert_eq!(
             instance_lines(&exit),
             [format!("instance unknown ({reason})").as_str()]
+        );
+        assert!(
+            exit.stdout
+                .contains(&format!("\nW: SID not checked: {reason}"))
         );
     }
 }
@@ -2038,6 +2152,10 @@ fn a_malformed_instance_name_is_instance_stars_never_the_raw_value() {
 
         assert_eq!(instance_lines(&exit), ["instance ***"], "{name}");
         assert!(!exit.stdout.contains(name), "{name}: {}", exit.stdout);
+        assert!(
+            exit.stdout
+                .contains("\nW: SID not checked: no system id in the reply")
+        );
     }
 }
 

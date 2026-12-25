@@ -75,7 +75,7 @@ pub enum Kind {
     Tabl,
     Ttyp,
     Tran,
-    /// The text pool of a program, class or function group; `read` only.
+    /// The text pool of a program, class or function group; `read` and `deploy`.
     Text,
 }
 
@@ -132,7 +132,7 @@ pub struct Request<'a> {
     pub batch: &'a [(&'a str, &'a str)],
     /// The text of the XML file of a DDIC object.
     pub xml: Option<&'a str>,
-    /// Read of `TEXT` only: the owner of the text pool, when the name is ambiguous.
+    /// Read, simulate and deploy of `TEXT` only: the owner of the text pool, when the name is ambiguous.
     pub owner: Option<Owner>,
 }
 
@@ -171,7 +171,7 @@ pub fn encode(request: &Request<'_>) -> Result<Vec<String>, String> {
     let owner = applies(
         "--owner",
         request.owner.map(Owner::token),
-        mode == Mode::Read && kind == Kind::Text,
+        kind == Kind::Text,
         false,
     )?;
     let package = applies("--package", request.package, mode.creates(), false)?
@@ -181,7 +181,10 @@ pub fn encode(request: &Request<'_>) -> Result<Vec<String>, String> {
             })
         })
         .transpose()?;
-    let tr = applies("--tr", request.tr, mode != Mode::Read, false)?
+    // The deploy simulate of a text pool resolves no request; every other mode that plans or
+    // writes one takes it.
+    let takes_tr = mode != Mode::Read && (kind != Kind::Text || mode != Mode::Simulate);
+    let tr = applies("--tr", request.tr, takes_tr, false)?
         .map(|value| {
             token("--tr", value, MAX_TR, "A-Z 0-9", |c| {
                 c.is_ascii_uppercase() || c.is_ascii_digit()
@@ -529,7 +532,8 @@ fn xml_rows(xml: &str, kind: Kind, name: &str, text: Option<&str>) -> Result<Vec
     let found = scan(&rows.join("\n"), kind)?;
     let file_name = found.name.as_deref().unwrap_or_default();
 
-    if file_name != name {
+    // A text pool file names no object: the owner is resolved on the server.
+    if kind != Kind::Text && file_name != name {
         return Err(wrong_object(file_name, kind, name));
     }
 
@@ -541,6 +545,10 @@ fn xml_rows(xml: &str, kind: Kind, name: &str, text: Option<&str>) -> Result<Vec
             .find(|row| *row != name)
     {
         return Err(wrong_object(row, kind, name));
+    }
+
+    if kind == Kind::Text && found.text_rows == 0 {
+        return Err(NO_TEXT_ROWS.to_owned());
     }
 
     if let Some(other) = found.sub_names.iter().find(|row| *row != name) {
@@ -565,8 +573,20 @@ fn wrong_object(file_name: &str, kind: Kind, name: &str) -> String {
     format!("XML file is for {shown}, not {} {name}", kind.token())
 }
 
+/// The whole path of a text row, from the root element: in the file `read TEXT` writes (the `abapGit`
+/// envelope) or, without the envelope, from `asx:abap`. A `TEXTPOOL` element elsewhere, or under any
+/// extra outer element, is not a row of the pool.
+const TEXT_POOL_PATHS: [&[&str]; 2] = [
+    &["ABAPGIT", "ABAP", "VALUES", "TPOOL", "TEXTPOOL"],
+    &["ABAP", "VALUES", "TPOOL", "TEXTPOOL"],
+];
+
+/// An empty pool is never written: `delete TEXT` removes a pool.
+const NO_TEXT_ROWS: &str = "the file has no text rows; use delete TEXT to remove the pool";
+
 #[derive(Default)]
 struct Found {
+    text_rows: usize,
     name: Option<String>,
     description: Option<String>,
     /// The `TABNAME` of every `DD03P` row; `None` when the row has none.
@@ -629,6 +649,11 @@ impl Found {
     fn open(&mut self, path: &[String]) {
         if path.last().is_some_and(|last| last == "DD03P") {
             self.rows.push(None);
+        } else if TEXT_POOL_PATHS
+            .iter()
+            .any(|whole| path.iter().map(String::as_str).eq(whole.iter().copied()))
+        {
+            self.text_rows += 1;
         }
     }
 

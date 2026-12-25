@@ -51,9 +51,34 @@
       mt_tpool     TYPE STANDARD TABLE OF textpool WITH DEFAULT KEY,
       mv_text_done TYPE abap_bool.
 
+    " TEXT only: set once the delete holds the lock, so a locked read that cannot resolve the
+    " owner rejects instead of ending NOT_FOUND.
+    DATA:
+      mv_text_locked TYPE abap_bool.
+
+    " TEXT only: the pool of the file, the program that carries the live pool, and its owner.
+    DATA:
+      mt_file_tpool   TYPE STANDARD TABLE OF textpool WITH DEFAULT KEY,
+      mv_text_program TYPE progname,
+      mv_text_owner   TYPE string.
+
     METHODS do_read.
 
     METHODS do_deploy.
+
+    METHODS simulate_text.
+
+    METHODS write_text.
+
+    METHODS create_text.
+
+    METHODS delete_text.
+
+    METHODS drop_text.
+
+    METHODS text_recorded
+      RETURNING
+        VALUE(rv_ok) TYPE abap_bool.
 
     METHODS do_create.
 
@@ -86,6 +111,10 @@
         iv_xml          TYPE string
       RETURNING
         VALUE(rt_lines) TYPE string_table.
+
+    METHODS text_plan_hash
+      RETURNING
+        VALUE(rv_hash) TYPE string.
 
     METHODS rows_hash
       IMPORTING

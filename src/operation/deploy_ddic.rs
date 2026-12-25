@@ -29,16 +29,17 @@
 
 use crate::app::{Exit, Factories, stop};
 use crate::backend::BackendKind;
+use crate::cli::Owner;
 use crate::config::Connection;
 use crate::domain::Origin;
 use crate::hash::{local_source_lines, normalize, source_hash};
 use crate::operation::deploy::{CancelFlag, INTERRUPT_EXIT_CODE};
 use crate::operation::payload::{Kind, Mode, Request, encode};
 use crate::operation::read_ddic::template_of;
-use crate::operation::runner::{ClassScope, RunnerRun};
+use crate::operation::runner::{ClassScope, RunnerEnd, RunnerRun};
 use crate::operation::runner_evidence::{Expect, Proof, judge, read_evidence, read_inactive};
 use crate::operation::runner_reconcile::{
-    Clock, Intent, ReadRun, Subject, SystemClock, reconcile, settle,
+    Clock, Intent, ReadRun, Subject, SystemClock, Verdict, reconcile, settle, uncertainty,
 };
 use crate::operation::runner_route::{random_nonce, route};
 use crate::operation::simulate_ddic::{
@@ -46,7 +47,7 @@ use crate::operation::simulate_ddic::{
     close_scope, first_run, guard_ended, reason, refusal, run_lines, run_lines_in, stage, texts,
     warnings,
 };
-use crate::runner_protocol::{Level, Nonce, Report, RunMode, RunStatus};
+use crate::runner_protocol::{Level, Nonce, Report, RunMode, RunStatus, hex_text};
 
 /// A valid base for the checks that run before any connection.
 const CHECK_BASE: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -65,6 +66,8 @@ pub struct DdicDeploy<'a> {
     pub tr: Option<&'a str>,
     pub base: Option<&'a str>,
     pub origin: Origin,
+    /// `TEXT` only: the owner of the text pool, when more than one object bears the name.
+    pub owner: Option<Owner>,
 }
 
 /// The CLI deploy: both runs share one temporary class, which `announce` names before it exists.
@@ -156,11 +159,17 @@ pub fn deploy_gated_with(
         kind: request.kind,
         name: &name,
         xml: request.xml,
-        tr: request.tr,
+        // Run 1 of a text pool resolves no request: the write of run 2 takes it.
+        tr: if request.kind == Kind::Text {
+            None
+        } else {
+            request.tr
+        },
         simulation: Simulation::Deploy {
             base: request.base,
             origin: request.origin,
         },
+        owner: request.owner,
     };
 
     // Both payloads refuse a value, and a base that is no hash, before any connection is opened.
@@ -215,6 +224,7 @@ fn deploy_payload(
     run.xml = Some(request.xml);
     run.tr = request.tr;
     run.base = Some(base);
+    run.owner = request.owner;
 
     encode(&run)
 }
@@ -333,7 +343,13 @@ fn write(
         scope.as_deref_mut(),
     );
 
-    settle(&mut second, &second_nonce, RunMode::Deploy);
+    if deploy.kind == Kind::Text {
+        // A text pool is never reconciled: the run is uncertain and its class retires as usual, but
+        // the `reconciling from a new session` note of `settle` would announce what does not happen.
+        second.uncertain = uncertainty(&second.end, &second_nonce, RunMode::Deploy).is_some();
+    } else {
+        settle(&mut second, &second_nonce, RunMode::Deploy);
+    }
 
     // Run 2 retires its class the same way as run 1 (see `first_run`).
     let shared = scope.is_some();
@@ -353,7 +369,19 @@ fn write(
     let file_hash = source_hash(&normalize(local_source_lines(deploy.xml)));
 
     match stage(&second, &second_nonce, RunMode::Deploy) {
-        Stage::Report(report) => written(attempt, &second, &report, &file_hash, print),
+        Stage::Report(report) => {
+            written(attempt, &second, &second_nonce, &report, &file_hash, print)
+        }
+        // A text pool has no definition table for a new session to settle the lost reply from.
+        Stage::Uncertain(_) if deploy.kind == Kind::Text => {
+            let lost = "the reply of the write was lost and a text pool cannot be settled";
+
+            print
+                .stdout
+                .push(Verdict::Incomplete(lost.to_owned()).line());
+
+            print.finish(&second, 1)
+        }
         Stage::Uncertain(_) => reconcile_deploy(
             attempt,
             deploy,
@@ -388,6 +416,7 @@ fn write(
 fn written(
     attempt: &Attempt<'_>,
     run: &RunnerRun,
+    nonce: &Nonce,
     report: &Report,
     file_hash: &str,
     mut print: Print,
@@ -395,7 +424,7 @@ fn written(
     warnings(report, &mut print);
 
     match report.status {
-        RunStatus::Active => active(attempt, run, report, file_hash, print),
+        RunStatus::Active => active(attempt, run, nonce, report, file_hash, print),
         RunStatus::Inactive => {
             print.stdout.extend(texts(report, Level::Info));
             print.stdout.push(format!(
@@ -447,10 +476,15 @@ pub(crate) fn fact(report: &Report, key: &str) -> Option<String> {
 fn active(
     attempt: &Attempt<'_>,
     run: &RunnerRun,
+    nonce: &Nonce,
     report: &Report,
     file_hash: &str,
     mut print: Print,
 ) -> Done {
+    if attempt.request.kind == Kind::Text {
+        return text_read_back(attempt, run, nonce, report, print);
+    }
+
     let Some(result) = fact(report, "RESULT_HASH") else {
         print.stdout.push(
             "PARTIAL: the run reported ACTIVE without a result hash; check with read before \
@@ -477,6 +511,76 @@ fn active(
     print.stdout.push("ACTIVE".to_owned());
 
     print.finish(run, 0)
+}
+
+/// A text pool has no definition table: the run read the pool back and reports the hash of the
+/// file and the hash it read, which must be the same and must be a SHA-256 in hex.
+fn text_read_back(
+    attempt: &Attempt<'_>,
+    run: &RunnerRun,
+    nonce: &Nonce,
+    report: &Report,
+    mut print: Print,
+) -> Done {
+    match read_back(run, nonce, report) {
+        Ok(read) => {
+            print.stdout.push(format!("read-back hash {read}"));
+            print.stdout.push("ACTIVE".to_owned());
+
+            print.finish(run, 0)
+        }
+        Err(shown) => {
+            print.stderr.push(format!(
+                "ERROR: {} {}: the read-back text pool does not match the file ({shown}); check \
+                 with read before retrying",
+                attempt.operation, attempt.name
+            ));
+
+            print.finish(run, 1)
+        }
+    }
+}
+
+/// The hash of the pool a text run read back, when it equals the hash of the file; otherwise the
+/// two hashes as the error line shows them. Shared by the text deploy and the text create.
+pub(crate) fn read_back(run: &RunnerRun, nonce: &Nonce, report: &Report) -> Result<String, String> {
+    let exact = |key: &str, value: &str| {
+        value.len() == 64
+            && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && wrote_fact(run, nonce, key, value)
+    };
+
+    match (fact(report, "FILE_HASH"), fact(report, "RESULT_HASH")) {
+        (Some(file), Some(read))
+            if exact("FILE_HASH", &file)
+                && exact("RESULT_HASH", &read)
+                && file.eq_ignore_ascii_case(&read) =>
+        {
+            Ok(read)
+        }
+        (file, read) => Err(format!(
+            "file hash {}, read-back hash {}",
+            file.as_deref().unwrap_or("missing"),
+            read.as_deref().unwrap_or("missing")
+        )),
+    }
+}
+
+/// Whether the run wrote `FACT:<key>:` as the hex of `value` itself. The parser scrubs the text
+/// of a fact, so a value with a space around it reads back as the value; the wire line tells them
+/// apart.
+fn wrote_fact(run: &RunnerRun, nonce: &Nonce, key: &str, value: &str) -> bool {
+    let RunnerEnd::Posted(response) = &run.end else {
+        return false;
+    };
+
+    let body = String::from_utf8_lossy(&response.body);
+    let prefix = format!("ABAPREACH:{}:FACT:{key}:", nonce.as_str());
+    let field = body
+        .split('\n')
+        .find_map(|raw| raw.strip_suffix('\r').unwrap_or(raw).strip_prefix(&prefix));
+
+    field.is_some_and(|field| field == hex_text(value))
 }
 
 /// What a new session says against the run: `None` when it agrees. The runner class that stays

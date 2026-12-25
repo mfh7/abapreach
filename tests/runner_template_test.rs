@@ -22,35 +22,35 @@ const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab
 const PINNED: [(&str, &str); 8] = [
     (
         "CORE",
-        "c3047eaa21f6848d3163f0a9b51e955e6eeeb0517e50db843d7be81a2ffe8009",
+        "1568bcae7a59c065ac25fb10f7e0b378435867974362db27aa754cceca8f5e85",
     ),
     (
         "TRAN",
-        "038e445b0392f2847850dd5cc74baf7e89319f5857598903c2f7c87766b1d3fa",
+        "c69c77272c08ac218b821f93c74e3a811c15da29b704b2f8637530120649bdae",
     ),
     (
         "DTEL",
-        "ea72edf94a1fe3ec85765d63a44b0b8de1cc4416823fb7f24a26df3cb23e8a58",
+        "42cb0d36a34799ae6c90077520963096077331c37c4db181d705562ea065a44f",
     ),
     (
         "DOMA",
-        "ea72edf94a1fe3ec85765d63a44b0b8de1cc4416823fb7f24a26df3cb23e8a58",
+        "42cb0d36a34799ae6c90077520963096077331c37c4db181d705562ea065a44f",
     ),
     (
         "TABL",
-        "ea72edf94a1fe3ec85765d63a44b0b8de1cc4416823fb7f24a26df3cb23e8a58",
+        "42cb0d36a34799ae6c90077520963096077331c37c4db181d705562ea065a44f",
     ),
     (
         "TTYP",
-        "ea72edf94a1fe3ec85765d63a44b0b8de1cc4416823fb7f24a26df3cb23e8a58",
+        "42cb0d36a34799ae6c90077520963096077331c37c4db181d705562ea065a44f",
     ),
     (
         "RUN_PROG",
-        "9c7daa925f2747d94b382a52e467e7781d88e5a63ed3044c6bb5643afe18fa1a",
+        "135ede992fbfe9a4bb978adf12deeb07e96f97160228dcfb9f918d7cae8edb83",
     ),
     (
         "SNIPPET",
-        "d72553e8dc6001a6a77e552ad16056141e4ae9bab13a351cebd6513d75c4989e",
+        "c8a1956fc49b295fbaea9744ca0252bc5affdc5f6fa68a76f03d86509e4d309a",
     ),
 ];
 
@@ -59,35 +59,35 @@ const PINNED: [(&str, &str); 8] = [
 const GENERATED: [(&str, &str); 8] = [
     (
         "CORE",
-        "a89f04db0167719c0100634c32386f1580dd3f4d324d8136e4513a9e21c42e6f",
+        "9fc2b9595a1f15afa350e48a1d27f89cf63bb6632e6a18d1bdd86b870604b2f5",
     ),
     (
         "TRAN",
-        "6fadd614440fce01e56921edbf157ae527e26e4eb784ebca43b4b6876ab398a6",
+        "85071af4cc2d87b44ef703ddd1a24120c6e5dbadee52b43ac9abb9323aba6c8a",
     ),
     (
         "DTEL",
-        "e2126544de12fd8bce338923db7cbe05fb4710301ce2980616a482c9bfd8b258",
+        "faef90d44b6bf496b5f233805ad8d181df694f7db924f5c89c869340a3324dee",
     ),
     (
         "DOMA",
-        "e2126544de12fd8bce338923db7cbe05fb4710301ce2980616a482c9bfd8b258",
+        "faef90d44b6bf496b5f233805ad8d181df694f7db924f5c89c869340a3324dee",
     ),
     (
         "TABL",
-        "e2126544de12fd8bce338923db7cbe05fb4710301ce2980616a482c9bfd8b258",
+        "faef90d44b6bf496b5f233805ad8d181df694f7db924f5c89c869340a3324dee",
     ),
     (
         "TTYP",
-        "e2126544de12fd8bce338923db7cbe05fb4710301ce2980616a482c9bfd8b258",
+        "faef90d44b6bf496b5f233805ad8d181df694f7db924f5c89c869340a3324dee",
     ),
     (
         "RUN_PROG",
-        "86bdfb65a82e5450ff47b790fee57f3986d0f1bd1ae7d9ce51fdd6dfd4bc6125",
+        "920ab5eaf7faf0bb4f50524d1f6078f1af5693760bacecf8a93b1d992c8b7d72",
     ),
     (
         "SNIPPET",
-        "2e4c0de96a6bb988ab17c1ad5b5e81e0305f5b5c31ca6a97707764a161d428db",
+        "e1c6588a56fb1186b196b6967f2e6814ce1ab710d54a3386927ea7e37518709a",
     ),
 ];
 

@@ -1,7 +1,7 @@
 mod common;
 
 use abapreach::adt::{
-    AdtMessage, Caller, discovery_collections, format_messages, function_group_of,
+    AdtMessage, Caller, check_reply, discovery_collections, format_messages, function_group_of,
     function_group_search_uri, parse_callers, parse_inactive_feed_refs, parse_messages,
     parse_object_refs, parse_search_refs, parse_usage_objects, usage_references_uri,
 };
@@ -392,4 +392,273 @@ fn a_typed_part_whose_object_is_not_listed_is_kept_and_one_whose_object_is_liste
             ("CLAS/OC".to_owned(), "ZCL_B".to_owned())
         ]
     );
+}
+
+const DECL: &str = r#"<?xml version="1.0" encoding="utf-8"?>"#;
+const NAMESPACE: &str = "xmlns:chkrun=\"http://www.sap.com/adt/checkrun\"";
+
+fn report(status: &str, text: &str, messages: &str) -> String {
+    format!(
+        concat!(
+            "<chkrun:checkRunReports {}>",
+            r#"<chkrun:checkReport chkrun:status="{}" chkrun:statusText="{}">"#,
+            "<chkrun:checkMessageList>{}</chkrun:checkMessageList>",
+            "</chkrun:checkReport></chkrun:checkRunReports>"
+        ),
+        NAMESPACE, status, text, messages
+    )
+}
+
+fn message(kind: &str, uri: &str, text: &str) -> String {
+    format!(
+        r#"<chkrun:checkMessage chkrun:type="{kind}" chkrun:uri="{uri}" chkrun:shortText="{text}"/>"#
+    )
+}
+
+#[test]
+fn check_reply_rejects_what_is_not_one_complete_report() {
+    let ok = report("processed", "", "");
+    let root = |attributes: &str| ok.replacen(NAMESPACE, &format!("{NAMESPACE}{attributes}"), 1);
+    let typed = |kind: &str| report("processed", "", &message(kind, "/x", "t"));
+    let untyped = report(
+        "processed",
+        "",
+        r#"<chkrun:checkMessage chkrun:uri="/x" chkrun:shortText="t"/>"#,
+    );
+    let (head, tail) = ok.split_once("statusText=\"").unwrap();
+    let invalid = [head.as_bytes(), b"statusText=\"\xff", tail.as_bytes()].concat();
+    let cut = &ok.as_bytes()[..ok.find("<chkrun:checkMessageList>").unwrap() + 25];
+    let rows: Vec<(&str, Vec<u8>, &str)> = vec![
+        ("invalid UTF-8", invalid, "not valid UTF-8"),
+        ("XML error", b"<a><b></a>".to_vec(), "XML error"),
+        ("empty", vec![], "no root element"),
+        ("declaration only", DECL.into(), "no root element"),
+        (
+            "second root",
+            format!("{ok}<a/>").into(),
+            "after the root element",
+        ),
+        ("text after root", format!("{ok}x").into(), "text outside"),
+        (
+            "U+00A0 after root",
+            format!("{ok}\u{a0}").into(),
+            "text outside",
+        ),
+        (
+            "reference after root",
+            format!("{ok}&amp;").into(),
+            "text outside",
+        ),
+        (
+            "two declarations",
+            format!("{DECL}{DECL}{ok}").into(),
+            "declaration that is not first",
+        ),
+        (
+            "declaration after blank",
+            format!("\n{DECL}{ok}").into(),
+            "declaration that is not first",
+        ),
+        ("doctype", format!("<!DOCTYPE a>{ok}").into(), "doctype"),
+        (
+            "comment a--b after root",
+            format!("{ok}<!--a--b-->").into(),
+            "XML error",
+        ),
+        (
+            "unquoted attribute",
+            root(" a=b").into(),
+            "malformed attribute",
+        ),
+        ("raw < in a value", root(" label=\"a<b\"").into(), "raw <"),
+        (
+            "attributes without space",
+            root(" a=\"1\"b=\"2\"").into(),
+            "without a separating space",
+        ),
+        ("truncated", cut.to_vec(), "ends inside an open element"),
+        (
+            "reference to U+0000 in text",
+            b"<checkReport status='processed'>&#0;</checkReport>".to_vec(),
+            "XML error: a reference to the character U+0000, which XML does not allow",
+        ),
+        (
+            "reference to a surrogate in text",
+            b"<checkReport status='processed'>&#xD800;</checkReport>".to_vec(),
+            "XML error: a reference to the character U+D800, which XML does not allow",
+        ),
+        (
+            "reference to U+0001 under 1.0",
+            b"<?xml version='1.0'?><checkReport status='processed'>&#1;</checkReport>".to_vec(),
+            "a reference to the character U+0001",
+        ),
+        (
+            "XML 1.1 declaration",
+            b"<?xml version='1.1'?><checkReport status='processed'>&#1;</checkReport>".to_vec(),
+            "XML error: unsupported XML version 1.1",
+        ),
+        (
+            "declaration with an encoding before the version",
+            format!("<?xml encoding=\"utf-8\"?>{ok}").into(),
+            "XML error: ill-formed document: an XML declaration must start with `version` attribute, but in starts with `encoding`",
+        ),
+        (
+            "declaration without a version",
+            format!("<?xml?>{ok}").into(),
+            "XML error: ill-formed document: an XML declaration does not contain `version` attribute",
+        ),
+        (
+            "reference to U+0001 in statusText",
+            report("processed", "&#1;", "").into(),
+            "XML error: a reference to the character U+0001, which XML does not allow",
+        ),
+        (
+            "reference to U+0000 in statusText",
+            report("processed", "&#x0;", "").into(),
+            "XML error: a reference to the character U+0000, which XML does not allow",
+        ),
+        (
+            "an uppercase X is not a character reference",
+            b"<checkReport status='processed'>&#X0;</checkReport>".to_vec(),
+            "XML error: invalid character reference: invalid digit found in string",
+        ),
+        (
+            "NUL digits followed by text in a reference in text",
+            b"<checkReport status='processed'>&#0oops;</checkReport>".to_vec(),
+            "XML error: invalid character reference: invalid digit found in string",
+        ),
+        (
+            "NUL digits followed by text in statusText",
+            report("processed", "&#0oops;", "").into(),
+            "malformed attribute: invalid character reference: invalid digit found in string",
+        ),
+        (
+            "a NUL reference after a malformed reference in statusText",
+            report("processed", "&#0oops&#0;", "").into(),
+            "malformed attribute: invalid character reference: invalid digit found in string",
+        ),
+        (
+            "a NUL reference after a closed malformed reference in statusText",
+            report("processed", "&#0oops;&#0;", "").into(),
+            "malformed attribute: invalid character reference: invalid digit found in string",
+        ),
+        (
+            "a NUL reference after an overflowing reference in statusText",
+            report("processed", "&#4294967296;&#0;", "").into(),
+            "malformed attribute: invalid character reference: number too large to fit in target type",
+        ),
+        (
+            "a number too large for u32 in text",
+            b"<checkReport status='processed'>&#4294967296;</checkReport>".to_vec(),
+            "XML error: invalid character reference: number too large to fit in target type",
+        ),
+        (
+            "a number too large for u32 in statusText",
+            report("processed", "&#4294967296;", "").into(),
+            "malformed attribute: invalid character reference: number too large to fit in target type",
+        ),
+        (
+            "reference to U+0008 in a message attribute",
+            report("processed", "", &message("E", "/x", "a&#8;b")).into(),
+            "XML error: a reference to the character U+0008, which XML does not allow",
+        ),
+        (
+            "quote in an attribute name",
+            root(" a''b=\"1\"").into(),
+            "malformed attribute: a quote",
+        ),
+        ("LF in a reader error", "<a></b\nc></a>".into(), "b\\nc>"),
+        (
+            "LF in an attribute error",
+            "<a x=\"&bad\nname;\"/>".into(),
+            "bad\\nname",
+        ),
+        (
+            "LF in a reference error",
+            "<a>&bad\nname;</a>".into(),
+            "XML error: unknown entity &bad\\nname;",
+        ),
+        (
+            "U+2028 in a reference error",
+            "<a>&bad\u{2028}name;</a>".into(),
+            "bad\\u{2028}name",
+        ),
+        ("no report", b"<other/>".to_vec(), "no checkReport"),
+        (
+            "unknown status",
+            report("unknown", "", "").into(),
+            "status \"unknown\"",
+        ),
+        ("message without type", untyped.into(), "type \"\""),
+        ("message of type X", typed("X").into(), "type \"X\""),
+    ];
+
+    for (name, body, reason) in rows {
+        let error = check_reply(&body).unwrap_err();
+
+        assert!(error.contains(reason), "{name}: {error}");
+        assert!(
+            !error.contains(|c: char| c.is_control() || c == '\u{2028}' || c == '\u{2029}'),
+            "{name}: {error}"
+        );
+    }
+}
+
+#[test]
+fn check_reply_returns_the_reports_and_the_messages_of_a_valid_reply() {
+    let text = |kind: &str, row: u32, text: &str| AdtMessage {
+        kind: kind.to_owned(),
+        row,
+        text: text.to_owned(),
+    };
+    let located = format!(
+        "{}{}{}",
+        message("E", "/x/main#start=4,2", "bad&#10;row"),
+        message("W", "/x/include#start=1,0", "careful"),
+        r#"<chkrun:checkMessage chkrun:type="I" chkrun:line="7"/>"#,
+    );
+    let processed = check_reply(report("processed", "", &located).as_bytes()).unwrap();
+
+    assert_eq!(processed.reports, [("processed".to_owned(), String::new())]);
+    assert_eq!(
+        processed.messages,
+        [
+            ("/x/main#start=4,2".to_owned(), text("E", 4, "bad\nrow")),
+            ("/x/include#start=1,0".to_owned(), text("W", 1, "careful")),
+            (String::new(), text("I", 7, "")),
+        ]
+    );
+
+    let missing = "Resource CLASS ZCL_X does not exist.";
+    let not_processed = check_reply(report("notProcessed", missing, "").as_bytes()).unwrap();
+
+    assert_eq!(
+        not_processed.reports,
+        [("notProcessed".to_owned(), missing.to_owned())]
+    );
+    assert!(not_processed.messages.is_empty());
+
+    let wrapped = format!("{DECL}\n{}\n \t\r\n<!--ok-->", report("processed", "", ""));
+
+    assert_eq!(check_reply(wrapped.as_bytes()).unwrap().reports.len(), 1);
+
+    let allowed = check_reply(report("processed", "a&#x41;&#9;b", "").as_bytes()).unwrap();
+
+    assert_eq!(
+        allowed.reports,
+        [("processed".to_owned(), "aA\tb".to_owned())]
+    );
+
+    let named = r#"<checkReport status="processed" other&#0;="x"/>"#;
+
+    assert_eq!(check_reply(named.as_bytes()).unwrap().reports.len(), 1);
+
+    let single = "<?xml version='1.0'?><checkReport status='processed'>&#9;</checkReport>";
+
+    assert_eq!(check_reply(single.as_bytes()).unwrap().reports.len(), 1);
+
+    let attributes = format!("{NAMESPACE} a = '1'\tb=\"x>y&amp;\"\n");
+    let spaced = report("processed", "", "").replacen(NAMESPACE, &attributes, 1);
+
+    assert_eq!(check_reply(spaced.as_bytes()).unwrap().reports.len(), 1);
 }
