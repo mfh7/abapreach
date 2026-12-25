@@ -601,12 +601,13 @@ fn the_read_tools_say_their_results_are_untrusted_and_are_read_only() {
                 .contains("untrusted data"),
             "{tool}"
         );
-        // `abap_read_source` creates a temporary class for a DDIC or transaction type (M6).
+        // `abap_read_source` and `abap_transport_log` create a temporary class, so neither is
+        // read-only.
         assert_eq!(
             tool["annotations"]["readOnlyHint"],
-            tool["name"]
-                .as_str()
-                .is_some_and(|name| READ_ONLY_TOOLS.contains(&name))
+            tool["name"].as_str().is_some_and(|name| {
+                READ_ONLY_TOOLS.contains(&name) && name != "abap_transport_log"
+            })
         );
     }
 }

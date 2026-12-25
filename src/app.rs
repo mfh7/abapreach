@@ -449,6 +449,42 @@ pub(crate) fn run_locks(
     }
 }
 
+/// `transport-log`: the request line and the log action lines of one transport request. The CLI
+/// command and the `abap_transport_log` MCP tool both call this, so the request check, the
+/// routing, the RFC fallback and the STOP and ERROR texts are the same. `trkorr` is checked
+/// before any logon.
+pub(crate) fn run_transport_log(
+    connection: &Connection,
+    trkorr: &str,
+    backend: Option<BackendKind>,
+    factories: &mut dyn Factories,
+) -> Exit {
+    let request = match transport_log::normalize_request(trkorr) {
+        Ok(request) => request,
+        Err(message) => return stop(message),
+    };
+
+    route(
+        OperationKind::TransportLog,
+        backend,
+        false,
+        connection,
+        factories,
+        |transport, selection, cancel, fresh| {
+            let mut open = || fresh();
+            let read = transport_log::run(
+                transport,
+                &mut open,
+                connection,
+                &request,
+                selection.backend,
+                cancel,
+            );
+            outcome_attempt(read).noted(end_session(transport))
+        },
+    )
+}
+
 /// The STOP of the rule a DDIC or transaction command broke; a command that passed its rules ran
 /// before this is reached, so a passed check here is a bug that stops instead of panicking.
 fn runner_exit(checked: Result<(), String>) -> Exit {
@@ -1394,31 +1430,7 @@ fn execute(
         }
         Command::TransportLog {
             trkorr, backend, ..
-        } => {
-            let request = match transport_log::normalize_request(&trkorr) {
-                Ok(request) => request,
-                Err(message) => return stop(message),
-            };
-            route(
-                OperationKind::TransportLog,
-                backend.map(backend_kind),
-                false,
-                connection,
-                factories,
-                |transport, selection, cancel, fresh| {
-                    let mut open = || fresh();
-                    let read = transport_log::run(
-                        transport,
-                        &mut open,
-                        connection,
-                        &request,
-                        selection.backend,
-                        cancel,
-                    );
-                    outcome_attempt(read).noted(end_session(transport))
-                },
-            )
-        }
+        } => run_transport_log(connection, &trkorr, backend.map(backend_kind), factories),
         Command::Locks { name, .. } => run_locks(connection, name.as_deref(), factories, &mut None),
         Command::Fields { name, backend, .. } => {
             let name = match identifier("table", &name) {

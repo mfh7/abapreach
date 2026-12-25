@@ -454,7 +454,7 @@ fn write_tools_are_listed_with_the_connections_that_may_write() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
 
-    assert_eq!(names.len(), 18);
+    assert_eq!(names.len(), 19);
 
     for tool in &tools {
         let description = tool["description"].as_str().unwrap();
@@ -462,10 +462,11 @@ fn write_tools_are_listed_with_the_connections_that_may_write() {
 
         assert_eq!(description.contains("DEV_100, RFC_100"), is_write, "{tool}");
         assert!(!description.contains("QAS_100"), "{tool}");
-        // `abap_read_source` is the one tool whose read-only hint changed (M6).
+        // `abap_read_source` and `abap_transport_log` create a temporary class, so neither is
+        // read-only.
         assert_eq!(
             tool["annotations"]["readOnlyHint"],
-            !is_write && tool["name"] != "abap_read_source"
+            !is_write && tool["name"] != "abap_read_source" && tool["name"] != "abap_transport_log"
         );
         assert_eq!(tool["annotations"]["destructiveHint"], is_write);
     }
@@ -477,7 +478,7 @@ fn an_all_off_configuration_lists_reads_only_and_a_write_tool_is_unknown() {
     let writable = rig.config().mcp_writable();
 
     assert!(writable.is_empty());
-    assert_eq!(tool_list_for(&writable).len(), 10);
+    assert_eq!(tool_list_for(&writable).len(), 11);
 
     let mut server = Server::new(
         McpTools::new(

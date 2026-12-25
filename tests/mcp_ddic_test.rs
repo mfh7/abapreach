@@ -45,7 +45,8 @@ const READ_ONLY_TOOLS: [&str; 9] = [
     "abap_ping",
     "abap_locks",
 ];
-/// The tools that write, by name. `abap_read_source` is neither: it can create a temporary class.
+/// The tools that write, by name. `abap_read_source` and `abap_transport_log` are neither: each
+/// can create a temporary class.
 const WRITE_TOOLS_LISTED: [&str; 8] = [
     "abap_simulate",
     "abap_deploy",
@@ -2050,6 +2051,7 @@ fn the_tools_name_no_new_write_tool() {
             "abap_dump",
             "abap_ping",
             "abap_locks",
+            "abap_transport_log",
             "abap_simulate",
             "abap_deploy",
             "abap_create_simulate",

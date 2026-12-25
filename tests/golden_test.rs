@@ -331,13 +331,14 @@ fn the_mcp_tool_list_is_the_golden_schema_of_the_m6_contract() {
     let tools = tools.as_array().unwrap();
     let find = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
 
-    // The one hint that changed is the read-only hint of `abap_read_source`.
+    // `abap_read_source` and `abap_transport_log` create a temporary class, so neither is
+    // read-only.
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
 
         assert_eq!(
             tool["annotations"]["readOnlyHint"],
-            READ_ONLY_TOOLS.contains(&name),
+            READ_ONLY_TOOLS.contains(&name) && name != "abap_transport_log",
             "{name}"
         );
         assert_eq!(

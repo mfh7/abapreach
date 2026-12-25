@@ -11,7 +11,7 @@ use super::{
     DdicPreview, Deadline, McpTools, Operation, Settled, Ticket, WithCancel, WriteGate, ask, bind,
     parse,
 };
-use crate::app::Exit;
+use crate::app::{Exit, run_transport_log};
 use crate::cli::{CREATE_RUNNER_KINDS, DeleteKind, DeleteTarget, Owner, READ_RUNNER_KINDS, Subc};
 use crate::config::Connection;
 use crate::domain::{Origin, Status};
@@ -27,6 +27,7 @@ use crate::operation::runner_route::random_nonce;
 use crate::operation::runner_tran::{self, TranCreate, TranRead};
 use crate::operation::simulate_ddic::{self, DdicSimulate, SECRET_STOP, Simulation};
 use crate::operation::tran_preview;
+use crate::operation::transport_log;
 use crate::policy::McpWrite;
 use crate::runner_cli::{self, CreateOptions, SourceOptions};
 use serde_json::{Map, Value, json};
@@ -324,6 +325,37 @@ impl<G: WriteGate> McpTools<'_, G> {
         result.structured["hash"] = json!(hash);
 
         Ok(result)
+    }
+
+    /// `abap_transport_log`: the REQUEST line and the log action lines of one transport request.
+    /// It creates and deletes a temporary class, so it is refused where MCP writes are off; under
+    /// `confirm` and `token` it runs without a question and without a token, because nothing
+    /// outlives it.
+    pub(super) fn transport_log(
+        &mut self,
+        arguments: &Map<String, Value>,
+        session: &mut dyn Session,
+    ) -> Result<ToolResult, String> {
+        let tr = required(arguments, "tr")?;
+        let trkorr = transport_log::normalize_request(tr)?;
+        let connection = self.read.connection(arguments)?;
+
+        if connection.policies.mcp_write == McpWrite::Off {
+            return Err(format!(
+                "reading a transport log needs a temporary class; mcp_write is off for {}",
+                connection.id
+            ));
+        }
+
+        let mut factories = WithCancel {
+            inner: self.read.factories(),
+            cancel: session.cancel(),
+            opened: None,
+        };
+        let exit = run_transport_log(&connection, &trkorr, None, &mut factories);
+        drop(factories);
+
+        Ok(self.finish(&connection, &exit, None, None, json!({}), false, None))
     }
 
     /// `abap_simulate` and `abap_deploy` of a DDIC type or the text pool. A deploy is two runs:

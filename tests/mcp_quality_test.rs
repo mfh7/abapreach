@@ -298,6 +298,7 @@ fn abap_aunit_is_listed_only_for_a_server_that_allows_runs() {
             "abap_dump",
             "abap_ping",
             "abap_locks",
+            "abap_transport_log",
             "abap_run",
             "abap_aunit"
         ]

@@ -1,10 +1,17 @@
 //! `transport-log <TRKORR>`: request line, step lines, no log, STOPs, failed output and RFC fallback.
 mod common;
-use abapreach::config::Connection;
+use abapreach::config::{Config, ConfigPaths, Connection};
+use abapreach::mcp::{
+    Answer, Form, READ_TOOLS, Session, ToolHandler, ToolResult, holds_slot, tool_list,
+};
+use abapreach::mcp_read::ReadTools;
+use abapreach::mcp_write::{McpTools, TokenGate};
+use abapreach::operation::deploy::CancelFlag;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, Opened, RfcLibraryInfo, run};
 use common::preview;
 use common::runner_fake::{Shared, World, new_sap, session};
+use serde_json::{Map, Value, json};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -337,4 +344,299 @@ DEV ! Import Finished 2024-01-15 10:02:00 rc=0\n\
 DEV z unknown step 2024-01-15 10:03:00 rc=0\n\
 SUMMARY: DEV NOT IMPORTED rc=0";
     assert_eq!(d.0.stdout, expected);
+}
+
+// ---- MCP tool ------------------------------------------------------------------------------------
+
+const OFF: &str = r#"{"mcp_write":"off"}"#;
+const CONFIRM: &str = r#"{"mcp_write":"confirm"}"#;
+const TOKEN: &str = r#"{"mcp_write":"token"}"#;
+
+struct RecordingSession {
+    can: bool,
+    forms: usize,
+}
+
+impl RecordingSession {
+    fn new() -> Self {
+        Self {
+            can: true,
+            forms: 0,
+        }
+    }
+}
+
+impl Session for RecordingSession {
+    fn can_elicit(&self) -> bool {
+        self.can
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        CancelFlag::new()
+    }
+
+    fn elicit(
+        &mut self,
+        _: &Form,
+        _: Duration,
+        _: &mut dyn FnMut(&str, &Map<String, Value>) -> ToolResult,
+    ) -> Answer {
+        self.forms += 1;
+        Answer::Declined
+    }
+
+    fn log(&mut self, _: &str) {}
+}
+
+fn mcp_env(dir: &Path, policies: &str) -> BTreeMap<String, String> {
+    let path = dir.join("connections.json");
+    let config = format!(
+        r#"{{"policies":{policies},"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{{"ashost":"example.com","sysnr":"00"}},"runner_prefix":"YTEST_ABAPREACH_RUN_"}}]}}"#
+    );
+    fs::write(&path, config).unwrap();
+    BTreeMap::from([
+        ("ABAP_CONNECTIONS".into(), path.display().to_string()),
+        ("DEV_100_USER".into(), "user".into()),
+        ("DEV_100_PASS".into(), "secret-pw".into()),
+    ])
+}
+
+struct McpDone {
+    result: ToolResult,
+    sap: Shared,
+    adt_opened: usize,
+    rfc_opened: usize,
+    asked: usize,
+}
+
+fn mcp_log(
+    row: String,
+    reply: &str,
+    fail: bool,
+    failing: usize,
+    req: &str,
+    policies: &str,
+) -> McpDone {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    let sap = new_sap(true, &now, Box::new(|_| World::default()));
+    let lines: Vec<String> = reply.lines().map(str::to_owned).collect();
+    sap.borrow_mut().failing_deletes = failing;
+    sap.borrow_mut().reply_with = Some(Box::new(move |s| frame(&nonce_of(s), &lines)));
+    let env = mcp_env(dir.path(), policies);
+    let config = Config::load(ConfigPaths::from_env(&env).unwrap(), &env).unwrap();
+    let mut fake = Fake(sap.clone(), row, fail, 0, 0);
+    let mut session = RecordingSession::new();
+    let arguments = json!({"conn": "DEV_100", "tr": req});
+    let result = {
+        let mut tools = McpTools::new(
+            ReadTools::new(config, env.clone(), &mut fake),
+            TokenGate::new(),
+        );
+
+        tools.call_in(
+            "abap_transport_log",
+            arguments.as_object().unwrap(),
+            &mut session,
+        )
+    };
+    let (adt_opened, rfc_opened) = (fake.3, fake.4);
+
+    McpDone {
+        result,
+        sap,
+        adt_opened,
+        rfc_opened,
+        asked: session.forms,
+    }
+}
+
+#[test]
+fn abap_transport_log_returns_the_cli_lines_without_question_or_token() {
+    let reply = "L|0|2024-01-15|10:20:30|DEV|100|E\nL|8|2024-01-16|09:15:00|QAS|100|H\nEND|2";
+    let cli = plain("DEVK000101", reply);
+    assert_eq!(cli.0.code, 0, "{}", cli.0.stderr);
+
+    for policies in [CONFIRM, TOKEN, r#"{"mcp_write":"token","run":"off"}"#] {
+        let done = mcp_log(row("DEVK000101"), reply, false, 0, "DEVK000101", policies);
+        let result = &done.result;
+
+        assert!(!result.is_error, "{policies}: {}", result.text);
+        assert_eq!(result.structured["output"], cli.0.stdout, "{policies}");
+        assert_eq!(
+            result
+                .structured
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["exit", "notes", "output", "status"],
+            "{policies}: no parsed fields"
+        );
+        assert_eq!(result.structured["status"], Value::Null, "{policies}");
+        assert!(result.structured.get("plan_token").is_none(), "{policies}");
+        assert_eq!(result.structured["exit"], 0, "{policies}");
+        assert_eq!(done.asked, 0, "{policies}");
+        let sap = done.sap.borrow();
+
+        assert_eq!(sap.posts, 1, "{policies}");
+        assert!(sap.classes.is_empty(), "{policies}");
+        assert_eq!(
+            sap.log
+                .iter()
+                .filter(|(_, line)| line == "POST /sap/bc/adt/oo/classes")
+                .count(),
+            1,
+            "{policies}: one class created"
+        );
+        assert_eq!(
+            sap.log
+                .iter()
+                .filter(|(_, line)| line.starts_with("DELETE /sap/bc/adt/oo/classes/"))
+                .count(),
+            1,
+            "{policies}: one class removed"
+        );
+        assert!(done.rfc_opened == 0, "{policies}");
+        assert!(done.adt_opened > 0, "{policies}");
+    }
+}
+
+#[test]
+fn abap_transport_log_with_mcp_write_off_is_refused_and_opens_nothing() {
+    let done = mcp_log(row("DEVK000102"), "END|0", false, 0, "DEVK000102", OFF);
+    let result = &done.result;
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: reading a transport log needs a temporary class; mcp_write is off for DEV_100"
+    );
+    assert_eq!((done.adt_opened, done.rfc_opened), (0, 0));
+    assert_eq!(done.sap.borrow().posts, 0);
+    assert!(done.sap.borrow().classes.is_empty());
+}
+
+#[test]
+fn abap_transport_log_stops_before_any_class_for_a_malformed_or_task_number() {
+    let bad = mcp_log(e070(None), "END|0", false, 0, "DEVK001", CONFIRM);
+    assert!(bad.result.is_error);
+    assert!(
+        bad.result
+            .text
+            .contains("request number must be [A-Z0-9]{3}K[0-9]{6}"),
+        "{}",
+        bad.result.text
+    );
+    assert_eq!((bad.adt_opened, bad.rfc_opened), (0, 0));
+    assert_eq!(bad.sap.borrow().posts, 0);
+
+    let task = e070(Some(("DEVK000104", "DEVK000103", "D", "QAS", "USER")));
+    let done = mcp_log(task, "END|0", false, 0, "DEVK000104", CONFIRM);
+    assert!(done.result.is_error);
+    assert!(
+        done.result.text.contains("is a task, not a request"),
+        "{}",
+        done.result.text
+    );
+    assert_eq!(done.sap.borrow().posts, 0);
+    assert!(done.sap.borrow().classes.is_empty());
+    assert_eq!(done.asked, 0);
+}
+
+#[test]
+fn abap_transport_log_cut_output_is_an_error_without_a_summary() {
+    let done = mcp_log(
+        row("DEVK000105"),
+        "L|0|2024-01-15|10:20:30|DEV|100|E",
+        false,
+        0,
+        "DEVK000105",
+        CONFIRM,
+    );
+    let result = &done.result;
+
+    assert!(result.is_error);
+    assert_eq!(result.structured["status"], Value::Null);
+    assert_eq!(result.structured["exit"], 1);
+    assert_eq!(
+        result.structured["output"],
+        "REQUEST DEVK000105 status D target QAS owner USER"
+    );
+    assert!(!result.text.contains("SUMMARY"), "{}", result.text);
+    assert!(result.text.contains("ERROR:"), "{}", result.text);
+}
+
+#[test]
+fn abap_transport_log_names_a_class_that_stays_in_runner_leftovers() {
+    let reply = "L|0|2024-01-15|10:20:30|DEV|100|E\nEND|1";
+    let done = mcp_log(row("DEVK000106"), reply, false, 100, "DEVK000106", CONFIRM);
+    let result = &done.result;
+    let leftover = result.structured["runner_leftover"]
+        .as_str()
+        .unwrap_or_default();
+    let stays: Vec<String> = done.sap.borrow().classes.keys().cloned().collect();
+
+    assert!(result.is_error, "{}", result.text);
+    assert!(
+        leftover.starts_with("YTEST_ABAPREACH_RUN_"),
+        "{}",
+        result.structured
+    );
+    assert_eq!(
+        result.structured["runner_leftovers"],
+        json!([leftover]),
+        "{}",
+        result.structured
+    );
+    assert!(stays.contains(&leftover.to_owned()), "{stays:?} {leftover}");
+    assert!(result.text.contains("RUNNER_LEFTOVER:"), "{}", result.text);
+}
+
+#[test]
+fn abap_transport_log_holds_the_slot_and_is_not_read_only() {
+    assert!(READ_TOOLS.contains(&"abap_transport_log"));
+    assert!(holds_slot("abap_transport_log", None));
+    assert!(holds_slot("abap_transport_log", Some(&Map::new())));
+
+    for tools in [tool_list(false), tool_list(true)] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "abap_transport_log")
+            .unwrap();
+
+        assert_eq!(tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
+        assert!(
+            tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("creates and removes a temporary class in $TMP"),
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn abap_transport_log_refuses_a_payload_that_holds_a_secret() {
+    let reply = "L|0|2024-01-15|10:20:30|secret-pw|100|E\nEND|1";
+    let done = mcp_log(row("DEVK000108"), reply, false, 0, "DEVK000108", CONFIRM);
+    let result = &done.result;
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.structured["output"],
+        "REJECTED: payload contains a configured secret"
+    );
+    assert!(
+        result
+            .text
+            .starts_with("REJECTED: payload contains a configured secret"),
+        "{}",
+        result.text
+    );
+    assert!(!result.text.contains("secret-pw"), "{}", result.text);
+    assert!(!result.structured.to_string().contains("secret-pw"));
+    assert_eq!(result.structured["status"], Value::Null);
 }

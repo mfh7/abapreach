@@ -31,7 +31,8 @@ const READ_ONLY_TOOLS: [&str; 9] = [
     "abap_ping",
     "abap_locks",
 ];
-/// The tools that write, by name. `abap_read_source` is neither: it can create a temporary class.
+/// The tools that write, by name. `abap_read_source` and `abap_transport_log` are neither: each
+/// can create a temporary class.
 const WRITE_TOOLS_LISTED: [&str; 8] = [
     "abap_simulate",
     "abap_deploy",
@@ -390,8 +391,9 @@ fn the_tool_schemas_carry_the_m5_arguments() {
     for tool in &tools {
         let name = tool["name"].as_str().unwrap();
 
-        // Only `abap_read_source` is not read-only: a DDIC or transaction read creates and
-        // deletes a temporary class. Its destructive hint stays false.
+        // Only `abap_read_source` and `abap_transport_log` are not read-only: a DDIC or
+        // transaction read, and a transport log read, create and delete a temporary class. Their
+        // destructive hint stays false.
         assert_eq!(
             tool["annotations"]["readOnlyHint"],
             READ_ONLY_TOOLS.contains(&name),

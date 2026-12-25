@@ -2183,6 +2183,7 @@ impl<G: WriteGate> McpTools<'_, G> {
             "abap_read_source" if runner::runner_read_type_of(arguments).is_some() => {
                 self.runner_read(arguments, session)
             }
+            "abap_transport_log" => self.transport_log(arguments, session),
             _ => {
                 let result = self.read.call(name, arguments);
 
