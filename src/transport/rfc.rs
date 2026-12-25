@@ -2622,8 +2622,9 @@ pub struct FunctionResult {
     pub tables: Vec<(String, Vec<Vec<Cell>>)>,
 }
 
-/// The generic function-module primitive: metadata lookup and one invoke. The public CLI and MCP
-/// paths never call it: only the transport, the extension module, the `locks` operation and the
+/// The generic function-module primitive: metadata lookup and one invoke. The public CLI reaches
+/// it through the `locks` command, which hands the handle to the `locks` operation; the MCP path
+/// never calls it. Only the transport, the extension module, the `locks` operation and the
 /// factory forwarders name it, and `tests/public_boundary_test.rs` fails when any other source
 /// file does.
 pub trait FunctionApi {

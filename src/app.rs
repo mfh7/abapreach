@@ -38,6 +38,7 @@ use crate::operation::doctor::Doctor;
 use crate::operation::dumps::{self, DumpQuery, ListOptions, ListQuery};
 use crate::operation::fields::{self, FieldsError};
 use crate::operation::inactive;
+use crate::operation::locks;
 use crate::operation::msag;
 use crate::operation::msag_plan;
 use crate::operation::msag_simulate;
@@ -391,6 +392,15 @@ pub(crate) fn stop(message: impl std::fmt::Display) -> Exit {
     }
 }
 
+/// The ERROR of a failed RFC logon or call of the `locks` command.
+fn locks_error(error: TransportError) -> Exit {
+    Exit {
+        code: 1,
+        stdout: String::new(),
+        stderr: format!("ERROR: {error}"),
+    }
+}
+
 /// The STOP of the rule a DDIC or transaction command broke; a command that passed its rules ran
 /// before this is reached, so a passed check here is a bug that stops instead of panicking.
 fn runner_exit(checked: Result<(), String>) -> Exit {
@@ -423,6 +433,7 @@ fn connection_id(command: &Command) -> Option<&str> {
         | Command::Dump { conn, .. }
         | Command::WhereUsed { conn, .. }
         | Command::TransportLog { conn, .. }
+        | Command::Locks { conn, .. }
         | Command::Fields { conn, .. }
         | Command::Delete { conn, .. }
         | Command::Inactive { conn, .. }
@@ -1359,6 +1370,45 @@ fn execute(
                     outcome_attempt(read).noted(end_session(transport))
                 },
             )
+        }
+        Command::Locks { name, .. } => {
+            if connection.rfc.is_none() {
+                return stop(format!(
+                    "locks needs an RFC connection; connection {} has none",
+                    connection.id
+                ));
+            }
+
+            if let Err(reason) = factories.rfc_library(connection) {
+                return stop(format!("locks needs the SAP RFC library: {reason}"));
+            }
+
+            let mut api = match factories.function_api(connection) {
+                Ok(api) => api,
+                Err(error) => return locks_error(error),
+            };
+            let entries = match locks::list(&mut *api, name.as_deref()) {
+                Ok(entries) => entries,
+                Err(error) => return locks_error(error),
+            };
+
+            if entries.is_empty() {
+                return Exit {
+                    code: 0,
+                    stdout: "NO LOCKS".to_owned(),
+                    stderr: String::new(),
+                };
+            }
+
+            Exit {
+                code: 0,
+                stdout: entries
+                    .iter()
+                    .map(|entry| entry.line())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                stderr: String::new(),
+            }
         }
         Command::Fields { name, backend, .. } => {
             let name = match identifier("table", &name) {

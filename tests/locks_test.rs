@@ -1,11 +1,19 @@
 //! The `locks` operation on the typed function layer: the `ENQUEUE_READ` call, the rows, the
 //! name filter and the line text, against a fake that records the call.
 
+use abapreach::config::Connection;
+use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::locks::{ENQUEUE_READ, LockEntry, list};
 use abapreach::transport::TransportError;
 use abapreach::transport::rfc::{
     FunctionApi, FunctionCall, FunctionInfo, FunctionResult, TypedCall, TypedResult, TypedValue,
 };
+use abapreach::{Exit, Factories, Opened, RfcLibraryIdentity, RfcLibraryInfo, run};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::rc::Rc;
 
 struct FakeApi {
     reply: Result<TypedResult, TransportError>,
@@ -199,4 +207,274 @@ fn locks_reply_without_the_table_or_a_field_is_an_error_not_an_empty_list() {
     let mut api = FakeApi::new(Err(original.clone()));
     assert_eq!(list(&mut api, None), Err(original));
     assert_eq!(api.calls.len(), 1);
+}
+
+struct SharedApi(Rc<RefCell<FakeApi>>);
+
+impl FunctionApi for SharedApi {
+    fn describe_function(&mut self, name: &str) -> Result<Option<FunctionInfo>, TransportError> {
+        self.0.borrow_mut().describe_function(name)
+    }
+
+    fn call_function(&mut self, call: &FunctionCall) -> Result<FunctionResult, TransportError> {
+        self.0.borrow_mut().call_function(call)
+    }
+
+    fn call_function_typed(&mut self, call: &TypedCall) -> Result<TypedResult, TransportError> {
+        self.0.borrow_mut().call_function_typed(call)
+    }
+}
+
+struct FakeFactories {
+    library: Result<RfcLibraryInfo, String>,
+    logon: Option<Result<Rc<RefCell<FakeApi>>, TransportError>>,
+    library_calls: usize,
+    function_calls: usize,
+    adt_calls: usize,
+    rfc_calls: usize,
+}
+
+impl Factories for FakeFactories {
+    fn adt(&mut self, _: &Connection) -> Opened {
+        self.adt_calls += 1;
+        panic!("locks opens no ADT session")
+    }
+
+    fn rfc(&mut self, _: &Connection) -> Opened {
+        self.rfc_calls += 1;
+        panic!("locks opens no RFC SADT session")
+    }
+
+    fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
+        self.library_calls += 1;
+        self.library.clone()
+    }
+
+    fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> {
+        panic!("locks makes no RfcPing")
+    }
+
+    fn function_api(&mut self, _: &Connection) -> Result<Box<dyn FunctionApi>, TransportError> {
+        self.function_calls += 1;
+        match &self.logon {
+            Some(Ok(api)) => Ok(Box::new(SharedApi(api.clone()))),
+            Some(Err(error)) => Err(error.clone()),
+            None => panic!("unexpected function_api call"),
+        }
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        CancelFlag::new()
+    }
+}
+
+fn library() -> Result<RfcLibraryInfo, String> {
+    Ok(RfcLibraryInfo {
+        identity: RfcLibraryIdentity {
+            path: "/opt/sap/nwrfcsdk/lib/libsapnwrfc.so".to_owned(),
+            version: "7.6.2".to_owned(),
+            architecture: "x86-64".to_owned(),
+            family: "NW RFC SDK".to_owned(),
+            source: "discovered".to_owned(),
+            chars: "UTF-16".to_owned(),
+        },
+        notes: Vec::new(),
+    })
+}
+
+fn factories(
+    logon: Option<Result<Rc<RefCell<FakeApi>>, TransportError>>,
+    library: Result<RfcLibraryInfo, String>,
+) -> FakeFactories {
+    FakeFactories {
+        library,
+        logon,
+        library_calls: 0,
+        function_calls: 0,
+        adt_calls: 0,
+        rfc_calls: 0,
+    }
+}
+
+fn env(directory: &Path) -> BTreeMap<String, String> {
+    let config = concat!(
+        r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"#,
+        r#""rfc":{"ashost":"example.com","sysnr":"00"},"policies":{"run":"off"}},"#,
+        r#"{"systemId":"NORFC","host":"example.com","port":443,"clients":["100"]}]}"#,
+    );
+
+    fs::write(directory.join("connections.json"), config).unwrap();
+
+    BTreeMap::from([
+        (
+            "ABAP_CONNECTIONS".to_owned(),
+            directory.join("connections.json").display().to_string(),
+        ),
+        ("DEV_100_USER".to_owned(), "user".to_owned()),
+        ("DEV_100_PASS".to_owned(), "secret-pw".to_owned()),
+        ("NORFC_100_USER".to_owned(), "user".to_owned()),
+        ("NORFC_100_PASS".to_owned(), "secret-pw".to_owned()),
+    ])
+}
+
+fn command(args: &[&str], directory: &Path, factories: &mut FakeFactories) -> Exit {
+    let mut all = vec!["abapreach"];
+    all.extend_from_slice(args);
+
+    run(
+        all.into_iter().map(str::to_owned).collect(),
+        env(directory),
+        factories,
+    )
+}
+
+#[test]
+fn locks_command_prints_one_line_per_entry_over_rfc_and_opens_no_adt_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let api = Rc::new(RefCell::new(FakeApi::new(reply(vec![
+        entry("ZPROG", "ZPROG", "E", "SE38", "20261225", "123456"),
+        entry("MARA", "MARA", "S", "", "20260102", "010203"),
+    ]))));
+    let mut fake = factories(Some(Ok(api.clone())), library());
+    let exit = command(&["locks", "--conn", "DEV_100"], directory.path(), &mut fake);
+
+    assert_eq!(exit.code, 0);
+    assert_eq!(
+        exit.stdout,
+        "ZPROG ZPROG mode E transaction SE38 since 2026-12-25 12:34:56\n\
+         MARA MARA mode S transaction - since 2026-01-02 01:02:03"
+    );
+    assert_eq!(exit.stderr, "");
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 1)
+    );
+    assert_eq!(api.borrow().calls.len(), 1);
+    assert_eq!(api.borrow().calls[0].function, ENQUEUE_READ);
+    assert!(api.borrow().calls[0].inputs.is_empty());
+}
+
+#[test]
+fn locks_command_name_filter_with_no_match_prints_no_locks() {
+    let directory = tempfile::tempdir().unwrap();
+    let api = Rc::new(RefCell::new(FakeApi::new(reply(vec![
+        entry("ZPROG", "ZTEST_PROG", "E", "", "20260101", "000000"),
+        entry("ZSHORT", "SHORT", "E", "", "20260101", "000000"),
+    ]))));
+    let mut fake = factories(Some(Ok(api.clone())), library());
+    let exit = command(
+        &["locks", "--name", "zmissing", "--conn", "DEV_100"],
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0);
+    assert_eq!(exit.stdout, "NO LOCKS");
+    assert_eq!(exit.stderr, "");
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 1)
+    );
+    assert_eq!(api.borrow().calls.len(), 1);
+}
+
+#[test]
+fn locks_command_without_an_rfc_connection_or_library_stops_before_any_logon() {
+    let directory = tempfile::tempdir().unwrap();
+    let api = Rc::new(RefCell::new(FakeApi::new(reply(Vec::new()))));
+    let mut fake = factories(Some(Ok(api.clone())), library());
+    let exit = command(
+        &["locks", "--conn", "NORFC_100"],
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 2);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "STOP: locks needs an RFC connection; connection NORFC_100 has none"
+    );
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 0, 0)
+    );
+
+    let mut fake = factories(
+        Some(Ok(api.clone())),
+        Err("libsapnwrfc.so not found".to_owned()),
+    );
+    let exit = command(&["locks", "--conn", "DEV_100"], directory.path(), &mut fake);
+
+    assert_eq!(exit.code, 2);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "STOP: locks needs the SAP RFC library: libsapnwrfc.so not found"
+    );
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 0)
+    );
+    assert!(api.borrow().calls.is_empty());
+}
+
+#[test]
+fn locks_command_failed_logon_or_call_is_an_error_not_an_empty_list() {
+    let directory = tempfile::tempdir().unwrap();
+    let error = TransportError::Authorization("bad password".to_owned());
+    let mut fake = factories(Some(Err(error.clone())), library());
+    let exit = command(&["locks", "--conn", "DEV_100"], directory.path(), &mut fake);
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(exit.stderr, format!("ERROR: {error}"));
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 1)
+    );
+
+    let failed = TransportError::NoResponse("connection closed".to_owned());
+    let api = Rc::new(RefCell::new(FakeApi::new(Err(failed.clone()))));
+    let mut fake = factories(Some(Ok(api.clone())), library());
+    let exit = command(&["locks", "--conn", "DEV_100"], directory.path(), &mut fake);
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(exit.stderr, format!("ERROR: {failed}"));
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 1)
+    );
+    assert_eq!(api.borrow().calls.len(), 1);
 }

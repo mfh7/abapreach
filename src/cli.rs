@@ -341,6 +341,14 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Lists the logon user's own SAP lock entries (SM12); needs an RFC connection
+    Locks {
+        /// Keeps the entries whose lock argument contains the text, ASCII case-insensitive
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        conn: String,
+    },
     /// Prints the field list of a table or structure
     Fields {
         /// The table or structure name

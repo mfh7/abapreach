@@ -1,0 +1,8 @@
+Lists the logon user's own SAP lock entries (SM12); needs an RFC connection
+
+Usage: abapreach locks [OPTIONS] --conn <CONN>
+
+Options:
+      --name <NAME>  Keeps the entries whose lock argument contains the text, ASCII case-insensitive
+      --conn <CONN>  
+  -h, --help         Print help

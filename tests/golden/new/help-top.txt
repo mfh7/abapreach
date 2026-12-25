@@ -13,6 +13,7 @@ Commands:
   dump           Shows one short dump: error, program, include, line, user, client, short text and source
   where-used     Lists the objects that use one object, through ADT or the standard cross-reference tables
   transport-log  Shows the request and the log steps of one transport request, from the connected system only
+  locks          Lists the logon user's own SAP lock entries (SM12); needs an RFC connection
   fields         Prints the field list of a table or structure
   delete         Deletes objects from a plan written by `--simulate`
   inactive       Lists the inactive objects of the logon user, one `<ADT type> <name> <user>` line each
