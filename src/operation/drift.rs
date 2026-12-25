@@ -1,12 +1,18 @@
 //! Package drift: one status row per key from the manifest, the live read and the file hash, and
 //! the lines a drift report prints. The statuses are `OK`, `SAP`, `LOCAL`, `BOTH`, `NEW-SAP`,
-//! `MISSING-SAP`, `MISSING-LOCAL`, `ERROR` and `UNCHECKED`. These functions send no request, read
-//! no file and run no command.
+//! `MISSING-SAP`, `MISSING-LOCAL`, `ERROR` and `UNCHECKED`. `load` reads the manifest of one
+//! export folder, and `compare` reads the package live and hashes every file the manifest names.
+//! The other functions send no request, read no file and run no command.
 
-use crate::operation::export::Collected;
-use crate::operation::manifest::{Entry, Manifest};
+use crate::hash::{local_source_lines, source_hash};
+use crate::operation::export::{self, CollectError, Collected, MasterLogon};
+use crate::operation::manifest::{self, Entry, Manifest};
+use crate::operation::session_renewal::RenewingSession;
 use crate::operation::transport_check::printable;
+use crate::policy::Policies;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 
 const CLASS_INCLUDES: [&str; 4] = ["CCAU", "CCDEF", "CCIMP", "CCMAC"];
 
@@ -69,6 +75,64 @@ pub struct Row {
 pub struct Report {
     pub lines: Vec<String>,
     pub passed: bool,
+}
+
+/// One export folder compared with the live package: the manifest read from disk, the live read
+/// and one status row per key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Compared {
+    pub manifest: Manifest,
+    pub live: Collected,
+    pub rows: Vec<Row>,
+}
+
+/// Reads the manifest of `folder`. A read error names the path, and `manifest::parse` checks the
+/// format and that every file entry is one plain name. It opens no connection.
+pub fn load(folder: &Path) -> Result<Manifest, String> {
+    let path = folder.join(manifest::FILE);
+    let content =
+        fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+
+    manifest::parse(&content)
+}
+
+/// Reads `manifest.package` live as an export does and hashes the files below `folder` that
+/// `manifest.objects` names, then returns one status row per key. A failed listing, a refused
+/// logon or a fatal read ends the compare with `Err` and gives no rows. It writes nothing.
+pub fn compare(
+    session: &mut RenewingSession<'_>,
+    folder: &Path,
+    manifest: Manifest,
+    logon: &mut MasterLogon<'_>,
+    policies: &Policies,
+) -> Result<Compared, CollectError> {
+    let live = export::collect(session, &manifest.package, logon, policies)?;
+    let mut files = BTreeMap::new();
+
+    for (key, entry) in &manifest.objects {
+        files.insert(key.clone(), file_hash(folder, &entry.file));
+    }
+
+    let rows = classify(&manifest, &live, &files);
+
+    Ok(Compared {
+        manifest,
+        live,
+        rows,
+    })
+}
+
+fn file_hash(folder: &Path, file: &str) -> Result<Option<String>, String> {
+    let path = folder.join(file);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    let text =
+        String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
+
+    Ok(Some(source_hash(&local_source_lines(&text))))
 }
 
 /// One row per key of `manifest` and `live`, in key order. A key is present when `live` has it in
