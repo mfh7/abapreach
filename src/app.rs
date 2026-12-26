@@ -1815,7 +1815,9 @@ fn execute(
                 },
             )
         }
-        Command::Drift { dir, pull, .. } => {
+        Command::Drift {
+            dir, pull, backend, ..
+        } => {
             let manifest = match drift::load(&dir) {
                 Ok(manifest) => manifest,
                 Err(message) => return stop(message),
@@ -1830,7 +1832,7 @@ fn execute(
 
             route(
                 OperationKind::Drift,
-                None,
+                backend.map(backend_kind),
                 false,
                 connection,
                 &mut shared.lend(),

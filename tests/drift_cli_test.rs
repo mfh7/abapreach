@@ -9,7 +9,7 @@ use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::manifest::{self, FILE};
 use abapreach::transport::{Response, TransportError};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
-use common::{ScriptedTransport, preview};
+use common::{CloseFails, ScriptedTransport, preview};
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -28,6 +28,7 @@ struct Fake {
     rfc_opened: usize,
     calls: Cell<usize>,
     adt_languages: Vec<Option<String>>,
+    adt_close_fails: VecDeque<bool>,
 }
 
 impl Default for Fake {
@@ -39,6 +40,7 @@ impl Default for Fake {
             rfc_opened: 0,
             calls: Cell::new(0),
             adt_languages: Vec::new(),
+            adt_close_fails: VecDeque::new(),
         }
     }
 }
@@ -59,7 +61,17 @@ impl Factories for Fake {
         self.adt_languages.push(connection.http_language.clone());
 
         match self.adt.pop_front() {
-            Some(Ok(replies)) => Ok(Box::new(ScriptedTransport::replies(replies))),
+            Some(Ok(replies)) => {
+                let transport = ScriptedTransport::replies(replies);
+                if self.adt_close_fails.pop_front() == Some(true) {
+                    Ok(Box::new(CloseFails {
+                        inner: transport,
+                        error: TransportError::PreSendConnectivity("logoff refused".to_owned()),
+                    }))
+                } else {
+                    Ok(Box::new(transport))
+                }
+            }
             Some(Err(error)) => Err(error),
             None => panic!("unexpected ADT open"),
         }
@@ -400,4 +412,134 @@ fn drift_command_reads_a_message_class_in_its_master_language() {
         [None, Some("DE".to_owned())],
         "the second open must log on in the master language"
     );
+}
+
+#[test]
+fn drift_command_with_backend_rfc_opens_rfc_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let replies = || package_replies(vec![tadir(&[("PROG", "ZPROG_A")]), ok("REPORT zprog_a.\n")]);
+    let folder = export_into(&out, directory.path(), replies());
+    let folder_arg = folder.to_str().unwrap();
+    let mut fake = Fake {
+        rfc: VecDeque::from([Ok(replies())]),
+        ..Fake::default()
+    };
+
+    let exit = go(
+        "drift",
+        &[folder_arg, "--backend", "rfc"],
+        CONFIG_WRITE_OFF,
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stderr, "");
+    assert_eq!(exit.stdout, "DRIFT: 1 OK");
+    assert_eq!(fake.adt_opened, 0);
+    assert_eq!(fake.rfc_opened, 1);
+}
+
+#[test]
+fn drift_command_falls_back_to_rfc_when_adt_cannot_connect() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let xml = msag_xml("ZMSG", "EN", "EN", &[("001", "One")]);
+    let replies = || package_replies(vec![tadir(&[("MSAG", "ZMSG")]), ok(&xml)]);
+    let out_arg = out.to_str().unwrap();
+    let mut export_fake = Fake::adt_scripts(vec![replies(), vec![ok(&xml)]]);
+    let exported = go(
+        "export",
+        &["--package", "ZPKG", out_arg],
+        CONFIG_WRITE_OFF,
+        directory.path(),
+        &mut export_fake,
+    );
+    assert_eq!(exported.code, 0, "{}", exported.stderr);
+    let folder = out.join("zpkg");
+    let folder_arg = folder.to_str().unwrap();
+    let mut fake = Fake {
+        adt: VecDeque::from([Err(TransportError::PreSendConnectivity(
+            "no route".to_owned(),
+        ))]),
+        rfc: VecDeque::from([Ok(replies())]),
+        ..Fake::default()
+    };
+
+    let exit = go(
+        "drift",
+        &[folder_arg],
+        CONFIG_WRITE_OFF,
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "DRIFT: 1 OK");
+    assert_eq!(fake.adt_opened, 1);
+    assert_eq!(
+        fake.rfc_opened, 1,
+        "the master language equals the logon language, so no language session opens"
+    );
+}
+
+#[test]
+fn drift_command_reports_the_warnings_of_a_renewed_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let names: Vec<String> = (0..14).map(|index| format!("ZPROG_{index:02}")).collect();
+    let rows: Vec<(&str, &str)> = names.iter().map(|name| ("PROG", name.as_str())).collect();
+    let replies = || {
+        let mut replies = package_replies(vec![tadir(&rows)]);
+        for index in 0..names.len() {
+            replies.push(ok(format!("REPORT zprog_{index:02}.\n")));
+        }
+        replies
+    };
+    let out_arg = out.to_str().unwrap();
+    let mut first = replies();
+    let second = first.split_off(16);
+    let mut export_fake = Fake::adt_scripts(vec![first.clone(), second.clone()]);
+    let exported = go(
+        "export",
+        &["--package", "ZPKG", out_arg],
+        CONFIG_WRITE_OFF,
+        directory.path(),
+        &mut export_fake,
+    );
+    assert_eq!(exported.code, 0, "{}", exported.stderr);
+    let folder = out.join("zpkg");
+    let folder_arg = folder.to_str().unwrap();
+
+    let mut first = replies();
+    let second = first.split_off(16);
+    let mut fake = Fake::adt_scripts(vec![first, second]);
+    fake.adt_close_fails.push_back(true);
+
+    let exit = go(
+        "drift",
+        &[folder_arg],
+        CONFIG_ADT,
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(fake.adt_opened, 2);
+    assert!(
+        exit.stderr.contains("W: session close failed:"),
+        "{}",
+        exit.stderr
+    );
+    for name in &names {
+        assert!(
+            folder
+                .join(format!("{}.prog.abap", name.to_ascii_lowercase()))
+                .exists()
+        );
+    }
 }

@@ -226,6 +226,9 @@ pub enum Command {
         pull: bool,
 
         #[arg(long)]
+        backend: Option<Backend>,
+
+        #[arg(long)]
         conn: String,
     },
     /// Reads rows of one table through the ADT data preview.

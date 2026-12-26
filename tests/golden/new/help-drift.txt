@@ -6,6 +6,7 @@ Arguments:
   <DIR>  The export folder of one package
 
 Options:
-      --pull         Writes the live source into each file whose object changed only in SAP
-      --conn <CONN>  
-  -h, --help         Print help
+      --pull               Writes the live source into each file whose object changed only in SAP
+      --backend <BACKEND>  [possible values: adt, rfc]
+      --conn <CONN>        
+  -h, --help               Print help
