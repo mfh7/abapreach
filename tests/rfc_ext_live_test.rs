@@ -46,12 +46,10 @@ fn describe_and_call_dd_doma_get_on_s4d_client_100() {
             ),
             (
                 "GET_STATE".to_owned(),
-                TypedValue::Structure(vec![
-                    ("DOMA".to_owned(), TypedValue::Text("A".to_owned())),
-                    ("LANGU".to_owned(), TypedValue::Text("E".to_owned())),
-                    ("WITHTEXT".to_owned(), TypedValue::Text("X".to_owned())),
-                ]),
+                TypedValue::Structure(vec![("DOMA".to_owned(), TypedValue::Text("A".to_owned()))]),
             ),
+            ("LANGU".to_owned(), TypedValue::Text("E".to_owned())),
+            ("WITHTEXT".to_owned(), TypedValue::Text("X".to_owned())),
         ],
         outputs: vec![
             "DD01V_WA_A".to_owned(),

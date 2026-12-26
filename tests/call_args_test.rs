@@ -152,6 +152,22 @@ fn a_missing_required_input_is_refused() {
     refuse(&desc, no_table, "IT_ITEMS");
 }
 #[test]
+fn a_missing_table_parameter_says_how_to_give_an_empty_one() {
+    let desc = func(vec![
+        req(p("IV_TEXT", Import, Char, 4, vec![])),
+        req(p("IT_ITEMS", Tables, Table, 8, vec![f("LINE", Char, 4)])),
+    ]);
+    let no_table = br#"{"IMPORTING":{"IV_TEXT":"t"}}"#;
+    let error = refuse(&desc, no_table, "IT_ITEMS");
+    assert!(
+        error.contains("parameter IT_ITEMS is required; an empty table is []"),
+        "{error}"
+    );
+    let no_text = br#"{"TABLES":{"IT_ITEMS":[]}}"#;
+    let error = refuse(&desc, no_text, "IV_TEXT");
+    assert!(error.contains("parameter IV_TEXT is required"), "{error}");
+}
+#[test]
 fn a_value_of_the_wrong_shape_is_refused() {
     let desc = func(vec![
         p("IV_TEXT", Import, Char, 4, vec![]),

@@ -114,7 +114,14 @@ pub fn typed_call(function: &TypedFunction, arguments: &[u8]) -> Result<TypedCal
         let given = find_given(&sections, &parameter.name);
         let is_input = section_of(parameter.direction).is_some();
         if is_input && !parameter.optional && given.is_none() {
-            return Err(format!("parameter {} is required", parameter.name));
+            let message = match parameter.direction {
+                Tables => format!(
+                    "parameter {} is required; an empty table is []",
+                    parameter.name
+                ),
+                _ => format!("parameter {} is required", parameter.name),
+            };
+            return Err(message);
         }
         if is_output(parameter.direction) || given.is_some() {
             check_parameter_type(parameter)?;
