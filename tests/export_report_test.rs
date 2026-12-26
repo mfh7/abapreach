@@ -51,9 +51,18 @@ fn export_report_lists_every_failed_and_skipped_entry_and_the_counts() {
             ("TABL ZMISS".to_owned(), "not found".to_owned()),
         ]),
         BTreeMap::from([
-            ("DTEL ZD1".to_owned(), "not read yet".to_owned()),
-            ("DTEL ZD2".to_owned(), "not read yet".to_owned()),
-            ("TABL ZT1".to_owned(), "not read yet".to_owned()),
+            (
+                "DTEL ZD1".to_owned(),
+                "not read (export without --runner)".to_owned(),
+            ),
+            (
+                "DTEL ZD2".to_owned(),
+                "not read (export without --runner)".to_owned(),
+            ),
+            (
+                "TABL ZT1".to_owned(),
+                "not read (export without --runner)".to_owned(),
+            ),
         ]),
         BTreeMap::from([("VIEW".to_owned(), 3)]),
         2,
@@ -65,8 +74,8 @@ fn export_report_lists_every_failed_and_skipped_entry_and_the_counts() {
         [
             "FAILED PROG ZBAD: no access?retry later",
             "FAILED TABL ZMISS: not found",
-            "SKIPPED DTEL 2: not read yet",
-            "SKIPPED TABL 1: not read yet",
+            "SKIPPED DTEL 2: not read (export without --runner)",
+            "SKIPPED TABL 1: not read (export without --runner)",
             "SKIPPED VIEW 3: no read for this type",
             "SKIPPED FUGR 2: function group includes are not exported",
             "SUMMARY: 1 files, 2 failed, 6 skipped, folder /exports/zpkg",
@@ -148,7 +157,10 @@ fn export_report_warns_once_about_logon_language_texts() {
     let none = report(&exported(
         BTreeMap::new(),
         BTreeMap::from([("DOMA ZDOMA".to_owned(), "not found".to_owned())]),
-        BTreeMap::from([("TEXT ZPROG PROG".to_owned(), "not read yet".to_owned())]),
+        BTreeMap::from([(
+            "TEXT ZPROG PROG".to_owned(),
+            "not read (export without --runner)".to_owned(),
+        )]),
         BTreeMap::new(),
         0,
         Vec::new(),
@@ -156,7 +168,10 @@ fn export_report_warns_once_about_logon_language_texts() {
 
     assert!(none.warnings.is_empty());
     assert_eq!(none.lines[0], "FAILED DOMA ZDOMA: not found");
-    assert_eq!(none.lines[1], "SKIPPED TEXT 1: not read yet");
+    assert_eq!(
+        none.lines[1],
+        "SKIPPED TEXT 1: not read (export without --runner)"
+    );
 }
 
 #[test]

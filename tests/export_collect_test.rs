@@ -263,8 +263,14 @@ fn export_collect_skips_the_ddic_names_and_counts_other_types() {
     assert_eq!(
         collected.skipped,
         BTreeMap::from([
-            ("DTEL ZDTEL".to_owned(), "not read yet".to_owned()),
-            ("TABL ZTABL".to_owned(), "not read yet".to_owned()),
+            (
+                "DTEL ZDTEL".to_owned(),
+                "not read (export without --runner)".to_owned()
+            ),
+            (
+                "TABL ZTABL".to_owned(),
+                "not read (export without --runner)".to_owned()
+            ),
         ])
     );
     assert_eq!(
@@ -716,9 +722,18 @@ fn export_collect_lists_text_pools_as_skipped_without_a_runner_source() {
     assert_eq!(
         collected.skipped,
         BTreeMap::from([
-            ("TEXT ZFG_EMPTY FUGR".to_owned(), "not read yet".to_owned()),
-            ("TEXT ZSAME CLAS".to_owned(), "not read yet".to_owned()),
-            ("TEXT ZSAME PROG".to_owned(), "not read yet".to_owned()),
+            (
+                "TEXT ZFG_EMPTY FUGR".to_owned(),
+                "not read (export without --runner)".to_owned()
+            ),
+            (
+                "TEXT ZSAME CLAS".to_owned(),
+                "not read (export without --runner)".to_owned()
+            ),
+            (
+                "TEXT ZSAME PROG".to_owned(),
+                "not read (export without --runner)".to_owned()
+            ),
         ])
     );
     assert!(

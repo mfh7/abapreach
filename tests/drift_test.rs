@@ -113,7 +113,10 @@ fn drift_classify_reports_new_and_missing_objects() {
             ("PROG ZNOFILE".to_owned(), entry("aaa")),
         ]),
         BTreeMap::new(),
-        BTreeMap::from([("DTEL ZSKIP".to_owned(), "not read yet".to_owned())]),
+        BTreeMap::from([(
+            "DTEL ZSKIP".to_owned(),
+            "not read (export without --runner)".to_owned(),
+        )]),
     );
     let live = collected(
         BTreeMap::from([
@@ -123,8 +126,14 @@ fn drift_classify_reports_new_and_missing_objects() {
         ]),
         BTreeMap::new(),
         BTreeMap::from([
-            ("DTEL ZD1".to_owned(), "not read yet".to_owned()),
-            ("DTEL ZSKIP".to_owned(), "not read yet".to_owned()),
+            (
+                "DTEL ZD1".to_owned(),
+                "not read (export without --runner)".to_owned(),
+            ),
+            (
+                "DTEL ZSKIP".to_owned(),
+                "not read (export without --runner)".to_owned(),
+            ),
         ]),
     );
     let files: Files = BTreeMap::from([
@@ -220,8 +229,14 @@ fn drift_classify_marks_entries_it_cannot_read_unchecked() {
         BTreeMap::new(),
         BTreeMap::new(),
         BTreeMap::from([
-            ("DTEL ZD1".to_owned(), "not read yet".to_owned()),
-            ("TEXT ZPROG PROG".to_owned(), "not read yet".to_owned()),
+            (
+                "DTEL ZD1".to_owned(),
+                "not read (export without --runner)".to_owned(),
+            ),
+            (
+                "TEXT ZPROG PROG".to_owned(),
+                "not read (export without --runner)".to_owned(),
+            ),
         ]),
     );
     let files: Files = BTreeMap::from([
@@ -246,9 +261,18 @@ fn drift_report_prints_rows_skipped_counts_and_summary() {
         BTreeMap::new(),
         BTreeMap::new(),
         BTreeMap::from([
-            ("DTEL ZD1".to_owned(), "not read yet".to_owned()),
-            ("DTEL ZD2".to_owned(), "not read yet".to_owned()),
-            ("TABL ZT1".to_owned(), "not read yet".to_owned()),
+            (
+                "DTEL ZD1".to_owned(),
+                "not read (export without --runner)".to_owned(),
+            ),
+            (
+                "DTEL ZD2".to_owned(),
+                "not read (export without --runner)".to_owned(),
+            ),
+            (
+                "TABL ZT1".to_owned(),
+                "not read (export without --runner)".to_owned(),
+            ),
         ]),
     );
     let rows = [
@@ -276,8 +300,8 @@ fn drift_report_prints_rows_skipped_counts_and_summary() {
             "MISSING-LOCAL PROG ZNOFILE",
             "ERROR PROG ZBAD: no access?retry later",
             "UNCHECKED DTEL ZD9",
-            "SKIPPED DTEL 2: not read yet",
-            "SKIPPED TABL 1: not read yet",
+            "SKIPPED DTEL 2: not read (export without --runner)",
+            "SKIPPED TABL 1: not read (export without --runner)",
             "SKIPPED VIEW 3: no read for this type",
             "SKIPPED FUGR 2: function group includes are not exported",
             "DRIFT: 2 OK, 1 SAP, 1 BOTH, 1 NEW-SAP, 1 MISSING-SAP, 1 MISSING-LOCAL, 1 ERROR, 1 UNCHECKED",
@@ -291,8 +315,8 @@ fn drift_report_prints_rows_skipped_counts_and_summary() {
     assert_eq!(
         clean.lines,
         [
-            "SKIPPED DTEL 2: not read yet",
-            "SKIPPED TABL 1: not read yet",
+            "SKIPPED DTEL 2: not read (export without --runner)",
+            "SKIPPED TABL 1: not read (export without --runner)",
             "DRIFT: 1 OK",
         ]
     );

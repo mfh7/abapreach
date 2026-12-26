@@ -6,11 +6,12 @@
 //! reads the package's `DTEL`, `DOMA`, `TABL` and `TTYP` objects as `<name>.dtel.xml`,
 //! `<name>.doma.xml`, `<name>.tabl.xml` and `<name>.ttyp.xml`, and with the text option the text
 //! pools of its programs, classes and function groups as `<name>.<prog|clas|fugr>.text.xml`;
-//! without a source those names are skipped as not read yet. The report of an export prints each
-//! `FAILED <key>: <reason>` and `SKIPPED <TYPE> <count>: <reason>` line, the `SKIPPED FUGR` line
-//! when the package has function groups, and the `SUMMARY:` line with its counts and folder. A
-//! message class in the files adds one warning that they hold the master language only, and a
-//! DDIC or text pool file adds one warning that those texts are in the logon language only.
+//! without a source those names are skipped as not read (export without --runner). The report of an
+//! export prints each `FAILED <key>: <reason>` and `SKIPPED <TYPE> <count>: <reason>` line, the
+//! `SKIPPED FUGR` line when the package has function groups, and the `SUMMARY:` line with its
+//! counts and folder. A message class in the files adds one warning that they hold the master
+//! language only, and a DDIC or text pool file adds one warning that those texts are in the logon
+//! language only.
 //! `export_package_with_runner` runs one whole export with a single [`RunnerReader`] and closes it
 //! under the interrupt guard.
 
@@ -240,7 +241,7 @@ pub enum ExportError {
 /// through `logon` unless RFC SADT already uses that language. Its failed close is one `W:` line in
 /// `warnings`. The command builds the renewing session, reports its `warnings` and ends it, as
 /// `gate` does. Without a runner source every `DTEL`, `DOMA`, `TABL` and `TTYP` name is skipped as
-/// not read yet; `collect_with` adds the source. It never reads a text pool.
+/// not read (export without --runner); `collect_with` adds the source. It never reads a text pool.
 pub fn collect(
     session: &mut RenewingSession<'_>,
     package: &str,
@@ -254,9 +255,10 @@ pub fn collect(
 /// `DOMA`, `TABL` and `TTYP` name of the listing is asked once in listing order and written as
 /// `<name>.dtel.xml`, `<name>.doma.xml`, `<name>.tabl.xml` or `<name>.ttyp.xml`. With `text`,
 /// each listed `PROG`, each `CLAS` and every function group name is asked after the DDIC names as
-/// `<name>.<prog|clas|fugr>.text.xml`; without a source those owners are skipped as not read yet.
-/// A refused file name is one `failed` entry without asking the source; `RunnerRead::Failed` is one
-/// `failed` entry and the next name is still read; `RunnerRead::End` stops the collection.
+/// `<name>.<prog|clas|fugr>.text.xml`; without a source those owners are skipped as not read
+/// (export without --runner). A refused file name is one `failed` entry without asking the source;
+/// `RunnerRead::Failed` is one `failed` entry and the next name is still read; `RunnerRead::End`
+/// stops the collection.
 pub fn collect_with(
     session: &mut RenewingSession<'_>,
     package: &str,
@@ -294,9 +296,10 @@ pub fn collect_with(
             continue;
         }
         for name in names {
-            collected
-                .skipped
-                .insert(format!("{object} {name}"), "not read yet".to_owned());
+            collected.skipped.insert(
+                format!("{object} {name}"),
+                "not read (export without --runner)".to_owned(),
+            );
         }
     }
 
@@ -444,9 +447,10 @@ pub fn collect_with(
         }
     } else if text {
         for (owner, name) in &text_owners {
-            collected
-                .skipped
-                .insert(text_key(*owner, name), "not read yet".to_owned());
+            collected.skipped.insert(
+                text_key(*owner, name),
+                "not read (export without --runner)".to_owned(),
+            );
         }
     }
 

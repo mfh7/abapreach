@@ -392,7 +392,7 @@ fn export_command_writes_the_export_and_prints_the_lines() {
     assert_eq!(
         exit.stdout,
         format!(
-            "SKIPPED DTEL 1: not read yet\nSKIPPED TEXT 1: not read yet\nSUMMARY: 1 files, 0 failed, 2 skipped, folder {}",
+            "SKIPPED DTEL 1: not read (export without --runner)\nSKIPPED TEXT 1: not read (export without --runner)\nSUMMARY: 1 files, 0 failed, 2 skipped, folder {}",
             folder.display()
         )
     );
@@ -434,7 +434,7 @@ fn export_command_with_no_text_leaves_text_pools_out() {
     assert_eq!(
         exit.stdout,
         format!(
-            "SKIPPED DTEL 1: not read yet\nSUMMARY: 1 files, 0 failed, 1 skipped, folder {}",
+            "SKIPPED DTEL 1: not read (export without --runner)\nSUMMARY: 1 files, 0 failed, 1 skipped, folder {}",
             folder.display()
         )
     );

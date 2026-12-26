@@ -177,7 +177,10 @@ fn export_package_writes_the_files_and_the_manifest() {
             },
         )]),
         failed: BTreeMap::new(),
-        skipped: BTreeMap::from([("DTEL ZDTEL".to_owned(), "not read yet".to_owned())]),
+        skipped: BTreeMap::from([(
+            "DTEL ZDTEL".to_owned(),
+            "not read (export without --runner)".to_owned(),
+        )]),
     };
     let folder = dir.path().join("zpkg");
     assert_eq!(exported.folder, folder);
@@ -328,7 +331,10 @@ fn export_write_marks_text_pools_in_the_manifest() {
     assert!(!exported.manifest.runner);
     assert_eq!(
         exported.manifest.skipped,
-        BTreeMap::from([("TEXT ZPROG_A PROG".to_owned(), "not read yet".to_owned(),)])
+        BTreeMap::from([(
+            "TEXT ZPROG_A PROG".to_owned(),
+            "not read (export without --runner)".to_owned(),
+        )])
     );
     assert!(
         !dir.path()
