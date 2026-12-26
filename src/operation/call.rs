@@ -3,10 +3,10 @@
 //! arguments once. The SADT transport checks the client and `TFDIR` before the function layer
 //! describes the module.
 
-use crate::app::{Exit, Factories, append_note, end_session, stop, write_off_refusal_text};
+use crate::app::{Exit, Factories, append_note, end_session, stop};
 use crate::backend::{BackendKind, Failure};
 use crate::cli::ObjectKind;
-use crate::config::Connection;
+use crate::config::{Connection, scrub};
 use crate::hash::{local_source_lines, source_hash, validate_name_within};
 use crate::mcp_read::SECRET_REJECTED;
 use crate::operation::call_args::typed_call;
@@ -17,9 +17,10 @@ use crate::operation::read::resolve_group;
 use crate::operation::read_table::{MAX_OUTPUT_BYTES, ReadTableError, fetch};
 use crate::operation::run::{RUN_UNKNOWN, Stop, WAIT_TEXT, check_client, get, join_lines};
 use crate::operation::run_plan::{cli_gate_for, plan_changed_text, plan_mismatch_text};
+use crate::operation::text::is_dropped;
 use crate::operation::transport_check::printable;
-use crate::policy::{RunPolicy, WritePolicy};
-use crate::transport::rfc::{FunctionApi, TypedResult, TypedValue};
+use crate::policy::{Confirmer, RunPolicy, Terminal, WritePolicy};
+use crate::transport::rfc::{FunctionApi, TypedCall, TypedFunction, TypedResult, TypedValue};
 use crate::transport::{SadtTransport, TransportError};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -348,6 +349,19 @@ pub fn call(
     rows: usize,
     factories: &mut dyn Factories,
 ) -> Exit {
+    call_with_confirmer(connection, name, args, plan, rows, factories, &Terminal)
+}
+
+/// [`call`] with the confirmer the `write: off` question asks on.
+pub(crate) fn call_with_confirmer(
+    connection: &Connection,
+    name: &str,
+    args: Option<&Path>,
+    plan: Option<&Path>,
+    rows: usize,
+    factories: &mut dyn Factories,
+    confirmer: &dyn Confirmer,
+) -> Exit {
     let name = match call_preconditions(connection, name, factories) {
         Ok(name) => name,
         Err(exit) => return exit,
@@ -356,8 +370,12 @@ pub fn call(
     if let Err(message) = cli_gate_for("call", &connection.policies, &connection.id, false, plan) {
         return stop(printable(&message));
     }
-    if connection.policies.write == WritePolicy::Off {
-        return stop(write_off_refusal_text(&connection.id, "call"));
+    let asks = connection.policies.write == WritePolicy::Off;
+    if asks && !confirmer.interactive() {
+        return stop(format!(
+            "call on {} asks before it calls and needs a terminal (policy write: off)",
+            connection.id
+        ));
     }
 
     let arguments = match read_arguments(args) {
@@ -402,23 +420,46 @@ pub fn call(
         return with_note(stop(printable(&message)), note);
     }
 
-    let mut api = match factories.function_api(connection) {
-        Ok(api) => api,
-        Err(error) => return with_note(error_exit(&error.to_string()), note),
-    };
-    let function = match api.describe_function_types(&name) {
-        Ok(Some(function)) => function,
-        Ok(None) => {
+    let mut note = note;
+    let (mut api, function, typed) = if asks {
+        let prepared = match describe_and_type(connection, &name, &arguments, factories) {
+            Ok(prepared) => prepared,
+            Err(exit) => return with_note(exit, note),
+        };
+        drop(prepared);
+        let prompt = prompt_text(connection, &name, &hash, &arguments, args.is_some());
+        if !confirmer.confirm(&prompt) {
             return with_note(
-                rejected_exit(&format!("function module {name} does not exist")),
+                rejected_exit("call declined at the prompt; nothing was sent"),
                 note,
             );
         }
-        Err(error) => return with_note(error_exit(&error.to_string()), note),
-    };
-    let typed = match typed_call(&function, &arguments) {
-        Ok(typed) => typed,
-        Err(message) => return with_note(stop(printable(&message)), note),
+        let reloaded = match load_plan_for_call(plan, &expected) {
+            Ok(plan) => plan,
+            Err(message) => return with_note(stop(printable(&message)), note),
+        };
+        let (live_hash, close_note) = match read_facts(connection, &name, factories) {
+            Ok(result) => result,
+            Err(exit) => return with_note(exit, note),
+        };
+        merge_note(&mut note, close_note);
+        if live_hash != hash {
+            return with_note(stop(printable(&plan_changed_text("source hash"))), note);
+        }
+        if let Some(plan) = &reloaded
+            && let Some(message) = plan.source_mismatch(&live_hash)
+        {
+            return with_note(stop(printable(&message)), note);
+        }
+        match describe_and_type(connection, &name, &arguments, factories) {
+            Ok(prepared) => prepared,
+            Err(exit) => return with_note(exit, note),
+        }
+    } else {
+        match describe_and_type(connection, &name, &arguments, factories) {
+            Ok(prepared) => prepared,
+            Err(exit) => return with_note(exit, note),
+        }
     };
     let cancel = factories.cancel();
     let result = {
@@ -484,7 +525,113 @@ pub fn call(
         note,
     )
 }
+fn merge_note(note: &mut Option<String>, extra: Option<String>) {
+    let Some(extra) = extra else { return };
+    if let Some(existing) = note {
+        existing.push('\n');
+        existing.push_str(&extra);
+    } else {
+        *note = Some(extra);
+    }
+}
+fn load_plan_for_call(
+    plan: Option<&Path>,
+    expected: &CallPlan,
+) -> Result<Option<CallPlan>, String> {
+    let Some(path) = plan else { return Ok(None) };
+    let plan = CallPlan::load(path)?;
+    if let Some(message) = plan.argument_mismatch(expected) {
+        return Err(message);
+    }
+    Ok(Some(plan))
+}
+fn read_facts(
+    connection: &Connection,
+    name: &str,
+    factories: &mut dyn Factories,
+) -> Result<(String, Option<String>), Exit> {
+    let mut transport = match factories.rfc(connection) {
+        Ok(transport) => transport,
+        Err(error) => return Err(error_exit(&error.to_string())),
+    };
+    let inspected = active_source_hash(&mut *transport, connection, name);
+    let note = end_session(&mut *transport);
+    match inspected {
+        Ok(hash) => Ok((hash, note)),
+        Err(reason) => Err(with_note(stop_exit(reason), note)),
+    }
+}
+fn describe_and_type(
+    connection: &Connection,
+    name: &str,
+    arguments: &[u8],
+    factories: &mut dyn Factories,
+) -> Result<(Box<dyn FunctionApi>, TypedFunction, TypedCall), Exit> {
+    let mut api = match factories.function_api(connection) {
+        Ok(api) => api,
+        Err(error) => return Err(error_exit(&error.to_string())),
+    };
+    let function = match api.describe_function_types(name) {
+        Ok(Some(function)) => function,
+        Ok(None) => {
+            return Err(rejected_exit(&format!(
+                "function module {name} does not exist"
+            )));
+        }
+        Err(error) => return Err(error_exit(&error.to_string())),
+    };
+    let typed = match typed_call(&function, arguments) {
+        Ok(typed) => typed,
+        Err(message) => return Err(stop(printable(&message))),
+    };
+    Ok((api, function, typed))
+}
 
+fn prompt_text(
+    connection: &Connection,
+    name: &str,
+    hash: &str,
+    arguments: &[u8],
+    has_args: bool,
+) -> String {
+    let secrets = connection.secrets();
+    let line = |text: &str| escape_prompt(&scrub(text, &secrets));
+    let mut lines = vec![
+        line(&format!("Connection: {}", connection.id)),
+        line(&format!(
+            "SAP system: {} client {}",
+            connection.system_id, connection.client
+        )),
+        line("Backend: rfc"),
+        line(&format!("Logon user: {}", connection.user)),
+        line(&format!("Module: {name}")),
+        line(&format!("Source hash: {hash}")),
+    ];
+    if has_args {
+        lines.push(line("Arguments:"));
+        for argument_line in String::from_utf8_lossy(arguments).split('\n') {
+            lines.push(line(argument_line));
+        }
+    } else {
+        lines.push(line("Arguments: no arguments"));
+    }
+    lines.push(line(
+        "the module can change the system, also with write: off",
+    ));
+    lines.push(line("Call? [y/N] "));
+    scrub(lines.join("\n"), &secrets)
+}
+fn escape_prompt(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if is_dropped(character) || matches!(character, '\u{2028}' | '\u{2029}') {
+            escaped.extend(character.escape_unicode());
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}
 fn finish_call(mut exit: Exit, interrupted: bool, note: Option<String>) -> Exit {
     if interrupted {
         if exit.code == 0 {

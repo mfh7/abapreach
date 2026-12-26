@@ -66,7 +66,7 @@ use crate::operation::transport_check::CheckError;
 use crate::operation::transport_log;
 use crate::operation::versions::{self, VersionRead};
 use crate::operation::where_used::{self, Query as WhereUsedQuery};
-use crate::policy::{RunPolicy, Terminal, WritePolicy};
+use crate::policy::{Confirmer, RunPolicy, Terminal, WritePolicy};
 use crate::runner_cli::{self, CreateOptions, SourceOptions};
 use crate::transport::http::{HttpConfig, HttpTransport};
 use crate::transport::rfc::{
@@ -303,12 +303,32 @@ pub fn run(
     run_registered(args, env, factories, &Registry::new())
 }
 
+/// [`run`] with a confirmer other than the terminal; tests answer without one.
+pub fn run_with_confirmer(
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    factories: &mut dyn Factories,
+    confirmer: &dyn Confirmer,
+) -> Exit {
+    run_registered_with_confirmer(args, env, factories, &Registry::new(), confirmer)
+}
+
 /// [`run`] with the registry of the process; `extension::run_with` is the public name.
 pub(crate) fn run_registered(
     args: Vec<String>,
     env: BTreeMap<String, String>,
     factories: &mut dyn Factories,
     registry: &Registry,
+) -> Exit {
+    run_registered_with_confirmer(args, env, factories, registry, &Terminal)
+}
+
+fn run_registered_with_confirmer(
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    factories: &mut dyn Factories,
+    registry: &Registry,
+    confirmer: &dyn Confirmer,
 ) -> Exit {
     // Test-only: an unknown value stops the command before any connection is opened.
     #[cfg(feature = "fault-injection")]
@@ -369,6 +389,7 @@ pub(crate) fn run_registered(
             factories,
             registry,
             &options,
+            confirmer,
         ),
         warning.as_deref(),
     );
@@ -1373,9 +1394,7 @@ fn write_off_refusal(command: &Command) -> Option<String> {
             RunKind::Clas => None,
             RunKind::Prog | RunKind::Snippet => Some(format!("run {}", kind.token())),
         },
-        Command::Call {
-            describe, simulate, ..
-        } => (!*describe && !*simulate).then(|| "call".to_owned()),
+        Command::Call { .. } => None,
         Command::Export { runner, .. } => runner.then(|| "export --runner".to_owned()),
         Command::Drift { runner, .. } => runner.then(|| "drift --runner".to_owned()),
         Command::Check { .. }
@@ -1405,6 +1424,7 @@ fn execute(
     factories: &mut dyn Factories,
     registry: &Registry,
     options: &ExtensionOptions,
+    confirmer: &dyn Confirmer,
 ) -> Exit {
     // A `--remains` batch runs a generated snippet, so a connection with the run policy off
     // refuses it like the run command, simulate included; the delete keeps its own plan file.
@@ -1415,17 +1435,8 @@ fn execute(
     }
 
     // A connection with `write: off` refuses every command that would send a repository write
-    // before any connection and before its argument rules. A `call` is refused in its own
-    // operation, after its preconditions and run gate.
+    // before any connection and before its argument rules.
     if connection.policies.write == WritePolicy::Off
-        && !matches!(
-            &command,
-            Command::Call {
-                describe: false,
-                simulate: false,
-                ..
-            }
-        )
         && let Some(refused) = write_off_refusal(&command)
     {
         return stop(write_off_refusal_text(&connection.id, &refused));
@@ -2111,13 +2122,14 @@ fn execute(
                     factories,
                 )
             } else {
-                call::call(
+                call::call_with_confirmer(
                     connection,
                     &name,
                     args.as_deref(),
                     plan.as_deref(),
                     rows as usize,
                     factories,
+                    confirmer,
                 )
             }
         }

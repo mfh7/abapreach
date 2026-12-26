@@ -2,21 +2,23 @@
 
 mod common;
 
+use abapreach::app::run_with_confirmer;
 use abapreach::config::Connection;
 use abapreach::operation::call::CallPlan;
 use abapreach::operation::call_result::call_result;
 use abapreach::operation::deploy::{CancelFlag, InterruptAction};
 use abapreach::operation::read_table::MAX_OUTPUT_BYTES;
 use abapreach::operation::run::WAIT_TEXT;
+use abapreach::policy::Confirmer;
 use abapreach::transport::rfc::{
     AbapType, Direction, FieldType, FunctionApi, FunctionCall, FunctionInfo, FunctionResult,
     TypedCall, TypedFunction, TypedParameter, TypedResult, TypedValue,
 };
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
-use abapreach::{Exit, Factories, Opened, RfcLibraryIdentity, RfcLibraryInfo, run};
+use abapreach::{Exit, Factories, Opened, RfcLibraryIdentity, RfcLibraryInfo};
 use common::{ScriptedTransport, preview};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::rc::Rc;
 
@@ -32,6 +34,9 @@ const CONFIG: &str = concat!(
     r#"{"systemId":"WRITEOFF","host":"example.com","port":443,"clients":["100"],"#,
     r#""rfc":{"ashost":"example.com","sysnr":"00"},"#,
     r#""policies":{"write":"off","run":"direct"}},"#,
+    r#"{"systemId":"WRITEPLAN","host":"example.com","port":443,"clients":["100"],"#,
+    r#""rfc":{"ashost":"example.com","sysnr":"00"},"#,
+    r#""policies":{"write":"off"}},"#,
     r#"{"systemId":"INSECURE","host":"example.com","port":443,"clients":["100"],"#,
     r#""rfc":{"ashost":"example.com","sysnr":"00"},"adt":{"insecure":true},"#,
     r#""policies":{"run":"direct"}},"#,
@@ -207,9 +212,9 @@ impl SadtTransport for Shared {
 }
 
 struct Fake {
-    rfc_replies: Option<Vec<Reply>>,
+    rfc_replies: VecDeque<Vec<Reply>>,
     library: Result<RfcLibraryInfo, String>,
-    logon: Option<FakeApi>,
+    logon: VecDeque<FakeApi>,
     counts: [usize; 4],
     rfc_sessions: Vec<Rc<RefCell<ScriptedTransport>>>,
     cancel: CancelFlag,
@@ -217,6 +222,13 @@ struct Fake {
 
 impl Fake {
     fn new(replies: Option<Vec<Reply>>, api: Option<FakeApi>) -> Self {
+        let rfc_replies = replies.into_iter().collect();
+        let logon = api.into_iter().collect();
+
+        Self::with_sessions(rfc_replies, logon)
+    }
+
+    fn with_sessions(rfc_replies: Vec<Vec<Reply>>, logon: Vec<FakeApi>) -> Self {
         let identity = RfcLibraryIdentity {
             path: "/opt/sap/nwrfcsdk/lib/libsapnwrfc.so".to_owned(),
             version: "7.6.2".to_owned(),
@@ -227,17 +239,17 @@ impl Fake {
         };
 
         let cancel = CancelFlag::new();
-        if let Some(api) = &api {
+        for api in &logon {
             api.0.borrow_mut().cancel = cancel.clone();
         }
 
         Self {
-            rfc_replies: replies,
+            rfc_replies: rfc_replies.into(),
             library: Ok(RfcLibraryInfo {
                 identity,
                 notes: Vec::new(),
             }),
-            logon: api,
+            logon: logon.into(),
             counts: [0; 4],
             rfc_sessions: Vec::new(),
             cancel,
@@ -252,7 +264,7 @@ impl Factories for Fake {
 
     fn rfc(&mut self, _: &Connection) -> Opened {
         self.counts[1] += 1;
-        let replies = self.rfc_replies.take().expect("unexpected RFC open");
+        let replies = self.rfc_replies.pop_front().expect("unexpected RFC open");
         let script = Rc::new(RefCell::new(ScriptedTransport::replies(replies)));
         self.rfc_sessions.push(Rc::clone(&script));
 
@@ -270,10 +282,12 @@ impl Factories for Fake {
 
     fn function_api(&mut self, _: &Connection) -> Result<Box<dyn FunctionApi>, TransportError> {
         self.counts[3] += 1;
-        match self.logon.take() {
-            Some(api) => Ok(Box::new(api)),
-            None => panic!("unexpected function_api call"),
-        }
+        let api = self
+            .logon
+            .pop_front()
+            .expect("unexpected function_api call");
+
+        Ok(Box::new(api))
     }
 
     fn cancel(&self) -> CancelFlag {
@@ -281,23 +295,80 @@ impl Factories for Fake {
     }
 }
 
+struct FakeConfirmer {
+    interactive: bool,
+    answer: bool,
+    prompts: RefCell<Vec<String>>,
+}
+
+impl FakeConfirmer {
+    fn new(interactive: bool, answer: bool) -> Self {
+        Self {
+            interactive,
+            answer,
+            prompts: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.prompts.borrow().clone()
+    }
+}
+
+impl Confirmer for FakeConfirmer {
+    fn interactive(&self) -> bool {
+        self.interactive
+    }
+
+    fn confirm(&self, prompt: &str) -> bool {
+        self.prompts.borrow_mut().push(prompt.to_owned());
+
+        self.answer
+    }
+}
+
 fn run_args(args: &[&str], fake: &mut Fake) -> Exit {
-    run_args_with_password(args, fake, "secret-pw")
+    let confirmer = FakeConfirmer::new(true, false);
+
+    run_args_with_confirmer(args, fake, &confirmer)
 }
 
 fn run_args_with_password(args: &[&str], fake: &mut Fake, password: &str) -> Exit {
+    let confirmer = FakeConfirmer::new(true, false);
+
+    run_args_with_confirmer_and_password(args, fake, password, &confirmer)
+}
+
+fn run_args_with_confirmer(args: &[&str], fake: &mut Fake, confirmer: &FakeConfirmer) -> Exit {
+    run_args_with_confirmer_and_password(args, fake, "secret-pw", confirmer)
+}
+
+fn run_args_with_confirmer_and_password(
+    args: &[&str],
+    fake: &mut Fake,
+    password: &str,
+    confirmer: &FakeConfirmer,
+) -> Exit {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("connections.json");
     fs::write(&path, CONFIG).unwrap();
     let mut env = BTreeMap::from([("ABAP_CONNECTIONS".to_owned(), path.display().to_string())]);
-    for prefix in ["DEV", "NORFC", "OFF", "WRITEOFF", "INSECURE", "DIRECT"] {
+    for prefix in [
+        "DEV",
+        "NORFC",
+        "OFF",
+        "WRITEOFF",
+        "WRITEPLAN",
+        "INSECURE",
+        "DIRECT",
+    ] {
         env.insert(format!("{prefix}_100_USER"), "user".to_owned());
         env.insert(format!("{prefix}_100_PASS"), password.to_owned());
     }
     let mut all = vec!["abapreach".to_owned()];
     all.extend(args.iter().map(|arg| (*arg).to_owned()));
 
-    run(all, env, fake)
+    run_with_confirmer(all, env, fake, confirmer)
 }
 
 fn describe_args<'a>(name: &'a str, conn: &'a str) -> [&'a str; 6] {
@@ -690,10 +761,19 @@ fn plan_file(
     hash: &str,
     args_sha256: Option<&str>,
 ) -> std::path::PathBuf {
+    plan_for(directory, "DIRECT_100", hash, args_sha256)
+}
+
+fn plan_for(
+    directory: &tempfile::TempDir,
+    conn: &str,
+    hash: &str,
+    args_sha256: Option<&str>,
+) -> std::path::PathBuf {
     let path = directory.path().join("plan.json");
     CallPlan {
         version: 1,
-        conn: "DIRECT_100".to_owned(),
+        conn: conn.to_owned(),
         client: "100".to_owned(),
         backend: "rfc".to_owned(),
         kind: "FUNC".to_owned(),
@@ -846,20 +926,257 @@ fn a_changed_source_hash_stops_without_a_call() {
     assert!(state.sent.is_empty());
 }
 
-#[test]
-fn a_write_off_connection_is_refused_for_the_call() {
-    let api = FakeApi::new(Ok(Some(example_function())));
-    let mut fake = Fake::new(None, Some(api.clone()));
-    let exit = run_args(&call_args("ZTEST", "WRITEOFF_100"), &mut fake);
-
-    assert_eq!(exit.code, 2);
+fn only_prompt(confirmer: &FakeConfirmer) -> String {
+    let prompts = confirmer.prompts();
+    assert_eq!(prompts.len(), 1);
+    prompts.into_iter().next().unwrap()
+}
+fn assert_declined(exit: &Exit) {
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
     assert_eq!(exit.stdout, "");
     assert_eq!(
         exit.stderr,
-        "STOP: call is refused for WRITEOFF_100 (policy write: off)"
+        "REJECTED: call declined at the prompt; nothing was sent"
+    );
+}
+fn write_off_argument_call(
+    name: &str,
+    args: &str,
+    function: TypedFunction,
+    confirmer: &FakeConfirmer,
+) -> (Exit, Fake, FakeApi) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("args.json");
+    fs::write(&path, args).unwrap();
+    let api = FakeApi::new(Ok(Some(function)));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api.clone()));
+    let args_path = path.to_str().unwrap();
+    let command = [
+        "call",
+        "FUNC",
+        name,
+        "--args",
+        args_path,
+        "--conn",
+        "WRITEOFF_100",
+    ];
+    let exit = run_args_with_confirmer(&command, &mut fake, confirmer);
+    (exit, fake, api)
+}
+#[test]
+fn write_off_without_a_terminal_stops_before_any_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing.json");
+    let confirmer = FakeConfirmer::new(false, false);
+    let mut fake = Fake::new(None, None);
+    let missing = missing.to_str().unwrap();
+    let command = [
+        "call",
+        "FUNC",
+        "ZTEST",
+        "--args",
+        missing,
+        "--conn",
+        "WRITEOFF_100",
+    ];
+    let exit = run_args_with_confirmer(&command, &mut fake, &confirmer);
+    assert_eq!((exit.code, exit.stdout.as_str()), (2, ""));
+    assert_eq!(
+        exit.stderr,
+        "STOP: call on WRITEOFF_100 asks before it calls and needs a terminal (policy write: off)"
     );
     assert_eq!(fake.counts, [0, 0, 1, 0]);
-    assert!(api.0.borrow().sent.is_empty());
+    assert!(confirmer.prompts().is_empty());
+    let mut fake = Fake::new(None, None);
+    let exit = run_args_with_confirmer(&call_args("ZTEST", "OFF_100"), &mut fake, &confirmer);
+    assert_eq!((exit.code, exit.stdout.as_str()), (2, ""));
+    assert_eq!(exit.stderr, "STOP: run is off for OFF_100 (policy run)");
+    assert_eq!(fake.counts, [0, 0, 0, 0]);
+    assert!(confirmer.prompts().is_empty());
+}
+#[test]
+fn write_off_asks_with_run_plan_and_direct_and_write_on_does_not() {
+    let confirmer = FakeConfirmer::new(true, false);
+    let mut fake = Fake::with_sessions(
+        vec![simulate_replies()],
+        vec![FakeApi::new(Ok(Some(output_only_function())))],
+    );
+    let exit = run_args_with_confirmer(&call_args("ZTEST", "WRITEOFF_100"), &mut fake, &confirmer);
+    assert_declined(&exit);
+    assert!(only_prompt(&confirmer).contains("Arguments: no arguments"));
+    let directory = tempfile::tempdir().unwrap();
+    let plan = plan_for(&directory, "WRITEPLAN_100", SOURCE_HASH, None);
+    let plan_arg = plan.to_str().unwrap();
+    let confirmer = FakeConfirmer::new(true, false);
+    let mut fake = Fake::with_sessions(
+        vec![simulate_replies()],
+        vec![FakeApi::new(Ok(Some(output_only_function())))],
+    );
+    let command = [
+        "call",
+        "FUNC",
+        "ZTEST",
+        "--plan",
+        plan_arg,
+        "--conn",
+        "WRITEPLAN_100",
+    ];
+    let exit = run_args_with_confirmer(&command, &mut fake, &confirmer);
+    assert_declined(&exit);
+    let api = FakeApi::with_call(Ok(Some(output_only_function())), seven());
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api.clone()));
+    let confirmer = FakeConfirmer::new(true, false);
+    let exit = run_args_with_confirmer(&call_args("ZTEST", "DIRECT_100"), &mut fake, &confirmer);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, r#"{"EXPORTING":{"EV_COUNT":"7"}}"#);
+    assert!(confirmer.prompts().is_empty());
+    let no_terminal = FakeConfirmer::new(false, false);
+    let api = FakeApi::new(Ok(Some(example_function())));
+    let mut fake = Fake::new(Some(ok_replies()), Some(api));
+    let exit = run_args_with_confirmer(
+        &describe_args("ZTEST", "WRITEOFF_100"),
+        &mut fake,
+        &no_terminal,
+    );
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    let plan = plan_for(&directory, "WRITEOFF_100", SOURCE_HASH, None);
+    let api = FakeApi::new(Ok(Some(output_only_function())));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let exit = run_args_with_confirmer(
+        &simulate_command("ZTEST", "WRITEOFF_100", None, Some(plan.to_str().unwrap())),
+        &mut fake,
+        &no_terminal,
+    );
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert!(no_terminal.prompts().is_empty());
+}
+#[test]
+fn the_prompt_shows_the_system_the_user_the_module_and_every_argument() {
+    let long = "A".repeat(240);
+    let args = format!("{{\n  \"IMPORTING\": {{\n    \"IV_TEXT\": \"{long}\"\n  }}\n}}");
+    let function = TypedFunction {
+        name: "ZTEST".to_owned(),
+        parameters: vec![parameter(
+            "IV_TEXT",
+            Direction::Import,
+            AbapType::Char,
+            300,
+            false,
+        )],
+    };
+    let confirmer = FakeConfirmer::new(true, false);
+    let (exit, _, _) = write_off_argument_call("ztest", &args, function, &confirmer);
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    let prompt = only_prompt(&confirmer);
+    assert_eq!(
+        prompt,
+        format!(
+            "Connection: WRITEOFF_100\nSAP system: WRITEOFF client 100\nBackend: rfc\n\
+             Logon user: user\nModule: ZTEST\nSource hash: {SOURCE_HASH}\nArguments:\n{args}\n\
+             the module can change the system, also with write: off\nCall? [y/N] "
+        )
+    );
+}
+#[test]
+fn the_prompt_holds_no_secret_and_shows_hidden_characters_as_escapes() {
+    let args = "{\r\n  \"IMPORTING\": {\r\n    \"IV_TEXT\": \
+                \"secret-pw\u{202e}A\u{2028}B\u{2029}C\u{200b}D\"\r\n  }\r\n}";
+    let function = TypedFunction {
+        name: "ZTEST".to_owned(),
+        parameters: vec![parameter(
+            "IV_TEXT",
+            Direction::Import,
+            AbapType::String,
+            0,
+            false,
+        )],
+    };
+    let confirmer = FakeConfirmer::new(true, false);
+    let (exit, _, _) = write_off_argument_call("ZTEST", args, function, &confirmer);
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    let prompt = only_prompt(&confirmer);
+    assert!(!prompt.contains("secret-pw"), "{prompt}");
+    assert!(prompt.contains("***"), "{prompt}");
+    for escaped in ["\\u{202e}", "\\u{2028}", "\\u{2029}", "\\u{200b}", "\\u{d}"] {
+        assert!(prompt.contains(escaped), "{escaped}: {prompt}");
+    }
+    for hidden in ['\u{202e}', '\u{2028}', '\u{2029}', '\u{200b}'] {
+        assert!(!prompt.contains(hidden), "{hidden:?}: {prompt}");
+    }
+}
+#[test]
+fn a_no_calls_nothing() {
+    let confirmer = FakeConfirmer::new(true, false);
+    let (exit, fake, api) =
+        write_off_argument_call("ZTEST", ARGUMENTS, example_function(), &confirmer);
+    assert_declined(&exit);
+    assert_eq!(fake.rfc_sessions[0].borrow().closes, 1);
+    let state = api.0.borrow();
+    assert_eq!(state.calls, 0);
+}
+#[test]
+fn a_yes_reads_the_facts_again_and_calls_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let args_path = directory.path().join("args.json");
+    fs::write(&args_path, ARGUMENTS).unwrap();
+    let pre_api = FakeApi::new(Ok(Some(example_function())));
+    let post_api = FakeApi::with_call(Ok(Some(example_function())), seven());
+    let mut fake = Fake::with_sessions(
+        vec![simulate_replies(), simulate_replies()],
+        vec![pre_api.clone(), post_api.clone()],
+    );
+    let confirmer = FakeConfirmer::new(true, true);
+    let args_arg = args_path.to_str().unwrap();
+    let command = [
+        "call",
+        "FUNC",
+        "ztest",
+        "--args",
+        args_arg,
+        "--conn",
+        "WRITEOFF_100",
+    ];
+    let exit = run_args_with_confirmer(&command, &mut fake, &confirmer);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, r#"{"EXPORTING":{"EV_COUNT":"7"}}"#);
+    assert_eq!(
+        exit.stderr,
+        "W: call is not a dry run: what the module writes stays written"
+    );
+    assert_eq!(fake.counts, [0, 2, 1, 2]);
+    for session in &fake.rfc_sessions {
+        assert_eq!(session.borrow().closes, 1);
+    }
+    let state = post_api.0.borrow();
+    assert_eq!(state.calls, 1);
+    assert_eq!(
+        state.sent,
+        [TypedCall {
+            function: "ZTEST".to_owned(),
+            inputs: vec![("IV_TEXT".to_owned(), TypedValue::Text("HELLO".to_owned()),)],
+            outputs: vec!["EV_COUNT".to_owned()],
+        }]
+    );
+}
+#[test]
+fn a_change_after_the_yes_stops_without_a_call() {
+    let mut changed = simulate_replies();
+    changed[3] = reply("FUNCTION ztest.\n* changed\nENDFUNCTION.\n".to_owned());
+    let api = FakeApi::new(Ok(Some(output_only_function())));
+    let mut fake = Fake::with_sessions(vec![simulate_replies(), changed], vec![api.clone()]);
+    let confirmer = FakeConfirmer::new(true, true);
+    let exit = run_args_with_confirmer(&call_args("ZTEST", "WRITEOFF_100"), &mut fake, &confirmer);
+    assert_eq!((exit.code, exit.stdout.as_str()), (2, ""));
+    assert_eq!(
+        exit.stderr,
+        "STOP: plan changed since simulate (source hash); simulate again"
+    );
+    assert_eq!(fake.counts, [0, 2, 1, 1]);
+    for session in &fake.rfc_sessions {
+        assert_eq!(session.borrow().closes, 1);
+    }
+    let state = api.0.borrow();
+    assert_eq!(state.calls, 0);
 }
 
 #[test]

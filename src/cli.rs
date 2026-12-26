@@ -593,6 +593,10 @@ pub enum Command {
         conn: String,
     },
     /// Calls a remote-enabled function module once; needs an RFC connection
+    #[command(
+        after_help = "On a connection with write: off the call asks before it runs and needs a \
+                      terminal. --describe and --simulate do not ask."
+    )]
     Call {
         kind: crate::operation::call::Kind,
         name: String,

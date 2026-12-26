@@ -14,3 +14,5 @@ Options:
       --rows <ROWS>  1 to 100000 [default: 100]
       --conn <CONN>  
   -h, --help         Print help
+
+On a connection with write: off the call asks before it runs and needs a terminal. --describe and --simulate do not ask.
