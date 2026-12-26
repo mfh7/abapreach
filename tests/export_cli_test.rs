@@ -1,10 +1,11 @@
-//! `export --package <PACKAGE> <DIR>`: the CLI command, the folder check before any connection, the
-//! report and the exit code, the errors, the message class master language session and the RFC
-//! fallback.
+//! `export --package <PACKAGE> <DIR>` and `drift --runner`: the CLI command, the folder check
+//! before any connection, the report and the exit code, the errors, the message class master
+//! language session and the RFC fallback.
 
 mod common;
 
 use abapreach::config::Connection;
+use abapreach::hash::{local_source_lines, source_hash};
 use abapreach::operation::deploy::{CancelFlag, InterruptAction};
 use abapreach::operation::manifest::{self, FILE};
 use abapreach::operation::runner::STATELESS;
@@ -176,7 +177,51 @@ fn export_runner(
     let out = out.to_str().unwrap();
     let mut rest = vec!["--package", "ZPKG", out];
     rest.extend(flags);
-    go(&rest, config, directory, fake)
+    go("export", &rest, config, directory, fake)
+}
+
+/// Exports `ZPKG` with the runner for `names` DTELs into `out/zpkg` and answers that folder.
+fn export_runner_folder(
+    names: &[&str],
+    directory: &Path,
+    out: &Path,
+    config: &str,
+) -> std::path::PathBuf {
+    let sap = runner_sap(true);
+    let mut fake = runner_fake(dtels(names), Vec::new(), &sap);
+    let exit = export_runner(
+        &["--runner", "--no-text"],
+        directory,
+        out,
+        config,
+        &mut fake,
+    );
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    out.join("zpkg")
+}
+
+/// Makes the exported DTEL ZDTEL older than the live one: its file and manifest hash agree with
+/// each other and differ from the DTEL XML the runner answers.
+fn old_dtel(folder: &Path) {
+    let old = "OLD DTEL\n";
+    fs::write(folder.join("zdtel.dtel.xml"), old).unwrap();
+    let mut manifest = manifest::parse(&fs::read(folder.join(FILE)).unwrap()).unwrap();
+    manifest.objects.get_mut("DTEL ZDTEL").unwrap().hash = source_hash(&local_source_lines(old));
+    manifest::save(folder, &manifest).unwrap();
+}
+
+/// Runs `drift <flags> <FOLDER>` with the shared fake.
+fn drift_command(
+    flags: &[&str],
+    folder: &Path,
+    config: &str,
+    directory: &Path,
+    fake: &mut Fake,
+) -> Exit {
+    let folder = folder.to_str().unwrap();
+    let mut rest = vec![folder];
+    rest.extend(flags);
+    go("drift", &rest, config, directory, fake)
 }
 
 struct Fake {
@@ -348,7 +393,7 @@ fn msag_xml(name: &str, language: &str, master: &str, rows: &[(&str, &str)]) -> 
     )
 }
 
-fn go(rest: &[&str], config: &str, directory: &Path, fake: &mut Fake) -> Exit {
+fn go(command: &str, rest: &[&str], config: &str, directory: &Path, fake: &mut Fake) -> Exit {
     let path = directory.join("connections.json");
 
     fs::write(&path, config).unwrap();
@@ -357,7 +402,7 @@ fn go(rest: &[&str], config: &str, directory: &Path, fake: &mut Fake) -> Exit {
         ("DEV_100_USER".to_owned(), "user".to_owned()),
         ("DEV_100_PASS".to_owned(), "secret-pw".to_owned()),
     ]);
-    let mut args: Vec<String> = ["abapreach", "export"]
+    let mut args: Vec<String> = ["abapreach", command]
         .iter()
         .map(|arg| (*arg).to_owned())
         .collect();
@@ -381,6 +426,7 @@ fn export_command_writes_the_export_and_prints_the_lines() {
     ])]);
 
     let exit = go(
+        "export",
         &["--package", "ZPKG", out_arg],
         CONFIG_WRITE_OFF,
         directory.path(),
@@ -423,6 +469,7 @@ fn export_command_with_no_text_leaves_text_pools_out() {
     ])]);
 
     let exit = go(
+        "export",
         &["--package", "ZPKG", out_arg, "--no-text"],
         CONFIG_WRITE_OFF,
         directory.path(),
@@ -464,6 +511,7 @@ fn export_command_exits_1_when_an_object_failed() {
     ])]);
 
     let exit = go(
+        "export",
         &["--package", "ZPKG", out_arg],
         CONFIG_ADT,
         directory.path(),
@@ -498,6 +546,7 @@ fn export_command_reports_a_failed_listing_read_and_write() {
     let out_arg = out.to_str().unwrap();
     let mut fake = Fake::adt_scripts(vec![package_replies(vec![Ok(Response::empty(500))])]);
     let exit = go(
+        "export",
         &["--package", "ZPKG", out_arg],
         CONFIG_ADT,
         directory.path(),
@@ -520,6 +569,7 @@ fn export_command_reports_a_failed_listing_read_and_write() {
         Ok(Response::empty(401)),
     ])]);
     let exit = go(
+        "export",
         &["--package", "ZPKG", out_arg],
         CONFIG_ADT,
         directory.path(),
@@ -543,6 +593,7 @@ fn export_command_reports_a_failed_listing_read_and_write() {
         ok("REPORT zprog_a.\n"),
     ])]);
     let exit = go(
+        "export",
         &["--package", "ZPKG", out_arg, "--force"],
         CONFIG_ADT,
         directory.path(),
@@ -566,6 +617,7 @@ fn export_command_stops_for_a_folder_name_or_package_refusal() {
     let out_arg = out.to_str().unwrap();
     let mut fake = Fake::default();
     let exit = go(
+        "export",
         &["--package", "ZPKG", out_arg],
         CONFIG_ADT,
         directory.path(),
@@ -585,6 +637,7 @@ fn export_command_stops_for_a_folder_name_or_package_refusal() {
     let out_arg = out.to_str().unwrap();
     let mut fake = Fake::default();
     let exit = go(
+        "export",
         &["--package", "Z PKG", out_arg],
         CONFIG_ADT,
         directory.path(),
@@ -604,6 +657,7 @@ fn export_command_stops_for_a_folder_name_or_package_refusal() {
     let out_arg = out.to_str().unwrap();
     let mut fake = Fake::adt_scripts(vec![vec![dd02l("TDEVC"), tdevc(&[])]]);
     let exit = go(
+        "export",
         &["--package", "ZPKG", out_arg],
         CONFIG_ADT,
         directory.path(),
@@ -630,6 +684,7 @@ fn export_command_reads_a_message_class_in_its_master_language() {
     ]);
 
     let exit = go(
+        "export",
         &["--package", "ZPKG", out_arg],
         CONFIG_ADT,
         directory.path(),
@@ -668,6 +723,7 @@ fn export_command_with_backend_rfc_opens_rfc_only() {
     };
 
     let exit = go(
+        "export",
         &["--package", "ZPKG", out_arg, "--backend", "rfc"],
         CONFIG_WRITE_OFF,
         directory.path(),
@@ -703,6 +759,7 @@ fn export_command_falls_back_to_rfc_when_adt_cannot_connect() {
     };
 
     let exit = go(
+        "export",
         &["--package", "ZPKG", out_arg],
         CONFIG_WRITE_OFF,
         directory.path(),
@@ -735,6 +792,7 @@ fn export_command_reports_the_warnings_of_a_renewed_session() {
     fake.adt_close_fails.push_back(true);
 
     let exit = go(
+        "export",
         &["--package", "ZPKG", out_arg],
         CONFIG_ADT,
         directory.path(),
@@ -975,4 +1033,198 @@ fn export_command_with_runner_class_stayed_under_a_stop_exits_1() {
     );
     assert_eq!(sap.borrow().classes.len(), 1, "the class stays");
     assert_eq!(fake.rfc_opened, 0);
+}
+
+#[test]
+fn drift_command_with_runner_compares_and_pulls_a_ddic_object() {
+    let (directory, out) = temp_out();
+    let folder = export_runner_folder(&["ZDTEL"], directory.path(), &out, CONFIG_ADT);
+    old_dtel(&folder);
+
+    let sap = runner_sap(true);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), Vec::new(), &sap);
+    let exit = drift_command(
+        &["--runner", "--pull"],
+        &folder,
+        CONFIG_ADT,
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(runner_creates(&sap), 1);
+    assert_eq!(exit.stdout, "PULLED DTEL ZDTEL\nDRIFT: 0 OK, 1 PULLED");
+    assert_eq!(
+        fs::read(folder.join("zdtel.dtel.xml")).unwrap(),
+        DTEL_XML.as_bytes()
+    );
+    let saved = manifest::parse(&fs::read(folder.join(FILE)).unwrap()).unwrap();
+    assert_eq!(saved.objects["DTEL ZDTEL"].hash, DTEL_HASH);
+}
+
+#[test]
+fn drift_command_with_runner_is_stop_on_a_write_off_connection() {
+    let (directory, out) = temp_out();
+    let mut fake = Fake::default();
+    let exit = drift_command(
+        &["--runner"],
+        &out,
+        CONFIG_WRITE_OFF,
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!((exit.code, exit.stdout.as_str()), (2, ""));
+    assert_eq!(
+        exit.stderr,
+        "STOP: drift --runner is refused for DEV_100 (policy write: off)"
+    );
+    assert_eq!(fake.calls.get(), 0, "a Factories call was made");
+}
+
+#[test]
+fn drift_command_with_runner_exits_1_when_a_class_stayed_and_130_after_a_signal() {
+    let (directory, out) = temp_out();
+    let folder = export_runner_folder(&["ZDTEL"], directory.path(), &out, CONFIG_ADT);
+    let sap = runner_sap(true);
+    sap.borrow_mut().failing_deletes = 100;
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), Vec::new(), &sap);
+    let exit = drift_command(
+        &["--runner"],
+        &folder,
+        CONFIG_ADT,
+        directory.path(),
+        &mut fake,
+    );
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(sap.borrow().classes.len(), 1, "the class stays");
+
+    let (directory, out) = temp_out();
+    let folder = export_runner_folder(&["ZDTEL"], directory.path(), &out, CONFIG_ADT);
+    old_dtel(&folder);
+    let before = fs::read(folder.join("zdtel.dtel.xml")).unwrap();
+    let manifest_before = fs::read(folder.join(FILE)).unwrap();
+    let sap = runner_sap(true);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), Vec::new(), &sap);
+    fake.ctl.signal_on_delete = true;
+    let exit = drift_command(
+        &["--runner", "--pull"],
+        &folder,
+        CONFIG_ADT,
+        directory.path(),
+        &mut fake,
+    );
+    assert_eq!(exit.code, 130, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "SAP DTEL ZDTEL\nDRIFT: 0 OK, 1 SAP");
+    assert!(!exit.stdout.contains("PULLED"));
+    assert_eq!(fs::read(folder.join("zdtel.dtel.xml")).unwrap(), before);
+    assert_eq!(fs::read(folder.join(FILE)).unwrap(), manifest_before);
+}
+
+#[test]
+fn drift_command_with_runner_falls_back_to_rfc_on_a_stateless_session() {
+    let (directory, out) = temp_out();
+    let folder = export_runner_folder(&["ZDTEL"], directory.path(), &out, CONFIG_ADT);
+
+    let sap = runner_sap(false);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), dtels(&["ZDTEL"]), &sap);
+    let exit = drift_command(
+        &["--runner"],
+        &folder,
+        CONFIG_ADT_RFC,
+        directory.path(),
+        &mut fake,
+    );
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "DRIFT: 1 OK");
+    assert_eq!(fake.rfc_opened, 1);
+    assert!(
+        exit.stderr.contains("falling back to RFC SADT"),
+        "{}",
+        exit.stderr
+    );
+
+    let sap = runner_sap(false);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), Vec::new(), &sap);
+    let exit = drift_command(
+        &["--runner", "--backend", "adt"],
+        &folder,
+        CONFIG_ADT_RFC,
+        directory.path(),
+        &mut fake,
+    );
+    assert_eq!((exit.code, fake.rfc_opened), (2, 0), "{}", exit.stderr);
+    assert_eq!(exit.stderr, format!("STOP: {STATELESS}"));
+
+    let sap = runner_sap(false);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), Vec::new(), &sap);
+    let exit = drift_command(
+        &["--runner"],
+        &folder,
+        CONFIG_ADT,
+        directory.path(),
+        &mut fake,
+    );
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert_eq!(
+        exit.stderr,
+        "STOP: read DTEL needs a stateful ADT session or the RFC path"
+    );
+}
+
+#[test]
+fn drift_command_with_runner_falls_back_to_rfc_on_presend_only_without_class_or_signal() {
+    let (directory, out) = temp_out();
+    let folder = export_runner_folder(&["ZDTEL"], directory.path(), &out, CONFIG_ADT);
+    let sap = runner_sap(true);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), dtels(&["ZDTEL"]), &sap);
+    fake.ctl.next_open.set(2);
+    let exit = drift_command(
+        &["--runner"],
+        &folder,
+        CONFIG_ADT_RFC,
+        directory.path(),
+        &mut fake,
+    );
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "DRIFT: 1 OK");
+    assert_eq!(fake.rfc_opened, 1, "the compare repeats once over RFC");
+    assert!(
+        exit.stderr.contains("falling back to RFC SADT"),
+        "{}",
+        exit.stderr
+    );
+
+    let (directory, out) = temp_out();
+    let folder = export_runner_folder(&["ZDTEL_A", "ZDTEL_B"], directory.path(), &out, CONFIG_ADT);
+    let sap = runner_sap(true);
+    sap.borrow_mut().failing_deletes = 100;
+    let mut fake = runner_fake(dtels(&["ZDTEL_A", "ZDTEL_B"]), Vec::new(), &sap);
+    fake.ctl.fail_after_post.set(true);
+    let exit = drift_command(
+        &["--runner"],
+        &folder,
+        CONFIG_ADT_RFC,
+        directory.path(),
+        &mut fake,
+    );
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(fake.rfc_opened, 0, "RFC is not opened");
+    assert_eq!(sap.borrow().classes.len(), 1, "the class stays");
+
+    let (directory, out) = temp_out();
+    let folder = export_runner_folder(&["ZDTEL"], directory.path(), &out, CONFIG_ADT);
+    let sap = runner_sap(true);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), dtels(&["ZDTEL"]), &sap);
+    fake.ctl.next_open.set(3);
+    let exit = drift_command(
+        &["--runner"],
+        &folder,
+        CONFIG_ADT_RFC,
+        directory.path(),
+        &mut fake,
+    );
+    assert_eq!(exit.code, 130, "{}", exit.stderr);
+    assert_eq!(fake.rfc_opened, 0, "RFC is not opened");
+    assert!(sap.borrow().classes.is_empty());
 }

@@ -1,4 +1,4 @@
-Compares a package export folder with the live system; it writes nothing in SAP
+Compares a package export folder with the live system; --runner also compares DDIC objects and text pools
 
 Usage: abapreach drift [OPTIONS] --conn <CONN> <DIR>
 
@@ -7,6 +7,7 @@ Arguments:
 
 Options:
       --pull               Writes the live source into each file whose object changed only in SAP
+      --runner             Reads DDIC objects and text pools through one temporary class in $TMP, which it creates and removes
       --backend <BACKEND>  [possible values: adt, rfc]
       --conn <CONN>        
   -h, --help               Print help

@@ -224,7 +224,7 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
-    /// Compares a package export folder with the live system; it writes nothing in SAP
+    /// Compares a package export folder with the live system; --runner also compares DDIC objects and text pools
     Drift {
         /// The export folder of one package
         dir: PathBuf,
@@ -232,6 +232,10 @@ pub enum Command {
         /// Writes the live source into each file whose object changed only in SAP
         #[arg(long)]
         pull: bool,
+
+        /// Reads DDIC objects and text pools through one temporary class in $TMP, which it creates and removes
+        #[arg(long)]
+        runner: bool,
 
         #[arg(long)]
         backend: Option<Backend>,

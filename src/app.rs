@@ -1343,8 +1343,8 @@ fn write_off_refusal(command: &Command) -> Option<String> {
             RunKind::Prog | RunKind::Snippet => Some(format!("run {}", kind.token())),
         },
         Command::Export { runner, .. } => runner.then(|| "export --runner".to_owned()),
+        Command::Drift { runner, .. } => runner.then(|| "drift --runner".to_owned()),
         Command::Check { .. }
-        | Command::Drift { .. }
         | Command::ReadTable { .. }
         | Command::Sql { .. }
         | Command::Search { .. }
@@ -1794,7 +1794,35 @@ fn execute(
                         // A failed close of the export session is only a note.
                         let warnings: Vec<String> = session.warnings().to_vec();
                         let note = end_session(&mut session);
-                        let attempt = runner_export_attempt(result, connection, pinned);
+                        let export::RunnerExport {
+                            exported,
+                            notes,
+                            class_left,
+                            interrupted,
+                        } = result;
+                        let attempt = runner_attempt(
+                            exported,
+                            notes,
+                            class_left,
+                            interrupted,
+                            connection,
+                            pinned,
+                            |exported| {
+                                let report = export::report(&exported);
+
+                                Attempt {
+                                    outcome: Outcome {
+                                        status: None,
+                                        exit: i32::from(!exported.passed),
+                                        stdout: report.lines.join("\n"),
+                                        stderr: report.warnings.join("\n"),
+                                    },
+                                    failure: None,
+                                    fallback_allowed: false,
+                                    detail: None,
+                                }
+                            },
+                        );
 
                         return warnings
                             .into_iter()
@@ -1862,7 +1890,11 @@ fn execute(
             )
         }
         Command::Drift {
-            dir, pull, backend, ..
+            dir,
+            pull,
+            runner,
+            backend,
+            ..
         } => {
             let manifest = match drift::load(&dir) {
                 Ok(manifest) => manifest,
@@ -1875,6 +1907,7 @@ fn execute(
                 ));
             }
             let shared = SharedFactories::new(factories);
+            let pinned = backend.is_some();
 
             route(
                 OperationKind::Drift,
@@ -1882,7 +1915,80 @@ fn execute(
                 false,
                 connection,
                 &mut shared.lend(),
-                |transport, selection, _, fresh| {
+                |transport, selection, cancel, fresh| {
+                    if runner {
+                        let shared_fresh = RefCell::new(fresh);
+                        let mut open = || {
+                            let mut guard = shared_fresh.borrow_mut();
+                            (**guard)()
+                        };
+                        let mut runner_open = || {
+                            let mut guard = shared_fresh.borrow_mut();
+                            (**guard)()
+                        };
+                        let mut session = RenewingSession::new(transport, &mut open);
+                        let result = with_master_logon(selection, connection, &shared, |logon| {
+                            drift::compare_with_runner(
+                                &mut session,
+                                &dir,
+                                manifest.clone(),
+                                logon,
+                                &connection.policies,
+                                connection,
+                                selection.backend,
+                                &mut runner_open,
+                                cancel,
+                                announce_on_stderr,
+                            )
+                        });
+
+                        // A failed close of the drift session is only a note.
+                        let warnings: Vec<String> = session.warnings().to_vec();
+                        let note = end_session(&mut session);
+                        let drift::RunnerCompare {
+                            compared,
+                            notes,
+                            class_left,
+                            interrupted,
+                        } = result;
+                        let attempt = runner_attempt(
+                            compared.map_err(ExportError::Collect),
+                            notes,
+                            class_left,
+                            interrupted,
+                            connection,
+                            pinned,
+                            |mut compared| {
+                                if pull && !interrupted {
+                                    drift::pull(&dir, &mut compared);
+                                }
+                                let report = drift::report(
+                                    &compared.manifest,
+                                    &compared.rows,
+                                    &compared.live.other,
+                                    compared.live.groups,
+                                );
+
+                                Attempt {
+                                    outcome: Outcome {
+                                        status: None,
+                                        exit: i32::from(!report.passed),
+                                        stdout: report.lines.join("\n"),
+                                        stderr: compared.live.warnings.join("\n"),
+                                    },
+                                    failure: None,
+                                    fallback_allowed: false,
+                                    detail: None,
+                                }
+                            },
+                        );
+
+                        return warnings
+                            .into_iter()
+                            .fold(attempt, |attempt, line| attempt.noted(Some(line)))
+                            .noted(note);
+                    }
+
                     let mut open = || fresh();
                     let mut session = RenewingSession::new(transport, &mut open);
                     let read = with_master_logon(selection, connection, &shared, |logon| {
@@ -3396,35 +3502,22 @@ fn delete_with_extension(
     )
 }
 
-/// One attempt of `export --runner`: the outcome, the reader notes, the exit rule and the
-/// fallback gates.
-fn runner_export_attempt(
-    result: export::RunnerExport,
+/// One attempt of a command that reads through the runner reader (`export --runner` and
+/// `drift --runner`): the outcome built from a returned value or the failure mapping, then the
+/// fallback gates, the `W:` notes of the reader and the exit order (130 after a signal, else 1
+/// when a class stayed, else the outcome).
+#[allow(clippy::too_many_arguments)]
+fn runner_attempt<T>(
+    result: Result<T, ExportError>,
+    notes: Vec<String>,
+    class_left: bool,
+    interrupted: bool,
     connection: &Connection,
     pinned: bool,
+    finish: impl FnOnce(T) -> Attempt,
 ) -> Attempt {
-    let export::RunnerExport {
-        exported,
-        notes,
-        class_left,
-        interrupted,
-    } = result;
-    let mut attempt = match exported {
-        Ok(exported) => {
-            let report = export::report(&exported);
-
-            Attempt {
-                outcome: Outcome {
-                    status: None,
-                    exit: i32::from(!exported.passed),
-                    stdout: report.lines.join("\n"),
-                    stderr: report.warnings.join("\n"),
-                },
-                failure: None,
-                fallback_allowed: false,
-                detail: None,
-            }
-        }
+    let mut attempt = match result {
+        Ok(value) => finish(value),
         Err(ExportError::Folder(message)) => stop_attempt(&message),
         Err(ExportError::Collect(CollectError::List(error))) => match error {
             CheckError::Stop(message) => stop_attempt(&message),
