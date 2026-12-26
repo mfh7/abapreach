@@ -166,7 +166,7 @@ fn check_duplicates(value: &Json) -> Result<(), String> {
     }
     Ok(())
 }
-fn check_parameter_type(parameter: &TypedParameter) -> Result<(), String> {
+pub(crate) fn check_parameter_type(parameter: &TypedParameter) -> Result<(), String> {
     let name = &parameter.name;
     if matches!(parameter.abap_type, OtherType(_)) {
         return Err(format!("parameter {name} has an unsupported type"));
