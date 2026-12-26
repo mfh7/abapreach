@@ -49,9 +49,10 @@ The other keys of the file are omitted here. Add the server entries as described
 
 `abap_locks` and `abap_transport_log` are read tools listed in every mode. `abap_locks` works as on
 the CLI and needs RFC. Under `mcp_write: off`, a call to `abap_transport_log` is refused because it
-needs a temporary class. Observed: the tool list shows `abap_read_source`, `abap_read_table`,
-`abap_inactive`, `abap_sql`, `abap_search`, `abap_where_used`, `abap_dumps`, `abap_dump` and
-`abap_ping` (and `abap_run` and `abap_aunit` where `mcp_run` allows them).
+needs a temporary class. Under `off` the tool list shows `abap_read_source`, `abap_read_table`,
+`abap_inactive`, `abap_sql`, `abap_search`, `abap_where_used`, `abap_dumps`, `abap_dump`,
+`abap_ping`, `abap_locks` and `abap_transport_log` (and `abap_run` and `abap_aunit` where
+`mcp_run` allows them).
 
 - A `plan_token` is single-use and lives 15 minutes (`TOKEN_LIFETIME`). A token is also
   burned when its write is declined, times out or is cancelled.

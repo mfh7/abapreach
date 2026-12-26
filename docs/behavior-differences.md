@@ -300,6 +300,27 @@ On the 7.50 system, a 0.19.1 build from before rc.1 ran the inactive-only includ
 directory entry steps once on a leftover runner class. `PROG --remains` has not run on the
 7.50 system.
 
+### 20. Package export and drift use their own folder, manifest and statuses (0.20.0)
+
+ABAPReach writes an export into `DIR/<package>` with lower-case names and `/` written as `#`,
+using the file names listed in [Export a package](getting-started.md#export-a-package). The folder
+layout and the file names differ from the reference tooling's export. The manifest is ABAPReach's
+new `.abapreach-export.json`, and `.rfc-export.json` is not read: `drift` on a folder that holds
+only `.rfc-export.json` stops because its manifest is missing.
+
+Function module files are in the ADT server-rendered format, as in difference 2, not the
+reference tooling's `*"` header format. `export` writes the DDIC objects `DTEL`, `DOMA`, `TABL`
+and `TTYP` and text pools only with `--runner`; without it they are skipped with
+`not read (export without --runner)`. `--runner` reads them through one temporary class in `$TMP`,
+so the system must allow repository changes and the user needs developer authorization. `DDLS`
+and `ENHO` objects are not exported; they count under `SKIPPED <TYPE> <n>: no read for this type`.
+
+`drift` adds the `UNCHECKED` row that the reference tooling does not print: a manifest entry that
+the run could not read live, such as a DDIC object or text pool in a folder exported with
+`--runner` and compared without it, prints `UNCHECKED <key>`. `drift --pull` writes the live
+source into each `SAP` file and its hash into the manifest, and adds no `pulled_at` field.
+Matrix: not exercised.
+
 ## `create PROG` grammar (0.15.0)
 
 The 0.15.0 grammar covers the create and delete cases of the reference test suite

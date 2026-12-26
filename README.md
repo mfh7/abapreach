@@ -184,14 +184,16 @@ runs over ADT HTTP only, and `locks`, which runs over RFC only.
 | `locks` | no | ✓ | RFC only |
 | `status` ⁷ | ✓ | ✓ | `--backend adt\|rfc` pins the object read |
 | `transport-log` ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
+| `export`, `drift` ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
 | `dumps`, `dump` ⁶, `ping` | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `doctor` | probes it | probes it | every configured path |
-| MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read --version`, `check`, `create TR`, `delete TEXT`, `doctor`, `status`, `fields` |
+| MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read --version`, `check`, `create TR`, `delete TEXT`, `doctor`, `status`, `fields`, `export`, `drift` |
 
 ¹ DDIC, `TRAN`, `TEXT` and `transport-log` operations use a runner: a temporary helper
-class ABAPReach creates in SAP in `$TMP` to run one step, then removes. `read TRAN` reads
-through the data preview first and creates the class only when the preview is refused; a
-read by preview creates no class and prints no `RUNNER:` line. Nothing is installed on the
+class ABAPReach creates in SAP in `$TMP` to run one step, then removes. `export --runner` and
+`drift --runner` use one temporary class for the DDIC objects and text pools they read.
+`read TRAN` reads through the data preview first and creates the class only when the preview is
+refused; a read by preview creates no class and prints no `RUNNER:` line. Nothing is installed on the
 SAP system, but the user needs developer authorization for that class, and the system must
 allow repository changes. The CLI also deploys, creates and deletes `TEXT`.
 See [Deploy safety: DDIC and TRAN](docs/deploy-safety.md#ddic-and-tran).
@@ -415,9 +417,10 @@ receives differs from the configured one.
 
 In 0.20.0: own locks (`locks` and `abap_locks`), `status`, `transport-log` and
 `abap_transport_log`, `fields`, `--backend` on `read-table`, `sql`, `search` and `where-used`,
-`read --no-write`, and a data-preview read of `TRAN`. `unlock` is not built.
+`read --no-write`, a data-preview read of `TRAN`, package export and drift (`export`, `drift`),
+and the transport gate `gate`. `gate` does not run ATC or ABAP Unit yet. `unlock` is not built.
 Planned for 0.20.0: message classes. Later, on the way to 1.0.0 (among others): CDS and
-enhancements; restore; ATC and a transport gate; export and drift.
+enhancements; restore; ATC.
 
 The full milestone list, with the path each feature uses, is in
 [docs/roadmap.md](docs/roadmap.md); what changed in each release is in the
@@ -441,6 +444,9 @@ abapreach create TR --text '<description>' --conn <id> (--package <pkg> | --cust
 abapreach delete TYPE:NAME... [--remains] [--simulate] [--tr <request>] [--owner PROG|CLAS|FUGR]
     --plan <FILE> --conn <SID>_<client>
 abapreach check <DIR> [--map <FILE>] [--backend adt|rfc] --conn <SID>_<client>
+abapreach export --package <PACKAGE> <DIR> [--force] [--no-text] [--runner] [--backend adt|rfc]
+    --conn <SID>_<client>
+abapreach drift <DIR> [--pull] [--runner] [--backend adt|rfc] --conn <SID>_<client>
 abapreach run CLAS|PROG|SNIPPET <NAME|FILE> [--simulate] [--plan <FILE>] [--param NAME=VALUE]...
     [--variant <V>] [--alv on|off] [--alv-columns visible|all] [--allow-standard] [--timeout <s>]
     [--max-output <bytes>] [--backend adt|rfc] --conn <SID>_<client>

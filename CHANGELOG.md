@@ -46,9 +46,27 @@ internal repository where that implementation was developed. See the
   `FIELDNAME|KEY|DATATYPE|LENG|DECIMALS|DESCRIPTION`. Descriptions come from the English texts
   only, and rows whose name starts with `.` are left out. CLI only. See
   [Read a table and delete objects](docs/getting-started.md#read-a-table-and-delete-objects).
-- An `I:` hint on stderr after a run that ends `RUN_UNKNOWN`, or an unsettled `create` or `deploy`
-  of a DDIC object, `TRAN` or `TEXT`, names `status` (when there is an object), `locks` and
-  `dumps`. See
+- `abapreach export --package <PACKAGE> <DIR> [--force] [--no-text] [--runner] [--backend adt|rfc]`
+  writes one package into `DIR/<package>`: programs and includes, interfaces, classes with their
+  local includes, the function modules of its function groups in the ADT format, and message
+  classes. With `--runner` it also writes the DDIC types `DTEL`, `DOMA`, `TABL` and `TTYP` and text
+  pools of programs, classes and function groups through one temporary class in `$TMP`;
+  `--no-text` leaves the pools out. Subpackages, function group includes and other types are not
+  exported. The manifest `.abapreach-export.json` holds one hash per file. An existing folder is a
+  `STOP` unless `--force`; old files stay. Without `--runner` DDIC objects and text pools are
+  skipped as not read. CLI only. See [Export a package](docs/getting-started.md#export-a-package).
+- `abapreach drift <DIR> [--pull] [--runner] [--backend adt|rfc]` compares an export folder with the
+  live package and prints lines only for rows that are not `OK`, then the `SKIPPED` lines and
+  `DRIFT: <n> OK, ...`. Without `--runner`, DDIC objects and text pools in a folder exported with
+  `--runner` print `UNCHECKED`. `--runner` reads only the DDIC and text entries that the manifest
+  holds as files. `--pull` writes the live source into each `SAP` file and its new hash into the
+  manifest, and prints `PULLED`. A missing or unreadable manifest, or one from another
+  connection, is a `STOP` before any connection. Exit 0 when every row is `OK` or `PULLED`, 1
+  otherwise or on `ERROR`, 2 on a `STOP`. CLI only. See
+  [Compare an export with the system](docs/getting-started.md#compare-an-export-with-the-system).
+- An `I:` hint on stderr after a run that ends `RUN_UNKNOWN`, an unsettled `TRAN` create, or an
+  unsettled `create` or `deploy` of a DDIC object or `TEXT`, names `status` (when there is an
+  object), `locks` and `dumps`. See
   [Locks and object status](docs/getting-started.md#locks-and-object-status).
 - `read-table`, `sql`, `search` and `where-used` take `--backend adt|rfc`; a pinned backend does
   not fall back. See [Ping the system](docs/getting-started.md#ping-the-system).
@@ -74,6 +92,10 @@ internal repository where that implementation was developed. See the
   `mcp_write` `token` or `confirm` and `write` `on`.
 
 ### Changed
+- `check` checks an empty class include as the one comment line `*` and leaves the file on disk
+  as it is. An empty main source still prints `UNCHECKED <file>: source file is empty`, and
+  `deploy` still refuses an empty file. See
+  [Check a directory](docs/getting-started.md#check-a-directory).
 - A refused `--base` on the CLI now ends its `STOP` line with
   ` (--base takes the hash that read prints, not the sha256 of a file)`, and `deploy --help` says
   that `--base` takes the `hash` line that `read` prints, not the sha256 of a file. The message of

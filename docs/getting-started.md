@@ -381,6 +381,7 @@ prints `STOP: <command> is refused for <conn> (policy write: off)`, and exits 2:
 - `delete` without `--simulate` or with `--remains`.
 - `activate` without `--simulate`.
 - `transport-log`.
+- `export --runner` and `drift --runner`.
 - `read` of `DTEL`, `DOMA`, `TABL`, `TTYP`, `TEXT` and extension types.
 - `run PROG` and `run SNIPPET`, also with `--simulate`.
 
@@ -392,8 +393,9 @@ The command line still allows these commands with `write: off`:
 - `delete --simulate` without `--remains`, but only for rows of `PROG`, `FUGR`, `FUNC`, `CLAS`,
   `INTF` or `TR`. Rows of `DTEL`, `DOMA`, `TABL`, `TTYP`, `TRAN`, `TEXT` or an extension type are
   refused.
-- Reads, including `read TRAN`, which reads through data preview. If the preview is refused, the
-  read stops instead of using a temporary class.
+- Reads of every other type, including `read TRAN`, which reads through data preview. If the
+  preview is refused, the read stops instead of using a temporary class.
+- `export` and `drift` without `--runner`, which write nothing in SAP.
 
 `run CLAS` and `aunit` stay under their own policies. They run code, and that code can change data.
 
@@ -810,7 +812,7 @@ command leaves all files for its object unchecked so SAP does not check a class 
 | Reason before sending a request | When it applies |
 | :--- | :--- |
 | `cannot read: <error>` | ABAPReach could not read a file matched by an abapGit name or a map entry as UTF-8. |
-| `source file is empty` | Nothing remains after normalizing the source. |
+| `source file is empty` | Nothing remains after normalizing a main source. An empty class include is checked as the one comment line `*`, and the file on disk is left as it is. |
 | `line <n> length <length> > 255 characters (no automatic wrap)` | A line exceeds 255 characters after removing its trailing carriage return and spaces. |
 | `same object file as <path>` | Another file maps to the same source or include. |
 | `<path> of the same object is not checked` | Another file for this object cannot be sent. |
@@ -885,6 +887,159 @@ again. An abrupt kill before cleanup prints no results and may leave a session o
 go at the same time: each uses its own session if needed and takes no lock.
 Beyond the source line and reply limits above, the command sets no limit on file count or tree size.
 The MCP server has no `check` tool.
+
+## Export a package
+
+`export` writes the objects of one package into a local folder. It is available on the command
+line only; there is no MCP tool for it.
+
+```sh
+abapreach export --package ZPROJECT ./export --conn A4H_001
+abapreach export --package ZPROJECT ./export --runner --conn A4H_001
+```
+
+`<DIR>` is the parent directory: the export goes into `DIR/<package>`, with the package name in
+lower case and `/` written as `#`. An existing `DIR/<package>` folder stops with exit 2 before any
+connection unless you add `--force`. With `--force` an existing path must be a directory. Old
+files stay. A file that the old manifest names and the new run does not write is listed in one
+`W:` line on stderr. A file that no manifest names is not listed by name. An unreadable old
+manifest also gives one `W:` line, without listing files by name.
+
+`export` reads these objects:
+
+- `PROG`, including program includes
+- `INTF`
+- `CLAS`, with its local includes (`CCDEF`, `CCIMP`, `CCMAC`, `CCAU`)
+- the function modules (`FUNC`) of the package's function groups, in the ADT format
+- message classes (`MSAG`)
+
+With `--runner` it also reads the DDIC types `DTEL`, `DOMA`, `TABL` and `TTYP`, and the text
+pools of the package's programs, classes and function groups. `--no-text` leaves the text pools
+out. Subpackages, function group includes and all other types are not exported. The object list
+comes from tables `TDEVC`, `TADIR` and `TFDIR` through the data preview. An unknown package, or a
+connection policy that denies one of those tables, is a `STOP` with exit 2.
+
+The files in the folder are:
+
+| Object | File name |
+| :--- | :--- |
+| Program (`PROG`) | `<name>.prog.abap` |
+| Interface (`INTF`) | `<name>.intf.abap` |
+| Class (`CLAS`) | `<name>.clas.abap` |
+| Class include `CCDEF` | `<name>.clas.locals_def.abap` |
+| Class include `CCIMP` | `<name>.clas.locals_imp.abap` |
+| Class include `CCMAC` | `<name>.clas.macros.abap` |
+| Class include `CCAU` | `<name>.clas.testclasses.abap` |
+| Function module (`FUNC`) | `<group>.fugr.<name>.abap` |
+| Message class (`MSAG`) | `<name>.msag.xml` |
+| `DTEL`, `DOMA`, `TABL`, `TTYP` | `<name>.dtel.xml`, `<name>.doma.xml`, `<name>.tabl.xml`, `<name>.ttyp.xml` |
+| Text pool of `PROG`, `CLAS` or `FUGR` | `<name>.prog.text.xml`, `<name>.clas.text.xml`, `<name>.fugr.text.xml` |
+
+Names are lower case and `/` in a name is written as `#`. The folder also holds
+`.abapreach-export.json`, the manifest, with one entry and hash for each written file, the
+connection and package, and the failed and skipped entries. `check DIR/<package>` checks the
+`.abap` files in the folder; it ignores the manifest and the XML files.
+
+Without `--runner`, neither `export` nor `drift` writes to SAP, and both stay allowed on a
+connection with `write: off`. With `--runner`, the DDIC objects and text pools are read through
+one temporary class in `$TMP` that the command creates and removes; when the package has nothing
+to read through it, no class is created. The system must allow repository changes and the user
+needs developer authorization for that class. On a connection with `write: off`,
+`export --runner` is refused before any connection opens:
+`STOP: export --runner is refused for <conn> (policy write: off)`.
+
+The command prints one `FAILED <key>: <reason>` line for each object that failed and one
+`SKIPPED` line for each group of entries it did not read:
+
+- `SKIPPED <TYPE> <n>: not read (export without --runner)` for DDIC objects, and for text pools
+  unless `--no-text`, when `--runner` is not given.
+- `SKIPPED <TYPE> <n>: no read for this type` for repository types the export does not read.
+- `SKIPPED FUGR <n>: function group includes are not exported` when the package has function
+  groups.
+
+The last line is `SUMMARY: <n> files, <f> failed, <s> skipped, folder <DIR>/<package>`. A failed
+object does not stop the rest: the other files and the manifest are written. A failed listing, a
+refused logon of the run or a lost connection writes no file and no manifest. A refused logon in
+the master language of a message class is only a `FAILED` line for that class; the other files
+are still written and the run exits 1.
+
+A message class file holds the master language only. Translations, long texts and
+self-explanatory flags are not in it; `read MSAG` counts them. When the export writes a message
+class, stderr has the warning
+`W: the files hold the master language only; translations, long texts and self-explanatory flags are not in them; read MSAG counts them`.
+
+DDIC texts and text pools are in the logon language. Over ADT HTTP no `sap-language` parameter is
+sent, so SAP uses the logon user's default language. Over RFC SADT the logon uses the connection's
+`lang`, which defaults to `EN`. When the export writes a DDIC object or a text pool, stderr has
+the warning `W: DDIC texts and text pools are in the logon language only`. Use the same backend
+for `export` and `drift`: the two paths can return different languages, and the files and their
+hashes then differ.
+
+Without `--backend`, the command uses ADT HTTP first when that path is configured and RFC SADT
+when ADT HTTP cannot connect; an RFC-only connection runs on RFC SADT. `--backend adt|rfc` pins
+one path, and a pinned path never falls back. Exit is 0 when no object failed, 1 when an object
+failed or the run ended in `ERROR`, and 2 on a `STOP`.
+
+With `--runner`, a signal gives exit 130. Otherwise the exit is 1 when the temporary class stayed
+in SAP, as `RUNNER_LEFTOVER` reports, and else the normal exit above. On an ADT HTTP session that
+keeps no state, an unpinned run with RFC configured repeats the whole run over RFC; otherwise the
+run ends with `STOP`. The exit order above still applies: 130 after a signal, 1 when a class
+stayed, else 2. The command does not switch to RFC after a signal or when a class stayed.
+
+## Compare an export with the system
+
+`drift` compares an export folder with the live package and prints what changed. It is available
+on the command line only; there is no MCP tool for it.
+
+```sh
+abapreach drift ./export/zproject --conn A4H_001
+abapreach drift ./export/zproject --pull --runner --conn A4H_001
+```
+
+`<DIR>` is the package folder itself, `DIR/<package>`, not its parent. A missing or unreadable
+manifest, or a manifest from another connection, is a `STOP` with exit 2 before any connection
+opens. `drift` lists the package again and reads each object. It compares the live source, the
+hash in the manifest and the file on disk. It prints a line only for rows that are not `OK`:
+
+- `SAP <key>`: changed in SAP only.
+- `LOCAL <key>`: changed in the file only.
+- `BOTH <key>`: changed on both sides; `BOTH <key> (same content)` when SAP and the file agree.
+- `NEW-SAP <key>`: in SAP but not in the manifest.
+- `MISSING-SAP <key>`: in the manifest but gone from SAP.
+- `MISSING-LOCAL <key>`: the file that the manifest names is gone.
+- `ERROR <key>: <reason>`: the entry failed at export (`failed during export: <reason>`), the
+  read or comparison failed, or a `--pull` write failed for it.
+- `UNCHECKED <key>`: the entry was not read live.
+- `PULLED <key>`: `--pull` wrote the live source into the file.
+
+After the rows come the same `SKIPPED` lines as in an export, then the summary
+`DRIFT: <n> OK, ...` with the counts of the other statuses that occur.
+
+Without `--runner`, `drift` reads only source objects and message classes. On a folder exported
+with `--runner`, each exported DDIC object and text pool that is still in SAP and still on disk
+prints `UNCHECKED <key>`, so the exit is 1. One that is gone from SAP (for a text pool, its owner
+is gone) is `MISSING-SAP`. A deleted file of an object still in SAP is `MISSING-LOCAL`.
+
+`--runner` reads only the DDIC and text entries that the manifest holds as files, through one
+temporary class in `$TMP` when there are such entries. An entry that the export skipped is never
+compared, so export with `--runner` first when you want drift to compare DDIC objects and text
+pools. A DDIC object that is new in SAP is `NEW-SAP`, with or without `--runner`, and is not
+read. A text pool that is new in SAP is never `NEW-SAP`.
+
+`--pull` writes the live source into each file whose row is `SAP` and its new hash into the
+manifest, and prints `PULLED <key>`. It changes nothing else. With `--runner`, a signal stops the
+run before any file changes.
+
+`drift` uses the same backends, runner rules and language rules as `export`. Without `--runner` it
+writes nothing in SAP and stays allowed on a connection with `write: off`. With `--runner` it
+uses one temporary class in `$TMP` and is refused on a connection with `write: off` before any
+connection opens: `STOP: drift --runner is refused for <conn> (policy write: off)`. With
+`--runner`, a signal gives exit 130, else 1 when the class stayed (`RUNNER_LEFTOVER`), else the
+normal exit. On an ADT HTTP session that keeps no state, an unpinned run with RFC configured
+repeats the whole run over RFC; otherwise the run ends with `STOP`, with exit 2 unless a signal
+or a stayed class gives 130 or 1. There is no switch to RFC after a signal or when a class
+stayed. Exit is 0 when every row is `OK` or `PULLED`, 1 otherwise or on `ERROR`, and 2 on a
+`STOP`.
 
 ## Other source objects
 
@@ -1394,13 +1549,13 @@ whatever `--backend` says: without an RFC connection or when the RFC call fails,
 it is 0. A connection without RFC therefore never ends `status` with 0. There is no MCP tool for
 `status`.
 
-After a run that ends `RUN_UNKNOWN`, or an unsettled `create` or `deploy` of a DDIC object, `TRAN`
-or `TEXT`, an `I:` line on stderr names the checks to run:
+After a run that ends `RUN_UNKNOWN`, an unsettled `TRAN` create, or an unsettled `create` or
+`deploy` of a DDIC object or `TEXT`, an `I:` line on stderr names the checks to run:
 `I: check with abapreach status <KIND> <NAME> --conn <id>, abapreach locks --conn <id> and abapreach dumps --conn <id>`.
 When there is no object to name, the line names only `locks` and `dumps`:
 `I: check with abapreach locks --conn <id> and abapreach dumps --conn <id>`. That happens for a
-`TRAN` or `TEXT` create or deploy, and for a report or snippet run whose temporary class is not
-named.
+`TRAN` create or a `TEXT` create or deploy, and for a report or snippet run whose temporary class
+is not named. `TRAN` has no deploy.
 
 ## Short dumps
 
@@ -1480,9 +1635,11 @@ reaches. A line with no value on a path is left out.
 
 `read-table`, `sql`, `search`, `where-used`, `fields`, `status` and `transport-log` take
 `--backend adt|rfc`; a pinned backend never falls back. `delete` does not accept `--backend`. When
-both paths are configured and no backend is pinned, these commands start on ADT HTTP and move to
-RFC only if a request has not been sent. For `status`, `--backend` pins the object read only; the
-lock lines always need RFC. `doctor` probes every configured path.
+both paths are configured and no backend is pinned, the commands start on ADT HTTP and move to
+RFC when ADT HTTP cannot be reached; `transport-log` also moves when the ADT HTTP session keeps
+no state. In both cases nothing has been written, and a run that was sent is never repeated. For
+`status`, `--backend` pins the object read only; the lock lines always need RFC. `doctor` probes
+every configured path.
 
 | | ADT HTTP | RFC |
 | :--- | :--- | :--- |
