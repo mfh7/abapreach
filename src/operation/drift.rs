@@ -3,12 +3,19 @@
 //! file and its hash to the manifest. The statuses are `OK`, `SAP`, `LOCAL`, `BOTH`, `NEW-SAP`,
 //! `MISSING-SAP`, `MISSING-LOCAL`, `ERROR`, `UNCHECKED` and `PULLED`. `load` reads the manifest of
 //! one export folder, and `compare` reads the package live and hashes every file the manifest
-//! names. No function here sends a request or runs a command.
+//! names. Only `compare` and `compare_with_runner` send requests; no function here runs a command.
 
+use crate::backend::BackendKind;
+use crate::cli::Owner;
+use crate::config::Connection;
 use crate::hash::{local_source_lines, source_hash};
-use crate::operation::export::{self, CollectError, Collected, MasterLogon};
+use crate::operation::delete_adt::Opener;
+use crate::operation::deploy::CancelFlag;
+use crate::operation::export::{self, CollectError, Collected, MasterLogon, RunnerSource};
 use crate::operation::manifest::{self, Entry, Manifest};
 use crate::operation::mirror;
+use crate::operation::payload::Kind;
+use crate::operation::read_ddic::RunnerRead;
 use crate::operation::session_renewal::RenewingSession;
 use crate::operation::transport_check::printable;
 use crate::policy::Policies;
@@ -181,7 +188,133 @@ pub fn compare(
     logon: &mut MasterLogon<'_>,
     policies: &Policies,
 ) -> Result<Compared, CollectError> {
-    let live = export::collect(session, &manifest.package, logon, policies)?;
+    let live = collect_live(session, &manifest, logon, policies)?;
+    Ok(compared(folder, manifest, live))
+}
+
+/// One compare run with the runner reader: its result, the `W:` lines of `close`, class left, signal.
+#[derive(Debug)]
+pub struct RunnerCompare {
+    pub compared: Result<Compared, CollectError>,
+    pub notes: Vec<String>,
+    pub class_left: bool,
+    pub interrupted: bool,
+}
+
+/// `compare` with one [`RunnerReader`](crate::operation::read_ddic::RunnerReader) for the listed
+/// `DTEL`, `DOMA`, `TABL`, `TTYP` and `TEXT` entries of `manifest.objects`, once each in key
+/// order through one temporary class; new objects, skipped entries and a pool whose owner is gone
+/// are not read. `Read` moves the key to `live.objects` under the manifest file name and adds the
+/// bytes to `live.files`; `Failed` goes to `live.failed`; `End` gives `CollectError::Read` and no
+/// rows. Guard and close rules follow `export_package_with_runner`.
+#[allow(clippy::too_many_arguments)]
+pub fn compare_with_runner<'a>(
+    session: &mut RenewingSession<'_>,
+    folder: &Path,
+    manifest: Manifest,
+    logon: &mut MasterLogon<'_>,
+    policies: &Policies,
+    connection: &'a Connection,
+    backend: BackendKind,
+    open: &'a mut Opener<'a>,
+    cancel: &'a CancelFlag,
+    announce: fn(&str),
+) -> RunnerCompare {
+    let (compared, notes, class_left, interrupted) =
+        export::with_runner_reader(connection, backend, open, cancel, announce, |source| {
+            let live = collect_live(session, &manifest, logon, policies)?;
+            let live = read_listed(source, &manifest, live)?;
+
+            Ok(compared(folder, manifest, live))
+        });
+
+    RunnerCompare {
+        compared,
+        notes,
+        class_left,
+        interrupted,
+    }
+}
+
+/// The live side both compare functions start from: `export::collect_with` with no runner source
+/// and `text` true, so each listed pool owner is a `skipped` key; a listed `TEXT` key not in
+/// `manifest.objects` is dropped, so no text pool becomes `NEW-SAP`.
+fn collect_live(
+    session: &mut RenewingSession<'_>,
+    manifest: &Manifest,
+    logon: &mut MasterLogon<'_>,
+    policies: &Policies,
+) -> Result<Collected, CollectError> {
+    let mut live = export::collect_with(session, &manifest.package, logon, policies, true, None)?;
+
+    live.skipped
+        .retain(|key, _| !is_text(key) || manifest.objects.contains_key(key));
+
+    Ok(live)
+}
+
+/// Reads the listed `manifest.objects` runner entries once each in key order; skipped, unlisted
+/// and other-type entries stay. `Read` moves the key to `live.objects`, `Failed` to `live.failed`.
+fn read_listed(
+    source: &mut RunnerSource<'_>,
+    manifest: &Manifest,
+    mut live: Collected,
+) -> Result<Collected, CollectError> {
+    for (key, entry) in &manifest.objects {
+        if manifest.skipped.contains_key(key) || !live.skipped.contains_key(key) {
+            continue;
+        }
+        let Some((kind, name, owner)) = runner_target(key) else {
+            continue;
+        };
+        let file = entry.file.clone();
+        live.skipped.remove(key);
+        match source(kind, &name, owner) {
+            RunnerRead::Read { lines, hash } => {
+                live.files
+                    .push((file.clone(), export::source_bytes(&lines)));
+                live.objects.insert(key.clone(), Entry { file, hash });
+            }
+            RunnerRead::Failed(reason) => {
+                live.failed.insert(key.clone(), reason);
+            }
+            RunnerRead::End(error) => return Err(CollectError::Read(error)),
+        }
+    }
+
+    Ok(live)
+}
+
+/// What a manifest key asks the runner: kind, name and, for a text pool, owner; `None` otherwise.
+fn runner_target(key: &str) -> Option<(Kind, String, Option<Owner>)> {
+    let mut words = key.split_whitespace();
+    let kind = match words.next()? {
+        "DTEL" => Kind::Dtel,
+        "DOMA" => Kind::Doma,
+        "TABL" => Kind::Tabl,
+        "TTYP" => Kind::Ttyp,
+        "TEXT" => Kind::Text,
+        _ => return None,
+    };
+    let name = words.next()?;
+    let owner = if kind == Kind::Text {
+        Some(match words.next()? {
+            "PROG" => Owner::Prog,
+            "CLAS" => Owner::Clas,
+            "FUGR" => Owner::Fugr,
+            _ => return None,
+        })
+    } else {
+        None
+    };
+    if words.next().is_some() {
+        return None;
+    }
+
+    Some((kind, name.to_owned(), owner))
+}
+
+fn compared(folder: &Path, manifest: Manifest, live: Collected) -> Compared {
     let mut files = BTreeMap::new();
 
     for (key, entry) in &manifest.objects {
@@ -190,11 +323,11 @@ pub fn compare(
 
     let rows = classify(&manifest, &live, &files);
 
-    Ok(Compared {
+    Compared {
         manifest,
         live,
         rows,
-    })
+    }
 }
 
 fn file_hash(folder: &Path, file: &str) -> Result<Option<String>, String> {
@@ -213,7 +346,8 @@ fn file_hash(folder: &Path, file: &str) -> Result<Option<String>, String> {
 /// One row per key of `manifest` and `live`, in key order. A key is present when `live` has it in
 /// `objects`, `failed` or `skipped`. `files` holds the file hash per `manifest.objects` key,
 /// `Ok(None)` for no file and `Err` for an unreadable one. A skipped manifest key gives no row,
-/// and a key of `manifest.failed` gives one only when it is present or a `TEXT` key.
+/// and a key of `manifest.failed` gives one only when it is present or a `TEXT` key. A `TEXT`
+/// entry whose owner is not listed is `MISSING-SAP`, like every other type.
 pub fn classify(
     manifest: &Manifest,
     live: &Collected,
@@ -327,7 +461,7 @@ fn object_row(
     // `live.objects`.
     let main_failure = main_key.as_deref().and_then(|main| live.failed.get(main));
 
-    if !present && !is_text(key) && main_failure.is_none() {
+    if !present && main_failure.is_none() {
         return row(Status::MissingSap, None);
     }
 

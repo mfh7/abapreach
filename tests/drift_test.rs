@@ -211,7 +211,7 @@ fn drift_classify_marks_entries_it_cannot_read_unchecked() {
         BTreeMap::from([
             ("DTEL ZD1".to_owned(), entry("aaa")),
             ("TABL ZT1".to_owned(), entry("aaa")),
-            ("TEXT ZPROG".to_owned(), entry("aaa")),
+            ("TEXT ZPROG PROG".to_owned(), entry("aaa")),
         ]),
         BTreeMap::new(),
         BTreeMap::new(),
@@ -221,13 +221,13 @@ fn drift_classify_marks_entries_it_cannot_read_unchecked() {
         BTreeMap::new(),
         BTreeMap::from([
             ("DTEL ZD1".to_owned(), "not read yet".to_owned()),
-            ("TEXT ZPROG".to_owned(), "not read yet".to_owned()),
+            ("TEXT ZPROG PROG".to_owned(), "not read yet".to_owned()),
         ]),
     );
     let files: Files = BTreeMap::from([
         ("DTEL ZD1".to_owned(), file("aaa")),
         ("TABL ZT1".to_owned(), file("aaa")),
-        ("TEXT ZPROG".to_owned(), file("aaa")),
+        ("TEXT ZPROG PROG".to_owned(), file("aaa")),
     ]);
 
     assert_eq!(
@@ -235,7 +235,7 @@ fn drift_classify_marks_entries_it_cannot_read_unchecked() {
         [
             row("DTEL ZD1", Status::Unchecked, None),
             row("TABL ZT1", Status::MissingSap, None),
-            row("TEXT ZPROG", Status::Unchecked, None),
+            row("TEXT ZPROG PROG", Status::Unchecked, None),
         ]
     );
 }

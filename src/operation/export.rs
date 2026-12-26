@@ -612,45 +612,21 @@ pub fn export_package_with_runner<'a>(
     cancel: &'a CancelFlag,
     announce: fn(&str),
 ) -> RunnerExport {
-    let mut open = Some(open);
-    let mut reader: Option<RunnerReader<'a>> = None;
-    let mut guard: Option<WriteScope<'a>> = None;
-    let mut source = |kind: Kind, name: &str, owner: Option<Owner>| -> RunnerRead {
-        if reader.is_none() {
-            guard = Some(cancel.hold_write());
-            reader = Some(RunnerReader::new(
-                connection,
-                backend,
-                open.take().expect("the opener is taken once"),
-                cancel,
-                announce,
-            ));
-        }
-        reader
-            .as_mut()
-            .expect("the reader exists after its first call")
-            .read(kind, name, owner)
-    };
-    let exported = export_package_with(
-        session,
-        package,
-        dir,
-        force,
-        conn,
-        exported_at,
-        logon,
-        policies,
-        text,
-        Some(&mut source),
-    );
-    drop(source);
-
-    let (notes, class_left) = match reader {
-        Some(reader) => reader.close(),
-        None => (Vec::new(), false),
-    };
-    drop(guard);
-    let interrupted = cancel.is_set();
+    let (exported, notes, class_left, interrupted) =
+        with_runner_reader(connection, backend, open, cancel, announce, |source| {
+            export_package_with(
+                session,
+                package,
+                dir,
+                force,
+                conn,
+                exported_at,
+                logon,
+                policies,
+                text,
+                Some(source),
+            )
+        });
 
     RunnerExport {
         exported,
@@ -658,6 +634,52 @@ pub fn export_package_with_runner<'a>(
         class_left,
         interrupted,
     }
+}
+
+/// Runs `run` with one [`RunnerReader`] behind every read of its source. The reader is built on
+/// the first call, which also takes one write guard before the reader's first `read`; the guard is
+/// dropped after `RunnerReader::close`, so a signal in the gap between reads or before the close
+/// is deferred and reported after it. The reader is closed on success and on every error, prints
+/// every `RUNNER_LEFTOVER` report through `announce` only, and a run that never calls the source
+/// creates no class. Answers `run`'s result, the `W:` lines of `close`, class left and signal.
+pub(crate) fn with_runner_reader<'a, T>(
+    connection: &'a Connection,
+    backend: BackendKind,
+    open: &'a mut Opener<'a>,
+    cancel: &'a CancelFlag,
+    announce: fn(&str),
+    run: impl FnOnce(&mut RunnerSource<'_>) -> T,
+) -> (T, Vec<String>, bool, bool) {
+    let mut open = Some(open);
+    let mut reader: Option<RunnerReader<'a>> = None;
+    let mut guard: Option<WriteScope<'a>> = None;
+    let result = {
+        let mut source = |kind: Kind, name: &str, owner: Option<Owner>| -> RunnerRead {
+            if reader.is_none() {
+                guard = Some(cancel.hold_write());
+                reader = Some(RunnerReader::new(
+                    connection,
+                    backend,
+                    open.take().expect("the opener is taken once"),
+                    cancel,
+                    announce,
+                ));
+            }
+            reader
+                .as_mut()
+                .expect("the reader exists after its first call")
+                .read(kind, name, owner)
+        };
+        run(&mut source)
+    };
+    let (notes, class_left) = match reader {
+        Some(reader) => reader.close(),
+        None => (Vec::new(), false),
+    };
+    drop(guard);
+    let interrupted = cancel.is_set();
+
+    (result, notes, class_left, interrupted)
 }
 
 enum MsagRead {
@@ -766,7 +788,7 @@ fn object_key(object: &Object, include: Option<IncludeKind>) -> String {
 
 /// The bytes `read` writes for these lines: LF between lines and one trailing LF, nothing when
 /// there is no line.
-fn source_bytes(lines: &[String]) -> Vec<u8> {
+pub(crate) fn source_bytes(lines: &[String]) -> Vec<u8> {
     let mut text = lines.join("\n");
 
     if !text.is_empty() {
