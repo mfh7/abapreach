@@ -1737,6 +1737,7 @@ fn execute(
             package,
             dir,
             force,
+            no_text,
             backend,
             ..
         } => {
@@ -1761,7 +1762,7 @@ fn execute(
                     let mut open = || fresh();
                     let mut session = RenewingSession::new(transport, &mut open);
                     let read = with_master_logon(selection, connection, &shared, |logon| {
-                        export::export_package(
+                        export::export_package_with(
                             &mut session,
                             &package,
                             &dir,
@@ -1770,6 +1771,8 @@ fn execute(
                             &exported_at,
                             logon,
                             &connection.policies,
+                            !no_text,
+                            None,
                         )
                     });
 

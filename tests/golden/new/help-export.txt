@@ -8,6 +8,7 @@ Arguments:
 Options:
       --package <PACKAGE>  The package to export
       --force              
+      --no-text            Leaves text pools out of the export
       --backend <BACKEND>  [possible values: adt, rfc]
       --conn <CONN>        
   -h, --help               Print help

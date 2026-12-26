@@ -192,7 +192,7 @@ fn export_command_writes_the_export_and_prints_the_lines() {
     assert_eq!(
         exit.stdout,
         format!(
-            "SKIPPED DTEL 1: not read yet\nSUMMARY: 1 files, 0 failed, 1 skipped, folder {}",
+            "SKIPPED DTEL 1: not read yet\nSKIPPED TEXT 1: not read yet\nSUMMARY: 1 files, 0 failed, 2 skipped, folder {}",
             folder.display()
         )
     );
@@ -208,6 +208,43 @@ fn export_command_writes_the_export_and_prints_the_lines() {
         manifest.exported_at.ends_with('Z'),
         "{}",
         manifest.exported_at
+    );
+}
+
+#[test]
+fn export_command_with_no_text_leaves_text_pools_out() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let out_arg = out.to_str().unwrap();
+    let mut fake = Fake::adt_scripts(vec![package_replies(vec![
+        tadir(&[("PROG", "ZPROG_A"), ("DTEL", "ZDTEL")]),
+        ok("REPORT zprog_a.\n"),
+    ])]);
+
+    let exit = go(
+        &["--package", "ZPKG", out_arg, "--no-text"],
+        CONFIG_WRITE_OFF,
+        directory.path(),
+        &mut fake,
+    );
+
+    let folder = out.join("zpkg");
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(
+        exit.stdout,
+        format!(
+            "SKIPPED DTEL 1: not read yet\nSUMMARY: 1 files, 0 failed, 1 skipped, folder {}",
+            folder.display()
+        )
+    );
+    assert_eq!(exit.stderr, "");
+    let manifest = manifest::parse(&fs::read(folder.join(FILE)).unwrap()).unwrap();
+    assert!(!manifest.text);
+    assert!(
+        manifest.skipped.keys().all(|key| !key.starts_with("TEXT ")),
+        "{:?}",
+        manifest.skipped
     );
 }
 

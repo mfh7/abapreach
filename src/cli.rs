@@ -210,6 +210,10 @@ pub enum Command {
         #[arg(long)]
         force: bool,
 
+        /// Leaves text pools out of the export
+        #[arg(long)]
+        no_text: bool,
+
         #[arg(long)]
         backend: Option<Backend>,
 

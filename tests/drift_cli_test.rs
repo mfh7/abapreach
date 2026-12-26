@@ -173,7 +173,7 @@ fn export_into(out: &Path, directory: &Path, replies: Vec<Reply>) -> std::path::
     let mut fake = Fake::adt_scripts(vec![replies]);
     let exit = go(
         "export",
-        &["--package", "ZPKG", out_arg],
+        &["--package", "ZPKG", out_arg, "--no-text"],
         CONFIG_WRITE_OFF,
         directory,
         &mut fake,
