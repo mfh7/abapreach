@@ -2,6 +2,7 @@ pub mod activate;
 pub mod aunit;
 pub mod call_args;
 pub mod call_describe;
+pub mod call_result;
 pub mod check;
 pub mod create;
 pub mod create_ddic;
