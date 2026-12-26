@@ -11,12 +11,17 @@
 //! when the package has function groups, and the `SUMMARY:` line with its counts and folder. A
 //! message class in the files adds one warning that they hold the master language only, and a
 //! DDIC or text pool file adds one warning that those texts are in the logon language only.
+//! `export_package_with_runner` runs one whole export with a single [`RunnerReader`] and closes it
+//! under the interrupt guard.
 
 use crate::adt::MessageClass;
 use crate::app::end_session;
 use crate::backend::{BackendKind, Failure};
 use crate::cli::{IncludeKind, ObjectKind, Owner};
+use crate::config::Connection;
 use crate::hash::source_hash;
+use crate::operation::delete_adt::Opener;
+use crate::operation::deploy::{CancelFlag, WriteScope};
 use crate::operation::dictionary::PreviewError;
 use crate::operation::manifest;
 use crate::operation::mirror;
@@ -24,7 +29,7 @@ use crate::operation::msag::{self, MsagFile};
 use crate::operation::package::{self, Object};
 use crate::operation::payload::Kind;
 use crate::operation::read::{ReadError, ReadProg, ReadTarget, fetch_class_include};
-use crate::operation::read_ddic::RunnerRead;
+use crate::operation::read_ddic::{RunnerRead, RunnerReader};
 use crate::operation::session_renewal::RenewingSession;
 use crate::operation::transport_check::{CheckError, printable};
 use crate::operation::where_used::{Kind as WhereUsedKind, check_plain_name};
@@ -568,6 +573,91 @@ pub fn export_package_with(
         warnings,
         passed,
     })
+}
+
+/// One export run with the runner reader: the result of `export_package_with`, the `W:` lines of
+/// the reader's `close`, whether a class stayed in SAP, and whether a signal arrived.
+#[derive(Debug)]
+pub struct RunnerExport {
+    pub exported: Result<Exported, ExportError>,
+    pub notes: Vec<String>,
+    pub class_left: bool,
+    pub interrupted: bool,
+}
+
+/// `export_package_with` with one [`RunnerReader`] as its runner source and the package's `DTEL`,
+/// `DOMA`, `TABL` and `TTYP` objects and, with `text`, its text pools read through one temporary
+/// class. The reader is built on the first call of the source, which also takes one write guard
+/// before the reader's first `read`; the guard is dropped after `RunnerReader::close` has returned,
+/// so a signal in the gap between two reads or before the close is deferred, ends the reads with
+/// `RunnerRead::End`, and is reported in `interrupted` after the guard ended. The reader is closed
+/// on success and on every error of the export, and prints every `RUNNER_LEFTOVER` report through
+/// `announce` itself; `notes` holds none. A package with no DDIC object and `text` false never
+/// calls the source, so no class and no guard exist. An `End` of the reader is the export's
+/// `ExportError::Collect(CollectError::Read(..))`; no file is written then.
+#[allow(clippy::too_many_arguments)]
+pub fn export_package_with_runner<'a>(
+    session: &mut RenewingSession<'_>,
+    package: &str,
+    dir: &Path,
+    force: bool,
+    conn: &str,
+    exported_at: &str,
+    logon: &mut MasterLogon<'_>,
+    policies: &Policies,
+    text: bool,
+    connection: &'a Connection,
+    backend: BackendKind,
+    open: &'a mut Opener<'a>,
+    cancel: &'a CancelFlag,
+    announce: fn(&str),
+) -> RunnerExport {
+    let mut open = Some(open);
+    let mut reader: Option<RunnerReader<'a>> = None;
+    let mut guard: Option<WriteScope<'a>> = None;
+    let mut source = |kind: Kind, name: &str, owner: Option<Owner>| -> RunnerRead {
+        if reader.is_none() {
+            guard = Some(cancel.hold_write());
+            reader = Some(RunnerReader::new(
+                connection,
+                backend,
+                open.take().expect("the opener is taken once"),
+                cancel,
+                announce,
+            ));
+        }
+        reader
+            .as_mut()
+            .expect("the reader exists after its first call")
+            .read(kind, name, owner)
+    };
+    let exported = export_package_with(
+        session,
+        package,
+        dir,
+        force,
+        conn,
+        exported_at,
+        logon,
+        policies,
+        text,
+        Some(&mut source),
+    );
+    drop(source);
+
+    let (notes, class_left) = match reader {
+        Some(reader) => reader.close(),
+        None => (Vec::new(), false),
+    };
+    drop(guard);
+    let interrupted = cancel.is_set();
+
+    RunnerExport {
+        exported,
+        notes,
+        class_left,
+        interrupted,
+    }
 }
 
 enum MsagRead {
