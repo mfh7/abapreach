@@ -7,6 +7,7 @@ use crate::operation::search::{DEFAULT_MAX, MAX_RESULTS};
 use crate::operation::where_used::{
     DEFAULT_MAX as WHERE_USED_MAX, MAX_RESULTS as WHERE_USED_RESULTS,
 };
+use crate::transport::rfc::MAX_CALL_ROWS;
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::{Arg, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -611,6 +612,15 @@ pub enum Command {
         /// The plan file: --simulate writes it, the call reads it; needed when policy run is plan
         #[arg(long, conflicts_with = "describe")]
         plan: Option<PathBuf>,
+
+        /// 1 to 100000
+        #[arg(
+            long,
+            default_value_t = 100,
+            value_parser = clap::value_parser!(u32).range(1..=MAX_CALL_ROWS as i64),
+            conflicts_with_all = ["describe", "simulate"]
+        )]
+        rows: u32,
 
         #[arg(long)]
         conn: String,

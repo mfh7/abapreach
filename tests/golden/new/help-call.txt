@@ -11,5 +11,6 @@ Options:
       --simulate     Checks the arguments and the active source and writes the plan file; calls no module
       --args <ARGS>  The JSON arguments file checked against the module; without it the arguments are {}
       --plan <PLAN>  The plan file: --simulate writes it, the call reads it; needed when policy run is plan
+      --rows <ROWS>  1 to 100000 [default: 100]
       --conn <CONN>  
   -h, --help         Print help

@@ -353,6 +353,14 @@ pub(crate) fn run_registered(
     // insecure connection must not join its STOP; every other command keeps the warning.
     let refused_remains = connection.policies.run == RunPolicy::Off
         && matches!(&cli.command, Command::Delete { remains: true, .. });
+    let tls_warning_on_stderr = matches!(
+        &cli.command,
+        Command::Call {
+            describe: false,
+            simulate: false,
+            ..
+        }
+    );
     let exit = with_warning(
         execute(
             cli.command,
@@ -365,17 +373,26 @@ pub(crate) fn run_registered(
         warning.as_deref(),
     );
     let mut stdout = exit.stdout;
-    let stderr = exit.stderr;
+    let mut stderr = exit.stderr;
 
     if let Some(warning) = tls_warning(&connection)
         && !refused_remains
-        && !stdout.lines().any(|line| line == warning)
     {
-        stdout = if stdout.is_empty() {
-            warning
-        } else {
-            format!("{warning}\n{stdout}")
-        };
+        if tls_warning_on_stderr {
+            if !stderr.lines().any(|line| line == warning) {
+                stderr = if stderr.is_empty() {
+                    warning
+                } else {
+                    format!("{warning}\n{stderr}")
+                };
+            }
+        } else if !stdout.lines().any(|line| line == warning) {
+            stdout = if stdout.is_empty() {
+                warning
+            } else {
+                format!("{warning}\n{stdout}")
+            };
+        }
     }
 
     let mut secrets = connection.secrets();
@@ -2080,6 +2097,7 @@ fn execute(
             simulate,
             args,
             plan,
+            rows,
             ..
         } => {
             if describe {
@@ -2098,6 +2116,7 @@ fn execute(
                     &name,
                     args.as_deref(),
                     plan.as_deref(),
+                    rows as usize,
                     factories,
                 )
             }

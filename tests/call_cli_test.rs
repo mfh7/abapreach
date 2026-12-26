@@ -4,10 +4,13 @@ mod common;
 
 use abapreach::config::Connection;
 use abapreach::operation::call::CallPlan;
-use abapreach::operation::deploy::CancelFlag;
+use abapreach::operation::call_result::call_result;
+use abapreach::operation::deploy::{CancelFlag, InterruptAction};
+use abapreach::operation::read_table::MAX_OUTPUT_BYTES;
+use abapreach::operation::run::WAIT_TEXT;
 use abapreach::transport::rfc::{
-    AbapType, Direction, FunctionApi, FunctionCall, FunctionInfo, FunctionResult, TypedCall,
-    TypedFunction, TypedParameter, TypedResult, TypedValue,
+    AbapType, Direction, FieldType, FunctionApi, FunctionCall, FunctionInfo, FunctionResult,
+    TypedCall, TypedFunction, TypedParameter, TypedResult, TypedValue,
 };
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, Opened, RfcLibraryIdentity, RfcLibraryInfo, run};
@@ -29,6 +32,9 @@ const CONFIG: &str = concat!(
     r#"{"systemId":"WRITEOFF","host":"example.com","port":443,"clients":["100"],"#,
     r#""rfc":{"ashost":"example.com","sysnr":"00"},"#,
     r#""policies":{"write":"off","run":"direct"}},"#,
+    r#"{"systemId":"INSECURE","host":"example.com","port":443,"clients":["100"],"#,
+    r#""rfc":{"ashost":"example.com","sysnr":"00"},"adt":{"insecure":true},"#,
+    r#""policies":{"run":"direct"}},"#,
     r#"{"systemId":"DIRECT","host":"example.com","port":443,"clients":["100"],"#,
     r#""rfc":{"ashost":"example.com","sysnr":"00"},"policies":{"run":"direct"}}]}"#,
 );
@@ -38,6 +44,8 @@ const SOURCE: &str = "FUNCTION ztest.\n* comment\nENDFUNCTION.\n";
 const SOURCE_HASH: &str = "3fd6afa557a3bfaf4bbc55e835e15678e263d8a31a6ef6aac2d95d0b2e5db45c";
 const ARGUMENTS: &str = r#"{"IMPORTING":{"IV_TEXT":"HELLO"}}"#;
 const ARGUMENTS_SHA: &str = "2c9eaec1a91727e6b7302a2c29955e7af0170ef9db75beed1439129cbf9972f9";
+const SECRET_REJECTED: &str = "REJECTED: payload contains a configured secret";
+const INTERRUPTED: &str = "I: interrupted; the call had finished before the reply was read";
 const SEARCH: &str = concat!(
     r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core">"#,
     r#"<adtcore:objectReference adtcore:type="FUGR/FF" adtcore:name="ZTEST" "#,
@@ -108,6 +116,9 @@ struct ApiState {
     calls: usize,
     sent: Vec<TypedCall>,
     call_reply: CallReply,
+    cancel: CancelFlag,
+    interrupts: usize,
+    seen_interrupts: Vec<InterruptAction>,
 }
 
 #[derive(Clone)]
@@ -135,7 +146,16 @@ impl FakeApi {
             calls: 0,
             sent: Vec::new(),
             call_reply,
+            cancel: CancelFlag::new(),
+            interrupts: 0,
+            seen_interrupts: Vec::new(),
         })))
+    }
+
+    fn with_interrupts(self, interrupts: usize) -> Self {
+        self.0.borrow_mut().interrupts = interrupts;
+
+        self
     }
 }
 
@@ -162,6 +182,10 @@ impl FunctionApi for FakeApi {
         let mut state = self.0.borrow_mut();
         state.calls += 1;
         state.sent.push(call.clone());
+        for _ in 0..state.interrupts {
+            let action = state.cancel.on_interrupt();
+            state.seen_interrupts.push(action);
+        }
         match &state.call_reply {
             CallReply::Result(result) => Ok(result.clone()),
             CallReply::Error(error) => Err(error.clone()),
@@ -188,6 +212,7 @@ struct Fake {
     logon: Option<FakeApi>,
     counts: [usize; 4],
     rfc_sessions: Vec<Rc<RefCell<ScriptedTransport>>>,
+    cancel: CancelFlag,
 }
 
 impl Fake {
@@ -201,6 +226,11 @@ impl Fake {
             chars: "UTF-16".to_owned(),
         };
 
+        let cancel = CancelFlag::new();
+        if let Some(api) = &api {
+            api.0.borrow_mut().cancel = cancel.clone();
+        }
+
         Self {
             rfc_replies: replies,
             library: Ok(RfcLibraryInfo {
@@ -210,6 +240,7 @@ impl Fake {
             logon: api,
             counts: [0; 4],
             rfc_sessions: Vec::new(),
+            cancel,
         }
     }
 }
@@ -246,18 +277,22 @@ impl Factories for Fake {
     }
 
     fn cancel(&self) -> CancelFlag {
-        CancelFlag::new()
+        self.cancel.clone()
     }
 }
 
 fn run_args(args: &[&str], fake: &mut Fake) -> Exit {
+    run_args_with_password(args, fake, "secret-pw")
+}
+
+fn run_args_with_password(args: &[&str], fake: &mut Fake, password: &str) -> Exit {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("connections.json");
     fs::write(&path, CONFIG).unwrap();
     let mut env = BTreeMap::from([("ABAP_CONNECTIONS".to_owned(), path.display().to_string())]);
-    for prefix in ["DEV", "NORFC", "OFF", "WRITEOFF", "DIRECT"] {
+    for prefix in ["DEV", "NORFC", "OFF", "WRITEOFF", "INSECURE", "DIRECT"] {
         env.insert(format!("{prefix}_100_USER"), "user".to_owned());
-        env.insert(format!("{prefix}_100_PASS"), "secret-pw".to_owned());
+        env.insert(format!("{prefix}_100_PASS"), password.to_owned());
     }
     let mut all = vec!["abapreach".to_owned()];
     all.extend(args.iter().map(|arg| (*arg).to_owned()));
@@ -886,4 +921,394 @@ fn a_call_whose_result_cannot_be_rendered_is_exit_1_with_no_stdout_and_says_the_
         "ERROR: the result lacks output EV_COUNT; the module has run"
     );
     assert_eq!(api.0.borrow().calls, 1);
+}
+
+fn table_function() -> TypedFunction {
+    TypedFunction {
+        name: "ZTEST".to_owned(),
+        parameters: vec![
+            parameter("EV_COUNT", Direction::Export, AbapType::Int4, 4, true),
+            TypedParameter {
+                name: "ET_ROWS".to_owned(),
+                direction: Direction::Tables,
+                abap_type: AbapType::Table,
+                length: 10,
+                decimals: 0,
+                optional: true,
+                fields: vec![FieldType {
+                    name: "LINE".to_owned(),
+                    abap_type: AbapType::Char,
+                    length: 10,
+                    decimals: 0,
+                }],
+            },
+        ],
+    }
+}
+
+fn table_rows(count: usize) -> CallReply {
+    CallReply::Result(TypedResult {
+        outputs: vec![
+            ("EV_COUNT".to_owned(), TypedValue::Text("7".to_owned())),
+            (
+                "ET_ROWS".to_owned(),
+                TypedValue::Table(
+                    (0..count)
+                        .map(|index| {
+                            vec![("LINE".to_owned(), TypedValue::Text(format!("R{index}")))]
+                        })
+                        .collect(),
+                ),
+            ),
+        ],
+    })
+}
+
+fn seven() -> CallReply {
+    CallReply::Result(TypedResult {
+        outputs: vec![("EV_COUNT".to_owned(), TypedValue::Text("7".to_owned()))],
+    })
+}
+
+#[test]
+fn more_rows_than_the_default_are_cut_with_a_warning() {
+    let api = FakeApi::with_call(Ok(Some(table_function())), table_rows(101));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    let value: serde_json::Value = serde_json::from_str(&exit.stdout).unwrap();
+    assert_eq!(value["TABLES"]["ET_ROWS"].as_array().unwrap().len(), 100);
+    assert!(
+        exit.stderr
+            .contains("W: table ET_ROWS: 1 rows left out by the row limit"),
+        "{}",
+        exit.stderr
+    );
+
+    let api = FakeApi::with_call(Ok(Some(table_function())), table_rows(5));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let exit = run_args(
+        &[
+            "call",
+            "FUNC",
+            "ZTEST",
+            "--rows",
+            "2",
+            "--conn",
+            "DIRECT_100",
+        ],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    let value: serde_json::Value = serde_json::from_str(&exit.stdout).unwrap();
+    assert_eq!(value["TABLES"]["ET_ROWS"].as_array().unwrap().len(), 2);
+    assert!(
+        exit.stderr
+            .contains("W: table ET_ROWS: 3 rows left out by the row limit"),
+        "{}",
+        exit.stderr
+    );
+}
+
+#[test]
+fn a_result_with_a_secret_or_over_the_byte_limit_prints_nothing_of_it() {
+    let secret = "secret-pw";
+    let api = FakeApi::with_call(
+        Ok(Some(output_only_function())),
+        CallReply::Result(TypedResult {
+            outputs: vec![("EV_COUNT".to_owned(), TypedValue::Text(secret.to_owned()))],
+        }),
+    );
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!("{SECRET_REJECTED}; the module has run")
+    );
+    assert!(!exit.stderr.contains(secret), "{}", exit.stderr);
+
+    let raw_secret = "sec\"ret-pw";
+    let function = output_only_function();
+    let result = TypedResult {
+        outputs: vec![(
+            "EV_COUNT".to_owned(),
+            TypedValue::Text(raw_secret.to_owned()),
+        )],
+    };
+    let escaped = call_result(&function, &result, 100, MAX_OUTPUT_BYTES).unwrap();
+    assert!(!escaped.json.contains(raw_secret), "{}", escaped.json);
+    let api = FakeApi::with_call(Ok(Some(function)), CallReply::Result(result));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let exit = run_args_with_password(&call_args("ZTEST", "DIRECT_100"), &mut fake, raw_secret);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!("{SECRET_REJECTED}; the module has run")
+    );
+    assert!(!exit.stderr.contains(raw_secret), "{}", exit.stderr);
+
+    let function = table_function();
+    let result = TypedResult {
+        outputs: vec![
+            (
+                "EV_COUNT".to_owned(),
+                TypedValue::Text("a".repeat(MAX_OUTPUT_BYTES + 1)),
+            ),
+            (
+                "ET_ROWS".to_owned(),
+                TypedValue::Table(vec![vec![(
+                    "LINE".to_owned(),
+                    TypedValue::Text("R0".to_owned()),
+                )]]),
+            ),
+        ],
+    };
+    let cut = call_result(&function, &result, 100, MAX_OUTPUT_BYTES).unwrap();
+    assert_eq!(
+        cut.warnings.join("|"),
+        "W: table ET_ROWS: 1 rows left out by the byte limit"
+    );
+    assert!(cut.json.len() > MAX_OUTPUT_BYTES);
+    let api = FakeApi::with_call(Ok(Some(function)), CallReply::Result(result));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!(
+            "ERROR: the result is {} bytes, over the limit of {MAX_OUTPUT_BYTES} bytes; the \
+             module has run",
+            cut.json.len()
+        )
+    );
+}
+
+#[test]
+fn the_tls_warning_of_a_call_goes_to_stderr_and_stdout_is_only_the_json() {
+    let warning = "WARNING: connection INSECURE_100 uses insecure TLS or HTTP.";
+    let api = FakeApi::with_call(Ok(Some(output_only_function())), seven());
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let exit = run_args(&call_args("ZTEST", "INSECURE_100"), &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, r#"{"EXPORTING":{"EV_COUNT":"7"}}"#);
+    assert_eq!(
+        exit.stderr,
+        format!("{warning}\nW: call is not a dry run: what the module writes stays written")
+    );
+
+    let api = FakeApi::new(Ok(Some(example_function())));
+    let mut fake = Fake::new(Some(ok_replies()), Some(api));
+    let exit = run_args(&describe_args("ZTEST", "INSECURE_100"), &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, format!("{warning}\n{DESCRIPTION}"));
+    assert_eq!(exit.stderr, "");
+
+    let directory = tempfile::tempdir().unwrap();
+    let plan_path = directory.path().join("plan.json");
+    let api = FakeApi::new(Ok(Some(output_only_function())));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let command = simulate_command(
+        "ZTEST",
+        "INSECURE_100",
+        None,
+        Some(plan_path.to_str().unwrap()),
+    );
+    let exit = run_args(&command, &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(
+        exit.stdout,
+        format!(
+            "{warning}\nSIMULATED_OK call FUNC ZTEST\nHASH {SOURCE_HASH}\nCLIENT 100 (not \
+             productive)\nplan -> {}",
+            plan_path.display()
+        )
+    );
+    assert_eq!(exit.stderr, "");
+}
+
+#[test]
+fn a_ctrl_c_during_the_call_waits_for_the_reply_and_exits_130() {
+    let api = FakeApi::with_call(Ok(Some(output_only_function())), seven()).with_interrupts(1);
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api.clone()));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(exit.code, 130, "{}", exit.stderr);
+    assert_eq!(exit.stdout, r#"{"EXPORTING":{"EV_COUNT":"7"}}"#);
+    assert_eq!(
+        exit.stderr,
+        "W: call is not a dry run: what the module writes stays written\n\
+         I: interrupted; the call had finished before the reply was read"
+    );
+    assert_eq!(
+        api.0.borrow().seen_interrupts,
+        [InterruptAction::Waiting(WAIT_TEXT)]
+    );
+    assert_eq!(api.0.borrow().calls, 1);
+
+    let api = FakeApi::with_call(Ok(Some(output_only_function())), seven()).with_interrupts(2);
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api.clone()));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(
+        api.0.borrow().seen_interrupts.last(),
+        Some(&InterruptAction::ExitNow)
+    );
+    assert_eq!(exit.code, 130);
+}
+
+#[test]
+fn a_secret_in_a_cut_row_is_refused() {
+    let secret = "secret-pw";
+    let rows = || {
+        vec![
+            vec![("LINE".to_owned(), TypedValue::Text("R0".to_owned()))],
+            vec![("LINE".to_owned(), TypedValue::Text(secret.to_owned()))],
+        ]
+    };
+    let result = TypedResult {
+        outputs: vec![
+            ("EV_COUNT".to_owned(), TypedValue::Text("7".to_owned())),
+            ("ET_ROWS".to_owned(), TypedValue::Table(rows())),
+        ],
+    };
+    let api = FakeApi::with_call(Ok(Some(table_function())), CallReply::Result(result));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let exit = run_args(
+        &[
+            "call",
+            "FUNC",
+            "ZTEST",
+            "--rows",
+            "1",
+            "--conn",
+            "DIRECT_100",
+        ],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!("{SECRET_REJECTED}; the module has run")
+    );
+    assert!(!exit.stderr.contains(secret), "{}", exit.stderr);
+
+    let result = TypedResult {
+        outputs: vec![
+            (
+                "EV_COUNT".to_owned(),
+                TypedValue::Text("a".repeat(MAX_OUTPUT_BYTES + 1)),
+            ),
+            ("ET_ROWS".to_owned(), TypedValue::Table(rows())),
+        ],
+    };
+    let api = FakeApi::with_call(Ok(Some(table_function())), CallReply::Result(result));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!("{SECRET_REJECTED}; the module has run")
+    );
+}
+
+#[test]
+fn an_interrupted_call_keeps_its_error_exit_and_adds_the_interrupted_line() {
+    let api = FakeApi::with_call(
+        Ok(Some(output_only_function())),
+        CallReply::Error(TransportError::Protocol("boom".to_owned())),
+    )
+    .with_interrupts(1);
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!("ERROR: protocol error: boom\n{INTERRUPTED}")
+    );
+
+    let api = FakeApi::with_call(
+        Ok(Some(output_only_function())),
+        CallReply::Result(TypedResult {
+            outputs: vec![(
+                "EV_COUNT".to_owned(),
+                TypedValue::Text("secret-pw".to_owned()),
+            )],
+        }),
+    )
+    .with_interrupts(1);
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!("{SECRET_REJECTED}; the module has run\n{INTERRUPTED}")
+    );
+
+    let function = table_function();
+    let result = TypedResult {
+        outputs: vec![
+            (
+                "EV_COUNT".to_owned(),
+                TypedValue::Text("a".repeat(MAX_OUTPUT_BYTES + 1)),
+            ),
+            (
+                "ET_ROWS".to_owned(),
+                TypedValue::Table(vec![vec![(
+                    "LINE".to_owned(),
+                    TypedValue::Text("R0".to_owned()),
+                )]]),
+            ),
+        ],
+    };
+    let cut = call_result(&function, &result, 100, MAX_OUTPUT_BYTES).unwrap();
+    let api = FakeApi::with_call(Ok(Some(function)), CallReply::Result(result)).with_interrupts(1);
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!(
+            "ERROR: the result is {} bytes, over the limit of {MAX_OUTPUT_BYTES} bytes; the \
+             module has run\n{INTERRUPTED}",
+            cut.json.len()
+        )
+    );
+
+    let api = FakeApi::with_call(
+        Ok(Some(output_only_function())),
+        CallReply::Error(TransportError::PostSendUncertain("lost".to_owned())),
+    )
+    .with_interrupts(1);
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "RUN_UNKNOWN: the reply was lost; the code may have run\nW: post-send outcome uncertain: \
+         lost"
+    );
 }

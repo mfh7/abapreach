@@ -8,16 +8,18 @@ use crate::backend::{BackendKind, Failure};
 use crate::cli::ObjectKind;
 use crate::config::Connection;
 use crate::hash::{local_source_lines, source_hash, validate_name_within};
+use crate::mcp_read::SECRET_REJECTED;
 use crate::operation::call_args::typed_call;
 use crate::operation::call_describe::describe_lines;
 use crate::operation::call_result::call_result;
+use crate::operation::deploy::INTERRUPT_EXIT_CODE;
 use crate::operation::read::resolve_group;
 use crate::operation::read_table::{MAX_OUTPUT_BYTES, ReadTableError, fetch};
-use crate::operation::run::{RUN_UNKNOWN, Stop, check_client, get};
+use crate::operation::run::{RUN_UNKNOWN, Stop, WAIT_TEXT, check_client, get, join_lines};
 use crate::operation::run_plan::{cli_gate_for, plan_changed_text, plan_mismatch_text};
 use crate::operation::transport_check::printable;
 use crate::policy::{RunPolicy, WritePolicy};
-use crate::transport::rfc::FunctionApi;
+use crate::transport::rfc::{FunctionApi, TypedResult, TypedValue};
 use crate::transport::{SadtTransport, TransportError};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -343,6 +345,7 @@ pub fn call(
     name: &str,
     args: Option<&Path>,
     plan: Option<&Path>,
+    rows: usize,
     factories: &mut dyn Factories,
 ) -> Exit {
     let name = match call_preconditions(connection, name, factories) {
@@ -417,34 +420,127 @@ pub fn call(
         Ok(typed) => typed,
         Err(message) => return with_note(stop(printable(&message)), note),
     };
-    let result = match api.call_function_typed(&typed) {
-        Ok(result) => result,
-        Err(error) => return with_note(call_error_exit(&error), note),
+    let cancel = factories.cancel();
+    let result = {
+        let _running = cancel.hold_run(WAIT_TEXT);
+
+        api.call_function_typed(&typed)
     };
-    let rendered = match call_result(&function, &result, 100, MAX_OUTPUT_BYTES) {
+    let interrupted = cancel.run_interrupted();
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return finish_call(call_error_exit(&error), interrupted, note),
+    };
+    let rendered = match call_result(&function, &result, rows, MAX_OUTPUT_BYTES) {
         Ok(rendered) => rendered,
         Err(message) => {
-            return with_note(
+            return finish_call(
                 Exit {
                     code: 1,
                     stdout: String::new(),
                     stderr: format!("ERROR: {}; the module has run", printable(&message)),
                 },
+                interrupted,
                 note,
             );
         }
     };
+    if result_holds_secret(connection, &rendered.json, &result) {
+        return finish_call(
+            Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: format!("{SECRET_REJECTED}; the module has run"),
+            },
+            interrupted,
+            note,
+        );
+    }
+    if rendered.json.len() > MAX_OUTPUT_BYTES {
+        return finish_call(
+            Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: format!(
+                    "ERROR: the result is {} bytes, over the limit of {MAX_OUTPUT_BYTES} bytes; \
+                     the module has run",
+                    rendered.json.len()
+                ),
+            },
+            interrupted,
+            note,
+        );
+    }
     let mut stderr = rendered.warnings;
     stderr.push("W: call is not a dry run: what the module writes stays written".to_owned());
 
-    with_note(
+    finish_call(
         Exit {
             code: 0,
             stdout: rendered.json,
             stderr: stderr.join("\n"),
         },
+        interrupted,
         note,
     )
+}
+
+fn finish_call(mut exit: Exit, interrupted: bool, note: Option<String>) -> Exit {
+    if interrupted {
+        if exit.code == 0 {
+            exit.code = INTERRUPT_EXIT_CODE;
+        }
+        if !exit.stderr.lines().any(|line| line == RUN_UNKNOWN) {
+            exit.stderr = join_lines([
+                exit.stderr.as_str(),
+                "I: interrupted; the call had finished before the reply was read",
+            ]);
+        }
+    }
+
+    with_note(exit, note)
+}
+
+fn result_holds_secret(connection: &Connection, json: &str, result: &TypedResult) -> bool {
+    if connection.holds_secret(json) {
+        return true;
+    }
+    if result.outputs.iter().any(|(name, value)| {
+        connection.holds_secret(name) || raw_value_holds_secret(connection, value)
+    }) {
+        return true;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+
+    value_holds_secret(connection, &value)
+}
+
+fn raw_value_holds_secret(connection: &Connection, value: &TypedValue) -> bool {
+    match value {
+        TypedValue::Text(text) => connection.holds_secret(text),
+        TypedValue::Bytes(bytes) => connection.holds_secret(&String::from_utf8_lossy(bytes)),
+        TypedValue::Structure(entries) => entries.iter().any(|(name, value)| {
+            connection.holds_secret(name) || raw_value_holds_secret(connection, value)
+        }),
+        TypedValue::Table(rows) => rows.iter().flatten().any(|(name, value)| {
+            connection.holds_secret(name) || raw_value_holds_secret(connection, value)
+        }),
+    }
+}
+
+fn value_holds_secret(connection: &Connection, value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => connection.holds_secret(text),
+        serde_json::Value::Array(values) => values
+            .iter()
+            .any(|value| value_holds_secret(connection, value)),
+        serde_json::Value::Object(entries) => entries.iter().any(|(key, value)| {
+            connection.holds_secret(key) || value_holds_secret(connection, value)
+        }),
+        _ => false,
+    }
 }
 
 /// The exit of a call that reached the module: a lost reply is `RUN_UNKNOWN`, any other error
