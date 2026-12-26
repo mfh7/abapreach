@@ -571,7 +571,19 @@ pub(crate) fn run_transport_log(
                 selection.backend,
                 cancel,
             );
-            outcome_attempt(read).noted(end_session(transport))
+            let attempt = match read {
+                Ok(read) => Attempt {
+                    outcome: read.outcome,
+                    failure: read.failure,
+                    fallback_allowed: read.fallback_allowed
+                        && backend.is_none()
+                        && selection.backend == BackendKind::AdtHttp
+                        && connection.rfc.is_some(),
+                    detail: read.detail,
+                },
+                Err(error) => preview_error_attempt(error),
+            };
+            attempt.noted(end_session(transport))
         },
     )
 }

@@ -10,7 +10,7 @@ use abapreach::operation::deploy::CancelFlag;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, Opened, RfcLibraryInfo, run};
 use common::preview;
-use common::runner_fake::{PostReply, Shared, World, new_sap, session};
+use common::runner_fake::{PostReply, Shared, World, http_session, new_sap, session};
 use serde_json::{Map, Value, json};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -91,16 +91,21 @@ impl SadtTransport for LogTransport {
     fn close(&mut self) -> Result<(), TransportError> {
         self.0.close()
     }
+    fn stateful_supported(&self) -> Option<bool> {
+        self.0.stateful_supported()
+    }
 }
 struct Fake(Shared, String, bool, usize, usize);
 impl Factories for Fake {
     fn adt(&mut self, _: &Connection) -> Opened {
         self.3 += 1;
-        Ok(Box::new(LogTransport(
-            Box::new(session(&self.0, false)),
-            self.1.clone(),
-            self.2,
-        )))
+        let stateful = self.0.borrow().stateful;
+        let session: Box<dyn SadtTransport> = if stateful {
+            Box::new(session(&self.0, false))
+        } else {
+            http_session(&self.0)?
+        };
+        Ok(Box::new(LogTransport(session, self.1.clone(), self.2)))
     }
     fn rfc(&mut self, _: &Connection) -> Opened {
         self.4 += 1;
@@ -117,9 +122,16 @@ impl Factories for Fake {
         panic!()
     }
 }
-fn env_in(dir: &Path) -> BTreeMap<String, String> {
+fn env_in(dir: &Path, with_rfc: bool) -> BTreeMap<String, String> {
     let path = dir.join("connections.json");
-    let config = r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"},"runner_prefix":"YTEST_ABAPREACH_RUN_"}]}"#;
+    let rfc = if with_rfc {
+        r#","rfc":{"ashost":"example.com","sysnr":"00"}"#
+    } else {
+        ""
+    };
+    let config = format!(
+        r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"]{rfc},"runner_prefix":"YTEST_ABAPREACH_RUN_"}}]}}"#
+    );
     fs::write(&path, config).unwrap();
     BTreeMap::from([
         ("ABAP_CONNECTIONS".into(), path.display().to_string()),
@@ -138,7 +150,7 @@ fn run_log(row: String, reply: &str, fail: bool, failing: usize, req: &str) -> D
     let mut fake = Fake(sap.clone(), row, fail, 0, 0);
     let mut args = vec!["abapreach".to_owned(), "transport-log".to_owned()];
     args.extend([req, "--conn", "DEV_100"].map(str::to_owned));
-    let exit = run(args, env_in(dir.path()), &mut fake);
+    let exit = run(args, env_in(dir.path(), true), &mut fake);
     Done(exit, sap, fake.3, fake.4)
 }
 fn plain(req: &str, reply: &str) -> Done {
@@ -156,7 +168,25 @@ fn run_log_lost(req: &str) -> Done {
 
     args.extend([req, "--conn", "DEV_100"].map(str::to_owned));
 
-    let exit = run(args, env_in(dir.path()), &mut fake);
+    let exit = run(args, env_in(dir.path(), true), &mut fake);
+
+    Done(exit, sap, fake.3, fake.4)
+}
+fn run_stateless(req: &str, reply: &str, extra: &[&str], with_rfc: bool) -> Done {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    let sap = new_sap(false, &now, Box::new(|_| World::default()));
+    let lines: Vec<String> = reply.lines().map(str::to_owned).collect();
+
+    sap.borrow_mut().reply_with = Some(Box::new(move |s| frame(&nonce_of(s), &lines)));
+
+    let mut fake = Fake(sap.clone(), row(req), false, 0, 0);
+    let mut args = vec!["abapreach".to_owned(), "transport-log".to_owned()];
+
+    args.extend([req, "--conn", "DEV_100"].map(str::to_owned));
+    args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+
+    let exit = run(args, env_in(dir.path(), with_rfc), &mut fake);
 
     Done(exit, sap, fake.3, fake.4)
 }
@@ -181,6 +211,7 @@ fn transport_log_with_a_lost_run_reply_prints_no_run_hint() {
     );
     assert_eq!(d.1.borrow().posts, 1);
     assert!(d.1.borrow().classes.is_empty());
+    assert_eq!(d.3, 0, "{}", d.0.stderr);
 }
 
 #[test]
@@ -272,6 +303,71 @@ fn transport_log_falls_back_to_rfc_when_adt_cannot_be_reached() {
     assert_eq!((d.2, d.1.borrow().posts), (1, 1));
     assert!(d.3 >= 1);
     assert!(d.1.borrow().classes.is_empty());
+}
+
+#[test]
+fn transport_log_falls_back_to_rfc_on_a_stateless_session() {
+    let reply = "L|0|2024-01-15|10:20:30|DEV|100|E\nEND|1";
+    let d = run_stateless("DEVK000006", reply, &[], true);
+
+    assert_eq!(d.0.code, 0, "{}", d.0.stderr);
+    assert_eq!(
+        d.0.stdout
+            .lines()
+            .filter(|line| line.starts_with("REQUEST "))
+            .count(),
+        1,
+        "{}",
+        d.0.stdout
+    );
+    assert_eq!(d.1.borrow().posts, 1);
+    assert!(d.3 >= 1);
+    assert!(
+        d.0.stderr
+            .contains("NOTE: ADT HTTP session is stateless on this release"),
+        "{}",
+        d.0.stderr
+    );
+}
+
+#[test]
+fn transport_log_with_backend_adt_stays_on_a_stateless_session() {
+    let reply = "L|0|2024-01-15|10:20:30|DEV|100|E\nEND|1";
+    let d = run_stateless("DEVK000007", reply, &["--backend", "adt"], true);
+
+    assert_eq!(d.0.code, 1, "{}", d.0.stderr);
+    assert_eq!(
+        d.0.stdout,
+        "REQUEST DEVK000007 status D target QAS owner USER"
+    );
+    assert!(
+        d.0.stderr
+            .contains("ERROR: ADT HTTP session is stateless on this release"),
+        "{}",
+        d.0.stderr
+    );
+    assert!(!d.0.stderr.contains("NOTE:"), "{}", d.0.stderr);
+    assert_eq!(d.3, 0);
+}
+
+#[test]
+fn transport_log_without_rfc_stays_on_a_stateless_session() {
+    let reply = "L|0|2024-01-15|10:20:30|DEV|100|E\nEND|1";
+    let d = run_stateless("DEVK000008", reply, &[], false);
+
+    assert_eq!(d.0.code, 2, "{}", d.0.stderr);
+    assert_eq!(
+        d.0.stdout,
+        "REQUEST DEVK000008 status D target QAS owner USER"
+    );
+    assert!(
+        d.0.stderr
+            .contains("STOP: run SNIPPET needs a stateful ADT session or the RFC path"),
+        "{}",
+        d.0.stderr
+    );
+    assert!(!d.0.stderr.contains("NOTE:"), "{}", d.0.stderr);
+    assert_eq!(d.3, 0);
 }
 
 #[test]

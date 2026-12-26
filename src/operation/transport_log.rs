@@ -306,6 +306,31 @@ pub fn parse_output(text: &str) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// One finished `transport-log` attempt: what it prints, with the failure the router needs to
+/// decide whether RFC may take the command.
+pub struct LogRun {
+    pub outcome: Outcome,
+    pub failure: Option<Failure>,
+    pub fallback_allowed: bool,
+    pub detail: Option<String>,
+}
+
+impl LogRun {
+    fn finished(exit: i32, stdout: String, stderr: String) -> Self {
+        Self {
+            outcome: Outcome {
+                status: None,
+                exit,
+                stdout,
+                stderr,
+            },
+            failure: None,
+            fallback_allowed: false,
+            detail: None,
+        }
+    }
+}
+
 /// Read the request and its log on one backend. `Err` is a preview failure that routing handles.
 pub fn run(
     transport: &mut dyn SadtTransport,
@@ -314,14 +339,8 @@ pub fn run(
     request: &str,
     backend: BackendKind,
     cancel: &CancelFlag,
-) -> Result<Outcome, PreviewError> {
+) -> Result<LogRun, PreviewError> {
     let request_line = request_line(transport, request)?;
-    let outcome = |exit, stdout, stderr| Outcome {
-        status: None,
-        exit,
-        stdout,
-        stderr,
-    };
     let raw = RawArgs {
         kind: RunKind::Snippet,
         target: "SNIPPET",
@@ -333,7 +352,13 @@ pub fn run(
     };
     let args = match RunArgs::parse(&raw, Some(&snippet(request))) {
         Ok(args) => args,
-        Err(reason) => return Ok(outcome(2, String::new(), format!("STOP: {reason}"))),
+        Err(reason) => {
+            return Ok(LogRun::finished(
+                2,
+                String::new(),
+                format!("STOP: {reason}"),
+            ));
+        }
     };
     let nonce = random_nonce();
     let settings = RunSettings {
@@ -350,7 +375,12 @@ pub fn run(
     let stderr = result.outcome.stderr;
     if result.outcome.exit != 0 || result.verdict != Some(Verdict::Ran) {
         let exit = result.outcome.exit.max(1);
-        return Ok(outcome(exit, request_line, stderr));
+        return Ok(LogRun {
+            failure: result.failure,
+            fallback_allowed: result.fallback_allowed,
+            detail: result.detail,
+            ..LogRun::finished(exit, request_line, stderr)
+        });
     }
     match parse_output(&result.outcome.stdout) {
         Ok(lines) => {
@@ -361,7 +391,7 @@ pub fn run(
             } else {
                 parts.join("\n")
             };
-            Ok(outcome(0, stdout, stderr))
+            Ok(LogRun::finished(0, stdout, stderr))
         }
         Err(reason) => {
             let stderr = if stderr.is_empty() {
@@ -369,7 +399,7 @@ pub fn run(
             } else {
                 format!("{stderr}\nERROR: {reason}")
             };
-            Ok(outcome(1, request_line, stderr))
+            Ok(LogRun::finished(1, request_line, stderr))
         }
     }
 }
