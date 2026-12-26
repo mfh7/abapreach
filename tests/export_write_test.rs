@@ -7,7 +7,7 @@ use abapreach::backend::{BackendKind, Failure};
 use abapreach::cli::Owner;
 use abapreach::operation::delete_adt::Opener;
 use abapreach::operation::export::{
-    CollectError, ExportError, Exported, LanguageOpener, MasterLogon, export_package,
+    CollectError, ExportError, Exported, LanguageOpener, MasterLogon, RunnerSource, export_package,
     export_package_with,
 };
 use abapreach::operation::manifest::{self, Entry, FILE, Manifest};
@@ -79,6 +79,39 @@ fn run(
         "2026-01-01T00:00:00Z",
         &mut logon,
         &Policies::default(),
+    )
+}
+
+fn run_with(
+    transport: &mut ScriptedTransport,
+    package: &str,
+    dir: &Path,
+    force: bool,
+    text: bool,
+    runner: Option<&mut RunnerSource<'_>>,
+) -> Result<Exported, ExportError> {
+    let mut open: Box<Opener<'_>> =
+        Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
+    let mut session = RenewingSession::new(transport, &mut *open);
+    let mut language: Box<LanguageOpener<'_>> =
+        Box::new(|_| Err(TransportError::Protocol("not used".to_owned())));
+    let mut logon = MasterLogon {
+        backend: BackendKind::AdtHttp,
+        language: "EN",
+        open: &mut *language,
+    };
+
+    export_package_with(
+        &mut session,
+        package,
+        dir,
+        force,
+        "DEV_100",
+        "2026-01-01T00:00:00Z",
+        &mut logon,
+        &Policies::default(),
+        text,
+        runner,
     )
 }
 
@@ -203,6 +236,7 @@ fn export_write_marks_a_runner_run_in_the_manifest() {
         "2026-01-01T00:00:00Z",
         &mut logon,
         &Policies::default(),
+        false,
         Some(&mut source),
     )
     .unwrap();
@@ -233,6 +267,94 @@ fn export_write_marks_a_runner_run_in_the_manifest() {
         exported.manifest
     );
     assert_eq!(transport.calls.len(), 4);
+    transport.assert_finished();
+}
+
+#[test]
+fn export_write_marks_text_pools_in_the_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut transport =
+        package_replies(vec![tadir(&[("PROG", "ZPROG_A")]), ok("REPORT zprog_a.\n")]);
+    let hash = "7777777777777777777777777777777777777777777777777777777777777777".to_owned();
+    let expected_hash = hash.clone();
+    let mut source = |kind: Kind, name: &str, owner: Option<Owner>| {
+        assert_eq!(kind, Kind::Text);
+        assert_eq!(name, "ZPROG_A");
+        assert_eq!(owner, Some(Owner::Prog));
+        RunnerRead::Read {
+            lines: vec!["<TEXTPOOL>".to_owned(), "</TEXTPOOL>".to_owned()],
+            hash: hash.clone(),
+        }
+    };
+
+    let exported = run_with(
+        &mut transport,
+        "ZPKG",
+        dir.path(),
+        false,
+        true,
+        Some(&mut source),
+    )
+    .unwrap();
+
+    assert!(exported.manifest.text);
+    assert!(exported.manifest.runner);
+    assert_eq!(
+        exported.manifest.objects.get("TEXT ZPROG_A PROG"),
+        Some(&Entry {
+            file: "zprog_a.prog.text.xml".to_owned(),
+            hash: expected_hash,
+        })
+    );
+    let folder = dir.path().join("zpkg");
+    assert_eq!(
+        fs::read(folder.join("zprog_a.prog.text.xml")).unwrap(),
+        b"<TEXTPOOL>\n</TEXTPOOL>\n"
+    );
+    assert_eq!(
+        manifest::parse(&fs::read(folder.join(FILE)).unwrap()).unwrap(),
+        exported.manifest
+    );
+    assert_eq!(transport.calls.len(), 5);
+    transport.assert_finished();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut transport =
+        package_replies(vec![tadir(&[("PROG", "ZPROG_A")]), ok("REPORT zprog_a.\n")]);
+
+    let exported = run_with(&mut transport, "ZPKG", dir.path(), false, true, None).unwrap();
+
+    assert!(!exported.manifest.text);
+    assert!(!exported.manifest.runner);
+    assert_eq!(
+        exported.manifest.skipped,
+        BTreeMap::from([("TEXT ZPROG_A PROG".to_owned(), "not read yet".to_owned(),)])
+    );
+    assert!(
+        !dir.path()
+            .join("zpkg")
+            .join("zprog_a.prog.text.xml")
+            .exists()
+    );
+    assert_eq!(transport.calls.len(), 5);
+    transport.assert_finished();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut transport =
+        package_replies(vec![tadir(&[("PROG", "ZPROG_A")]), ok("REPORT zprog_a.\n")]);
+
+    let exported = run_with(&mut transport, "ZPKG", dir.path(), false, false, None).unwrap();
+
+    assert!(!exported.manifest.text);
+    assert!(!exported.manifest.runner);
+    assert!(exported.manifest.skipped.is_empty());
+    assert!(
+        !dir.path()
+            .join("zpkg")
+            .join("zprog_a.prog.text.xml")
+            .exists()
+    );
+    assert_eq!(transport.calls.len(), 5);
     transport.assert_finished();
 }
 

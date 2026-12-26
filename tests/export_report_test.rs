@@ -114,6 +114,52 @@ fn export_report_warns_once_about_message_class_texts() {
 }
 
 #[test]
+fn export_report_warns_once_about_logon_language_texts() {
+    let warning = "W: DDIC texts and text pools are in the logon language only".to_owned();
+    let result = report(&exported(
+        BTreeMap::from([
+            ("DTEL ZDTEL".to_owned(), entry("zdtel.dtel.xml")),
+            ("TEXT ZPROG PROG".to_owned(), entry("zprog.prog.text.xml")),
+        ]),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        0,
+        Vec::new(),
+    ));
+
+    assert_eq!(
+        result.warnings,
+        ["W: DDIC texts and text pools are in the logon language only".to_owned()]
+    );
+    assert_eq!(result.warnings.len(), 1);
+
+    let tabl = report(&exported(
+        BTreeMap::from([("TABL ZTABL".to_owned(), entry("ztabl.tabl.xml"))]),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        0,
+        Vec::new(),
+    ));
+
+    assert_eq!(tabl.warnings, [warning]);
+
+    let none = report(&exported(
+        BTreeMap::new(),
+        BTreeMap::from([("DOMA ZDOMA".to_owned(), "not found".to_owned())]),
+        BTreeMap::from([("TEXT ZPROG PROG".to_owned(), "not read yet".to_owned())]),
+        BTreeMap::new(),
+        0,
+        Vec::new(),
+    ));
+
+    assert!(none.warnings.is_empty());
+    assert_eq!(none.lines[0], "FAILED DOMA ZDOMA: not found");
+    assert_eq!(none.lines[1], "SKIPPED TEXT 1: not read yet");
+}
+
+#[test]
 fn utc_timestamp_formats_utc_seconds() {
     assert_eq!(utc_timestamp(951_827_696), "2000-02-29T12:34:56Z");
     assert_eq!(utc_timestamp(1_798_761_599), "2026-12-31T23:59:59Z");

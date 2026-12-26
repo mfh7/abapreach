@@ -4,11 +4,13 @@
 //! its master language and a second GET in a session opened in that language. Each part carries
 //! its own failure, so one unreadable include leaves the other parts in place. A runner source
 //! reads the package's `DTEL`, `DOMA`, `TABL` and `TTYP` objects as `<name>.dtel.xml`,
-//! `<name>.doma.xml`, `<name>.tabl.xml` and `<name>.ttyp.xml`; without one those names are skipped
-//! as not read yet. The report of an export prints each `FAILED <key>: <reason>` and
-//! `SKIPPED <TYPE> <count>: <reason>` line, the `SKIPPED FUGR` line when the package has function
-//! groups, and the `SUMMARY:` line with its counts and folder. A message class in the files adds
-//! one warning that they hold the master language only.
+//! `<name>.doma.xml`, `<name>.tabl.xml` and `<name>.ttyp.xml`, and with the text option the text
+//! pools of its programs, classes and function groups as `<name>.<prog|clas|fugr>.text.xml`;
+//! without a source those names are skipped as not read yet. The report of an export prints each
+//! `FAILED <key>: <reason>` and `SKIPPED <TYPE> <count>: <reason>` line, the `SKIPPED FUGR` line
+//! when the package has function groups, and the `SUMMARY:` line with its counts and folder. A
+//! message class in the files adds one warning that they hold the master language only, and a
+//! DDIC or text pool file adds one warning that those texts are in the logon language only.
 
 use crate::adt::MessageClass;
 use crate::app::end_session;
@@ -111,7 +113,8 @@ pub struct MasterLogon<'a> {
     pub open: &'a mut LanguageOpener<'a>,
 }
 
-/// The runner source of one export: it reads one DDIC object and the caller closes its reader.
+/// The runner source of one export: it reads one DDIC object or text pool and the caller closes
+/// its reader.
 pub type RunnerSource<'a> = dyn FnMut(Kind, &str, Option<Owner>) -> RunnerRead + 'a;
 
 /// One package read into memory: its files, objects, failed and skipped entries, the listing
@@ -155,7 +158,9 @@ pub struct Report {
 
 /// Turns one written export into its printed lines and warnings. It opens nothing and reads no
 /// file. The failed and skipped entries come first, then the summary and the folder; each line is
-/// passed through `printable` so no control character from SAP reaches the terminal.
+/// passed through `printable` so no control character from SAP reaches the terminal. A message
+/// class in the files adds one warning, and a DDIC or text pool file adds one warning about the
+/// logon language.
 pub fn report(exported: &Exported) -> Report {
     let manifest = &exported.manifest;
     let mut lines = Vec::new();
@@ -201,6 +206,14 @@ pub fn report(exported: &Exported) -> Report {
                 .to_owned(),
         );
     }
+    if manifest.objects.keys().any(|key| {
+        matches!(
+            key.split_whitespace().next(),
+            Some("DTEL" | "DOMA" | "TABL" | "TTYP" | "TEXT")
+        )
+    }) {
+        warnings.push("W: DDIC texts and text pools are in the logon language only".to_owned());
+    }
 
     Report {
         lines: lines.iter().map(|line| printable(line)).collect(),
@@ -222,29 +235,37 @@ pub enum ExportError {
 /// through `logon` unless RFC SADT already uses that language. Its failed close is one `W:` line in
 /// `warnings`. The command builds the renewing session, reports its `warnings` and ends it, as
 /// `gate` does. Without a runner source every `DTEL`, `DOMA`, `TABL` and `TTYP` name is skipped as
-/// not read yet; `collect_with` adds the source.
+/// not read yet; `collect_with` adds the source. It never reads a text pool.
 pub fn collect(
     session: &mut RenewingSession<'_>,
     package: &str,
     logon: &mut MasterLogon<'_>,
     policies: &Policies,
 ) -> Result<Collected, CollectError> {
-    collect_with(session, package, logon, policies, None)
+    collect_with(session, package, logon, policies, false, None)
 }
 
-/// `collect` with an optional runner source: given one, each `DTEL`, `DOMA`, `TABL` and `TTYP` name
-/// of the listing is asked once in listing order and written as `<name>.dtel.xml`,
-/// `<name>.doma.xml`, `<name>.tabl.xml` or `<name>.ttyp.xml`. A refused file name is one `failed`
-/// entry without asking the source; `RunnerRead::Failed` is one `failed` entry and the next name is
-/// still read; `RunnerRead::End` stops the collection.
+/// `collect` with an optional runner source and the text option: given a source, each `DTEL`,
+/// `DOMA`, `TABL` and `TTYP` name of the listing is asked once in listing order and written as
+/// `<name>.dtel.xml`, `<name>.doma.xml`, `<name>.tabl.xml` or `<name>.ttyp.xml`. With `text`,
+/// each listed `PROG`, each `CLAS` and every function group name is asked after the DDIC names as
+/// `<name>.<prog|clas|fugr>.text.xml`; without a source those owners are skipped as not read yet.
+/// A refused file name is one `failed` entry without asking the source; `RunnerRead::Failed` is one
+/// `failed` entry and the next name is still read; `RunnerRead::End` stops the collection.
 pub fn collect_with(
     session: &mut RenewingSession<'_>,
     package: &str,
     logon: &mut MasterLogon<'_>,
     policies: &Policies,
+    text: bool,
     runner: Option<&mut RunnerSource<'_>>,
 ) -> Result<Collected, CollectError> {
     let listing = package::list(session, package, policies).map_err(CollectError::List)?;
+    let text_owners = if text {
+        text_owners(&listing)
+    } else {
+        Vec::new()
+    };
     let mut collected = Collected {
         files: Vec::new(),
         objects: BTreeMap::new(),
@@ -392,9 +413,63 @@ pub fn collect_with(
                 }
             }
         }
+        if text {
+            for (owner, name) in &text_owners {
+                let key = text_key(*owner, name);
+                let file = match mirror::text_file_name(*owner, name) {
+                    Ok(file) => file,
+                    Err(reason) => {
+                        collected.failed.insert(key, reason);
+                        continue;
+                    }
+                };
+                match source(Kind::Text, name, Some(*owner)) {
+                    RunnerRead::Read { lines, hash } => {
+                        collected.files.push((file.clone(), source_bytes(&lines)));
+                        collected
+                            .objects
+                            .insert(key, manifest::Entry { file, hash });
+                    }
+                    RunnerRead::Failed(reason) => {
+                        collected.failed.insert(key, reason);
+                    }
+                    RunnerRead::End(error) => return Err(CollectError::Read(error)),
+                }
+            }
+        }
+    } else if text {
+        for (owner, name) in &text_owners {
+            collected
+                .skipped
+                .insert(text_key(*owner, name), "not read yet".to_owned());
+        }
     }
 
     Ok(collected)
+}
+
+fn text_owners(listing: &package::Listing) -> Vec<(Owner, String)> {
+    let mut owners = Vec::new();
+
+    for object in &listing.objects {
+        if object.object == "PROG" {
+            owners.push((Owner::Prog, object.name.clone()));
+        }
+    }
+    for object in &listing.objects {
+        if object.object == "CLAS" {
+            owners.push((Owner::Clas, object.name.clone()));
+        }
+    }
+    for group in &listing.group_names {
+        owners.push((Owner::Fugr, group.clone()));
+    }
+
+    owners
+}
+
+fn text_key(owner: Owner, name: &str) -> String {
+    format!("TEXT {} {}", name, owner.token())
 }
 
 fn ddic_kind(object: &str) -> Kind {
@@ -413,7 +488,9 @@ fn ddic_kind(object: &str) -> Kind {
 /// failed write leaves no manifest. The warnings of the message class sessions come before those
 /// of the manifest. `passed` is false exactly when an object failed. Without a runner source the
 /// manifest says `runner` is false and the DDIC objects are skipped; `export_package_with` adds
-/// the source, which writes those DDIC XML files and marks the manifest `runner` true.
+/// the source, which writes those DDIC XML files and marks the manifest `runner` true. The text
+/// option is passed to `collect_with`, and `manifest.text` is true exactly when it is set and a
+/// source is given.
 #[allow(clippy::too_many_arguments)]
 pub fn export_package(
     session: &mut RenewingSession<'_>,
@@ -434,13 +511,15 @@ pub fn export_package(
         exported_at,
         logon,
         policies,
+        false,
         None,
     )
 }
 
 /// `export_package` with an optional runner source for the package's `DTEL`, `DOMA`, `TABL` and
-/// `TTYP` objects. The manifest `runner` is true exactly when a source is given; `text` stays
-/// false.
+/// `TTYP` objects, and the text option for the text pools of its programs, classes and function
+/// groups. The manifest `runner` is true exactly when a source is given, and `text` is true
+/// exactly when the text option is set and a source is given.
 #[allow(clippy::too_many_arguments)]
 pub fn export_package_with(
     session: &mut RenewingSession<'_>,
@@ -451,12 +530,13 @@ pub fn export_package_with(
     exported_at: &str,
     logon: &mut MasterLogon<'_>,
     policies: &Policies,
+    text: bool,
     runner: Option<&mut RunnerSource<'_>>,
 ) -> Result<Exported, ExportError> {
     let folder = mirror::folder(dir, package, force).map_err(ExportError::Folder)?;
     let has_runner = runner.is_some();
-    let collected =
-        collect_with(session, package, logon, policies, runner).map_err(ExportError::Collect)?;
+    let collected = collect_with(session, package, logon, policies, text, runner)
+        .map_err(ExportError::Collect)?;
     let name = package::package_name(package).map_err(|error| match error {
         CheckError::Stop(message) | CheckError::Unusable(message) => ExportError::Folder(message),
         CheckError::Read(error) => {
@@ -470,7 +550,7 @@ pub fn export_package_with(
         package: name,
         exported_at: exported_at.to_owned(),
         runner: has_runner,
-        text: false,
+        text: text && has_runner,
         objects: collected.objects,
         failed: collected.failed,
         skipped: collected.skipped,

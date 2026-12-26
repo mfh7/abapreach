@@ -1,8 +1,9 @@
 //! Package export file names, the export folder of a package and a replacement write that leaves
-//! no temporary file behind. The names cover the ABAP source files, message class XML and the DDIC
-//! XML files `DTEL`, `DOMA`, `TABL` and `TTYP`.
+//! no temporary file behind. The names cover the ABAP source files, message class XML, the DDIC
+//! XML files `DTEL`, `DOMA`, `TABL` and `TTYP`, and the text pool XML files
+//! `<name>.<prog|clas|fugr>.text.xml`.
 
-use crate::cli::IncludeKind;
+use crate::cli::{IncludeKind, Owner};
 use crate::hash::validate_name;
 use crate::operation::package::{Object, package_name};
 use crate::operation::transport_check::CheckError;
@@ -67,6 +68,19 @@ pub fn file_name(object: &Object, include: Option<IncludeKind>) -> Result<String
         }
         other => Err(format!("{other} {} has no export file name", object.name)),
     }
+}
+
+/// The file name of one text pool: `<name>.<prog|clas|fugr>.text.xml`. Names are lower case and
+/// `/` becomes `#`. An invalid name and a Windows reserved stem are `Err`.
+pub fn text_file_name(owner: Owner, name: &str) -> Result<String, String> {
+    validate_name(name)?;
+    let stem = file_part(name);
+    reserved_stem(&stem)?;
+
+    Ok(format!(
+        "{stem}.{}.text.xml",
+        owner.token().to_ascii_lowercase()
+    ))
 }
 
 /// The folder of `package` below `dir`: `DIR/<package>`, lower case with `/` as `#`. It creates

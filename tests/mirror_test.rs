@@ -1,8 +1,8 @@
 //! The export file name, folder and replacement write of `mirror`.
 
-use abapreach::cli::{IncludeKind, ObjectKind};
+use abapreach::cli::{IncludeKind, ObjectKind, Owner};
 use abapreach::operation::check::object_of;
-use abapreach::operation::mirror::{file_name, folder, write_file};
+use abapreach::operation::mirror::{file_name, folder, text_file_name, write_file};
 use abapreach::operation::package::Object;
 use std::fs;
 use std::path::Path;
@@ -98,6 +98,16 @@ fn mirror_names_files_as_check_reads_them() {
             _ => {}
         }
     }
+
+    let text_cases = [
+        (Owner::Prog, "/NS/ZPROG", "#ns#zprog.prog.text.xml"),
+        (Owner::Clas, "/NS/ZCL_A", "#ns#zcl_a.clas.text.xml"),
+        (Owner::Fugr, "/NS/ZFG", "#ns#zfg.fugr.text.xml"),
+    ];
+
+    for (owner, name, expected) in text_cases {
+        assert_eq!(text_file_name(owner, name).unwrap(), expected);
+    }
 }
 
 #[test]
@@ -115,6 +125,8 @@ fn mirror_refuses_a_windows_reserved_stem() {
         file_name(&object("FUNC", "NUL", Some("ZFG")), None).unwrap(),
         "zfg.fugr.nul.abap"
     );
+    assert!(text_file_name(Owner::Prog, "CON").is_err());
+    assert!(text_file_name(Owner::Fugr, "lpt9").is_err());
 }
 
 #[test]

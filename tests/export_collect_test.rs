@@ -325,6 +325,7 @@ fn export_collect_writes_the_ddic_objects_of_a_runner_source() {
         "ZPKG",
         &mut logon,
         &Policies::default(),
+        false,
         Some(&mut source),
     )
     .unwrap();
@@ -428,6 +429,7 @@ fn export_collect_records_a_failed_runner_read_and_reads_on() {
         "ZPKG",
         &mut logon,
         &Policies::default(),
+        false,
         Some(&mut source),
     )
     .unwrap();
@@ -495,6 +497,7 @@ fn export_collect_ends_when_the_runner_source_ends_the_run() {
         "ZPKG",
         &mut logon,
         &Policies::default(),
+        false,
         Some(&mut source),
     )
     .unwrap_err();
@@ -577,5 +580,203 @@ fn export_collect_stops_when_a_session_renewal_fails() {
     assert_eq!(error.message, refusal.to_string());
     assert_eq!(opener_calls.get(), 1);
     assert_eq!(transport.calls.len(), 16);
+    transport.assert_finished();
+}
+
+fn text_owner_replies() -> ScriptedTransport {
+    package_replies(vec![
+        tadir(&[("CLAS", "ZSAME"), ("PROG", "ZSAME"), ("FUGR", "ZFG_EMPTY")]),
+        dd02l("TFDIR"),
+        tfdir(&[]),
+        ok("CLASS zsame DEFINITION.\nENDCLASS.\n"),
+        Ok(Response::empty(404)),
+        Ok(Response::empty(404)),
+        Ok(Response::empty(404)),
+        Ok(Response::empty(404)),
+        ok("REPORT zsame.\n"),
+    ])
+}
+
+#[test]
+fn export_collect_reads_the_text_pool_of_every_owner() {
+    let mut transport = text_owner_replies();
+    let mut open: Box<Opener<'_>> =
+        Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
+    let mut session = RenewingSession::new(&mut transport, &mut *open);
+    let mut language = unused_language();
+    let mut logon = master_logon(&mut *language, "EN");
+    let prog_hash = "1".repeat(64);
+    let clas_hash = "2".repeat(64);
+    let empty_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned();
+    let mut calls = Vec::new();
+    let mut source = |kind: Kind, name: &str, owner: Option<Owner>| {
+        calls.push((kind, name.to_owned(), owner));
+        let (lines, hash) = match owner {
+            Some(Owner::Prog) => (vec!["PROG POOL"], prog_hash.clone()),
+            Some(Owner::Clas) => (vec!["CLASS POOL"], clas_hash.clone()),
+            Some(Owner::Fugr) => (Vec::new(), empty_hash.clone()),
+            None => panic!("unexpected read {kind:?} {name}"),
+        };
+        RunnerRead::Read {
+            lines: lines.into_iter().map(str::to_owned).collect(),
+            hash,
+        }
+    };
+
+    let collected = collect_with(
+        &mut session,
+        "ZPKG",
+        &mut logon,
+        &Policies::default(),
+        true,
+        Some(&mut source),
+    )
+    .unwrap();
+    drop(source);
+    drop(session);
+
+    assert_eq!(
+        calls,
+        vec![
+            (Kind::Text, "ZSAME".to_owned(), Some(Owner::Prog)),
+            (Kind::Text, "ZSAME".to_owned(), Some(Owner::Clas)),
+            (Kind::Text, "ZFG_EMPTY".to_owned(), Some(Owner::Fugr)),
+        ]
+    );
+    assert_eq!(
+        collected
+            .objects
+            .iter()
+            .filter(|(key, _)| key.starts_with("TEXT "))
+            .map(|(key, entry)| (key.as_str(), entry.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "TEXT ZFG_EMPTY FUGR",
+                Entry {
+                    file: "zfg_empty.fugr.text.xml".to_owned(),
+                    hash: empty_hash,
+                },
+            ),
+            (
+                "TEXT ZSAME CLAS",
+                Entry {
+                    file: "zsame.clas.text.xml".to_owned(),
+                    hash: clas_hash,
+                },
+            ),
+            (
+                "TEXT ZSAME PROG",
+                Entry {
+                    file: "zsame.prog.text.xml".to_owned(),
+                    hash: prog_hash,
+                },
+            ),
+        ]
+    );
+    assert_eq!(
+        collected
+            .files
+            .iter()
+            .filter(|(file, _)| file.ends_with(".text.xml"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            ("zsame.prog.text.xml".to_owned(), b"PROG POOL\n".to_vec(),),
+            ("zsame.clas.text.xml".to_owned(), b"CLASS POOL\n".to_vec(),),
+            ("zfg_empty.fugr.text.xml".to_owned(), Vec::new()),
+        ]
+    );
+    assert!(collected.failed.is_empty());
+    assert!(collected.skipped.is_empty());
+    assert_eq!(transport.calls.len(), 12);
+    transport.assert_finished();
+}
+
+#[test]
+fn export_collect_lists_text_pools_as_skipped_without_a_runner_source() {
+    let mut transport = text_owner_replies();
+    let mut open: Box<Opener<'_>> =
+        Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
+    let mut session = RenewingSession::new(&mut transport, &mut *open);
+    let mut language = unused_language();
+    let mut logon = master_logon(&mut *language, "EN");
+
+    let collected = collect_with(
+        &mut session,
+        "ZPKG",
+        &mut logon,
+        &Policies::default(),
+        true,
+        None,
+    )
+    .unwrap();
+    drop(session);
+
+    assert_eq!(
+        collected.skipped,
+        BTreeMap::from([
+            ("TEXT ZFG_EMPTY FUGR".to_owned(), "not read yet".to_owned()),
+            ("TEXT ZSAME CLAS".to_owned(), "not read yet".to_owned()),
+            ("TEXT ZSAME PROG".to_owned(), "not read yet".to_owned()),
+        ])
+    );
+    assert!(
+        collected
+            .objects
+            .keys()
+            .all(|key| !key.starts_with("TEXT "))
+    );
+    assert!(
+        collected
+            .files
+            .iter()
+            .all(|(file, _)| !file.ends_with(".text.xml"))
+    );
+    assert_eq!(transport.calls.len(), 12);
+    transport.assert_finished();
+}
+
+#[test]
+fn export_collect_without_text_reads_no_pool() {
+    let mut transport = text_owner_replies();
+    let mut open: Box<Opener<'_>> =
+        Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
+    let mut session = RenewingSession::new(&mut transport, &mut *open);
+    let mut language = unused_language();
+    let mut logon = master_logon(&mut *language, "EN");
+    let mut calls = Vec::new();
+    let mut source = |kind: Kind, name: &str, owner: Option<Owner>| {
+        calls.push((kind, name.to_owned(), owner));
+        RunnerRead::Failed("unexpected runner read".to_owned())
+    };
+
+    let collected = collect_with(
+        &mut session,
+        "ZPKG",
+        &mut logon,
+        &Policies::default(),
+        false,
+        Some(&mut source),
+    )
+    .unwrap();
+    drop(source);
+    drop(session);
+
+    assert!(calls.is_empty(), "{calls:?}");
+    assert!(
+        collected
+            .objects
+            .keys()
+            .all(|key| !key.starts_with("TEXT "))
+    );
+    assert!(collected.skipped.is_empty());
+    assert!(
+        collected
+            .files
+            .iter()
+            .all(|(file, _)| !file.ends_with(".text.xml"))
+    );
+    assert_eq!(transport.calls.len(), 12);
     transport.assert_finished();
 }

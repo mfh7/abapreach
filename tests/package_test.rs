@@ -126,6 +126,7 @@ fn package_listing_reads_tdevc_tadir_and_tfdir_and_returns_it_sorted() {
             ]),
             other: BTreeMap::from([("ENQU".to_owned(), 1), ("VIEW".to_owned(), 1)]),
             groups: 2,
+            group_names: vec!["/NS/ZFG".to_owned(), "ZFG_EMPTY".to_owned()],
         }
     );
     assert_eq!(

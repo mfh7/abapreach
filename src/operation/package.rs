@@ -46,6 +46,8 @@ pub struct Listing {
     pub other: BTreeMap<String, usize>,
     /// Every `FUGR` row: a function group is not itself an object.
     pub groups: usize,
+    /// The `FUGR` names that pass the length rule, also a group with no function module.
+    pub group_names: Vec<String>,
 }
 
 /// Lists the objects of `package` through `TDEVC`, the `TADIR` rows in sorted pages and the
@@ -101,8 +103,8 @@ pub fn list(
         }
     }
 
-    let group_list: Vec<String> = groups.into_iter().collect();
-    for (function, group) in function_modules(transport, &group_list, policies)? {
+    let group_names: Vec<String> = groups.into_iter().collect();
+    for (function, group) in function_modules(transport, &group_names, policies)? {
         if name_check("FUNC", &function, OBJECT_MAX, &mut failed) {
             objects.insert(Object {
                 object: "FUNC".to_owned(),
@@ -123,6 +125,7 @@ pub fn list(
         ddic,
         other,
         groups: group_count,
+        group_names,
     })
 }
 
