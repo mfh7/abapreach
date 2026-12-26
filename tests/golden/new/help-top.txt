@@ -24,6 +24,7 @@ Commands:
   activate       Activates own inactive Z/Y objects, named as `inactive` prints them
   aunit          Runs ABAP Unit (harmless tests, every duration) of an object, a package or a request
   run            Runs a class, a report or a snippet with the authorizations of the logon user
+  call           Shows what a remote-enabled function module takes and returns; needs an RFC connection
   mcp            Serves the MCP tools on stdio
   doctor         Checks the configuration, the credentials and every path to one system
   ping           Shows the system, the application server instance that answered and the round trip time

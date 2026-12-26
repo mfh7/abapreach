@@ -22,6 +22,7 @@ use crate::object::{
 };
 use crate::operation::activate::{self, ActivateInput};
 use crate::operation::aunit::{self, Scope};
+use crate::operation::call;
 use crate::operation::check;
 use crate::operation::create::{CreateInput, CreateProg};
 use crate::operation::create_ddic::{self, DdicCreate};
@@ -702,6 +703,7 @@ fn connection_id(command: &Command) -> Option<&str> {
         | Command::TransportLog { conn, .. }
         | Command::Gate { conn, .. }
         | Command::Locks { conn, .. }
+        | Command::Call { conn, .. }
         | Command::Status { conn, .. }
         | Command::Fields { conn, .. }
         | Command::Delete { conn, .. }
@@ -1366,6 +1368,7 @@ fn write_off_refusal(command: &Command) -> Option<String> {
         | Command::WhereUsed { .. }
         | Command::Gate { .. }
         | Command::Locks { .. }
+        | Command::Call { .. }
         | Command::Status { .. }
         | Command::Fields { .. }
         | Command::Inactive { .. }
@@ -2060,6 +2063,7 @@ fn execute(
             )
         }
         Command::Locks { name, .. } => run_locks(connection, name.as_deref(), factories, &mut None),
+        Command::Call { name, .. } => call::describe(connection, &name, factories),
         Command::Status {
             kind,
             name,

@@ -2643,9 +2643,10 @@ pub struct FunctionResult {
 
 /// The generic function-module primitive: metadata lookup and one invoke. The `locks` command and
 /// the `abap_locks` MCP tool reach it through the shared `locks` read in `app`, which hands the
-/// handle to the `locks` operation. Only the transport, the extension module, the `locks`
-/// operation and the factory forwarders name it, and `tests/public_boundary_test.rs` fails when
-/// any other source file does.
+/// handle to the `locks` operation. The `call` command reaches it through the `call` operation,
+/// which owns the typed description. Only the transport, the extension module, the `locks` and
+/// `call` operations and the factory forwarders name it, and `tests/public_boundary_test.rs`
+/// fails when any other source file does.
 pub trait FunctionApi {
     /// `None` when the function module does not exist (`FU_NOT_FOUND`); any other failure is an error.
     fn describe_function(&mut self, name: &str) -> Result<Option<FunctionInfo>, TransportError>;

@@ -1,0 +1,12 @@
+Shows what a remote-enabled function module takes and returns; needs an RFC connection
+
+Usage: abapreach call --describe --conn <CONN> <KIND> <NAME>
+
+Arguments:
+  <KIND>  [possible values: FUNC]
+  <NAME>  
+
+Options:
+      --describe     
+      --conn <CONN>  
+  -h, --help         Print help

@@ -591,6 +591,15 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Shows what a remote-enabled function module takes and returns; needs an RFC connection
+    Call {
+        kind: crate::operation::call::Kind,
+        name: String,
+        #[arg(long, required = true)]
+        describe: bool,
+        #[arg(long)]
+        conn: String,
+    },
     /// Serves the MCP tools on stdio.
     Mcp,
     /// Checks the configuration, the credentials and every path to one system
