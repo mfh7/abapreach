@@ -3,6 +3,7 @@
 mod common;
 
 use abapreach::config::Connection;
+use abapreach::operation::call::CallPlan;
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::transport::rfc::{
     AbapType, Direction, FunctionApi, FunctionCall, FunctionInfo, FunctionResult, TypedCall,
@@ -31,6 +32,16 @@ const CONFIG: &str = concat!(
 );
 const DESCRIPTION: &str =
     "IMPORTING IV_TEXT CHAR 5 characters required\nEXPORTING EV_COUNT INT4 4 bytes";
+const SOURCE: &str = "FUNCTION ztest.\n* comment\nENDFUNCTION.\n";
+const SOURCE_HASH: &str = "3fd6afa557a3bfaf4bbc55e835e15678e263d8a31a6ef6aac2d95d0b2e5db45c";
+const ARGUMENTS: &str = r#"{"IMPORTING":{"IV_TEXT":"HELLO"}}"#;
+const ARGUMENTS_SHA: &str = "2c9eaec1a91727e6b7302a2c29955e7af0170ef9db75beed1439129cbf9972f9";
+const SEARCH: &str = concat!(
+    r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core">"#,
+    r#"<adtcore:objectReference adtcore:type="FUGR/FF" adtcore:name="ZTEST" "#,
+    r#"adtcore:uri="/sap/bc/adt/functions/groups/zfg/fmodules/ztest"/>"#,
+    r#"</adtcore:objectReferences>"#
+);
 
 fn reply(xml: String) -> Reply {
     Ok(Response::text(200, xml))
@@ -73,6 +84,19 @@ fn example_function() -> TypedFunction {
             parameter("IV_TEXT", Direction::Import, AbapType::Char, 5, false),
             parameter("EV_COUNT", Direction::Export, AbapType::Int4, 4, true),
         ],
+    }
+}
+
+fn output_only_function() -> TypedFunction {
+    TypedFunction {
+        name: "ZTEST".to_owned(),
+        parameters: vec![parameter(
+            "EV_COUNT",
+            Direction::Export,
+            AbapType::Int4,
+            4,
+            true,
+        )],
     }
 }
 
@@ -221,6 +245,32 @@ fn describe_args<'a>(name: &'a str, conn: &'a str) -> [&'a str; 6] {
 
 fn ok_replies() -> Vec<Reply> {
     vec![client("C"), tfdir(Some("R"))]
+}
+
+fn simulate_replies() -> Vec<Reply> {
+    vec![
+        client("C"),
+        tfdir(Some("R")),
+        reply(SEARCH.to_owned()),
+        reply(SOURCE.to_owned()),
+    ]
+}
+
+fn simulate_command<'a>(
+    name: &'a str,
+    conn: &'a str,
+    args: Option<&'a str>,
+    plan: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut command = vec!["call", "FUNC", name, "--simulate"];
+    if let Some(args) = args {
+        command.extend(["--args", args]);
+    }
+    if let Some(plan) = plan {
+        command.extend(["--plan", plan]);
+    }
+    command.extend(["--conn", conn]);
+    command
 }
 
 #[test]
@@ -391,4 +441,181 @@ fn a_failed_read_or_rfc_call_is_an_error_with_control_characters_masked() {
     assert_eq!(exit.stdout, "");
     assert_eq!(exit.stderr, "ERROR: protocol error: call?failed");
     assert_eq!(fake.counts, [0, 1, 1, 1]);
+}
+
+#[test]
+fn simulate_writes_a_plan_that_binds_hash_and_arguments_and_holds_no_value() {
+    let directory = tempfile::tempdir().unwrap();
+    let args_path = directory.path().join("args.json");
+    let plan_path = directory.path().join("plan.json");
+    fs::write(&args_path, ARGUMENTS).unwrap();
+    let api = FakeApi::new(Ok(Some(example_function())));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api.clone()));
+    let command = simulate_command(
+        "ztest",
+        "DEV_100",
+        Some(args_path.to_str().unwrap()),
+        Some(plan_path.to_str().unwrap()),
+    );
+    let exit = run_args(&command, &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stderr, "");
+    assert_eq!(
+        exit.stdout,
+        format!(
+            "SIMULATED_OK call FUNC ZTEST\nHASH {SOURCE_HASH}\nCLIENT 100 (not productive)\nplan -> {}",
+            plan_path.display()
+        )
+    );
+    assert_eq!(
+        CallPlan::load(&plan_path).unwrap(),
+        CallPlan {
+            version: 1,
+            conn: "DEV_100".to_owned(),
+            client: "100".to_owned(),
+            backend: "rfc".to_owned(),
+            kind: "FUNC".to_owned(),
+            name: "ZTEST".to_owned(),
+            hash: SOURCE_HASH.to_owned(),
+            args_sha256: Some(ARGUMENTS_SHA.to_owned()),
+        }
+    );
+    let text = fs::read_to_string(&plan_path).unwrap();
+    assert!(!text.contains("HELLO"), "{text}");
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert_eq!(api.0.borrow().described, ["ZTEST"]);
+    assert_eq!(api.0.borrow().calls, 0);
+    assert!(fake.rfc_sessions[0].borrow().calls.iter().any(|call| {
+        call.uri == "/sap/bc/adt/functions/groups/zfg/fmodules/ztest/source/main?version=active"
+    }));
+}
+
+#[test]
+fn simulate_needs_a_plan_path_with_run_plan_and_none_with_run_direct() {
+    let mut fake = Fake::new(None, None);
+    let command = simulate_command("ZTEST", "DEV_100", None, None);
+    let exit = run_args(&command, &mut fake);
+
+    assert_eq!(exit.code, 2);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "STOP: --simulate needs --plan <FILE> to write the plan for DEV_100 (policy run is plan)"
+    );
+    assert_eq!(fake.counts, [0, 0, 1, 0]);
+
+    let api = FakeApi::new(Ok(Some(output_only_function())));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let command = simulate_command("ZTEST", "WRITEOFF_100", None, None);
+    let exit = run_args(&command, &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stderr, "");
+    assert_eq!(
+        exit.stdout,
+        format!("SIMULATED_OK call FUNC ZTEST\nHASH {SOURCE_HASH}\nCLIENT 100 (not productive)")
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+}
+
+#[test]
+fn an_unreadable_arguments_file_stops_before_any_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing.json");
+    let plan_path = directory.path().join("plan.json");
+    let mut fake = Fake::new(None, None);
+    let command = simulate_command(
+        "ZTEST",
+        "DEV_100",
+        Some(missing.to_str().unwrap()),
+        Some(plan_path.to_str().unwrap()),
+    );
+    let exit = run_args(&command, &mut fake);
+
+    assert_eq!(exit.code, 2);
+    assert_eq!(exit.stdout, "");
+    assert!(
+        exit.stderr.starts_with("STOP: cannot read arguments file"),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(fake.counts, [0, 0, 1, 0]);
+    assert!(!plan_path.exists());
+}
+
+#[test]
+fn a_refused_argument_stops_without_a_plan_and_without_its_value() {
+    let directory = tempfile::tempdir().unwrap();
+    let args_path = directory.path().join("args.json");
+    let plan_path = directory.path().join("plan.json");
+    fs::write(&args_path, r#"{"IMPORTING":{"IV_TEXT":"SECRETVALUE"}}"#).unwrap();
+    let api = FakeApi::new(Ok(Some(example_function())));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api.clone()));
+    let command = simulate_command(
+        "ZTEST",
+        "DEV_100",
+        Some(args_path.to_str().unwrap()),
+        Some(plan_path.to_str().unwrap()),
+    );
+    let exit = run_args(&command, &mut fake);
+
+    assert_eq!(exit.code, 2);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "STOP: IV_TEXT is over the limit of 5 characters"
+    );
+    assert!(!exit.stderr.contains("SECRETVALUE"));
+    assert!(!plan_path.exists());
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert_eq!(api.0.borrow().calls, 0);
+}
+
+#[test]
+fn a_module_without_active_source_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan_path = directory.path().join("plan.json");
+    let api = FakeApi::new(Ok(Some(output_only_function())));
+    let replies = vec![
+        client("C"),
+        tfdir(Some("R")),
+        reply(SEARCH.to_owned()),
+        Ok(Response::empty(404)),
+    ];
+    let mut fake = Fake::new(Some(replies), Some(api.clone()));
+    let command = simulate_command("ZTEST", "DEV_100", None, Some(plan_path.to_str().unwrap()));
+    let exit = run_args(&command, &mut fake);
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "REJECTED: function module ZTEST has no active version; activate it first"
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 0]);
+    assert!(api.0.borrow().described.is_empty());
+    assert!(!plan_path.exists());
+}
+
+#[test]
+fn an_unwritable_plan_file_is_an_error_without_simulated_ok() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan_path = directory.path().join("missing").join("plan.json");
+    let api = FakeApi::new(Ok(Some(output_only_function())));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api));
+    let command = simulate_command("ZTEST", "DEV_100", None, Some(plan_path.to_str().unwrap()));
+    let exit = run_args(&command, &mut fake);
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert!(
+        exit.stderr
+            .starts_with("ERROR: plan file cannot be written"),
+        "{}",
+        exit.stderr
+    );
+    assert!(!exit.stderr.contains("SIMULATED_OK"));
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert!(!plan_path.exists());
 }

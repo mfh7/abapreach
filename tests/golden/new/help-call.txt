@@ -1,12 +1,15 @@
 Shows what a remote-enabled function module takes and returns; needs an RFC connection
 
-Usage: abapreach call --describe --conn <CONN> <KIND> <NAME>
+Usage: abapreach call [OPTIONS] --conn <CONN> <KIND> <NAME>
 
 Arguments:
   <KIND>  [possible values: FUNC]
   <NAME>  
 
 Options:
-      --describe     
+      --describe     Prints the parameter lines of the module without calling it
+      --simulate     Checks the arguments and the active source and writes the plan file; calls no module
+      --args <ARGS>  The JSON arguments file checked against the module; without it the arguments are {}
+      --plan <PLAN>  The plan file to write for the later call; required by run: plan unless direct
       --conn <CONN>  
   -h, --help         Print help

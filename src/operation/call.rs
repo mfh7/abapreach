@@ -1,20 +1,26 @@
-//! `call FUNC <NAME> --describe`: the typed parameters of a remote-enabled function module. The
-//! SADT transport checks the client and `TFDIR` before the function layer describes the module.
+//! `call FUNC <NAME>`: the typed parameters of a remote-enabled function module and the
+//! simulate that checks the arguments against it and writes the plan file. The SADT transport
+//! checks the client and `TFDIR` before the function layer describes the module.
 
 use crate::app::{Exit, Factories, append_note, end_session, stop};
-use crate::backend::Failure;
+use crate::backend::{BackendKind, Failure};
+use crate::cli::ObjectKind;
 use crate::config::Connection;
-use crate::hash::validate_name_within;
+use crate::hash::{local_source_lines, source_hash, validate_name_within};
+use crate::operation::call_args::typed_call;
 use crate::operation::call_describe::describe_lines;
+use crate::operation::read::resolve_group;
 use crate::operation::read_table::{ReadTableError, fetch};
-use crate::operation::run::{Stop, check_client};
-use crate::operation::run_plan::{plan_changed_text, plan_mismatch_text};
+use crate::operation::run::{Stop, check_client, get};
+use crate::operation::run_plan::{cli_gate_for, plan_changed_text, plan_mismatch_text};
 use crate::operation::transport_check::printable;
 use crate::policy::RunPolicy;
 use crate::transport::SadtTransport;
 use crate::transport::rfc::FunctionApi;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs;
 use std::path::Path;
 
 /// The object kinds `call` accepts.
@@ -175,25 +181,40 @@ impl CallPlan {
     }
 }
 
-/// Prints the parameter lines of a remote-enabled function module without calling it.
-pub fn describe(connection: &Connection, name: &str, factories: &mut dyn Factories) -> Exit {
-    let name = match function_name(name) {
-        Ok(name) => name,
-        Err(message) => return stop(printable(&message)),
-    };
+/// The checks every `call` shares before any connection: the name rule, `run` not off, an RFC
+/// connection and its library. A failure is the `STOP` to return.
+fn call_preconditions(
+    connection: &Connection,
+    name: &str,
+    factories: &mut dyn Factories,
+) -> Result<String, Exit> {
+    let name = function_name(name).map_err(|message| stop(printable(&message)))?;
 
     if connection.policies.run == RunPolicy::Off {
-        return stop(format!("run is off for {} (policy run)", connection.id));
+        return Err(stop(format!(
+            "run is off for {} (policy run)",
+            connection.id
+        )));
     }
     if connection.rfc.is_none() {
-        return stop(format!(
+        return Err(stop(format!(
             "call needs an RFC connection; connection {} has none",
             connection.id
-        ));
+        )));
     }
     if let Err(reason) = factories.rfc_library(connection) {
-        return stop(format!("call needs the SAP RFC library: {reason}"));
+        return Err(stop(format!("call needs the SAP RFC library: {reason}")));
     }
+
+    Ok(name)
+}
+
+/// Prints the parameter lines of a remote-enabled function module without calling it.
+pub fn describe(connection: &Connection, name: &str, factories: &mut dyn Factories) -> Exit {
+    let name = match call_preconditions(connection, name, factories) {
+        Ok(name) => name,
+        Err(exit) => return exit,
+    };
 
     let mut transport = match factories.rfc(connection) {
         Ok(transport) => transport,
@@ -228,4 +249,143 @@ pub fn describe(connection: &Connection, name: &str, factories: &mut dyn Factori
         },
         note,
     )
+}
+
+/// Checks the arguments against the module description and writes the plan file of the later
+/// call. No module is called.
+pub fn simulate(
+    connection: &Connection,
+    name: &str,
+    args: Option<&Path>,
+    plan: Option<&Path>,
+    factories: &mut dyn Factories,
+) -> Exit {
+    let name = match call_preconditions(connection, name, factories) {
+        Ok(name) => name,
+        Err(exit) => return exit,
+    };
+
+    if let Err(message) = cli_gate_for("call", &connection.policies, &connection.id, true, plan) {
+        return stop(printable(&message));
+    }
+
+    let arguments = match read_arguments(args) {
+        Ok(arguments) => arguments,
+        Err(message) => return stop(printable(&message)),
+    };
+
+    let mut transport = match factories.rfc(connection) {
+        Ok(transport) => transport,
+        Err(error) => return error_exit(&error.to_string()),
+    };
+    let inspected = active_source_hash(&mut *transport, connection, &name);
+    let note = end_session(&mut *transport);
+    let hash = match inspected {
+        Ok(hash) => hash,
+        Err(reason) => return with_note(stop_exit(reason), note),
+    };
+
+    let mut api = match factories.function_api(connection) {
+        Ok(api) => api,
+        Err(error) => return with_note(error_exit(&error.to_string()), note),
+    };
+    let function = match api.describe_function_types(&name) {
+        Ok(Some(function)) => function,
+        Ok(None) => {
+            return with_note(
+                rejected_exit(&format!("function module {name} does not exist")),
+                note,
+            );
+        }
+        Err(error) => return with_note(error_exit(&error.to_string()), note),
+    };
+    if let Err(message) = typed_call(&function, &arguments) {
+        return with_note(stop(printable(&message)), note);
+    }
+
+    let mut stdout = format!(
+        "SIMULATED_OK call FUNC {name}\nHASH {hash}\nCLIENT {} (not productive)",
+        connection.client
+    );
+    let plan_file = CallPlan {
+        version: PLAN_VERSION,
+        conn: connection.id.clone(),
+        client: connection.client.clone(),
+        backend: BackendKind::RfcSadt.token().to_owned(),
+        kind: "FUNC".to_owned(),
+        name,
+        hash,
+        args_sha256: args.map(|_| sha256_hex_bytes(&arguments)),
+    };
+    if let Some(path) = plan {
+        if let Err(message) = plan_file.save(path) {
+            return with_note(error_exit(&message), note);
+        }
+        stdout.push_str(&format!("\nplan -> {}", path.display()));
+    }
+
+    with_note(
+        Exit {
+            code: 0,
+            stdout,
+            stderr: String::new(),
+        },
+        note,
+    )
+}
+
+fn read_arguments(path: Option<&Path>) -> Result<Vec<u8>, String> {
+    match path {
+        Some(path) => fs::read(path)
+            .map_err(|error| format!("cannot read arguments file {}: {error}", path.display())),
+        None => Ok(b"{}".to_vec()),
+    }
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The client, `TFDIR`, function group and active source checks on one transport; returns the
+/// active source hash.
+fn active_source_hash(
+    transport: &mut dyn SadtTransport,
+    connection: &Connection,
+    name: &str,
+) -> Result<String, Stop> {
+    check_remote_function(transport, &connection.client, name)?;
+
+    let group = resolve_group(transport, name, None).map_err(|error| Stop::Failed {
+        failure: error.failure,
+        message: error.message,
+    })?;
+    let uri = ObjectKind::Func
+        .object_uri(name, Some(&group))
+        .map_err(Stop::Rejected)?;
+    let source = get(
+        transport,
+        &format!("{uri}/source/main?version=active"),
+        "text/plain",
+    )?;
+
+    match source.status {
+        200 => {}
+        404 => {
+            return Err(Stop::Rejected(format!(
+                "function module {name} has no active version; activate it first"
+            )));
+        }
+        status => {
+            return Err(Stop::Rejected(format!(
+                "the active source of function module {name} cannot be read: HTTP {status}"
+            )));
+        }
+    }
+
+    Ok(source_hash(&local_source_lines(&String::from_utf8_lossy(
+        &source.body,
+    ))))
 }

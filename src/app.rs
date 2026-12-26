@@ -2063,7 +2063,24 @@ fn execute(
             )
         }
         Command::Locks { name, .. } => run_locks(connection, name.as_deref(), factories, &mut None),
-        Command::Call { name, .. } => call::describe(connection, &name, factories),
+        Command::Call {
+            name,
+            describe,
+            simulate,
+            args,
+            plan,
+            ..
+        } => match (describe, simulate) {
+            (true, false) => call::describe(connection, &name, factories),
+            (false, true) => call::simulate(
+                connection,
+                &name,
+                args.as_deref(),
+                plan.as_deref(),
+                factories,
+            ),
+            _ => stop("call needs exactly one of --describe or --simulate"),
+        },
         Command::Status {
             kind,
             name,
