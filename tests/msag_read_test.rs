@@ -790,16 +790,189 @@ fn the_source_options_are_refused_before_connect_for_msag() {
     }
 }
 #[test]
-fn deploy_msag_without_simulate_stops_before_the_file_is_read() {
+fn deploy_msag_without_simulate_checks_the_options_and_the_file_before_connect() {
     let mut rig = make_rig("{}");
     let missing = rig.dir.path().join("missing.msag.xml");
-    let path = missing.to_str().unwrap();
-    let exit = rig.cli(&["deploy", "MSAG", "ZMSG", path, "--conn", "DEV_100"]);
+    let missing = missing.to_str().unwrap();
+    let exit = rig.cli(&["deploy", "MSAG", "ZMSG", missing, "--conn", "DEV_100"]);
     assert_eq!(exit.code, 2, "{exit:?}");
-    assert_eq!(
-        exit.stderr,
-        "STOP: deploy for message classes is not available yet; use --simulate"
+    assert!(
+        exit.stderr.starts_with("STOP: cannot read "),
+        "{}",
+        exit.stderr
     );
+    assert!(exit.stderr.contains("missing.msag.xml"), "{}", exit.stderr);
+    assert!(rig.none_opened());
+
+    let mut rig = make_rig("{}");
+    let path = write_msag(&rig, "zmsg.msag.xml", &msag_xml("ZMSG", "DE", &[]));
+    let exit = rig.cli(&[
+        "deploy",
+        "MSAG",
+        "ZMSG",
+        &path,
+        "--include",
+        "CCIMP",
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 2, "{exit:?}");
+    assert_eq!(exit.stderr, "STOP: --include is only valid for CLAS");
+    assert!(rig.none_opened());
+}
+#[test]
+fn deploy_msag_writes_the_class_and_sends_tr_from_the_command_line() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let file = msag_xml("ZMSG", "EN", &[("001", "New")]);
+    let mut rig = make_rig("{}");
+    let path = write_msag(&rig, "zmsg.msag.xml", &file);
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h1", false, TR),
+        &live,
+        ok(""),
+        ok(&updated),
+    ));
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    rig.rfc_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
+    let exit = rig.cli(&[
+        "deploy",
+        "MSAG",
+        "ZMSG",
+        &path,
+        "--tr",
+        TR,
+        "--backend",
+        "rfc",
+        "--conn",
+        "DEV_100",
+    ]);
+    let want = format!(
+        "{CHANGED_LINE}\nlive hash {}\ntransport request {TR}\nACTIVE\nhash {}",
+        rendered(&live).hash,
+        rendered(&updated).hash
+    );
+    assert_exit(&exit, 0, "");
+    assert_eq!(exit.stdout, want);
+    let calls = logged(&rig);
+    let puts: Vec<&Request> = calls.iter().filter(|call| call.method == "PUT").collect();
+    assert_eq!(puts.len(), 1, "{calls:?}");
+    assert_eq!(
+        puts[0].uri,
+        format!("/sap/bc/adt/messageclass/zmsg?lockHandle=h1&corrNr={TR}")
+    );
+    assert!(has(&calls, "_action=LOCK"));
+}
+#[test]
+fn deploy_msag_passes_base_and_backend_to_the_write() {
+    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let file = msag_xml("ZMSG", "EN", &[("001", "New")]);
+    let mut rig = make_rig("{}");
+    let path = write_msag(&rig, "zmsg.msag.xml", &file);
+    rig.rfc(ok(&live));
+    let base = "0".repeat(64);
+    let exit = rig.cli(&[
+        "deploy",
+        "MSAG",
+        "ZMSG",
+        &path,
+        "--base",
+        &base,
+        "--backend",
+        "rfc",
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 2, "{exit:?}");
+    assert!(
+        exit.stderr.starts_with("STOP: live changed"),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN"]);
+    assert!(rig.fake.log.adt.borrow().is_empty());
+    let calls = logged(&rig);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(!has(&calls, "_action=LOCK"));
+    assert!(!has(&calls, "PUT"));
+}
+#[test]
+fn msag_simulate_and_deploy_accept_only_z_and_y_names() {
+    let z_live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Same", "false"));
+    let z_file = msag_xml("ZMSG", "EN", &[("001", "Same")]);
+    let mut rig = make_rig("{}");
+    let path = write_msag(&rig, "zmsg.msag.xml", &z_file);
+    rig.rfc(ok(&z_live));
+    let exit = rig.cli(&[
+        "deploy",
+        "MSAG",
+        "zmsg",
+        &path,
+        "--simulate",
+        "--backend",
+        "rfc",
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "no changes");
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 1);
+
+    let y_live = reply_xml("YMSG", "EN", "EN", &flagged("001", "Same", "false"));
+    let y_file = msag_xml("YMSG", "EN", &[("001", "Same")]);
+    let mut rig = make_rig("{}");
+    let path = write_msag(&rig, "ymsg.msag.xml", &y_file);
+    rig.rfc(ok(&y_live));
+    let exit = rig.cli(&[
+        "deploy",
+        "MSAG",
+        "YMSG",
+        &path,
+        "--backend",
+        "rfc",
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "no changes");
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 1);
+
+    let refused = "STOP: write and delete accept only Z and Y names: SMSG";
+    let source = msag_xml("SMSG", "EN", &[]);
+    let mut rig = make_rig("{}");
+    let path = write_msag(&rig, "smsg.msag.xml", &source);
+    let exit = rig.cli(&[
+        "deploy",
+        "MSAG",
+        "SMSG",
+        &path,
+        "--simulate",
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 2, "{exit:?}");
+    assert_eq!(exit.stdout, "");
+    assert_eq!(exit.stderr, refused);
+    assert!(rig.none_opened());
+
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    let result = rig.write(
+        "abap_simulate",
+        json!({"conn": "DEV_100", "type": "MSAG", "name": "SMSG", "source": source}),
+    );
+    assert!(result.is_error, "{}", result.text);
+    assert_eq!(result.text, refused);
+    assert!(rig.none_opened());
+
+    let mut rig = make_rig("{}");
+    let exit = rig.cli(&["deploy", "MSAG", "SMSG", &path, "--conn", "DEV_100"]);
+    assert_eq!(exit.code, 2, "{exit:?}");
+    assert_eq!(exit.stdout, "");
+    assert_eq!(exit.stderr, refused);
     assert!(rig.none_opened());
 }
 #[test]
@@ -885,12 +1058,7 @@ fn deploy_msag_simulate_upper_cases_the_name_and_passes_the_result_through() {
         "DEV_100",
     ]);
     assert_eq!(exit.code, 0, "{}", exit.stderr);
-    assert!(
-        exit.stdout
-            .ends_with("SIMULATED_OK\ndeploy for message classes is not available yet"),
-        "{}",
-        exit.stdout
-    );
+    assert!(exit.stdout.ends_with("SIMULATED_OK"), "{}", exit.stdout);
     assert!(rig.fake.log.rfc.borrow().is_empty());
 
     let mut rig = make_rig("{}");
@@ -1307,7 +1475,6 @@ fn a_simulate_with_changes_prints_the_report_the_live_hash_and_simulated_ok() {
             r#"changed 001: "Old" -> "New""#,
             &format!("live hash {}", rendered(&live).hash),
             "SIMULATED_OK",
-            "deploy for message classes is not available yet",
         ]
     );
     assert!(exit.stderr.is_empty(), "{}", exit.stderr);
@@ -1447,12 +1614,7 @@ fn over_rfc_twelve_statements_run_every_select() {
         None,
     );
     assert_eq!(exit.code, 0, "{}", exit.stderr);
-    assert!(
-        exit.stdout
-            .ends_with("SIMULATED_OK\ndeploy for message classes is not available yet"),
-        "{}",
-        exit.stdout
-    );
+    assert!(exit.stdout.ends_with("SIMULATED_OK"), "{}", exit.stdout);
     assert_eq!(select_count(&rig.fake.log.calls.borrow()), 12);
     assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN"]);
     assert_eq!(rig.fake.log.closes.get(), 1);
@@ -1513,12 +1675,7 @@ fn over_stateful_http_the_limit_is_twelve_statements() {
     let connection = connect(&rig);
     let exit = simulate(&connection, &mut rig.fake, None, "ZMSG", &file, None);
     assert_eq!(exit.code, 0, "{}", exit.stderr);
-    assert!(
-        exit.stdout
-            .ends_with("SIMULATED_OK\ndeploy for message classes is not available yet"),
-        "{}",
-        exit.stdout
-    );
+    assert!(exit.stdout.ends_with("SIMULATED_OK"), "{}", exit.stdout);
     assert_eq!(select_count(&rig.fake.log.calls.borrow()), 12);
 
     let expected = "REJECTED: the change needs 13 SELECT statements, one SAP session takes 12: change fewer messages at a time";
@@ -1556,7 +1713,6 @@ fn msag_simulate_over_stateless_http_goes_to_rfc_before_any_select() {
             r#"changed 001: "Old" -> "New""#,
             &format!("live hash {}", rendered(&live).hash),
             "SIMULATED_OK",
-            "deploy for message classes is not available yet",
         ]
     );
     assert_eq!(exit.stderr, NOTE_RFC_SWITCH);
@@ -1609,12 +1765,7 @@ fn msag_simulate_pinned_or_without_rfc_reports_over_http_with_the_note() {
         let connection = connect(&rig);
         let exit = simulate(&connection, &mut rig.fake, backend, "ZMSG", &file, base_arg);
         assert_eq!(exit.code, 0, "{}", exit.stderr);
-        assert!(
-            exit.stdout
-                .ends_with("SIMULATED_OK\ndeploy for message classes is not available yet"),
-            "{}",
-            exit.stdout
-        );
+        assert!(exit.stdout.ends_with("SIMULATED_OK"), "{}", exit.stdout);
         assert_eq!(exit.stderr, note);
         assert!(rig.fake.log.rfc.borrow().is_empty());
     }
@@ -1629,12 +1780,7 @@ fn msag_simulate_pinned_or_without_rfc_reports_over_http_with_the_note() {
     let connection = connect(&rig);
     let exit = simulate(&connection, &mut rig.fake, None, "ZMSG", &file, None);
     assert_eq!(exit.code, 0, "{}", exit.stderr);
-    assert!(
-        exit.stdout
-            .ends_with("SIMULATED_OK\ndeploy for message classes is not available yet"),
-        "{}",
-        exit.stdout
-    );
+    assert!(exit.stdout.ends_with("SIMULATED_OK"), "{}", exit.stdout);
     assert_eq!(exit.stderr, NOTE_NO_RFC);
     assert!(rig.fake.log.rfc.borrow().is_empty());
     assert_eq!(select_count(&rig.fake.log.calls.borrow()), 13);
@@ -1715,12 +1861,7 @@ fn over_stateless_http_thirteen_statements_pass() {
         None,
     );
     assert_eq!(exit.code, 0, "{}", exit.stderr);
-    assert!(
-        exit.stdout
-            .ends_with("SIMULATED_OK\ndeploy for message classes is not available yet"),
-        "{}",
-        exit.stdout
-    );
+    assert!(exit.stdout.ends_with("SIMULATED_OK"), "{}", exit.stdout);
     assert_eq!(exit.stderr, NOTE_NEEDS_RFC);
     assert!(rig.fake.log.rfc.borrow().is_empty());
     assert_eq!(select_count(&rig.fake.log.calls.borrow()), 13);
@@ -1746,12 +1887,7 @@ fn abap_simulate_msag_gives_the_cli_report_without_a_plan_token() {
         "DEV_100",
     ]);
     assert_eq!(cli.code, 0, "{}", cli.stderr);
-    assert!(
-        cli.stdout
-            .ends_with("deploy for message classes is not available yet"),
-        "{}",
-        cli.stdout
-    );
+    assert!(cli.stdout.ends_with("SIMULATED_OK"), "{}", cli.stdout);
 
     let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
     rig.adt(ok(&live));
@@ -1770,7 +1906,7 @@ fn abap_simulate_msag_gives_the_cli_report_without_a_plan_token() {
         result.structured["output"]
             .as_str()
             .unwrap()
-            .ends_with("deploy for message classes is not available yet")
+            .ends_with("SIMULATED_OK")
     );
 }
 

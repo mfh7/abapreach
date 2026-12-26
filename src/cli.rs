@@ -76,9 +76,7 @@ pub enum Command {
         no_write: bool,
     },
     /// Writes a file to one existing object; `--simulate` checks it and saves nothing
-    #[command(
-        after_help = "TRAN has no deploy; use create or delete. MSAG works only with --simulate."
-    )]
+    #[command(after_help = "TRAN has no deploy; use create or delete.")]
     Deploy {
         #[arg(value_parser = extended_type::<ObjectKind>(&READ_RUNNER_KINDS, Vec::new(), &SIDE_TOKENS))]
         kind: TypeArg<ObjectKind>,

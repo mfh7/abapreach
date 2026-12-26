@@ -138,11 +138,12 @@ fn cli(args: &[&str], directory: &Path, fake: &mut Fake) -> Exit {
 
 #[test]
 fn a_write_off_connection_refuses_every_writing_command_before_any_connection() {
-    let rows: [(&[&str], &str); 10] = [
+    let rows: [(&[&str], &str); 11] = [
         (
             &["deploy", "PROG", "ZP", "missing.abap", "--simulate"],
             "deploy",
         ),
+        (&["deploy", "MSAG", "ZMSG", "missing.msag.xml"], "deploy"),
         (&["create", "TR", "--text", "t"], "create"),
         (
             &["delete", "TR:DEVK900001", "--plan", "plan.json"],

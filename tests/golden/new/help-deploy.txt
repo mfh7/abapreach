@@ -20,4 +20,4 @@ Options:
       --conn <CONN>        
   -h, --help               Print help
 
-TRAN has no deploy; use create or delete. MSAG works only with --simulate.
+TRAN has no deploy; use create or delete.

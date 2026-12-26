@@ -2,7 +2,7 @@
 //! message class deploy.
 
 use crate::adt::MessageClass;
-use crate::app::{Attempt, Exit, Factories, exit_of, preview_error_attempt};
+use crate::app::{Attempt, Exit, Factories, exit_of, preview_error_attempt, stop};
 use crate::backend::{BackendKind, OperationKind, OperationKind::SimulateMsag};
 use crate::config::Connection;
 use crate::domain::Outcome;
@@ -108,6 +108,17 @@ pub(crate) fn first_session(
     base: Option<&str>,
     guard: bool,
 ) -> (Exit, Option<Pass>) {
+    let upper = name.to_ascii_uppercase();
+
+    if !upper.starts_with(['Z', 'Y']) {
+        return (
+            stop(format!(
+                "write and delete accept only Z and Y names: {upper}"
+            )),
+            None,
+        );
+    }
+
     let mut earlier = Vec::new();
     let mut pick = backend;
     loop {
@@ -146,7 +157,6 @@ pub(crate) fn first_session(
                         let mut l = pass.lines.clone();
                         l.push(format!("live hash {}", pass.live_hash));
                         l.push("SIMULATED_OK".to_owned());
-                        l.push("deploy for message classes is not available yet".to_owned());
                         output(l, 0).noted(pass.note.clone())
                     } else {
                         output(Vec::new(), 0)

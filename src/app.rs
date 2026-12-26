@@ -45,6 +45,7 @@ use crate::operation::inactive;
 use crate::operation::locks;
 use crate::operation::mirror;
 use crate::operation::msag;
+use crate::operation::msag_deploy;
 use crate::operation::msag_plan;
 use crate::operation::msag_simulate;
 use crate::operation::payload::Kind;
@@ -2912,12 +2913,7 @@ fn execute(
                     return runner_exit(checked);
                 }
                 TypeArg::Msag => {
-                    if !simulate {
-                        return stop(
-                            "deploy for message classes is not available yet; use --simulate",
-                        );
-                    }
-                    if tr.is_some() {
+                    if simulate && tr.is_some() {
                         return stop("--tr does not apply to MSAG");
                     }
                     if create_include {
@@ -2938,13 +2934,25 @@ fn execute(
                         Err(message) => return stop(message),
                     };
 
-                    return msag_simulate::simulate(
+                    if simulate {
+                        return msag_simulate::simulate(
+                            connection,
+                            factories,
+                            backend.map(backend_kind),
+                            &name,
+                            &parsed,
+                            base.as_deref(),
+                        );
+                    }
+
+                    return msag_deploy::deploy(
                         connection,
                         factories,
                         backend.map(backend_kind),
                         &name,
                         &parsed,
                         base.as_deref(),
+                        tr.as_deref(),
                     );
                 }
                 // `deploy` parses an extension type only so that it can say why it stops.
