@@ -358,6 +358,55 @@ Example `connections.json` for an ADT HTTP and RFC-capable system:
 
 For an RFC-only system, use the same server entry without `host` and `port`.
 
+### Refuse writes on a connection
+
+Set `write` to `off` under `policies` or `servers[].policies` to refuse repository writes on a
+connection. The key takes `on` or `off`, and the default is `on`. A `servers[].policies` value
+overrides the top-level value. Put the key only in those two policy blocks. A `write` key at the top
+level of the file stops the load with `STOP: <path>: write: move it to policies.write`; directly in
+a `servers[]` entry it stops the load with
+`STOP: <path>: servers[<n>].write: move it to servers[<n>].policies.write`. A `write` key inside
+`rfc` or `adt` is ignored. A 0.19.1 binary rejects the `write` key inside `policies` as an unknown
+field, so remove the key before you use that binary.
+
+The guard lives in the configuration only; nothing on the SAP system turns it on. Set it on a
+quality system.
+
+With `write: off`, the command line refuses the following commands before it opens a connection,
+prints `STOP: <command> is refused for <conn> (policy write: off)`, and exits 2:
+
+- `deploy` and `deploy --simulate`, except `deploy --simulate MSAG`.
+- `create` without `--simulate`, and `create --simulate` for `DTEL`, `DOMA`, `TABL`, `TTYP`,
+  `TRAN`, `TEXT` and extension types.
+- `delete` without `--simulate` or with `--remains`.
+- `activate` without `--simulate`.
+- `transport-log`.
+- `read` of `DTEL`, `DOMA`, `TABL`, `TTYP`, `TEXT` and extension types.
+- `run PROG` and `run SNIPPET`, also with `--simulate`.
+
+The command line still allows these commands with `write: off`:
+
+- `deploy --simulate MSAG`.
+- `activate --simulate`.
+- `create --simulate` of `PROG`, `FUGR`, `FUNC`, `CLAS`, `INTF` and `TR`.
+- `delete --simulate` without `--remains`, but only for rows of `PROG`, `FUGR`, `FUNC`, `CLAS`,
+  `INTF` or `TR`. Rows of `DTEL`, `DOMA`, `TABL`, `TTYP`, `TRAN`, `TEXT` or an extension type are
+  refused.
+- Reads, including `read TRAN`, which reads through data preview. If the preview is refused, the
+  read stops instead of using a temporary class.
+
+`run CLAS` and `aunit` stay under their own policies. They run code, and that code can change data.
+
+ADT HTTP and RFC SADT also check every ADT request. They refuse every request that is not an
+allowed read or the run of an existing class, including `LOCK`, `PUT`, `DELETE` and the run of a
+temporary runner class.
+
+`doctor` prints `policy write: on` or `policy write: off`. For a connection with `write: off`, the
+deploy capability line is `capability deploy PROG: none (write: off)`.
+
+A temporary runner class left in `$TMP` on a `write: off` connection stays, because `delete` is
+refused. Set `write` to `on`, run the printed delete commands, then set `write` back to `off`.
+
 ### Connect through SAProuter
 
 Many systems are reachable only through a SAProuter. Keep the application
@@ -610,8 +659,9 @@ that `delete --simulate` prints: the package must be `$TMP` and the author must 
 
 A `delete` runs only from a plan that its own `--simulate` wrote (see
 [Deploy safety: Delete](deploy-safety.md#delete)). Through MCP, `abap_create` and `abap_delete` are
-listed only when `mcp_write` is `token` or `confirm`, and `abap_delete` always needs a human
-confirmation (see [MCP server: `mcp_write`](mcp.md#mcp_write)).
+listed only when some connection has `mcp_write` `token` or `confirm` and `write` is `on`, and
+`abap_delete` always needs a human confirmation (see
+[MCP server: `mcp_write`](mcp.md#mcp_write) and [`write`](mcp.md#write)).
 
 ### Read the result
 

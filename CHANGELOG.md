@@ -23,8 +23,20 @@ internal repository where that implementation was developed. See the
   that does not exist is an error. A number that the class does not list in the logon language
   prints a `W:` line and is still searched. On the 758 system a class-level search mostly lists
   the objects that name the class, not every message use.
+- A connection can refuse repository writes with `"write": "off"` in `policies` or
+  `servers[].policies`; `"on"` is the default. The CLI and MCP then refuse writing calls before
+  connecting with `STOP: <command> is refused for <conn> (policy write: off)`; the per-command and
+  per-type rules are in [Getting started](docs/getting-started.md#refuse-writes-on-a-connection)
+  and [MCP server](docs/mcp.md#write). ADT HTTP and RFC SADT also refuse write requests such as
+  `LOCK`, `PUT` and `DELETE`, and the run of a temporary class. `doctor` prints `policy write: on`
+  or `policy write: off`, and `capability deploy PROG: none (write: off)` for such a connection.
+  In the tool list, the four simulate MCP tools follow `mcp_write`; the four executing tools need
+  `mcp_write` `token` or `confirm` and `write` `on`.
 
 ### Changed
+- A `write` key at the top level of `connections.json` or directly in a `servers[]` entry now stops
+  the load. The message says to move it to `policies.write` or
+  `servers[<n>].policies.write`.
 - `delete --remains` prints the `NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 ...` line for
   a class-pool include only when the fallback `DELETE REPORT ... STATE 'I'` fails too; when the
   fallback succeeds, only `REMOVED <include>: inactive version` is printed. A `--remains` plan

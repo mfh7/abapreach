@@ -26,8 +26,8 @@ connections.json since the MCP server started; restart the MCP server to use it`
 contacted. A file that no longer parses stops that call with the parse error; the server keeps
 running. The policies are not re-read: they stay as the server
 started with them. Write tools are controlled by the
-`mcp_write` policy. Policies can be set at the top level of `connections.json` and per server
-in `servers[]`; a server value overrides the top-level value.
+`mcp_write` policy and the connection's `write` policy. Policies can be set at the top level of
+`connections.json` and per server in `servers[]`; a server value overrides the top-level value.
 
 ```json
 {
@@ -43,9 +43,9 @@ The other keys of the file are omitted here. Add the server entries as described
 
 | Value | Meaning |
 | :--- | :--- |
-| `off` | Default when the key is absent. Only the read tools are listed. Observed: the tool list shows `abap_read_source`, `abap_read_table`, `abap_inactive`, `abap_sql`, `abap_search`, `abap_where_used`, `abap_dumps`, `abap_dump` and `abap_ping` (and `abap_run` and `abap_aunit` where `mcp_run` allows them). `abap_read_source` refuses the DDIC and transaction types (see [DDIC and `TRAN`](#ddic-and-tran-types)). |
-| `token` | Write tools are listed. A simulate returns a `plan_token`; a write runs only with that token. |
-| `confirm` | Write tools are listed. Every write also needs a human answer through an elicitation form. |
+| `off` | Default when the key is absent. Only the read tools are listed, whatever `write` says. Observed: the tool list shows `abap_read_source`, `abap_read_table`, `abap_inactive`, `abap_sql`, `abap_search`, `abap_where_used`, `abap_dumps`, `abap_dump` and `abap_ping` (and `abap_run` and `abap_aunit` where `mcp_run` allows them). `abap_read_source` refuses the DDIC and transaction types (see [DDIC and `TRAN`](#ddic-and-tran-types)). |
+| `token` | Write tools are listed as [`write`](#write) describes. A simulate returns a `plan_token`; a write runs only with that token. |
+| `confirm` | Write tools are listed as [`write`](#write) describes. Every write also needs a human answer through an elicitation form. |
 
 - A `plan_token` is single-use and lives 15 minutes (`TOKEN_LIFETIME`). A token is also
   burned when its write is declined, times out or is cancelled.
@@ -57,19 +57,55 @@ The other keys of the file are omitted here. Add the server entries as described
 
 **Residual risk.** The target of a connection that the server started with is frozen too, so an
 edit of `connections.json` cannot point a started connection at another host or make it send its
-credentials elsewhere during a session. The policies (`mcp_write`, `read_table_denied` and the per-server policies) are
-loaded once, when the server starts. Connections are re-read on every call; policies are not. An
-agent that edits `connections.json` during a session therefore cannot loosen them: a call whose
+credentials elsewhere during a session. The policies (`mcp_write`, `write`, `read_table_denied` and
+the per-server policies) are loaded once, when the server starts. Connections are re-read on every
+call; policies are not. An agent that edits `connections.json` during a session therefore cannot
+loosen them: a call whose
 file holds other policies than the server started with runs with the start values and logs one line
 to stderr, `W: policies changed in connections.json; restart the MCP server to apply them`. A
 connection that was absent at start (a new server, or a new client of a known server) runs with the
-top-level policies of the start, `mcp_write` off and the built-in tables added to
+top-level policies of the start, `mcp_write` off, `write` off and the built-in tables added to
 `read_table_denied`, until the next start. An edit made before the next start still takes effect
-then, so a start loads whatever the
-file holds: an agent that can edit `connections.json` can relax `mcp_write`, for example from
+then, so a start loads whatever the file holds: a restart can turn `write` on again for such a
+connection, and an agent that can edit `connections.json` can relax `mcp_write`, for example from
 `confirm` to `token`, which drops the per-write human confirmation (delete keeps its
 confirmation), once the server restarts. Keep `connections.json` outside the agent's writable
 scope (recommendation, not a tested control).
+
+### `write`
+
+The `write` key stops repository writes on a connection. It takes `on` (the default) or `off`, and
+it belongs in `policies` or `servers[].policies`. A `write` key at the top level of the file or
+directly in a `servers[]` entry stops the load with the message shown in
+[Getting started](getting-started.md#refuse-writes-on-a-connection). A `write` key inside `rfc` or
+`adt` is ignored. A 0.19.1 binary rejects the key inside `policies` as an unknown field. Nothing on
+the SAP system turns the guard on.
+
+On a connection with `write: off`, MCP refuses the following calls before it connects to SAP and
+prints the same text as the CLI: `STOP: <command> is refused for <conn> (policy write: off)`.
+
+- `abap_simulate` and `abap_deploy`, except `abap_simulate` of `MSAG`.
+- `abap_create` for every type, and `abap_create_simulate` for `DTEL`, `DOMA`, `TABL`, `TTYP`,
+  `TRAN`, `TEXT` and extension types.
+- `abap_delete` for every call, and `abap_delete_simulate` when `remains` is true or a row names
+  `DTEL`, `DOMA`, `TABL`, `TTYP`, `TRAN` or an extension type. Neither delete tool accepts a `TEXT`
+  or `TR` row.
+- `abap_activate` (`abap_activate_simulate` stays allowed).
+- `abap_transport_log`.
+- `abap_read_source` for `DTEL`, `DOMA`, `TABL`, `TTYP` and `TEXT`.
+- `abap_run` for `PROG` and `SNIPPET`, also with `simulate`.
+
+Reads of `TRAN` stay allowed; see [DDIC and `TRAN` types](#ddic-and-tran-types). `abap_run` of
+`CLAS` and `abap_aunit` stay under their own policies. They run code, and that code can change
+data. On a connection with `mcp_write: off`, the older `mcp_write` refusal comes first where
+`mcp_write` refuses the call.
+
+For the tool list, all four simulate tools follow `mcp_write` alone. `abap_deploy`, `abap_create`,
+`abap_delete` and `abap_activate` are listed only when some connection has `mcp_write` `token` or
+`confirm` and `write` is `on`. When they are listed and a call names a connection with
+`write: off`, the call is refused with the text above unless `mcp_write` refuses it first. If no
+connection qualifies, the tools are not listed and a call fails with `Unknown tool`. A connection
+added after the server started runs with `write: off` until the next start.
 
 ### `mcp_run`
 
@@ -157,7 +193,7 @@ Read tools (always listed):
 
 `versions` (0.18.4) has no MCP tool; use the CLI command.
 
-Write tools (listed only when `mcp_write` is `token` or `confirm`):
+Write tools (listed according to `mcp_write` and `write`; see [`write`](#write)):
 
 - `abap_simulate`, `abap_deploy`: simulate and deploy source, as `deploy --simulate` and `deploy`.
   A program include is addressed as `PROG` with its own name. `main` names its main program; without
@@ -257,7 +293,11 @@ whose XML carries the description; required for `TRAN`). `lines`, `include`, `fu
   in-flight slot, so a second write or a second such read while it runs is refused with
   `STOP: busy: another write is in flight; wait for its result`. Under `confirm` and `token` it runs
   without a question and without a token. Under `off` it is refused:
-  `STOP: reading <TYPE> needs a temporary class; mcp_write is off for <connection>`.
+  `STOP: reading <TYPE> needs a temporary class; mcp_write is off for <connection>`. On a
+  connection with `write: off`, a read of `DTEL`, `DOMA`, `TABL`, `TTYP` or `TEXT` is refused with
+  `STOP: read DTEL is refused for <connection> (policy write: off)`, using the type of the call in
+  place of `DTEL`. `TRAN` stays allowed through data preview; if the preview is refused, the read
+  stops instead of using a temporary class.
 - **Permission advice.** `abap_read_source` is no longer marked read-only (`readOnlyHint` is `false`
   for the tool, for every type). A client that auto-allows `abap_read_source` also allows the temporary
   classes of the DDIC and `TRAN` reads; the other tools keep their hints.
