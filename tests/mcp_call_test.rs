@@ -1,0 +1,461 @@
+//! The MCP tool `abap_call` against a scripted SAP and a fake function layer: the listing, the
+//! `mcp_run` gate with the exact `FUNC:NAME` entry, `describe: true` and its errors.
+
+mod common;
+
+use abapreach::config::{Config, ConfigPaths, Connection};
+use abapreach::mcp::{
+    NoSession, Session, ToolHandler, ToolResult, holds_slot, tool_list_for, tool_list_running,
+};
+use abapreach::mcp_read::ReadTools;
+use abapreach::mcp_write::{McpTools, TokenGate};
+use abapreach::operation::deploy::CancelFlag;
+use abapreach::transport::rfc::{
+    AbapType, Direction, FunctionApi, FunctionCall, FunctionInfo, FunctionResult, TypedCall,
+    TypedFunction, TypedParameter, TypedResult,
+};
+use abapreach::transport::{Request, Response, SadtTransport, TransportError};
+use abapreach::{Factories, Opened, RfcLibraryIdentity, RfcLibraryInfo};
+use common::{ScriptedTransport, preview};
+use serde_json::{Map, Value, json};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::rc::Rc;
+
+type Reply = Result<Response, TransportError>;
+
+const PASSWORD: &str = "secret-pw";
+const DESCRIPTION: &str =
+    "IMPORTING IV_TEXT CHAR 5 characters required\nEXPORTING EV_COUNT INT4 4 bytes";
+
+struct ApiState {
+    reply: Result<Option<TypedFunction>, TransportError>,
+    described: Vec<String>,
+    called: usize,
+}
+
+#[derive(Clone)]
+struct FakeApi(Rc<RefCell<ApiState>>);
+
+impl FakeApi {
+    fn new(reply: Result<Option<TypedFunction>, TransportError>) -> Self {
+        Self(Rc::new(RefCell::new(ApiState {
+            reply,
+            described: Vec::new(),
+            called: 0,
+        })))
+    }
+}
+
+impl FunctionApi for FakeApi {
+    fn describe_function(&mut self, _: &str) -> Result<Option<FunctionInfo>, TransportError> {
+        unimplemented!("abap_call uses the typed description")
+    }
+
+    fn describe_function_types(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<TypedFunction>, TransportError> {
+        let mut state = self.0.borrow_mut();
+        state.described.push(name.to_owned());
+        state.reply.clone()
+    }
+
+    fn call_function(&mut self, _: &FunctionCall) -> Result<FunctionResult, TransportError> {
+        self.0.borrow_mut().called += 1;
+        panic!("describe never calls a module")
+    }
+
+    fn call_function_typed(&mut self, _: &TypedCall) -> Result<TypedResult, TransportError> {
+        self.0.borrow_mut().called += 1;
+        panic!("describe never calls a module")
+    }
+}
+
+struct Shared(Rc<RefCell<ScriptedTransport>>);
+
+impl SadtTransport for Shared {
+    fn request(&mut self, request: Request) -> Reply {
+        self.0.borrow_mut().request(request)
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        self.0.borrow_mut().close()
+    }
+}
+
+struct Fake {
+    rfc_replies: VecDeque<Vec<Reply>>,
+    library: Result<RfcLibraryInfo, String>,
+    logon: VecDeque<FakeApi>,
+    opened: usize,
+    libraries: usize,
+    apis: usize,
+    rfc_sessions: Vec<Rc<RefCell<ScriptedTransport>>>,
+}
+
+impl Fake {
+    fn new() -> Self {
+        let identity = RfcLibraryIdentity {
+            path: "/opt/sap/nwrfcsdk/lib/libsapnwrfc.so".to_owned(),
+            version: "7.6.2".to_owned(),
+            architecture: "x86-64".to_owned(),
+            family: "NW RFC SDK".to_owned(),
+            source: "discovered".to_owned(),
+            chars: "UTF-16".to_owned(),
+        };
+
+        Self {
+            rfc_replies: VecDeque::new(),
+            library: Ok(RfcLibraryInfo {
+                identity,
+                notes: Vec::new(),
+            }),
+            logon: VecDeque::new(),
+            opened: 0,
+            libraries: 0,
+            apis: 0,
+            rfc_sessions: Vec::new(),
+        }
+    }
+
+    fn activity(&self) -> [usize; 3] {
+        [self.opened, self.libraries, self.apis]
+    }
+}
+
+impl Factories for Fake {
+    fn adt(&mut self, _: &Connection) -> Opened {
+        panic!("abap_call never opens ADT")
+    }
+
+    fn rfc(&mut self, _: &Connection) -> Opened {
+        self.opened += 1;
+        let replies = self.rfc_replies.pop_front().expect("unexpected RFC open");
+        let script = Rc::new(RefCell::new(ScriptedTransport::replies(replies)));
+        self.rfc_sessions.push(Rc::clone(&script));
+
+        Ok(Box::new(Shared(script)))
+    }
+
+    fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
+        self.libraries += 1;
+        self.library.clone()
+    }
+
+    fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> {
+        panic!("abap_call makes no RfcPing")
+    }
+
+    fn function_api(&mut self, _: &Connection) -> Result<Box<dyn FunctionApi>, TransportError> {
+        self.apis += 1;
+        let api = self
+            .logon
+            .pop_front()
+            .expect("unexpected function_api call");
+
+        Ok(Box::new(api))
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        CancelFlag::new()
+    }
+}
+
+struct Rig {
+    fake: Fake,
+    env: BTreeMap<String, String>,
+    _directory: tempfile::TempDir,
+}
+
+fn rig_for(policies: &str, rfc: bool) -> Rig {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("connections.json");
+    let route = if rfc {
+        r#","rfc":{"ashost":"example.com","sysnr":"00"}"#
+    } else {
+        ""
+    };
+
+    fs::write(
+        &path,
+        format!(
+            r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"]{route},"policies":{policies}}}]}}"#
+        ),
+    )
+    .unwrap();
+
+    Rig {
+        fake: Fake::new(),
+        env: BTreeMap::from([
+            ("ABAP_CONNECTIONS".to_owned(), path.display().to_string()),
+            ("DEV_100_USER".to_owned(), "user".to_owned()),
+            ("DEV_100_PASS".to_owned(), PASSWORD.to_owned()),
+        ]),
+        _directory: directory,
+    }
+}
+
+impl Rig {
+    fn call(&mut self, session: &mut dyn Session, arguments: Value) -> ToolResult {
+        let config = Config::load(ConfigPaths::from_env(&self.env).unwrap(), &self.env).unwrap();
+        let mut tools = McpTools::new(
+            ReadTools::new(config, self.env.clone(), &mut self.fake),
+            TokenGate::new(),
+        );
+
+        tools.call_in("abap_call", arguments.as_object().unwrap(), session)
+    }
+}
+
+fn reply(xml: String) -> Reply {
+    Ok(Response::text(200, xml))
+}
+
+fn client(category: &str) -> Reply {
+    reply(preview(&[("CCCATEGORY", &[Some(category)])]))
+}
+
+fn tfdir(mode: Option<&str>) -> Reply {
+    let values: &[Option<&str>] = match mode {
+        Some(mode) => &[Some(mode)],
+        None => &[],
+    };
+
+    reply(preview(&[("FMODE", values)]))
+}
+
+fn ok_replies() -> Vec<Reply> {
+    vec![client("C"), tfdir(Some("R"))]
+}
+
+fn parameter(
+    name: &str,
+    direction: Direction,
+    abap_type: AbapType,
+    length: u32,
+    optional: bool,
+) -> TypedParameter {
+    TypedParameter {
+        name: name.to_owned(),
+        direction,
+        abap_type,
+        length,
+        decimals: 0,
+        optional,
+        fields: Vec::new(),
+    }
+}
+
+fn example_function() -> TypedFunction {
+    TypedFunction {
+        name: "ZTEST".to_owned(),
+        parameters: vec![
+            parameter("IV_TEXT", Direction::Import, AbapType::Char, 5, false),
+            parameter("EV_COUNT", Direction::Export, AbapType::Int4, 4, true),
+        ],
+    }
+}
+
+fn names(tools: &[Value]) -> Vec<&str> {
+    tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn abap_call_is_listed_with_the_run_tools_and_takes_the_slot() {
+    let plain = tool_list_for(&["DEV_100".to_owned()]);
+    let running = tool_list_running(&[], &["DEV_100".to_owned()], &[]);
+
+    assert!(!names(&plain).contains(&"abap_call"));
+    assert!(names(&running).contains(&"abap_call"));
+
+    let call = running
+        .iter()
+        .find(|tool| tool["name"] == "abap_call")
+        .unwrap();
+    let description = call["description"].as_str().unwrap();
+
+    assert!(description.contains("function module"), "{description}");
+    assert!(description.contains("FUNC:NAME"), "{description}");
+    assert!(description.contains("DEV_100"), "{description}");
+    assert_eq!(call["inputSchema"]["required"], json!(["conn", "name"]));
+
+    let properties = call["inputSchema"]["properties"].as_object().unwrap();
+
+    assert_eq!(properties["conn"]["type"], "string");
+    assert_eq!(properties["name"]["type"], "string");
+    assert_eq!(properties["describe"]["type"], "boolean");
+    assert_eq!(call["annotations"]["readOnlyHint"], false);
+    assert_eq!(call["annotations"]["destructiveHint"], true);
+
+    assert!(abapreach::mcp::RUN_TOOLS.contains(&"abap_call"));
+    assert!(holds_slot("abap_call", None));
+    assert!(holds_slot("abap_call", Some(&Map::new())));
+}
+
+#[test]
+fn abap_call_needs_mcp_run_and_the_func_entry_before_any_connection() {
+    let cases = [
+        (
+            r#"{"run":"off","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+            json!({"conn": "DEV_100", "name": "ztest", "describe": true}),
+            "run is off for DEV_100 (policy run)",
+        ),
+        (
+            "{}",
+            json!({"conn": "DEV_100", "name": "ztest", "describe": true}),
+            "MCP runs are off for DEV_100 (policy mcp_run)",
+        ),
+        (
+            r#"{"mcp_run":"confirm","mcp_run_allow":["CLAS:ZTEST","FUGR:ZTEST"]}"#,
+            json!({"conn": "DEV_100", "name": "ztest", "describe": true}),
+            "FUNC:ZTEST is not on mcp_run_allow",
+        ),
+        (
+            r#"{"mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+            json!({"conn": "DEV_100", "name": "ztest"}),
+            "abap_call needs describe: true",
+        ),
+        (
+            r#"{"mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+            json!({"conn": "DEV_100", "name": "Z BAD", "describe": true}),
+            "object name",
+        ),
+    ];
+
+    for (policies, arguments, reason) in cases {
+        let mut rig = rig_for(policies, true);
+        let result = rig.call(&mut NoSession::new(), arguments);
+
+        assert!(result.is_error, "{policies}");
+        assert!(result.text.starts_with("STOP: "), "{}", result.text);
+        assert!(result.text.contains(reason), "{policies}: {}", result.text);
+        assert_eq!(rig.fake.activity(), [0, 0, 0], "{policies}");
+    }
+}
+
+#[test]
+fn abap_call_describe_returns_the_parameter_lines_and_asks_nobody() {
+    let api = FakeApi::new(Ok(Some(example_function())));
+    let mut rig = rig_for(
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        true,
+    );
+
+    rig.fake.rfc_replies.push_back(ok_replies());
+    rig.fake.logon.push_back(api.clone());
+
+    let result = rig.call(
+        &mut NoSession::new(),
+        json!({"conn": "DEV_100", "name": "ztest", "describe": true}),
+    );
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.text, DESCRIPTION);
+    assert_eq!(result.structured["type"], "FUNC");
+    assert_eq!(result.structured["name"], "ZTEST");
+    assert_eq!(result.structured["output"], DESCRIPTION);
+    assert_eq!(result.structured["exit"], 0);
+    assert_eq!(rig.fake.activity(), [1, 1, 1]);
+    assert_eq!(rig.fake.rfc_sessions[0].borrow().closes, 1);
+
+    let bodies: Vec<String> = rig.fake.rfc_sessions[0]
+        .borrow()
+        .calls
+        .iter()
+        .map(|call| String::from_utf8(call.body.clone()).unwrap())
+        .collect();
+
+    assert_eq!(
+        bodies,
+        [
+            "SELECT CCCATEGORY FROM T000 WHERE MANDT = '100'",
+            "SELECT FMODE FROM TFDIR WHERE FUNCNAME = 'ZTEST'",
+        ]
+    );
+    assert_eq!(api.0.borrow().described, ["ZTEST"]);
+    assert_eq!(api.0.borrow().called, 0);
+}
+
+#[test]
+fn abap_call_describe_reports_a_stop_and_a_refusal_as_errors() {
+    // A stop of the preconditions: the connection has no RFC library.
+    let mut rig = rig_for(
+        r#"{"mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        true,
+    );
+
+    rig.fake.library = Err("libsapnwrfc.so not found".to_owned());
+
+    let result = rig.call(
+        &mut NoSession::new(),
+        json!({"conn": "DEV_100", "name": "ZTEST", "describe": true}),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: call needs the SAP RFC library: libsapnwrfc.so not found"
+    );
+    assert_eq!(rig.fake.activity(), [0, 1, 0]);
+
+    // A refusal: the module is not remote-enabled.
+    let api = FakeApi::new(Ok(Some(example_function())));
+    let mut rig = rig_for(
+        r#"{"mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        true,
+    );
+
+    rig.fake
+        .rfc_replies
+        .push_back(vec![client("C"), tfdir(Some("X"))]);
+    rig.fake.logon.push_back(api.clone());
+
+    let result = rig.call(
+        &mut NoSession::new(),
+        json!({"conn": "DEV_100", "name": "ZTEST", "describe": true}),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "REJECTED: function module ZTEST is not remote-enabled"
+    );
+    assert!(api.0.borrow().described.is_empty());
+
+    // A description that carries the connection password is withheld.
+    let secret = TypedFunction {
+        name: "ZTEST".to_owned(),
+        parameters: vec![parameter(
+            "secret-pw",
+            Direction::Export,
+            AbapType::Char,
+            5,
+            true,
+        )],
+    };
+    let api = FakeApi::new(Ok(Some(secret)));
+    let mut rig = rig_for(
+        r#"{"mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        true,
+    );
+
+    rig.fake.rfc_replies.push_back(ok_replies());
+    rig.fake.logon.push_back(api);
+
+    let result = rig.call(
+        &mut NoSession::new(),
+        json!({"conn": "DEV_100", "name": "ZTEST", "describe": true}),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "REJECTED: payload contains a configured secret"
+    );
+    assert!(!result.text.contains(PASSWORD));
+}

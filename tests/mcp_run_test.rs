@@ -251,6 +251,7 @@ fn the_tool_is_offered_only_with_a_connection_that_opted_in_and_names_it() {
     );
 
     assert!(without.iter().all(|tool| tool["name"] != "abap_run"));
+    assert!(without.iter().all(|tool| tool["name"] != "abap_call"));
 
     let run = with.iter().find(|tool| tool["name"] == "abap_run").unwrap();
 
@@ -264,10 +265,26 @@ fn the_tool_is_offered_only_with_a_connection_that_opted_in_and_names_it() {
     assert_eq!(run["annotations"]["readOnlyHint"], false);
     assert_eq!(run["annotations"]["destructiveHint"], true);
     assert_eq!(run["inputSchema"]["required"], json!(["conn", "type"]));
-    // Reads and writes keep their own switches; the run opt-in lists `abap_run` and `abap_aunit`.
+    // Reads and writes keep their own switches; the run opt-in lists `abap_run`, `abap_aunit`
+    // and `abap_call`.
     assert!(without.iter().all(|tool| tool["name"] != "abap_aunit"));
     assert!(with.iter().any(|tool| tool["name"] == "abap_aunit"));
-    assert_eq!(with.len(), without.len() + 2);
+
+    let call = with
+        .iter()
+        .find(|tool| tool["name"] == "abap_call")
+        .unwrap();
+
+    assert!(call["description"].as_str().unwrap().contains("FUNC:NAME"));
+    assert!(call["description"].as_str().unwrap().contains("DEV_100"));
+    assert_eq!(call["annotations"]["readOnlyHint"], false);
+    assert_eq!(call["annotations"]["destructiveHint"], true);
+    assert_eq!(call["inputSchema"]["required"], json!(["conn", "name"]));
+    assert_eq!(
+        call["inputSchema"]["properties"]["describe"]["type"],
+        "boolean"
+    );
+    assert_eq!(with.len(), without.len() + 3);
     assert!(
         run["inputSchema"]["properties"]
             .get("alv_columns")

@@ -450,9 +450,9 @@ pub fn mcp_gate(policies: &Policies, conn: &str, args: &RunArgs) -> Result<(), S
     mcp_object_gate(policies, conn, args.kind.token(), &args.name)
 }
 
-/// The MCP gate of one named object of `object_type` (`CLAS`, `PROG` or `FUGR`): the switches of
-/// [`mcp_gate`], then the exact `TYPE:NAME` on `mcp_run_allow`. `abap_aunit` uses it for every
-/// object of a call.
+/// The MCP gate of one named object of `object_type` (`CLAS`, `PROG`, `FUGR` or `FUNC`): the
+/// switches of [`mcp_gate`], then the exact `TYPE:NAME` on `mcp_run_allow`. `abap_aunit` uses it
+/// for every object of a call and `abap_call` for its module.
 pub fn mcp_object_gate(
     policies: &Policies,
     conn: &str,

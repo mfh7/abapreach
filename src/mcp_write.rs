@@ -53,6 +53,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod call;
 mod quality;
 mod run;
 mod runner;
@@ -2204,6 +2205,7 @@ impl<G: WriteGate> McpTools<'_, G> {
             "abap_activate" => self.activate(arguments, true, session),
             "abap_aunit" => self.aunit(arguments, session),
             "abap_run" => self.run(arguments, session),
+            "abap_call" => self.call_module(arguments),
             "abap_read_source" if runner::runner_read_type_of(arguments).is_some() => {
                 self.runner_read(arguments, session)
             }

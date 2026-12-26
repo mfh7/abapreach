@@ -62,7 +62,7 @@ pub const WRITE_TOOLS: [&str; 8] = [
 
 /// The tools that run code: each takes the single in-flight slot like a write tool, and is
 /// offered on its own opt-in (`mcp_run`), not on `mcp_write`.
-pub const RUN_TOOLS: [&str; 2] = ["abap_run", "abap_aunit"];
+pub const RUN_TOOLS: [&str; 3] = ["abap_run", "abap_aunit", "abap_call"];
 
 /// Whether `token` names a DDIC or transaction type or `TEXT`: the types that run through a
 /// temporary class.
@@ -1011,6 +1011,25 @@ pub fn run_tool(runnable: &[String]) -> Value {
     )
 }
 
+/// The `abap_call` tool; `runnable` are the connections whose server opted in with `mcp_run`.
+pub fn call_tool(runnable: &[String]) -> Value {
+    tool(
+        "abap_call",
+        &format!(
+            "Describe a remote-enabled function module: the parameters it takes and returns, \
+             without calling it. Only names on the connection's mcp_run_allow list as FUNC:NAME \
+             are described. The call takes the single in-flight slot. Runnable connections: {}.",
+            runnable.join(", ")
+        ),
+        json!({
+            "conn": property("string", "Connection id, e.g. DEV_100"),
+            "name": property("string", "Function module name, at most 30 characters"),
+            "describe": property("boolean", "Describe the function module; must be true"),
+        }),
+        &["conn", "name"],
+    )
+}
+
 fn build_tools(
     write_offered: bool,
     executing_offered: bool,
@@ -1349,6 +1368,7 @@ fn build_tools(
             }),
             &["conn"],
         ));
+        tools.push(call_tool(runnable));
     }
 
     tools

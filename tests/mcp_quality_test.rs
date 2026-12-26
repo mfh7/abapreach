@@ -279,8 +279,10 @@ fn abap_aunit_is_listed_only_for_a_server_that_allows_runs() {
 
     assert!(!names(&plain).contains(&"abap_aunit"));
     assert!(!names(&plain).contains(&"abap_run"));
+    assert!(!names(&plain).contains(&"abap_call"));
     assert!(names(&running).contains(&"abap_run"));
     assert!(names(&running).contains(&"abap_aunit"));
+    assert!(names(&running).contains(&"abap_call"));
 
     // A server that allows runs but no writes lists the read tools and the two run tools only.
     let only_runs = tool_list_running(&[], &["DEV_100".to_owned()], &[]);
@@ -300,7 +302,8 @@ fn abap_aunit_is_listed_only_for_a_server_that_allows_runs() {
             "abap_locks",
             "abap_transport_log",
             "abap_run",
-            "abap_aunit"
+            "abap_aunit",
+            "abap_call"
         ]
     );
 
