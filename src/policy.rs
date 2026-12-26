@@ -194,8 +194,8 @@ pub struct Policies {
     /// The `run` policy of the CLI; `off` also refuses `run` and `aunit` in MCP.
     pub run: RunPolicy,
     pub mcp_run: McpRun,
-    /// Upper-case `TYPE:NAME` entries (`CLAS`, `PROG`, `FUGR`) MCP may run: exact, no patterns;
-    /// `aunit` batches need every object on it. Empty allows none.
+    /// Upper-case `TYPE:NAME` entries (`CLAS`, `PROG`, `FUGR`, `FUNC`) MCP may run: exact, no
+    /// patterns; `aunit` batches need every object on it. Empty allows none.
     pub mcp_run_allow: Vec<String>,
     pub mcp_run_snippet: McpRunSnippet,
 }
@@ -287,13 +287,13 @@ pub struct PolicyDocument {
 }
 
 /// The object types an `mcp_run_allow` entry may name.
-const RUN_ALLOW_TYPES: [&str; 3] = ["CLAS", "PROG", "FUGR"];
+const RUN_ALLOW_TYPES: [&str; 4] = ["CLAS", "PROG", "FUGR", "FUNC"];
 
 /// One `mcp_run_allow` entry in its stored form: `TYPE:NAME` in upper case. A name without a
 /// type, an unknown type or an empty name is an error; the text says what to write.
 pub fn parse_run_allow_entry(entry: &str) -> Result<String, String> {
     let entry = entry.trim();
-    let form = "write TYPE:NAME with TYPE CLAS, PROG or FUGR, for example CLAS:ZCL_TEST";
+    let form = "write TYPE:NAME with TYPE CLAS, PROG, FUGR or FUNC, for example CLAS:ZCL_TEST";
     let Some((object_type, name)) = entry.split_once(':') else {
         return Err(format!(
             "mcp_run_allow entry {entry:?} has no object type; {form}"
@@ -318,11 +318,11 @@ pub fn parse_run_allow_entry(entry: &str) -> Result<String, String> {
 }
 
 /// The name rule of an `mcp_run_allow` entry: one exact object name, never a pattern. The length
-/// is the one of the type (class 30, report 40, function group 26); the characters are `A-Z`,
-/// `0-9`, `_` and `/` (a namespace), starting with a letter or `/`.
+/// is the one of the type (class 30, report 40, function group 26, function module 30); the
+/// characters are `A-Z`, `0-9`, `_` and `/` (a namespace), starting with a letter or `/`.
 fn check_run_allow_name(entry: &str, object_type: &str, name: &str) -> Result<(), String> {
     let longest = match object_type {
-        "CLAS" => 30,
+        "CLAS" | "FUNC" => 30,
         "PROG" => 40,
         _ => 26,
     };

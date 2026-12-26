@@ -1291,12 +1291,12 @@ fn an_mcp_run_allow_entry_without_a_type_stops_the_load_with_the_form_to_write()
         ),
         (
             r#","policies":{"mcp_run_allow":["DTEL:ZX"]}"#,
-            "CLAS, PROG or FUGR",
+            "CLAS, PROG, FUGR or FUNC",
         ),
         (r#","policies":{"mcp_run_allow":["CLAS:"]}"#, "has no name"),
         (
             r#","policies":{"mcp_run_allow":[":ZCL_A"]}"#,
-            "CLAS, PROG or FUGR",
+            "CLAS, PROG, FUGR or FUNC",
         ),
     ] {
         let top = effective(bad, "").unwrap_err();
@@ -1320,10 +1320,21 @@ fn an_mcp_run_allow_entry_without_a_type_stops_the_load_with_the_form_to_write()
 }
 
 #[test]
+fn a_func_entry_of_mcp_run_allow_loads_and_allows_only_func() {
+    let policies = effective(r#","policies":{"mcp_run_allow":["FUNC:Z_FM"]}"#, "").unwrap();
+
+    assert_eq!(policies.mcp_run_allow, ["FUNC:Z_FM"]);
+    assert!(policies.is_run_allowed("FUNC", "Z_FM"));
+    assert!(!policies.is_run_allowed("FUGR", "Z_FM"));
+    assert!(!policies.is_run_allowed("PROG", "Z_FM"));
+}
+
+#[test]
 fn an_mcp_run_allow_name_that_is_a_pattern_or_malformed_stops_the_load() {
     let long_class = format!("CLAS:Z{}", "A".repeat(30));
     let long_report = format!("PROG:Z{}", "A".repeat(40));
     let long_group = format!("FUGR:Z{}", "A".repeat(26));
+    let long_function = format!("FUNC:Z{}", "A".repeat(30));
 
     for (entry, needle) in [
         ("CLAS:ZCL_*", "pattern character"),
@@ -1335,6 +1346,7 @@ fn an_mcp_run_allow_name_that_is_a_pattern_or_malformed_stops_the_load() {
         (long_class.as_str(), "at most 30"),
         (long_report.as_str(), "at most 40"),
         (long_group.as_str(), "at most 26"),
+        (long_function.as_str(), "at most 30"),
         ("CLAS:1ZCL", "invalid name"),
         ("CLAS:ZCL-A", "invalid name"),
         ("PROG:ZREP.", "invalid name"),
@@ -1357,16 +1369,18 @@ fn an_mcp_run_allow_name_that_is_a_pattern_or_malformed_stops_the_load() {
     // Exact names of the longest allowed length and a namespaced name load.
     let good = effective(
         &format!(
-            r#","policies":{{"mcp_run_allow":["clas:{}","PROG:/ns/zrep","FUGR:{}"]}}"#,
+            r#","policies":{{"mcp_run_allow":["clas:{}","PROG:/ns/zrep","FUGR:{}","FUNC:{}"]}}"#,
             "A".repeat(30),
-            "G".repeat(26)
+            "G".repeat(26),
+            "F".repeat(30)
         ),
         "",
     )
     .unwrap();
 
-    assert_eq!(good.mcp_run_allow.len(), 3);
+    assert_eq!(good.mcp_run_allow.len(), 4);
     assert_eq!(good.mcp_run_allow[1], "PROG:/NS/ZREP");
+    assert_eq!(good.mcp_run_allow[3], format!("FUNC:{}", "F".repeat(30)));
 }
 
 #[test]
