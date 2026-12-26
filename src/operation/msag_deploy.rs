@@ -393,13 +393,19 @@ fn prove_after_put(
         recording: None,
         note: None,
     };
-    if plan.added.is_empty() && plan.changed.is_empty() && plan.deleted.is_empty() {
+    let message_changes =
+        !plan.added.is_empty() || !plan.changed.is_empty() || !plan.deleted.is_empty();
+    let request = chosen.filter(|_| *back_plan == Plan::default());
+    if !message_changes && (plan.description.is_none() || request.is_none()) {
         return proof;
     }
-    let request = chosen.filter(|_| *back_plan == Plan::default());
     let after = match open_language_session(backend, master, conn, factories) {
         Ok(mut c) => {
-            let rows = long_text_rows(&mut *c, name, plan, &conn.policies);
+            let rows = if message_changes {
+                long_text_rows(&mut *c, name, plan, &conn.policies)
+            } else {
+                Ok(BTreeMap::new())
+            };
             if rows.is_ok()
                 && let Some(request) = request
             {
@@ -417,11 +423,17 @@ fn prove_after_put(
         Err(error) => Err(error.to_string()),
     };
     match after {
-        Ok(after) => proof.long_texts = long_text_differences(plan, back, before, &after),
+        Ok(after) => {
+            if message_changes {
+                proof.long_texts = long_text_differences(plan, back, before, &after);
+            }
+        }
         Err(reason) => {
-            proof
-                .warnings
-                .push(format!("W: long texts not checked ({reason})"));
+            if message_changes {
+                proof
+                    .warnings
+                    .push(format!("W: long texts not checked ({reason})"));
+            }
             if let Some(request) = request {
                 proof
                     .warnings
@@ -526,7 +538,9 @@ fn check_recording(
             )
         })
         .collect();
+    let description = plan.description.is_some();
     let mut found = BTreeSet::new();
+    let mut description_found = false;
     for at in 0..pgmid.len() {
         let name: String = names[at].chars().filter(|c| !c.is_whitespace()).collect();
         if pgmid[at].eq_ignore_ascii_case("R3TR")
@@ -541,14 +555,25 @@ fn check_recording(
         {
             found.insert(number.clone());
         }
+        if description
+            && pgmid[at].eq_ignore_ascii_case("LIMU")
+            && (object[at].eq_ignore_ascii_case("MESS") || object[at].eq_ignore_ascii_case("MSAD"))
+            && name.eq_ignore_ascii_case(class)
+        {
+            description_found = true;
+        }
     }
-    if found.len() == numbers.len() {
+    let missing_description = description && !description_found;
+    if found.len() == numbers.len() && !missing_description {
         return Recording::Recorded;
     }
-    let missing: Vec<String> = numbers
+    let mut missing: Vec<String> = numbers
         .into_iter()
         .filter(|number| !found.contains(number))
         .collect();
+    if missing_description {
+        missing.push("the description".to_owned());
+    }
     Recording::Missing(format!(
         "PARTIAL: not recorded in the request {request} (neither R3TR MSAG {class} nor LIMU MESS for {}); check the request before releasing it",
         missing.join(", ")

@@ -3387,3 +3387,173 @@ fn msag_deploy_reads_no_request_when_the_read_back_differs() {
             .any(|body| body.contains("STRKORR =") || body.contains("FROM E071"))
     );
 }
+
+#[test]
+fn msag_deploy_proves_a_changed_description_in_the_request() {
+    let live = class_named("Old", &[]);
+    let updated = class_named("New", &[]);
+    let file = parsed("E", "New", &[]);
+    let rows = [
+        vec![("R3TR", "MSAG", "ZMSG")],
+        vec![("LIMU", "MESS", "ZMSG")],
+        vec![("LIMU", "MSAD", "ZMSG     ")],
+    ];
+    for rows in rows {
+        let mut rig = make_rig("{}");
+        rig.rfc_replies(vec![ok(&live)]);
+        rig.rfc_replies(vec![
+            lock_reply("h1", false, TR),
+            ok(&live),
+            ok(""),
+            ok(&updated),
+            ok(""),
+        ]);
+        rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+        let mut proof = statement("E070", e070_rows(&[(TR, "")]));
+        proof.extend(statement("E071", e071_rows(&rows)));
+        rig.rfc_replies(proof);
+        let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+        let want = format!(
+            "description: \"Old\" -> \"New\"\nlive hash {}\ntransport request {TR}\nACTIVE\nhash {}",
+            rendered(&live).hash,
+            rendered(&updated).hash
+        );
+        assert_exit(&exit, 0, "");
+        assert_eq!(exit.stdout, want);
+        assert_eq!(rig.fake.log.rfc.borrow().len(), 4);
+    }
+}
+
+#[test]
+fn msag_deploy_reports_partial_when_the_description_is_not_recorded() {
+    let live = class_named("Old", &[]);
+    let updated = class_named("New", &[]);
+    let file = parsed("E", "New", &[]);
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(vec![ok(&live)]);
+    rig.rfc_replies(vec![
+        lock_reply("h1", false, TR),
+        ok(&live),
+        ok(""),
+        ok(&updated),
+        ok(""),
+    ]);
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    let mut proof = statement("E070", e070_rows(&[(TR, "")]));
+    proof.extend(statement("E071", e071_rows(&[("LIMU", "MESS", "ZMSG001")])));
+    rig.rfc_replies(proof);
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let missing = format!(
+        "PARTIAL: not recorded in the request {TR} (neither R3TR MSAG ZMSG nor LIMU MESS for the description); check the request before releasing it"
+    );
+    assert_exit(&exit, 1, "");
+    assert!(
+        exit.stdout
+            .ends_with(&format!("transport request {TR}\n{missing}")),
+        "{}",
+        exit.stdout
+    );
+    assert!(
+        !exit.stdout.lines().any(|line| line.starts_with("hash ")),
+        "{}",
+        exit.stdout
+    );
+
+    let live = class_named("Old", &[("001", "Old", "false")]);
+    let updated = class_named("New", &[("001", "New", "false")]);
+    let file = parsed("E", "New", &[("001", "New")]);
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    let mut b = vec![lock_reply("h2", false, TR), ok(&live)];
+    b.extend(lookup_ok_for_one());
+    b.push(Ok(Response::text(
+        403,
+        "<err><localizedMessage>Locked by user</localizedMessage></err>",
+    )));
+    b.push(ok(&updated));
+    b.push(ok(""));
+    rig.rfc_replies(b);
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    rig.rfc_replies(proof_steps(e070_rows(&[(TR, "")]), e071_rows(&[])));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let missing = format!(
+        "PARTIAL: not recorded in the request {TR} (neither R3TR MSAG ZMSG nor LIMU MESS for 001, the description); check the request before releasing it"
+    );
+    assert_exit(&exit, 1, "");
+    assert!(
+        exit.stdout.ends_with(&format!(
+            "transport request {TR}\n{missing}\nPUT failed: HTTP 403: Locked by user"
+        )),
+        "{}",
+        exit.stdout
+    );
+    assert!(
+        !exit.stdout.lines().any(|line| line.starts_with("hash ")),
+        "{}",
+        exit.stdout
+    );
+}
+
+#[test]
+fn msag_deploy_reads_the_request_for_a_description_only_plan() {
+    let live = class_named("Old", &[]);
+    let updated = class_named("New", &[]);
+    let file = parsed("E", "New", &[]);
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(vec![ok(&live)]);
+    rig.rfc_replies(vec![
+        lock_reply("h1", false, TR),
+        ok(&live),
+        ok(""),
+        ok(&updated),
+        ok(""),
+    ]);
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    let mut proof = statement("E070", e070_rows(&[(TR, "")]));
+    proof.extend(statement("E071", e071_rows(&[("LIMU", "MESS", "ZMSG")])));
+    rig.rfc_replies(proof);
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "description: \"Old\" -> \"New\"\nlive hash {}\ntransport request {TR}\nACTIVE\nhash {}",
+        rendered(&live).hash,
+        rendered(&updated).hash
+    );
+    assert_exit(&exit, 0, "");
+    assert_eq!(exit.stdout, want);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 4);
+    assert_eq!(rig.fake.log.closes.get(), 4);
+    let bodies: Vec<String> = logged(&rig)
+        .iter()
+        .map(|call| String::from_utf8_lossy(&call.body).into_owned())
+        .collect();
+    assert!(bodies.iter().any(|body| body.contains("FROM E070")));
+    assert!(bodies.iter().any(|body| body.contains("FROM E071")));
+    assert!(!bodies.iter().any(|body| body.contains("DOKIL")));
+    assert!(!exit.stdout.contains("long texts not checked"));
+
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(vec![ok(&live)]);
+    rig.rfc_replies(vec![
+        lock_reply("h2", false, TR),
+        ok(&live),
+        ok(""),
+        ok(&updated),
+        ok(""),
+    ]);
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    rig.fake
+        .rfc
+        .push_back(Err(TransportError::PreSendConnectivity(
+            "proof logon failed".into(),
+        )));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "description: \"Old\" -> \"New\"\nlive hash {}\ntransport request {TR}\nACTIVE\nhash {}\nW: request {TR} not checked (pre-send connectivity failure: proof logon failed)",
+        rendered(&live).hash,
+        rendered(&updated).hash
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+    assert_eq!(exit.stdout.matches("W: ").count(), 1);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 4);
+}
