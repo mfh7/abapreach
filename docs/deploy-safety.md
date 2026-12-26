@@ -500,12 +500,14 @@ and structures), table types (`TTYP`) and transaction codes (`TRAN`) of 0.16.0. 
 and 7.40 systems through a temporary class (classrun). Nothing is installed on the SAP system.
 
 **Footprint.** Every operation on these types, `read` and every simulate included, creates one
-temporary class in `$TMP`, runs it and deletes it. The `TADIR` entry of that class is created and
+temporary class in `$TMP`, runs it and deletes it, except a `TRAN` read that the data preview
+answers: that read creates no class and prints no `RUNNER:` line. The class is created for a
+`TRAN` read only when the data preview is refused. The `TADIR` entry of that class is created and
 removed; no transport request entry is written for it. A deploy makes two runs: run 1 shows the
 diff and the live hash, run 2 writes. The CLI runs both in one class (see below); MCP creates and
-deletes a class for each run. Each result prints a `RUNNER:` line with the class name and the
-transport. If cleanup cannot confirm that the class and its directory entry are gone, the result
-carries `RUNNER_LEFTOVER` with the class name and exits 1. If cleanup finds the class gone but its
+deletes a class for each run. Each result that uses the class prints a `RUNNER:` line with the
+class name and the transport. If cleanup cannot confirm that the class and its directory entry
+are gone, the result carries `RUNNER_LEFTOVER` with the class name and exits 1. If cleanup finds the class gone but its
 `TADIR` entry still present, ABAPReach checks `REPOSRC` for the class-pool includes (the class's
 source programs). The output depends on what the checks find:
 
@@ -547,8 +549,9 @@ class, each later run rewrites and activates it under the same name, unless a re
 class (see the [runner retries in Behavior differences](behavior-differences.md#sap-740-runner-creation)),
 and the end of the command removes it and proves it gone. If a retry replaces the class, the
 command removes the replacement class at its end. The exception is a retired class (see
-"Uncertain run"), which the command never removes. `read`, `create`, `simulate`, a delete of one DDIC or `TRAN` row and
-every MCP call keep a class for each run. What a shared class prints:
+"Uncertain run"), which the command never removes. `read` (except a `TRAN` read that the data
+preview answers), `create`, `simulate`, a delete of one DDIC or `TRAN` row and every MCP call keep
+a class for each run. What a shared class prints:
 
 - **Name before create.** The command prints this line on stderr before the create request, so a
   process that is killed still leaves a name to look for:

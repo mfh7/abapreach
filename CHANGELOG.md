@@ -18,6 +18,46 @@ internal repository where that implementation was developed. See the
 ## [Unreleased]
 
 ### Added
+- `abapreach locks [--name <NAME>]` lists the logon user's own SM12 entries in the logon client,
+  over RFC only. `--name` keeps the entries whose lock argument contains the text, ignoring ASCII
+  case. `NO LOCKS` and exit 0 when none match; a missing RFC connection or library is a `STOP`
+  with exit 2, and a failed logon or call an `ERROR` with exit 1. The MCP tool `abap_locks` takes
+  `conn` and `name`, applies the same checks, is always listed and returns `locks` and `count`. See
+  [Locks and object status](docs/getting-started.md#locks-and-object-status) and
+  [MCP server](docs/mcp.md#tools).
+- `abapreach status <KIND> <NAME> [--backend adt|rfc]` shows the lock holders, the inactive entry
+  and the last change of one object. `KIND` is `PROG`, `FUNC`, `CLAS`, `INTF`, `DOMA`, `DTEL`,
+  `TABL` or `TTYP`. The command only reads and cannot prove that a run finished;
+  `LOCK: none seen` does not prove that there is no lock. The lock lines need RFC whatever
+  `--backend` says, and without it they are `LOCK: UNKNOWN`. Any `UNKNOWN` line makes the command
+  exit 1, so `status` never exits 0 on a connection without RFC. The CLI command has no MCP tool. See
+  [Locks and object status](docs/getting-started.md#locks-and-object-status).
+- `abapreach transport-log <TRKORR> [--backend adt|rfc]` shows one transport request and its log
+  steps from the connected system, through a temporary class in `$TMP`. It prints the `REQUEST`
+  line, one line per log action (`rc=`, `NOT DONE`, `RUNNING`), then one `SUMMARY:` line per system
+  with one of six statuses (or `NO LOG`). Exit 0 when the log was read, also for a failed import.
+  A task number or an unknown number is a `STOP`. The command is refused on a productive client,
+  on a system that refuses repository changes, and with `write: off`; `run: off` does not refuse it.
+  The MCP tool `abap_transport_log` takes `conn` and `tr`, is always listed, is refused under
+  `mcp_write: off`, takes the write slot and needs no question or token. See
+  [Read a transport request log](docs/getting-started.md#read-a-transport-request-log).
+- `abapreach fields <NAME> [--backend adt|rfc]` prints the active fields of a table or structure
+  over the data preview, one line each after the header
+  `FIELDNAME|KEY|DATATYPE|LENG|DECIMALS|DESCRIPTION`. Descriptions come from the English texts
+  only, and rows whose name starts with `.` are left out. CLI only. See
+  [Read a table and delete objects](docs/getting-started.md#read-a-table-and-delete-objects).
+- An `I:` hint on stderr after a run that ends `RUN_UNKNOWN`, or an unsettled `create` or `deploy`
+  of a DDIC object, `TRAN` or `TEXT`, names `status` (when there is an object), `locks` and
+  `dumps`. See
+  [Locks and object status](docs/getting-started.md#locks-and-object-status).
+- `read-table`, `sql`, `search` and `where-used` take `--backend adt|rfc`; a pinned backend does
+  not fall back. See [Ping the system](docs/getting-started.md#ping-the-system).
+- `read --no-write`, CLI only, refuses a read that would create an object in SAP. `DTEL`, `DOMA`,
+  `TABL`, `TTYP` and `TEXT` stop with exit 2 and print
+  `STOP: read <TYPE> needs a temporary class in $TMP, which --no-write refuses`; extension types
+  are refused too. `read TRAN` still reads by data preview and stops only when the preview is
+  refused, and reads of `PROG`, `FUNC`, `CLAS`, `INTF` and `MSAG` are not affected. See
+  [DDIC objects and transaction codes](docs/getting-started.md#ddic-objects-and-transaction-codes).
 - `where-used MSAG <CLASS>` lists the objects that use a message class, and `--message <NNN>` (3
   digits) searches for one message; the MCP tool `abap_where_used` takes `message` too. A class
   that does not exist is an error. A number that the class does not list in the logon language
@@ -34,6 +74,18 @@ internal repository where that implementation was developed. See the
   `mcp_write` `token` or `confirm` and `write` `on`.
 
 ### Changed
+- A refused `--base` on the CLI now ends its `STOP` line with
+  ` (--base takes the hash that read prints, not the sha256 of a file)`, and `deploy --help` says
+  that `--base` takes the `hash` line that `read` prints, not the sha256 of a file. The message of
+  an MCP call is unchanged. See [Deploy a text pool](docs/getting-started.md#deploy-a-text-pool).
+- `read TRAN` reads the transaction through the data preview (tables `TSTC`, `TSTCT` and `TADIR`)
+  and creates the temporary class only when the preview is refused, with a `NOTE:` line. A read by
+  preview creates no class and prints no `RUNNER:` line. The `text=` line uses the language of
+  `lang`, also over ADT HTTP; when the transaction has no text in that language but has texts in
+  others, a `W:` line lists them. Under `mcp_write: off` an MCP `TRAN` read works by preview and
+  still takes the write slot. Simulate, create and delete still use the class. See
+  [DDIC objects and transaction codes](docs/getting-started.md#ddic-objects-and-transaction-codes)
+  and [MCP server](docs/mcp.md#ddic-and-tran-types).
 - A `write` key at the top level of `connections.json` or directly in a `servers[]` entry now stops
   the load. The message says to move it to `policies.write` or
   `servers[<n>].policies.write`.

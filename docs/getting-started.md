@@ -219,9 +219,9 @@ the process as soon as the handler returns, so a lock may stay held in SAP.
 ### Runner trace
 
 To see where the time of a runner cycle goes, set `ABAPREACH_RUNNER_TRACE=1` (since 0.18.4). A CLI
-command that creates a temporary runner class (DDIC and `TRAN` objects, `read TEXT`, `run PROG`,
-`run SNIPPET`) then prints, on stderr, one summary line and one step line for each distinct request
-of every runner cycle:
+command that creates a temporary runner class (DDIC objects, `TRAN` operations, `read TEXT`,
+`run PROG`, `run SNIPPET`, `transport-log`) then prints, on stderr, one summary line and one step
+line for each distinct request of every runner cycle:
 
 ```text
 RUNNER_TRACE: name=<class> backend=<adt-http|rfc-sadt> post=<sadt|http> end=<end> cycle_ms=<n> opens=<n> open_ms=<n> closes=<n> close_ms=<n> requests=<n> failed=<n> non2xx=<n> request_ms=<n> pauses=<n> pause_ms=<n>
@@ -1116,6 +1116,28 @@ entity, a structure or an unknown name is refused. A refusal is now `STOP` with 
 `STOP: view V reads table USR02 (read_table_denied); nothing was read`. A lookup that fails stays
 `REJECTED` with exit 1.
 
+`fields <NAME>` prints the field list of a table or structure through the data preview. The command
+is available on the CLI only. It takes `--backend adt|rfc`; a pinned backend does not fall back.
+
+```text
+abapreach fields ZEXAMPLE_TABLE --conn A4H_001
+```
+
+The first line is the header, then one line per active field:
+
+```text
+FIELDNAME|KEY|DATATYPE|LENG|DECIMALS|DESCRIPTION
+KEYFIELD|X|NUMC|4|0|Key field
+FIELD1||CHAR|10|0|First field
+```
+
+`KEY` is `X` for a key field and empty otherwise. `LENG` and `DECIMALS` print as numbers without
+leading zeros. The description comes from the English text of the data element (`DD04T`) or of the
+directly typed field (`DD03T`); a field with no English text prints an empty description. Fields
+whose name starts with `.` are left out. A name that is not a DDIC identifier stops with exit 2
+before connecting. A table or structure with no active field in `DD03L` is an error; so is a
+field list that may be cut at 5000 rows.
+
 `delete` removes objects only from a plan written by `--simulate`:
 
 ```text
@@ -1317,6 +1339,69 @@ because the system sends the whole list before it is cut`. `--max` only shortens
 
 `delete --simulate` keeps its own where-used check and is not changed.
 
+## Locks and object status
+
+`locks` lists the enqueue entries (SM12) of the logon user in the logon client:
+
+```text
+abapreach locks --conn A4H_001
+abapreach locks --name ZEXAMPLE --conn A4H_001
+```
+
+Each entry prints on one line:
+
+```text
+ZEXAMPLE ZEXAMPLE mode E transaction SE38 since 2026-01-02 03:04:05
+```
+
+The fields are the lock object, the lock argument, the mode, the transaction (or `-`) and the date
+and time. A control character prints as `?`. `--name` keeps only the entries whose lock argument
+contains the text, ignoring ASCII case. When no entry is left, stdout is `NO LOCKS` and the exit
+code is 0.
+
+`locks` needs an RFC connection and the SAP RFC library; it has no `--backend` option. Without an
+RFC block on the connection or without the library it stops before any logon with exit 2:
+`STOP: locks needs an RFC connection; connection <id> has none` or
+`STOP: locks needs the SAP RFC library: <reason>`. A failed logon or call prints
+`ERROR: <reason>` and exits 1. The MCP tool `abap_locks` takes `conn` and `name`, runs the same
+checks, is always listed and carries `locks` and `count` in its data.
+
+`status <KIND> <NAME>` shows the lock holders, the inactive entry and the last change of one
+object:
+
+```text
+abapreach status CLAS ZCL_EXAMPLE --conn A4H_001
+```
+
+`KIND` is `PROG`, `FUNC`, `CLAS`, `INTF`, `DOMA`, `DTEL`, `TABL` or `TTYP`. The first lines are
+the `LOCK:` lines, one per holder, with the entry, the user and the client:
+`LOCK: ZPROG ZPROG mode E transaction SE38 since 2026-01-02 03:04:05 user ALICE client 100`. Then
+come the `INACTIVE:` lines (whether SAP's list of inactive objects holds an entry, and the entries)
+and the `LAST CHANGE active:` and `LAST CHANGE inactive:` lines with date, time and user.
+
+`status` only reads the system and cannot prove that a run finished. When no lock entry matches
+the name it prints
+`LOCK: none seen (not proof that there is no lock: the lock argument layout is not proven)`.
+The lock read asks for the entries of every user and every client by sending `GUNAME` and
+`GCLIENT` empty; whether SAP returns the entries of every user and client this way has not been
+run against a live system.
+
+`status` reads the object itself through the backend that `--backend adt|rfc` pins, or through ADT
+HTTP first with the RFC fallback when no backend is pinned. The `LOCK:` lines always need RFC,
+whatever `--backend` says: without an RFC connection or when the RFC call fails, the line is
+`LOCK: UNKNOWN: <reason>`. When the object read succeeds, any `LOCK: UNKNOWN:`,
+`INACTIVE: UNKNOWN:` or `LAST CHANGE: UNKNOWN:` line makes the exit code 1; without such a line
+it is 0. A connection without RFC therefore never ends `status` with 0. There is no MCP tool for
+`status`.
+
+After a run that ends `RUN_UNKNOWN`, or an unsettled `create` or `deploy` of a DDIC object, `TRAN`
+or `TEXT`, an `I:` line on stderr names the checks to run:
+`I: check with abapreach status <KIND> <NAME> --conn <id>, abapreach locks --conn <id> and abapreach dumps --conn <id>`.
+When there is no object to name, the line names only `locks` and `dumps`:
+`I: check with abapreach locks --conn <id> and abapreach dumps --conn <id>`. That happens for a
+`TRAN` or `TEXT` create or deploy, and for a report or snippet run whose temporary class is not
+named.
+
 ## Short dumps
 
 `dumps` lists the ST22 short dumps from table `SNAP`, newest first, and `dump` shows one of them:
@@ -1393,9 +1478,11 @@ sent. The first line names the backend that answered. `--backend adt` and `--bac
 path (`rfc` is the SAP GUI library or the NW RFC SDK), so you can see the instance each path
 reaches. A line with no value on a path is left out.
 
-`read-table`, `sql`, `search`, `where-used` and `delete` do not currently accept `--backend`.
-When both paths are configured, they start on ADT HTTP and move to RFC only if the read or delete
-request has not been sent. `doctor` probes every configured path.
+`read-table`, `sql`, `search`, `where-used`, `fields`, `status` and `transport-log` take
+`--backend adt|rfc`; a pinned backend never falls back. `delete` does not accept `--backend`. When
+both paths are configured and no backend is pinned, these commands start on ADT HTTP and move to
+RFC only if a request has not been sent. For `status`, `--backend` pins the object read only; the
+lock lines always need RFC. `doctor` probes every configured path.
 
 | | ADT HTTP | RFC |
 | :--- | :--- | :--- |
@@ -1549,6 +1636,49 @@ and exits 2. The CLI checks for the missing option before sending any request, e
 after sending the POST without printing a verdict, check SAP before rerunning. See
 [Deploy safety](deploy-safety.md#create-a-transport-request) for the recovery steps.
 
+## Read a transport request log
+
+`transport-log <TRKORR>` shows one transport request and the steps of its log from the connected
+system:
+
+```text
+abapreach transport-log DEVK900001 --conn A4H_001
+```
+
+The request number is checked before any connection: three letters or digits, `K`, six digits
+(`[A-Z0-9]{3}K[0-9]{6}`). A malformed number, a number that SAP does not know and a task number
+stop with exit 2. The command reads the request line from `E070` through the data preview, then
+the log through a temporary class in `$TMP` that it creates and removes. It reads the connected
+system only.
+
+The output starts with the `REQUEST` line, then one line per log action, then one `SUMMARY:` line
+per system:
+
+```text
+REQUEST DEVK900001 status R target QAS owner USER
+DEV E Export 2024-01-15 10:20:30 rc=0
+QAS I Import NOT DONE
+QAS H Import of Dictionary Objects 2024-01-16 09:15:00 rc=8
+PRD I Import 2024-01-16 10:00:00 RUNNING
+SUMMARY: DEV EXPORTED rc=0
+SUMMARY: QAS FAILED rc=8
+SUMMARY: PRD RUNNING rc=-
+```
+
+An action line ends in `rc=<n>`, `NOT DONE` or `RUNNING`. The status of a `SUMMARY:` line is one of
+`EXPORTED`, `IMPORTED`, `NOT EXPORTED`, `NOT IMPORTED`, `FAILED` or `RUNNING`; `rc=-` means no action
+carried a return code. When the request has no log action, the output is the `REQUEST` line and
+`NO LOG`. The exit code is 0 when the log was read, also when an import failed.
+
+`transport-log` takes `--backend adt|rfc` and a pinned backend never falls back. It creates a
+temporary class, so the command is refused on a productive client (`T000` category `P`) and on a
+system that does not allow repository changes; on a connection with `write: off` it is refused
+before any connection. `run: off` does not refuse it.
+
+The MCP tool `abap_transport_log` takes `conn` and `tr`, is always listed, creates and removes the
+same temporary class and applies the same checks. Under `mcp_write: off` the call is refused. It
+takes the single in-flight write slot and runs without a question and without a token.
+
 ## DDIC objects and transaction codes
 
 Data elements (`DTEL`), domains (`DOMA`), tables (`TABL`: transparent tables and structures), table
@@ -1563,9 +1693,25 @@ abapreach create TRAN ZEXAMPLE --prog ZEXAMPLE_REPORT --text 'Example transactio
 abapreach delete --simulate TRAN:ZEXAMPLE --plan delete.plan --conn A4H_001
 ```
 
-Every operation on these types, including `read`, uses a runner. This is a temporary helper class
-ABAPReach creates in SAP in `$TMP` to run one step, then removes. The system must allow repository
-changes and the user needs developer authorization for that class.
+Every operation on these types uses a runner, except a `read TRAN` that the data preview answers.
+The runner is a temporary helper class ABAPReach creates in SAP in `$TMP` to run one step, then
+removes. The system must allow repository changes and the user needs developer authorization for
+that class. `read TRAN` reads the transaction through the data preview (tables `TSTC`, `TSTCT` and
+`TADIR`) and creates the class only when the preview is refused, with
+`NOTE: read TRAN by data preview failed (<reason>); using the temporary class`. A read by preview
+creates no class and prints no `RUNNER:` line. It takes the text in the language of `lang` (the
+server entry, default `EN`), also over ADT HTTP; when there is no text in that language but the
+transaction has texts in other languages, stderr gets
+`W: no text in language <lang>; the transaction has texts in: <list>`. Simulate, create and delete
+still use the temporary class.
+
+`read --no-write` (CLI only) refuses a read that would create an object in SAP. A `read` of `DTEL`,
+`DOMA`, `TABL`, `TTYP` or `TEXT` stops before connecting with exit 2:
+`STOP: read <TYPE> needs a temporary class in $TMP, which --no-write refuses`. Extension types are
+refused too. `read TRAN` still reads by data preview and stops with that message only when the
+preview is refused, after the `NOTE:` line. Reads of `PROG`, `FUNC`, `CLAS`, `INTF` and `MSAG` are
+not affected.
+
 `TRAN` has no deploy; use `create` and `delete`. The `DDIC` conversion rules, the footprint and the
 authorizations are in [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran). The path each
 type takes on the 7.50 and 7.40 systems is in
@@ -1667,7 +1813,7 @@ STOP: --tr does not apply to this operation
 If `--base` differs from the current hash, the simulation stops after run 1 with exit 2:
 
 ```text
-STOP: live changed: live hash <live> != --base <base>
+STOP: live changed: live hash <live> != --base <base> (--base takes the hash that read prints, not the sha256 of a file)
 ```
 
 A deploy that writes makes two runs in one temporary class without a pause. The CLI prints run 1's

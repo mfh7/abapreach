@@ -165,7 +165,7 @@ for Claude Code, OpenCode, pi and Codex, and the write policies, are in
 Both backends run the same ADT operations, so a command gives the same result on either
 one, except where a footnote below says otherwise. They differ in what they need and
 where they reach. Every feature has a path on both backends except `create TR`, which
-runs over ADT HTTP only.
+runs over ADT HTTP only, and `locks`, which runs over RFC only.
 
 | Feature | ADT HTTP | RFC | Backend selection |
 | :--- | :---: | :---: | :--- |
@@ -179,15 +179,21 @@ runs over ADT HTTP only.
 | ABAP Unit (`aunit`) | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
 | `run CLAS` ⁵ | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `run PROG`, `run SNIPPET` ⁴ ⁵ | ✓ ² ³ | ✓ | `--backend adt\|rfc` pins it |
-| `read-table`, `sql`, `search`, `where-used` | ✓ | ✓ | automatic, no pin |
+| `read-table`, `sql`, `search`, `where-used` | ✓ | ✓ | `--backend adt\|rfc` pins it |
+| `fields` | ✓ | ✓ | `--backend adt\|rfc` pins it |
+| `locks` | no | ✓ | RFC only |
+| `status` ⁷ | ✓ | ✓ | `--backend adt\|rfc` pins the object read |
+| `transport-log` ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
 | `dumps`, `dump` ⁶, `ping` | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `doctor` | probes it | probes it | every configured path |
-| MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read --version`, `check`, `create TR`, `delete TEXT`, `doctor` |
+| MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read --version`, `check`, `create TR`, `delete TEXT`, `doctor`, `status`, `fields` |
 
-¹ DDIC, `TRAN` and `TEXT` operations, including `read`, use a runner: a temporary helper
-class ABAPReach creates in SAP in `$TMP` to run one step, then removes. Nothing is
-installed on the SAP system, but the user needs developer authorization for that class,
-and the system must allow repository changes. The CLI also deploys, creates and deletes `TEXT`.
+¹ DDIC, `TRAN`, `TEXT` and `transport-log` operations use a runner: a temporary helper
+class ABAPReach creates in SAP in `$TMP` to run one step, then removes. `read TRAN` reads
+through the data preview first and creates the class only when the preview is refused; a
+read by preview creates no class and prints no `RUNNER:` line. Nothing is installed on the
+SAP system, but the user needs developer authorization for that class, and the system must
+allow repository changes. The CLI also deploys, creates and deletes `TEXT`.
 See [Deploy safety: DDIC and TRAN](docs/deploy-safety.md#ddic-and-tran).
 
 ² The runner needs a stateful ADT session. On the tested 7.50 and 758 systems ADT HTTP
@@ -210,6 +216,10 @@ before a connection opens.
 ⁶ On 7.50 the data preview refuses `SNAP`. Without a pin and with an RFC backend
 configured, `dumps` and `dump` move to RFC (English logon needed). With `--backend adt`,
 or with no RFC backend, they stop with exit 2.
+
+⁷ `status` reads the object through the chosen backend. Its `LOCK:` lines always need RFC:
+without an RFC connection or the SAP RFC library they print `LOCK: UNKNOWN`, and the command
+exits 1.
 
 <table>
   <tr>
@@ -403,8 +413,11 @@ The MCP delete tools take `remains` for the same cleanup. The read, simulate, de
 tools take `TEXT`; the delete tools do not. `abap_ping` returns an error if the system ID it
 receives differs from the configured one.
 
-Planned for 0.20.0: message classes. Later, on the way to 1.0.0 (among others):
-CDS and enhancements; restore; ATC and a transport gate; export, drift and locks.
+In 0.20.0: own locks (`locks` and `abap_locks`), `status`, `transport-log` and
+`abap_transport_log`, `fields`, `--backend` on `read-table`, `sql`, `search` and `where-used`,
+`read --no-write`, and a data-preview read of `TRAN`. `unlock` is not built.
+Planned for 0.20.0: message classes. Later, on the way to 1.0.0 (among others): CDS and
+enhancements; restore; ATC and a transport gate; export and drift.
 
 The full milestone list, with the path each feature uses, is in
 [docs/roadmap.md](docs/roadmap.md); what changed in each release is in the
@@ -415,7 +428,8 @@ The full milestone list, with the path each feature uses, is in
 ```text
 abapreach read PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT <NAME> <OUT_FILE> [--force]
     [--include CCIMP|CCDEF|CCMAC|CCAU] [--fugr <GROUP>] [--lines A-B] [--main <PROG>]
-    [--owner PROG|CLAS|FUGR] [--version <id> [--diff]] [--backend adt|rfc] --conn <SID>_<client>
+    [--owner PROG|CLAS|FUGR] [--version <id> [--diff]] [--no-write] [--backend adt|rfc]
+    --conn <SID>_<client>
 abapreach deploy PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TEXT <NAME> <FILE> [--simulate]
     [--base <hash>] [--tr <request>] [--include CCIMP|CCDEF|CCMAC|CCAU] [--create-include]
     [--fugr <GROUP>] [--main <PROG>] [--owner PROG|CLAS|FUGR]
@@ -430,12 +444,14 @@ abapreach check <DIR> [--map <FILE>] [--backend adt|rfc] --conn <SID>_<client>
 abapreach run CLAS|PROG|SNIPPET <NAME|FILE> [--simulate] [--plan <FILE>] [--param NAME=VALUE]...
     [--variant <V>] [--alv on|off] [--alv-columns visible|all] [--allow-standard] [--timeout <s>]
     [--max-output <bytes>] [--backend adt|rfc] --conn <SID>_<client>
-abapreach read-table <TABLE> [--fields <A,B>] [--where '<condition>'] [--rows 1-5000] --conn <SID>_<client>
-abapreach sql '<SELECT ...>' | --file <FILE> [--rows 1-5000] --conn <SID>_<client>
-abapreach search <PATTERN> [--type <TYPE>] [--max 1-1000] --conn <SID>_<client>
+abapreach read-table <TABLE> [--fields <A,B>] [--where '<condition>'] [--rows 1-5000]
+    [--backend adt|rfc] --conn <SID>_<client>
+abapreach sql '<SELECT ...>' | --file <FILE> [--rows 1-5000] [--backend adt|rfc] --conn <SID>_<client>
+abapreach search <PATTERN> [--type <TYPE>] [--max 1-1000] [--backend adt|rfc] --conn <SID>_<client>
 abapreach versions PROG|FUNC|CLAS|INTF <NAME> [--include CCIMP|CCDEF|CCMAC|CCAU] [--fugr <GROUP>]
     [--backend adt|rfc] --conn <SID>_<client>
-abapreach where-used PROG|FUNC|FUGR|CLAS|INTF|DTEL|DOMA|TABL|TTYP <NAME> [--max 1-5000] --conn <SID>_<client>
+abapreach where-used PROG|FUNC|FUGR|CLAS|INTF|DTEL|DOMA|TABL|TTYP <NAME> [--max 1-5000]
+    [--backend adt|rfc] --conn <SID>_<client>
 abapreach dumps [--date <YYYYMMDD>] [--user <USER> | --all] [--rows 1-1000] [--backend adt|rfc] --conn <SID>_<client>
 abapreach dump <DATUM/UZEIT/AHOST/UNAME/MODNO> [--all] [--backend adt|rfc] --conn <SID>_<client>
 abapreach ping [--backend adt|rfc] --conn <SID>_<client>
@@ -443,6 +459,10 @@ abapreach inactive [--all] [--backend adt|rfc] --conn <SID>_<client>
 abapreach activate TYPE/SUBTYPE:NAME... [--simulate] [--backend adt|rfc] --conn <SID>_<client>
 abapreach aunit PROG|CLAS|FUGR <NAME> | --package <PACKAGE> | --tr <request> [--backend adt|rfc]
     --conn <SID>_<client>
+abapreach locks [--name <NAME>] --conn <SID>_<client>
+abapreach status PROG|FUNC|CLAS|INTF|DOMA|DTEL|TABL|TTYP <NAME> [--backend adt|rfc] --conn <SID>_<client>
+abapreach transport-log <TRKORR> [--backend adt|rfc] --conn <SID>_<client>
+abapreach fields <NAME> [--backend adt|rfc] --conn <SID>_<client>
 abapreach doctor --conn <SID>_<client>
 abapreach mcp
 ```
@@ -474,6 +494,17 @@ unchecked files with no errors, and 0 otherwise.
 `read --version <id>` (0.19.0) reads an old version of a `PROG`, `FUNC`, `CLAS` or `INTF`, and
 `--diff` compares it with the active source; see
 [Read an old version](docs/getting-started.md#read-an-old-version).
+`read --no-write` (CLI only) refuses a read that would create an object in SAP: `DTEL`, `DOMA`,
+`TABL`, `TTYP`, `TEXT` and extension types stop with exit 2. `read TRAN` still reads by data
+preview and stops only when the preview is refused, after a `NOTE:` line; see
+[DDIC objects and transaction codes](docs/getting-started.md#ddic-objects-and-transaction-codes).
+
+`locks` lists the logon user's own SM12 entries over RFC only; `status` shows the lock holders,
+the inactive entry and the last change of one object; `transport-log` shows one transport request
+and its log steps; `fields` prints the active fields of a table or structure. See
+[Locks and object status](docs/getting-started.md#locks-and-object-status),
+[Read a transport request log](docs/getting-started.md#read-a-transport-request-log) and
+[Read a table and delete objects](docs/getting-started.md#read-a-table-and-delete-objects).
 
 `versions` (0.18.4) lists the version history of an object; see
 [Getting started](docs/getting-started.md#list-the-versions-of-an-object). `sql`, `search`,

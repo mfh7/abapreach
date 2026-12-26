@@ -43,9 +43,15 @@ The other keys of the file are omitted here. Add the server entries as described
 
 | Value | Meaning |
 | :--- | :--- |
-| `off` | Default when the key is absent. Only the read tools are listed, whatever `write` says. Observed: the tool list shows `abap_read_source`, `abap_read_table`, `abap_inactive`, `abap_sql`, `abap_search`, `abap_where_used`, `abap_dumps`, `abap_dump` and `abap_ping` (and `abap_run` and `abap_aunit` where `mcp_run` allows them). `abap_read_source` refuses the DDIC and transaction types (see [DDIC and `TRAN`](#ddic-and-tran-types)). |
+| `off` | Default when the key is absent. Only the read tools are listed, whatever `write` says. `abap_read_source` refuses the DDIC and `TEXT` types; a `TRAN` read works by data preview and stops only when the preview is refused (see [DDIC and `TRAN`](#ddic-and-tran-types)). |
 | `token` | Write tools are listed as [`write`](#write) describes. A simulate returns a `plan_token`; a write runs only with that token. |
 | `confirm` | Write tools are listed as [`write`](#write) describes. Every write also needs a human answer through an elicitation form. |
+
+`abap_locks` and `abap_transport_log` are read tools listed in every mode. `abap_locks` works as on
+the CLI and needs RFC. Under `mcp_write: off`, a call to `abap_transport_log` is refused because it
+needs a temporary class. Observed: the tool list shows `abap_read_source`, `abap_read_table`,
+`abap_inactive`, `abap_sql`, `abap_search`, `abap_where_used`, `abap_dumps`, `abap_dump` and
+`abap_ping` (and `abap_run` and `abap_aunit` where `mcp_run` allows them).
 
 - A `plan_token` is single-use and lives 15 minutes (`TOKEN_LIFETIME`). A token is also
   burned when its write is declined, times out or is cancelled.
@@ -177,10 +183,12 @@ Read tools (always listed):
 
 - `abap_read_source`: reads the active source of one object, same as `read`. For `TEXT`, use the
   optional `owner` (`PROG`, `CLAS` or `FUGR`) when several objects share the name. There is no
-  `version` argument; reading an old version is CLI only. For `DTEL`, `DOMA`, `TABL`, `TTYP`, `TRAN`
-  and `TEXT` it returns the XML (`TRAN`: six lines) and creates a temporary class, so it is not
-  read-only for those types: see [DDIC and `TRAN`](#ddic-and-tran-types). With `lines` it returns an
-  excerpt and, since 0.18.0, the `hash` of the whole source: see
+  `version` argument; reading an old version is CLI only. For `DTEL`, `DOMA`, `TABL`, `TTYP` and
+  `TEXT` it returns the XML and creates a temporary class, so it is not read-only for those types.
+  `TRAN` returns six lines (`TRAN <tcode>`, `program=`, `dynpro=`, `cinfo=`, `text=`, `package=`)
+  and is read through the data preview first; it creates the temporary class only when the
+  preview is refused, and still takes the write slot. See [DDIC and `TRAN`](#ddic-and-tran-types).
+  With `lines` it returns an excerpt and, since 0.18.0, the `hash` of the whole source: see
   [Deploy by edits](#deploy-by-edits-and-the-hash-of-a-partial-read-0180).
 - `abap_read_table`: reads rows of one table through the ADT data preview, same as `read-table`.
   Arguments: `table`, `fields`, `where`, `rows` (default 100, maximum 1000).
@@ -190,8 +198,16 @@ Read tools (always listed):
   and `count`.
 - `abap_sql`, `abap_search`, `abap_where_used`, `abap_dumps`, `abap_dump`, `abap_ping`: the read tools of
   0.18.0, same as `sql`, `search`, `where-used`, `dumps`, `dump` and `ping`: see [New read tools (0.18.0)](#new-read-tools-0180).
+- `abap_locks`: lists the logon user's own SM12 entries, same as `locks`. Arguments: `conn`,
+  optional `name`. It needs an RFC connection and the SAP RFC library and applies the same checks
+  as `locks`. The result carries `locks` (`object`, `argument`, `mode`, `transaction`, `date`,
+  `time`) and `count`.
+- `abap_transport_log`: shows one transport request and its log steps, same as `transport-log`.
+  Arguments: `conn`, `tr`. It is always listed, refused under `mcp_write: off`, and takes the
+  single in-flight slot. It creates and removes a temporary class in `$TMP`, asks no question and
+  needs no token. The result carries `output`, `exit`, `status` (null) and `notes`.
 
-`versions` (0.18.4) has no MCP tool; use the CLI command.
+`versions` (0.18.4), `status` and `fields` have no MCP tool; use the CLI commands.
 
 Write tools (listed according to `mcp_write` and `write`; see [`write`](#write)):
 
@@ -278,10 +294,12 @@ whose XML carries the description; required for `TRAN`). `lines`, `include`, `fu
 `create_include` are refused for these types.
 
 - **Footprint.** Every operation on these types creates one temporary class in `$TMP`, runs it and
-  deletes it: `abap_read_source` and every simulate included. A deploy does it twice (run 1 shows the
-  diff and the live hash, run 2 writes). MCP does not share a class: each run, and each row of a
-  delete batch, has its own. Each result carries a `RUNNER:` line with the class name and the post
-  transport. If a class cannot be removed, the call ends with an error, and the data of that call
+  deletes it: `abap_read_source` and every simulate included, except a `TRAN` read that the data
+  preview answers. That read creates no class and its result carries no `RUNNER:` line; the class
+  is created only when the preview is refused. A deploy does it twice (run 1 shows the diff and the
+  live hash, run 2 writes). MCP does not share a class: each run, and each row of a delete batch,
+  has its own. Each result that uses the class carries a `RUNNER:` line with the class name and the
+  post transport. If a class cannot be removed, the call ends with an error, and the data of that call
   carries `runner_leftovers`, the list of the class names that stay in the order they were left,
   and `runner_leftover`, the first of them. One call can leave two classes. For example, a delete
   loses its reply, the reconciliation runs a `READ` in a second class, and neither class can be
@@ -292,12 +310,14 @@ whose XML carries the description; required for `TRAN`). `lines`, `include`, `fu
 - **Reading takes the write slot.** A read of these types counts as a write: it takes the single
   in-flight slot, so a second write or a second such read while it runs is refused with
   `STOP: busy: another write is in flight; wait for its result`. Under `confirm` and `token` it runs
-  without a question and without a token. Under `off` it is refused:
-  `STOP: reading <TYPE> needs a temporary class; mcp_write is off for <connection>`. On a
+  without a question and without a token. Under `off` a read of `DTEL`, `DOMA`, `TABL`, `TTYP` or
+  `TEXT` is refused: `STOP: reading <TYPE> needs a temporary class; mcp_write is off for
+  <connection>`. A `TRAN` read still works under `off` through the data preview and still takes
+  the slot; if the preview is refused, it stops instead of using a temporary class. On a
   connection with `write: off`, a read of `DTEL`, `DOMA`, `TABL`, `TTYP` or `TEXT` is refused with
   `STOP: read DTEL is refused for <connection> (policy write: off)`, using the type of the call in
   place of `DTEL`. `TRAN` stays allowed through data preview; if the preview is refused, the read
-  stops instead of using a temporary class.
+  stops instead of using a temporary class. `abap_transport_log` always takes the slot too.
 - **Permission advice.** `abap_read_source` is no longer marked read-only (`readOnlyHint` is `false`
   for the tool, for every type). A client that auto-allows `abap_read_source` also allows the temporary
   classes of the DDIC and `TRAN` reads; the other tools keep their hints.
@@ -523,9 +543,10 @@ The command descriptions are in [Getting started](getting-started.md#run-sql-wit
   allowed.
 - Output: at most 1 MiB per result. When cut, the result carries
   `W: output cut at 1048576 bytes; N rows left out`.
-- One write runs at a time per server process, and a read of a DDIC or `TRAN` object and an
-  `abap_run` count as one; a run holds the slot until the run request returns or its timeout ends it.
-  A second write while one is in flight is refused:
+- One write runs at a time per server process. A read of a DDIC, `TRAN` or `TEXT` object, an
+  `abap_transport_log` call and an `abap_run` or `abap_aunit` call count as one; a run holds the
+  slot until the run request returns or its timeout ends it. A second write while one is in flight
+  is refused:
   `STOP: busy: another write is in flight; wait for its result`. Reads still run while a
   confirmation form is open.
 - A write call has a 55 s deadline. A confirmation waits up to 300 s.

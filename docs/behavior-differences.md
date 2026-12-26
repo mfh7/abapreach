@@ -320,24 +320,26 @@ by validation: `--remote`, `--base` and `--force` on any create. For the DDIC ki
 ## DDIC and TRAN differences (0.16.0)
 
 Data elements, domains, tables, table types and transaction codes run through a temporary class
-(classrun). The lettered entries are the intentional differences from the reference behavior that
-the 0.16.0 contract settled. Operations and their footprint are in
+(classrun); a `TRAN` read uses the data preview first. The lettered entries are the intentional
+differences from the reference behavior that the 0.16.0 contract settled. Operations and their footprint are in
 [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran).
 
 - **a. Temporary class.** Read, simulate, deploy, create and delete each create, run and delete a
-  temporary class in `$TMP`. Every such result carries a `RUNNER:` line. The CLI runs both runs of a
-  deploy, and the rows of a delete batch with two or more such rows, in one class (see
-  [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran)). The reference reads through one
-  function module and touches no repository object.
+  temporary class in `$TMP`, except a `TRAN` read that the data preview answers: it creates no
+  class and prints no `RUNNER:` line. Every other such result carries a `RUNNER:` line. The CLI
+  runs both runs of a deploy, and the rows of a delete batch with two or more such rows, in one
+  class (see [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran)). The reference reads
+  through one function module and touches no repository object.
 - **b. Two runs for deploy.** Run 1 prints the diff and the live hash before any write; run 2 writes
   with `--base`. The reference makes one function-module call.
 - **c. Where-used token.** A `WHERE-USED` line prints `(transparent)` for a transparent table. The
   reference prints a localized token.
 - **d. `--text` that differs from the XML.** A DDIC `create` whose `--text` differs from the description
   in the XML stops with exit 2 before any connection. The reference ignores the text.
-- **e. Preflight.** A `read` or simulate of a DDIC or `TRAN` object stops with exit 2 on a system that
-  refuses repository changes (see [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran)). The
-  reference `read` runs there.
+- **e. Preflight.** A `read` of a DDIC object, a simulate of a DDIC or `TRAN` object, and a `TRAN`
+  read that falls back to the temporary class stop with exit 2 on a system that refuses repository
+  changes (see [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran)). A `TRAN` read that
+  the data preview answers creates no class and runs there; the reference `read` runs there too.
 - **f. Leftover runner class.** When the temporary class cannot be removed, the result carries the
   token `RUNNER_LEFTOVER` and exits 1. The text prints both delete commands if the class still
   exists, if cleanup could not check the class or its directory entry, or if only the directory
@@ -358,8 +360,11 @@ the 0.16.0 contract settled. Operations and their footprint are in
   - `TABL` writes cover transparent tables (`TRANSP`) and structures (`INTTAB`) only. Other table classes
     can be read; a write or delete is `REJECTED` with `TABCLASS <x> not supported`.
   - `TRAN` has no `PARITY` line.
-  - `read` of a DDIC or `TRAN` object is refused under `mcp_write = off` (see [MCP server](mcp.md#ddic-and-tran-types)).
-  - `readOnlyHint` of `abap_read_source` is `false`, because it creates a temporary class for these types.
+  - `read` of a DDIC object is refused under `mcp_write = off`; a `TRAN` read works by data preview
+    there, still takes the write slot, and stops only if the preview is refused (see
+    [MCP server](mcp.md#ddic-and-tran-types)).
+  - `readOnlyHint` of `abap_read_source` is `false`, because it creates a temporary class for these
+    types, or for a `TRAN` read when its data preview is refused.
 
 Entries that are not in the list above, decided by the maintainers:
 
@@ -385,7 +390,12 @@ A transaction code is created, read and deleted; it is not deployed. `deploy` re
 
 - `create` takes `--prog <REPORT>`: an existing executable `Z` or `Y` report program. The name is at most 20
   characters.
-- `read` writes six lines: `TRAN <tcode>`, `program=`, `dynpro=`, `cinfo=`, `text=` and `package=`, and their hash.
+- `read` writes six lines: `TRAN <tcode>`, `program=`, `dynpro=`, `cinfo=`, `text=` and `package=`,
+  and their hash. It reads the data preview and creates the temporary class only when the preview
+  is refused; a read by preview creates no class and prints no `RUNNER:` line. The `text=` line
+  uses the text in the language of `lang` (default `EN`), also over ADT HTTP; when the transaction
+  has texts in other languages but none in that language, stderr gets
+  `W: no text in language <lang>; the transaction has texts in: <list>`.
 - `read` and `delete` do not check the transaction type. The delete plan prints `cinfo`. It has no
   `WHERE-USED` line, so the `WHERE-USED` token of the reference plan is not compared.
 - The reference tool has `TRAN` methods but no test cases for them. The `TRAN` coverage is ABAPReach's own.

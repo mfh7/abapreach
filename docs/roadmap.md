@@ -121,13 +121,13 @@ lifecycle (inactive, activate, ATC, ABAP Unit). DDIC and `TRAN` shipped in 0.16.
 | :--- | :--- | :--- |
 | Data elements (`DTEL`), domains (`DOMA`), transparent tables and structures (`TABL`), table types (`TTYP`): read, simulate, deploy, create, delete | `rfc-read`, `rfc-deploy` DDIC commands | classrun on 7.50 and 7.40 |
 | Transaction codes (`TRAN`) for report programs: read, create, delete (no deploy) | `rfc-read`, `rfc-deploy` transaction commands | classrun on 7.50 and 7.40 |
-| MCP: the DDIC and `TRAN` types; `read` of these types takes the write slot and is refused under `mcp_write = off` | MCP server (0.14.0) | stdio |
+| MCP: the DDIC and `TRAN` types; `read` of these types takes the write slot; DDIC and `TEXT` reads are refused under `mcp_write = off`, and a `TRAN` read works by data preview there and stops only if the preview is refused | MCP server (0.14.0) | stdio |
 
 DDIC changes are decided like SAP activation: a change that needs SE14 conversion is refused,
 and a table that holds data is not deleted. The file size limit is 256 KiB.
 
-Each of these runs a temporary class in `$TMP`, so every operation needs a modifiable system and
-developer authorization. Setup and limits: [Getting started: DDIC objects and transaction codes](getting-started.md#ddic-objects-and-transaction-codes),
+Each of these runs a temporary class in `$TMP`, except a `TRAN` read that the data preview answers.
+Every other operation needs a modifiable system and developer authorization. Setup and limits: [Getting started: DDIC objects and transaction codes](getting-started.md#ddic-objects-and-transaction-codes),
 [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran), and [MCP server](mcp.md#ddic-and-tran-types).
 
 Not in 0.16.0: messages (`MSAG`), text pools (`TEXT`), CDS (`DDLS`), enhancements (`ENHO`), restore
@@ -263,7 +263,7 @@ reading an old version, and deploy, create or delete of `TEXT`. The behavior and
 | Restore an old version | `rfc-deploy restore` | standard? |
 | Transport gate | `rfc-gate` | standard? |
 | Package export and drift | `export`, `drift` | standard? |
-| Own locks (SM12), unlock | `locks`, `unlock` | standard? |
+| Own locks (SM12) and object status (in 0.20.0 as `locks` and `status`; `unlock` is not built) | `locks`, `status`, `unlock` | RFC for `locks`; ADT, RFC for `status` |
 | ATC | `atc` | ADT |
 | `check <dir>`: syntax-check the ABAP files under a directory; an object that does not exist yet is `UNCHECKED` (#21, in 0.19.0) | new | ADT? |
 
