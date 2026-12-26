@@ -6,6 +6,7 @@ Commands:
   create         Creates one object; a `PROG` create with a FILE then simulates a deploy of that file
   check          Syntax-checks every abapGit source file below a directory on the server, saving nothing
   export         Exports the sources of one package into DIR/<package>; it writes nothing in SAP
+  drift          Compares a package export folder with the live system; it writes nothing in SAP
   read-table     Reads rows of one table through the ADT data preview
   sql            Runs one read-only SELECT with joins through the ADT freestyle data preview
   search         Finds objects by name pattern through the ADT object search

@@ -1,0 +1,11 @@
+Compares a package export folder with the live system; it writes nothing in SAP
+
+Usage: abapreach drift [OPTIONS] --conn <CONN> <DIR>
+
+Arguments:
+  <DIR>  The export folder of one package
+
+Options:
+      --pull         Writes the live source into each file whose object changed only in SAP
+      --conn <CONN>  
+  -h, --help         Print help

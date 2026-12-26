@@ -35,6 +35,7 @@ use crate::operation::deploy::{CancelFlag, DeployInput, DeployProg, DeployScope,
 use crate::operation::deploy_ddic::{self, DdicDeploy};
 use crate::operation::dictionary::PreviewError;
 use crate::operation::doctor::Doctor;
+use crate::operation::drift;
 use crate::operation::dumps::{self, DumpQuery, ListOptions, ListQuery};
 use crate::operation::export::{self, CollectError, ExportError, MasterLogon};
 use crate::operation::fields::{self, FieldsError};
@@ -678,6 +679,7 @@ fn connection_id(command: &Command) -> Option<&str> {
         | Command::Create { conn, .. }
         | Command::Check { conn, .. }
         | Command::Export { conn, .. }
+        | Command::Drift { conn, .. }
         | Command::ReadTable { conn, .. }
         | Command::Sql { conn, .. }
         | Command::Search { conn, .. }
@@ -1342,6 +1344,7 @@ fn write_off_refusal(command: &Command) -> Option<String> {
         },
         Command::Check { .. }
         | Command::Export { .. }
+        | Command::Drift { .. }
         | Command::ReadTable { .. }
         | Command::Sql { .. }
         | Command::Search { .. }
@@ -1757,29 +1760,18 @@ fn execute(
                 |transport, selection, _, fresh| {
                     let mut open = || fresh();
                     let mut session = RenewingSession::new(transport, &mut open);
-                    let mut language = |language: &str| {
-                        msag::open_language_session(
-                            selection.backend,
-                            language,
-                            connection,
-                            &mut shared.lend(),
+                    let read = with_master_logon(selection, connection, &shared, |logon| {
+                        export::export_package(
+                            &mut session,
+                            &package,
+                            &dir,
+                            force,
+                            &connection.id,
+                            &exported_at,
+                            logon,
+                            &connection.policies,
                         )
-                    };
-                    let mut logon = MasterLogon {
-                        backend: selection.backend,
-                        language: &connection.lang,
-                        open: &mut language,
-                    };
-                    let read = export::export_package(
-                        &mut session,
-                        &package,
-                        &dir,
-                        force,
-                        &connection.id,
-                        &exported_at,
-                        &mut logon,
-                        &connection.policies,
-                    );
+                    });
 
                     // The export writes nothing in SAP, so a failed close is only a note.
                     let warnings: Vec<String> = session.warnings().to_vec();
@@ -1813,6 +1805,84 @@ fn execute(
                         }
                         Err(ExportError::Write(message)) => {
                             Attempt::failed(message, Failure::Validation)
+                        }
+                    };
+
+                    warnings
+                        .into_iter()
+                        .fold(attempt, |attempt, line| attempt.noted(Some(line)))
+                        .noted(note)
+                },
+            )
+        }
+        Command::Drift { dir, pull, .. } => {
+            let manifest = match drift::load(&dir) {
+                Ok(manifest) => manifest,
+                Err(message) => return stop(message),
+            };
+            if manifest.conn != connection.id {
+                return stop(format!(
+                    "manifest is from connection {}, not {}",
+                    manifest.conn, connection.id
+                ));
+            }
+            let shared = SharedFactories::new(factories);
+
+            route(
+                OperationKind::Drift,
+                None,
+                false,
+                connection,
+                &mut shared.lend(),
+                |transport, selection, _, fresh| {
+                    let mut open = || fresh();
+                    let mut session = RenewingSession::new(transport, &mut open);
+                    let read = with_master_logon(selection, connection, &shared, |logon| {
+                        drift::compare(
+                            &mut session,
+                            &dir,
+                            manifest.clone(),
+                            logon,
+                            &connection.policies,
+                        )
+                    });
+
+                    // The drift writes nothing in SAP, so a failed close is only a note.
+                    let warnings: Vec<String> = session.warnings().to_vec();
+                    let note = end_session(&mut session);
+                    let attempt = match read {
+                        Ok(mut compared) => {
+                            if pull {
+                                drift::pull(&dir, &mut compared);
+                            }
+                            let report = drift::report(
+                                &compared.manifest,
+                                &compared.rows,
+                                &compared.live.other,
+                                compared.live.groups,
+                            );
+
+                            Attempt {
+                                outcome: Outcome {
+                                    status: None,
+                                    exit: if report.passed { 0 } else { 1 },
+                                    stdout: report.lines.join("\n"),
+                                    stderr: compared.live.warnings.join("\n"),
+                                },
+                                failure: None,
+                                fallback_allowed: false,
+                                detail: None,
+                            }
+                        }
+                        Err(CollectError::List(error)) => match error {
+                            CheckError::Stop(message) => stop_attempt(&message),
+                            CheckError::Read(error) => preview_error_attempt(error),
+                            CheckError::Unusable(message) => {
+                                Attempt::failed(message, Failure::Validation)
+                            }
+                        },
+                        Err(CollectError::Read(error)) => {
+                            Attempt::failed(error.message, error.failure)
                         }
                     };
 
@@ -3276,6 +3346,26 @@ fn delete_with_extension(
             )
         },
     )
+}
+
+/// The master-language logon of an export or drift run: a second session on the backend that
+/// answered, logged on in the language the message class asks for, through the shared factories.
+fn with_master_logon<T>(
+    selection: &Selection,
+    connection: &Connection,
+    shared: &SharedFactories<'_>,
+    work: impl FnOnce(&mut MasterLogon<'_>) -> T,
+) -> T {
+    let mut language = |language: &str| {
+        msag::open_language_session(selection.backend, language, connection, &mut shared.lend())
+    };
+    let mut logon = MasterLogon {
+        backend: selection.backend,
+        language: &connection.lang,
+        open: &mut language,
+    };
+
+    work(&mut logon)
 }
 
 /// Runs the operation on the backend the router picks. A second backend is tried only when the

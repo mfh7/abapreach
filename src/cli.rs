@@ -216,6 +216,18 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Compares a package export folder with the live system; it writes nothing in SAP
+    Drift {
+        /// The export folder of one package
+        dir: PathBuf,
+
+        /// Writes the live source into each file whose object changed only in SAP
+        #[arg(long)]
+        pull: bool,
+
+        #[arg(long)]
+        conn: String,
+    },
     /// Reads rows of one table through the ADT data preview.
     ReadTable {
         table: String,

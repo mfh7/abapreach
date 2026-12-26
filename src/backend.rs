@@ -94,6 +94,7 @@ pub enum OperationKind {
     Aunit,
     Check,
     Export,
+    Drift,
 }
 
 impl fmt::Display for OperationKind {
@@ -125,6 +126,7 @@ impl fmt::Display for OperationKind {
             Self::Aunit => write!(formatter, "aunit"),
             Self::Check => write!(formatter, "check"),
             Self::Export => write!(formatter, "export"),
+            Self::Drift => write!(formatter, "drift"),
         }
     }
 }
