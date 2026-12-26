@@ -1356,6 +1356,9 @@ fn write_off_refusal(command: &Command) -> Option<String> {
             RunKind::Clas => None,
             RunKind::Prog | RunKind::Snippet => Some(format!("run {}", kind.token())),
         },
+        Command::Call {
+            describe, simulate, ..
+        } => (!*describe && !*simulate).then(|| "call".to_owned()),
         Command::Export { runner, .. } => runner.then(|| "export --runner".to_owned()),
         Command::Drift { runner, .. } => runner.then(|| "drift --runner".to_owned()),
         Command::Check { .. }
@@ -1368,7 +1371,6 @@ fn write_off_refusal(command: &Command) -> Option<String> {
         | Command::WhereUsed { .. }
         | Command::Gate { .. }
         | Command::Locks { .. }
-        | Command::Call { .. }
         | Command::Status { .. }
         | Command::Fields { .. }
         | Command::Inactive { .. }
@@ -1396,8 +1398,17 @@ fn execute(
     }
 
     // A connection with `write: off` refuses every command that would send a repository write
-    // before any connection and before its argument rules.
+    // before any connection and before its argument rules. A `call` is refused in its own
+    // operation, after its preconditions and run gate.
     if connection.policies.write == WritePolicy::Off
+        && !matches!(
+            &command,
+            Command::Call {
+                describe: false,
+                simulate: false,
+                ..
+            }
+        )
         && let Some(refused) = write_off_refusal(&command)
     {
         return stop(write_off_refusal_text(&connection.id, &refused));
@@ -2070,17 +2081,27 @@ fn execute(
             args,
             plan,
             ..
-        } => match (describe, simulate) {
-            (true, false) => call::describe(connection, &name, factories),
-            (false, true) => call::simulate(
-                connection,
-                &name,
-                args.as_deref(),
-                plan.as_deref(),
-                factories,
-            ),
-            _ => stop("call needs exactly one of --describe or --simulate"),
-        },
+        } => {
+            if describe {
+                call::describe(connection, &name, factories)
+            } else if simulate {
+                call::simulate(
+                    connection,
+                    &name,
+                    args.as_deref(),
+                    plan.as_deref(),
+                    factories,
+                )
+            } else {
+                call::call(
+                    connection,
+                    &name,
+                    args.as_deref(),
+                    plan.as_deref(),
+                    factories,
+                )
+            }
+        }
         Command::Status {
             kind,
             name,

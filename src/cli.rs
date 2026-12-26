@@ -591,32 +591,24 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
-    /// Shows what a remote-enabled function module takes and returns; needs an RFC connection
+    /// Calls a remote-enabled function module once; needs an RFC connection
     Call {
         kind: crate::operation::call::Kind,
         name: String,
 
         /// Prints the parameter lines of the module without calling it
-        #[arg(
-            long,
-            required_unless_present = "simulate",
-            conflicts_with = "simulate"
-        )]
+        #[arg(long, conflicts_with = "simulate")]
         describe: bool,
 
         /// Checks the arguments and the active source and writes the plan file; calls no module
-        #[arg(
-            long,
-            required_unless_present = "describe",
-            conflicts_with = "describe"
-        )]
+        #[arg(long, conflicts_with = "describe")]
         simulate: bool,
 
         /// The JSON arguments file checked against the module; without it the arguments are {}
         #[arg(long, conflicts_with = "describe")]
         args: Option<PathBuf>,
 
-        /// The plan file to write for the later call; required by run: plan unless direct
+        /// The plan file: --simulate writes it, the call reads it; needed when policy run is plan
         #[arg(long, conflicts_with = "describe")]
         plan: Option<PathBuf>,
 

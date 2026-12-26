@@ -1,22 +1,24 @@
-//! `call FUNC <NAME>`: the typed parameters of a remote-enabled function module and the
-//! simulate that checks the arguments against it and writes the plan file. The SADT transport
-//! checks the client and `TFDIR` before the function layer describes the module.
+//! `call FUNC <NAME>`: the typed parameters of a remote-enabled function module, the simulate
+//! that checks the arguments against it and writes the plan file, and the call that sends the
+//! arguments once. The SADT transport checks the client and `TFDIR` before the function layer
+//! describes the module.
 
-use crate::app::{Exit, Factories, append_note, end_session, stop};
+use crate::app::{Exit, Factories, append_note, end_session, stop, write_off_refusal_text};
 use crate::backend::{BackendKind, Failure};
 use crate::cli::ObjectKind;
 use crate::config::Connection;
 use crate::hash::{local_source_lines, source_hash, validate_name_within};
 use crate::operation::call_args::typed_call;
 use crate::operation::call_describe::describe_lines;
+use crate::operation::call_result::call_result;
 use crate::operation::read::resolve_group;
-use crate::operation::read_table::{ReadTableError, fetch};
-use crate::operation::run::{Stop, check_client, get};
+use crate::operation::read_table::{MAX_OUTPUT_BYTES, ReadTableError, fetch};
+use crate::operation::run::{RUN_UNKNOWN, Stop, check_client, get};
 use crate::operation::run_plan::{cli_gate_for, plan_changed_text, plan_mismatch_text};
 use crate::operation::transport_check::printable;
-use crate::policy::RunPolicy;
-use crate::transport::SadtTransport;
+use crate::policy::{RunPolicy, WritePolicy};
 use crate::transport::rfc::FunctionApi;
+use crate::transport::{SadtTransport, TransportError};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -332,6 +334,137 @@ pub fn simulate(
         },
         note,
     )
+}
+
+/// Calls the module once with the typed arguments and prints the result as JSON. Nothing is
+/// retried: a lost reply is `RUN_UNKNOWN`.
+pub fn call(
+    connection: &Connection,
+    name: &str,
+    args: Option<&Path>,
+    plan: Option<&Path>,
+    factories: &mut dyn Factories,
+) -> Exit {
+    let name = match call_preconditions(connection, name, factories) {
+        Ok(name) => name,
+        Err(exit) => return exit,
+    };
+
+    if let Err(message) = cli_gate_for("call", &connection.policies, &connection.id, false, plan) {
+        return stop(printable(&message));
+    }
+    if connection.policies.write == WritePolicy::Off {
+        return stop(write_off_refusal_text(&connection.id, "call"));
+    }
+
+    let arguments = match read_arguments(args) {
+        Ok(arguments) => arguments,
+        Err(message) => return stop(printable(&message)),
+    };
+    // The source hash is compared after the facts are read, so the expected plan leaves it out.
+    let expected = CallPlan {
+        version: PLAN_VERSION,
+        conn: connection.id.clone(),
+        client: connection.client.clone(),
+        backend: BackendKind::RfcSadt.token().to_owned(),
+        kind: "FUNC".to_owned(),
+        name: name.clone(),
+        hash: String::new(),
+        args_sha256: args.map(|_| sha256_hex_bytes(&arguments)),
+    };
+    let loaded = match plan {
+        Some(path) => match CallPlan::load(path) {
+            Ok(plan) => match plan.argument_mismatch(&expected) {
+                Some(message) => return stop(printable(&message)),
+                None => Some(plan),
+            },
+            Err(message) => return stop(printable(&message)),
+        },
+        None => None,
+    };
+
+    let mut transport = match factories.rfc(connection) {
+        Ok(transport) => transport,
+        Err(error) => return error_exit(&error.to_string()),
+    };
+    let inspected = active_source_hash(&mut *transport, connection, &name);
+    let note = end_session(&mut *transport);
+    let hash = match inspected {
+        Ok(hash) => hash,
+        Err(reason) => return with_note(stop_exit(reason), note),
+    };
+    if let Some(plan) = &loaded
+        && let Some(message) = plan.source_mismatch(&hash)
+    {
+        return with_note(stop(printable(&message)), note);
+    }
+
+    let mut api = match factories.function_api(connection) {
+        Ok(api) => api,
+        Err(error) => return with_note(error_exit(&error.to_string()), note),
+    };
+    let function = match api.describe_function_types(&name) {
+        Ok(Some(function)) => function,
+        Ok(None) => {
+            return with_note(
+                rejected_exit(&format!("function module {name} does not exist")),
+                note,
+            );
+        }
+        Err(error) => return with_note(error_exit(&error.to_string()), note),
+    };
+    let typed = match typed_call(&function, &arguments) {
+        Ok(typed) => typed,
+        Err(message) => return with_note(stop(printable(&message)), note),
+    };
+    let result = match api.call_function_typed(&typed) {
+        Ok(result) => result,
+        Err(error) => return with_note(call_error_exit(&error), note),
+    };
+    let rendered = match call_result(&function, &result, 100, MAX_OUTPUT_BYTES) {
+        Ok(rendered) => rendered,
+        Err(message) => {
+            return with_note(
+                Exit {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: format!("ERROR: {}; the module has run", printable(&message)),
+                },
+                note,
+            );
+        }
+    };
+    let mut stderr = rendered.warnings;
+    stderr.push("W: call is not a dry run: what the module writes stays written".to_owned());
+
+    with_note(
+        Exit {
+            code: 0,
+            stdout: rendered.json,
+            stderr: stderr.join("\n"),
+        },
+        note,
+    )
+}
+
+/// The exit of a call that reached the module: a lost reply is `RUN_UNKNOWN`, any other error
+/// names the ABAP exception key when SAP sent one.
+fn call_error_exit(error: &TransportError) -> Exit {
+    let text = printable(&error.to_string());
+
+    if error.is_post_send_uncertain() {
+        Exit {
+            code: 1,
+            stdout: String::new(),
+            stderr: format!("{RUN_UNKNOWN}\nW: {text}"),
+        }
+    } else {
+        Exit {
+            code: 1,
+            stdout: String::new(),
+            stderr: format!("ERROR: {text}"),
+        }
+    }
 }
 
 fn read_arguments(path: Option<&Path>) -> Result<Vec<u8>, String> {

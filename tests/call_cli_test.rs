@@ -7,7 +7,7 @@ use abapreach::operation::call::CallPlan;
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::transport::rfc::{
     AbapType, Direction, FunctionApi, FunctionCall, FunctionInfo, FunctionResult, TypedCall,
-    TypedFunction, TypedParameter, TypedResult,
+    TypedFunction, TypedParameter, TypedResult, TypedValue,
 };
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, Opened, RfcLibraryIdentity, RfcLibraryInfo, run};
@@ -28,7 +28,9 @@ const CONFIG: &str = concat!(
     r#""rfc":{"ashost":"example.com","sysnr":"00"},"policies":{"run":"off"}},"#,
     r#"{"systemId":"WRITEOFF","host":"example.com","port":443,"clients":["100"],"#,
     r#""rfc":{"ashost":"example.com","sysnr":"00"},"#,
-    r#""policies":{"write":"off","run":"direct"}}]}"#,
+    r#""policies":{"write":"off","run":"direct"}},"#,
+    r#"{"systemId":"DIRECT","host":"example.com","port":443,"clients":["100"],"#,
+    r#""rfc":{"ashost":"example.com","sysnr":"00"},"policies":{"run":"direct"}}]}"#,
 );
 const DESCRIPTION: &str =
     "IMPORTING IV_TEXT CHAR 5 characters required\nEXPORTING EV_COUNT INT4 4 bytes";
@@ -104,6 +106,15 @@ struct ApiState {
     reply: Result<Option<TypedFunction>, TransportError>,
     described: Vec<String>,
     calls: usize,
+    sent: Vec<TypedCall>,
+    call_reply: CallReply,
+}
+
+#[derive(Clone)]
+enum CallReply {
+    Result(TypedResult),
+    Error(TransportError),
+    Unexpected,
 }
 
 #[derive(Clone)]
@@ -111,10 +122,19 @@ struct FakeApi(Rc<RefCell<ApiState>>);
 
 impl FakeApi {
     fn new(reply: Result<Option<TypedFunction>, TransportError>) -> Self {
+        Self::with_call(reply, CallReply::Unexpected)
+    }
+
+    fn with_call(
+        reply: Result<Option<TypedFunction>, TransportError>,
+        call_reply: CallReply,
+    ) -> Self {
         Self(Rc::new(RefCell::new(ApiState {
             reply,
             described: Vec::new(),
             calls: 0,
+            sent: Vec::new(),
+            call_reply,
         })))
     }
 }
@@ -138,9 +158,15 @@ impl FunctionApi for FakeApi {
         panic!("describe never calls a module")
     }
 
-    fn call_function_typed(&mut self, _: &TypedCall) -> Result<TypedResult, TransportError> {
-        self.0.borrow_mut().calls += 1;
-        panic!("describe never calls a module")
+    fn call_function_typed(&mut self, call: &TypedCall) -> Result<TypedResult, TransportError> {
+        let mut state = self.0.borrow_mut();
+        state.calls += 1;
+        state.sent.push(call.clone());
+        match &state.call_reply {
+            CallReply::Result(result) => Ok(result.clone()),
+            CallReply::Error(error) => Err(error.clone()),
+            CallReply::Unexpected => panic!("unexpected typed call"),
+        }
     }
 }
 
@@ -229,7 +255,7 @@ fn run_args(args: &[&str], fake: &mut Fake) -> Exit {
     let path = directory.path().join("connections.json");
     fs::write(&path, CONFIG).unwrap();
     let mut env = BTreeMap::from([("ABAP_CONNECTIONS".to_owned(), path.display().to_string())]);
-    for prefix in ["DEV", "NORFC", "OFF", "WRITEOFF"] {
+    for prefix in ["DEV", "NORFC", "OFF", "WRITEOFF", "DIRECT"] {
         env.insert(format!("{prefix}_100_USER"), "user".to_owned());
         env.insert(format!("{prefix}_100_PASS"), "secret-pw".to_owned());
     }
@@ -618,4 +644,246 @@ fn an_unwritable_plan_file_is_an_error_without_simulated_ok() {
     assert!(!exit.stderr.contains("SIMULATED_OK"));
     assert_eq!(fake.counts, [0, 1, 1, 1]);
     assert!(!plan_path.exists());
+}
+
+fn call_args<'a>(name: &'a str, conn: &'a str) -> [&'a str; 5] {
+    ["call", "FUNC", name, "--conn", conn]
+}
+
+fn plan_file(
+    directory: &tempfile::TempDir,
+    hash: &str,
+    args_sha256: Option<&str>,
+) -> std::path::PathBuf {
+    let path = directory.path().join("plan.json");
+    CallPlan {
+        version: 1,
+        conn: "DIRECT_100".to_owned(),
+        client: "100".to_owned(),
+        backend: "rfc".to_owned(),
+        kind: "FUNC".to_owned(),
+        name: "ZTEST".to_owned(),
+        hash: hash.to_owned(),
+        args_sha256: args_sha256.map(str::to_owned),
+    }
+    .save(&path)
+    .unwrap();
+    path
+}
+
+#[test]
+fn a_call_sends_the_typed_arguments_once_and_prints_the_json() {
+    let directory = tempfile::tempdir().unwrap();
+    let args_path = directory.path().join("args.json");
+    fs::write(&args_path, ARGUMENTS).unwrap();
+    let api = FakeApi::with_call(
+        Ok(Some(example_function())),
+        CallReply::Result(TypedResult {
+            outputs: vec![("EV_COUNT".to_owned(), TypedValue::Text("7".to_owned()))],
+        }),
+    );
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api.clone()));
+    let exit = run_args(
+        &[
+            "call",
+            "FUNC",
+            "ztest",
+            "--args",
+            args_path.to_str().unwrap(),
+            "--conn",
+            "DIRECT_100",
+        ],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, r#"{"EXPORTING":{"EV_COUNT":"7"}}"#);
+    assert_eq!(
+        exit.stderr,
+        "W: call is not a dry run: what the module writes stays written"
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    let state = api.0.borrow();
+    assert_eq!(state.described, ["ZTEST"]);
+    assert_eq!(state.calls, 1);
+    assert_eq!(
+        state.sent,
+        [TypedCall {
+            function: "ZTEST".to_owned(),
+            inputs: vec![("IV_TEXT".to_owned(), TypedValue::Text("HELLO".to_owned()),)],
+            outputs: vec!["EV_COUNT".to_owned()],
+        }]
+    );
+}
+
+#[test]
+fn a_call_with_run_plan_needs_the_plan_and_direct_does_not() {
+    let mut fake = Fake::new(None, None);
+    let exit = run_args(&call_args("ZTEST", "DEV_100"), &mut fake);
+
+    assert_eq!(exit.code, 2);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "STOP: call needs --plan <FILE> from call --simulate for DEV_100 (policy run is plan)"
+    );
+    assert_eq!(fake.counts, [0, 0, 1, 0]);
+
+    let api = FakeApi::with_call(
+        Ok(Some(output_only_function())),
+        CallReply::Result(TypedResult {
+            outputs: vec![("EV_COUNT".to_owned(), TypedValue::Text("7".to_owned()))],
+        }),
+    );
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api.clone()));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, r#"{"EXPORTING":{"EV_COUNT":"7"}}"#);
+    assert_eq!(api.0.borrow().calls, 1);
+}
+
+#[test]
+fn a_plan_for_other_arguments_stops_before_any_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let args_path = directory.path().join("args.json");
+    fs::write(&args_path, r#"{"IMPORTING":{"IV_TEXT":"WORLD"}}"#).unwrap();
+    let plan_path = plan_file(&directory, SOURCE_HASH, Some(ARGUMENTS_SHA));
+    let api = FakeApi::new(Ok(Some(example_function())));
+    let mut fake = Fake::new(None, Some(api.clone()));
+    let exit = run_args(
+        &[
+            "call",
+            "FUNC",
+            "ZTEST",
+            "--args",
+            args_path.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--conn",
+            "DIRECT_100",
+        ],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 2);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "STOP: plan does not match the arguments (args_sha256); simulate again"
+    );
+    assert_eq!(fake.counts, [0, 0, 1, 0]);
+    assert!(api.0.borrow().sent.is_empty());
+}
+
+#[test]
+fn a_changed_source_hash_stops_without_a_call() {
+    let directory = tempfile::tempdir().unwrap();
+    let args_path = directory.path().join("args.json");
+    fs::write(&args_path, ARGUMENTS).unwrap();
+    let plan_path = plan_file(&directory, &"0".repeat(64), Some(ARGUMENTS_SHA));
+    let api = FakeApi::new(Ok(Some(example_function())));
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api.clone()));
+    let exit = run_args(
+        &[
+            "call",
+            "FUNC",
+            "ZTEST",
+            "--args",
+            args_path.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--conn",
+            "DIRECT_100",
+        ],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 2);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "STOP: plan changed since simulate (source hash); simulate again"
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 0]);
+    let state = api.0.borrow();
+    assert!(state.described.is_empty());
+    assert!(state.sent.is_empty());
+}
+
+#[test]
+fn a_write_off_connection_is_refused_for_the_call() {
+    let api = FakeApi::new(Ok(Some(example_function())));
+    let mut fake = Fake::new(None, Some(api.clone()));
+    let exit = run_args(&call_args("ZTEST", "WRITEOFF_100"), &mut fake);
+
+    assert_eq!(exit.code, 2);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "STOP: call is refused for WRITEOFF_100 (policy write: off)"
+    );
+    assert_eq!(fake.counts, [0, 0, 1, 0]);
+    assert!(api.0.borrow().sent.is_empty());
+}
+
+#[test]
+fn an_abap_exception_is_exit_1_with_its_key_and_a_lost_reply_is_run_unknown() {
+    let api = FakeApi::with_call(
+        Ok(Some(output_only_function())),
+        CallReply::Error(TransportError::Sent(Box::new(TransportError::Protocol(
+            "RfcInvoke [ZCX_BOOM]: abap exception (RFC code 10)".to_owned(),
+        )))),
+    );
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api.clone()));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "ERROR: protocol error: RfcInvoke [ZCX_BOOM]: abap exception (RFC code 10)"
+    );
+    assert_eq!(api.0.borrow().calls, 1);
+
+    let api = FakeApi::with_call(
+        Ok(Some(output_only_function())),
+        CallReply::Error(TransportError::PostSendUncertain(
+            "RfcInvoke: connection closed (RFC code 5)".to_owned(),
+        )),
+    );
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api.clone()));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert!(
+        exit.stderr
+            .starts_with("RUN_UNKNOWN: the reply was lost; the code may have run"),
+        "{}",
+        exit.stderr
+    );
+    assert!(exit.stderr.contains("connection closed"), "{}", exit.stderr);
+    assert!(!exit.stderr.contains("was not sent"), "{}", exit.stderr);
+    assert_eq!(api.0.borrow().calls, 1);
+}
+
+#[test]
+fn a_call_whose_result_cannot_be_rendered_is_exit_1_with_no_stdout_and_says_the_module_has_run() {
+    let api = FakeApi::with_call(
+        Ok(Some(output_only_function())),
+        CallReply::Result(TypedResult {
+            outputs: Vec::new(),
+        }),
+    );
+    let mut fake = Fake::new(Some(simulate_replies()), Some(api.clone()));
+    let exit = run_args(&call_args("ZTEST", "DIRECT_100"), &mut fake);
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "ERROR: the result lacks output EV_COUNT; the module has run"
+    );
+    assert_eq!(api.0.borrow().calls, 1);
 }
