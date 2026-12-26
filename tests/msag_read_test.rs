@@ -389,6 +389,30 @@ fn open_request(tr: &str, status: &str, owner: &str) -> Reply {
         ("AS4USER", &[Some(owner)]),
     ]))
 }
+fn e070_rows(rows: &[(&str, &str)]) -> Reply {
+    let trkorr: Vec<Option<&str>> = rows.iter().map(|row| Some(row.0)).collect();
+    let strkorr: Vec<Option<&str>> = rows.iter().map(|row| Some(row.1)).collect();
+    ok(common::preview(&[
+        ("TRKORR", &trkorr),
+        ("STRKORR", &strkorr),
+    ]))
+}
+fn e071_rows(rows: &[(&str, &str, &str)]) -> Reply {
+    let pgmid: Vec<Option<&str>> = rows.iter().map(|row| Some(row.0)).collect();
+    let object: Vec<Option<&str>> = rows.iter().map(|row| Some(row.1)).collect();
+    let names: Vec<Option<&str>> = rows.iter().map(|row| Some(row.2)).collect();
+    ok(common::preview(&[
+        ("PGMID", &pgmid),
+        ("OBJECT", &object),
+        ("OBJ_NAME", &names),
+    ]))
+}
+fn proof_steps(e070: Reply, e071: Reply) -> Vec<Reply> {
+    let mut replies = long_texts(&[]);
+    replies.extend(statement("E070", e070));
+    replies.extend(statement("E071", e071));
+    replies
+}
 fn a_replies(live: &str) -> Vec<Reply> {
     let mut r = vec![ok(live)];
     r.extend(lookup_ok_for_one());
@@ -2030,7 +2054,14 @@ fn msag_deploy_writes_one_put_under_the_lock_and_reads_it_back() {
         if let Some(c) = c {
             rig.rfc_replies(vec![c]);
         }
-        rig.rfc_replies(long_texts(&[]));
+        if local {
+            rig.rfc_replies(long_texts(&[]));
+        } else {
+            rig.rfc_replies(proof_steps(
+                e070_rows(&[(TR, "")]),
+                e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+            ));
+        }
         let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
         let mut want = vec![CHANGED_LINE.to_owned(), format!("live hash {old_hash}")];
         if let Some(line) = transport {
@@ -2076,7 +2107,7 @@ fn msag_deploy_writes_one_put_under_the_lock_and_reads_it_back() {
         assert_eq!(gets.len(), 2, "{calls:?}");
         assert!(gets[0] < put && put < gets[1] && gets[1] < unlock);
         assert!(select_count(&calls[lock..put]) > 0);
-        assert_eq!(select_count(&calls[put..unlock]), 1);
+        assert_eq!(select_count(&calls[put..unlock]), if local { 1 } else { 3 });
         assert_eq!(calls.iter().filter(|call| call.method == "PUT").count(), 1);
         assert!(calls[unlock].uri.ends_with("lockHandle=h%2B1%2F%3D"));
     }
@@ -2478,7 +2509,10 @@ fn msag_deploy_reports_a_lock_not_taken_or_not_released() {
     b.push(Ok(Response::text(500, "<exc/>")));
     rig.rfc_replies(b);
     rig.rfc_replies(vec![open_request(TR, "D", "user")]);
-    rig.rfc_replies(long_texts(&[]));
+    rig.rfc_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
     let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
     let want = format!(
         "{CHANGED_LINE}\nlive hash {}\ntransport request {TR}\nACTIVE\nhash {}",
@@ -2532,7 +2566,10 @@ fn msag_deploy_checks_the_request_of_the_lock_or_tr_in_a_third_session() {
             ok(&updated),
         ));
         rig.rfc_replies(vec![open_request(TR, "D", "user")]);
-        rig.rfc_replies(long_texts(&[]));
+        rig.rfc_replies(proof_steps(
+            e070_rows(&[(TR, "")]),
+            e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+        ));
         let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), tr);
         let want = format!(
             "{CHANGED_LINE}\nlive hash {}\n{line}\nACTIVE\nhash {}",
@@ -3018,4 +3055,335 @@ fn msag_deploy_stops_when_a_long_text_row_changes_under_the_lock() {
     assert!(!calls.iter().any(|call| call.method == "PUT"));
     assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
     assert_eq!(rig.fake.log.rfc.borrow().len(), 2);
+}
+#[test]
+fn msag_deploy_accepts_a_request_that_records_the_class() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let task = "DEVK900002";
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h1", false, TR),
+        &live,
+        ok(""),
+        ok(&updated),
+    ));
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    rig.rfc_replies(proof_steps(
+        e070_rows(&[(TR, ""), (task, TR)]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "{CHANGED_LINE}\nlive hash {}\ntransport request {TR}\nACTIVE\nhash {}",
+        rendered(&live).hash,
+        rendered(&updated).hash
+    );
+    assert_exit(&exit, 0, "");
+    assert_eq!(exit.stdout, want);
+    let bodies: Vec<String> = logged(&rig)
+        .iter()
+        .map(|call| String::from_utf8_lossy(&call.body).into_owned())
+        .collect();
+    let query = format!(
+        "SELECT PGMID, OBJECT, OBJ_NAME FROM E071 WHERE TRKORR IN ( '{TR}', '{task}' ) AND OBJ_NAME LIKE 'ZMSG%'"
+    );
+    assert!(bodies.contains(&query), "{bodies:?}");
+}
+#[test]
+fn msag_deploy_accepts_limu_mess_for_every_added_changed_and_deleted_number() {
+    let live = class_of(&[("001", "Old", "false"), ("002", "Gone", "false")]);
+    let updated = class_of(&[("001", "New", "false"), ("003", "New3", "false")]);
+    let file = parsed("E", "Text", &[("001", "New"), ("003", "New3")]);
+    let deletion = statement(
+        "DOKIL",
+        empty(&["OBJECT", "ID", "LANGU", "DOKSTATE", "SELFDEF"]),
+    );
+    let mut rig = make_rig("{}");
+    let mut a = vec![ok(&live)];
+    a.extend(lookup_with(true, &[]));
+    a.extend(deletion.clone());
+    rig.rfc_replies(a);
+    let mut b = vec![lock_reply("h1", false, TR), ok(&live)];
+    b.extend(lookup_with(true, &[]));
+    b.extend(deletion);
+    b.extend([ok(""), ok(&updated), ok("")]);
+    rig.rfc_replies(b);
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    rig.rfc_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[
+            ("LIMU", "MESS", "ZMSG                001"),
+            ("LIMU", "MESS", "ZMSG002"),
+            ("LIMU", "MESS", "ZMSG003"),
+        ]),
+    ));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "transport request {TR}\nACTIVE\nhash {}",
+        rendered(&updated).hash
+    );
+    assert_exit(&exit, 0, "");
+    assert!(exit.stdout.ends_with(&want), "{}", exit.stdout);
+}
+#[test]
+fn msag_deploy_reports_partial_when_a_number_is_not_recorded() {
+    let live = class_of(&[]);
+    let updated = class_of(&[
+        ("001", "One", "false"),
+        ("003", "Three", "false"),
+        ("005", "Five", "false"),
+    ]);
+    let file = parsed(
+        "E",
+        "Text",
+        &[("001", "One"), ("003", "Three"), ("005", "Five")],
+    );
+    let mut rig = make_rig("{}");
+    let mut a = vec![ok(&live)];
+    a.extend(lookup_with(false, &[]));
+    rig.rfc_replies(a);
+    let mut b = vec![lock_reply("h1", false, TR), ok(&live)];
+    b.extend(lookup_with(false, &[]));
+    b.extend([ok(""), ok(&updated), ok("")]);
+    rig.rfc_replies(b);
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    rig.rfc_replies(proof_steps(e070_rows(&[(TR, "")]), e071_rows(&[])));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let missing = format!(
+        "PARTIAL: not recorded in the request {TR} (neither R3TR MSAG ZMSG nor LIMU MESS for 001, 003, 005); check the request before releasing it"
+    );
+    assert_exit(&exit, 1, "");
+    assert!(
+        exit.stdout
+            .ends_with(&format!("transport request {TR}\n{missing}")),
+        "{}",
+        exit.stdout
+    );
+    assert!(
+        !exit.stdout.lines().any(|line| line.starts_with("hash ")),
+        "{}",
+        exit.stdout
+    );
+    let live = class_of(&[]);
+    let updated = class_of(&[("001", "One", "false"), ("003", "Three", "false")]);
+    let file = parsed("E", "Text", &[("001", "One"), ("003", "Three")]);
+    let mut rig = make_rig("{}");
+    let mut a = vec![ok(&live)];
+    a.extend(lookup_with(false, &[]));
+    rig.rfc_replies(a);
+    let mut b = vec![lock_reply("h2", false, TR), ok(&live)];
+    b.extend(lookup_with(false, &[]));
+    b.extend([
+        Ok(Response::text(
+            403,
+            "<err><localizedMessage>Locked by user</localizedMessage></err>",
+        )),
+        ok(&updated),
+        ok(""),
+    ]);
+    rig.rfc_replies(b);
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    rig.rfc_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("LIMU", "MESS", "ZMSG001"), ("LIMU", "MESS", "ZOTH003")]),
+    ));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "transport request {TR}\nPARTIAL: not recorded in the request {TR} (neither R3TR MSAG ZMSG nor LIMU MESS for 003); check the request before releasing it\nPUT failed: HTTP 403: Locked by user"
+    );
+    assert_exit(&exit, 1, "");
+    assert!(exit.stdout.ends_with(&want), "{}", exit.stdout);
+    assert_eq!(exit.stdout.matches("PUT failed:").count(), 1);
+    let live = class_of(&[]);
+    let back = class_of(&[("001", "New", "true")]);
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut rig = make_rig("{}");
+    let mut a = vec![ok(&live)];
+    a.extend(lookup_with(false, &[]));
+    rig.rfc_replies(a);
+    let mut b = vec![lock_reply("h3", false, TR), ok(&live)];
+    b.extend(lookup_with(false, &[]));
+    b.extend([ok(""), ok(&back), ok("")]);
+    rig.rfc_replies(b);
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    rig.rfc_replies(proof_steps(e070_rows(&[(TR, "")]), e071_rows(&[])));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "added 001: \"New\"\nlive hash {}\ntransport request {TR}\n{PARTIAL}\nflag 001: selfexplainatory none -> \"true\"\nPARTIAL: not recorded in the request {TR} (neither R3TR MSAG ZMSG nor LIMU MESS for 001); check the request before releasing it",
+        rendered(&live).hash
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+}
+#[test]
+fn msag_deploy_reports_the_request_not_checked() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let run = |policies: &str, proof: Vec<Reply>| {
+        let mut rig = make_rig(policies);
+        rig.rfc_replies(a_replies(&live));
+        rig.rfc_replies(b_write_replies(
+            lock_reply("h1", false, TR),
+            &live,
+            ok(""),
+            ok(&updated),
+        ));
+        rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+        rig.rfc_replies(proof);
+        let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+        (rig, exit)
+    };
+    let base = format!(
+        "{CHANGED_LINE}\nlive hash {}\ntransport request {TR}\nACTIVE\nhash {}",
+        rendered(&live).hash,
+        rendered(&updated).hash
+    );
+    let e071_bodies = |rig: &Rig| -> Vec<String> {
+        logged(rig)
+            .iter()
+            .map(|call| String::from_utf8_lossy(&call.body).into_owned())
+            .filter(|body| body.contains("FROM E071"))
+            .collect()
+    };
+    let mut proof = long_texts(&[]);
+    proof.extend(statement("E070", e070_rows(&[])));
+    let (rig, exit) = run("{}", proof);
+    let want =
+        format!("{base}\nW: request {TR} not checked (E070: the reply lacks the request {TR})");
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+    assert!(e071_bodies(&rig).is_empty());
+    let rows: Vec<(&str, &str)> = vec![(TR, ""); 51];
+    let mut proof = long_texts(&[]);
+    proof.extend(statement("E070", e070_rows(&rows)));
+    let (rig, exit) = run("{}", proof);
+    let want =
+        format!("{base}\nW: request {TR} not checked (E070: the reply has more than 50 rows)");
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+    assert!(e071_bodies(&rig).is_empty());
+    let rows: Vec<(&str, &str, &str)> = vec![("R3TR", "MSAG", "ZMSG"); 5000];
+    let (rig, exit) = run("{}", proof_steps(e070_rows(&[(TR, "")]), e071_rows(&rows)));
+    let want =
+        format!("{base}\nW: request {TR} not checked (E071: the reply reached the 5000 row limit)");
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+    assert_eq!(e071_bodies(&rig).len(), 1);
+    let mut proof = long_texts(&[]);
+    proof.extend(statement("E070", e070_rows(&[(TR, "")])));
+    proof.extend(statement("E071", Ok(Response::text(500, "<exc/>"))));
+    let (_rig, exit) = run("{}", proof);
+    let want = format!("{base}\nW: request {TR} not checked (E071: HTTP 500)");
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+    let mut proof = long_texts(&[]);
+    proof.extend(statement("E070", e070_rows(&[(TR, "")])));
+    let (rig, exit) = run(r#"{"read_table_denied":["E071"]}"#, proof);
+    let want = format!(
+        "{base}\nW: request {TR} not checked (E071: table E071 is on the read_table_denied list)"
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+    assert!(e071_bodies(&rig).is_empty());
+}
+#[test]
+fn msag_deploy_checks_neither_long_texts_nor_request_after_a_failed_session() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let base = format!(
+        "{CHANGED_LINE}\nlive hash {}\ntransport request {TR}\nACTIVE\nhash {}",
+        rendered(&live).hash,
+        rendered(&updated).hash
+    );
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h1", false, TR),
+        &live,
+        ok(""),
+        ok(&updated),
+    ));
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    rig.fake
+        .rfc
+        .push_back(Err(TransportError::PreSendConnectivity(
+            "proof logon failed".into(),
+        )));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "{base}\nW: long texts not checked (pre-send connectivity failure: proof logon failed)\nW: request {TR} not checked (pre-send connectivity failure: proof logon failed)"
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+    let bodies: Vec<String> = logged(&rig)
+        .iter()
+        .map(|call| String::from_utf8_lossy(&call.body).into_owned())
+        .collect();
+    assert!(
+        !bodies
+            .iter()
+            .any(|body| body.contains("STRKORR =") || body.contains("FROM E071"))
+    );
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h2", false, TR),
+        &live,
+        ok(""),
+        ok(&updated),
+    ));
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    rig.rfc_replies(statement("DOKIL", Ok(Response::text(500, "<exc/>"))));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "{base}\nW: long texts not checked (DOKIL: HTTP 500)\nW: request {TR} not checked (DOKIL: HTTP 500)"
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+    let bodies: Vec<String> = logged(&rig)
+        .iter()
+        .map(|call| String::from_utf8_lossy(&call.body).into_owned())
+        .collect();
+    assert!(
+        !bodies
+            .iter()
+            .any(|body| body.contains("STRKORR =") || body.contains("FROM E071"))
+    );
+}
+#[test]
+fn msag_deploy_reads_no_request_when_the_read_back_differs() {
+    let live = class_with_package("Old");
+    let other = class_with_package("Other");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(a_replies(&live));
+    rig.rfc_replies(b_write_replies(
+        lock_reply("h1", false, TR),
+        &live,
+        ok(""),
+        ok(&other),
+    ));
+    rig.rfc_replies(vec![open_request(TR, "D", "user")]);
+    rig.rfc_replies(long_texts(&[]));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::RfcSadt), None);
+    let want = format!(
+        "{CHANGED_LINE}\nlive hash {}\ntransport request {TR}\n{PARTIAL}\nchanged 001: \"Other\" -> \"New\"",
+        rendered(&live).hash
+    );
+    assert_exit(&exit, 1, "");
+    assert_eq!(exit.stdout, want);
+    let bodies: Vec<String> = logged(&rig)
+        .iter()
+        .map(|call| String::from_utf8_lossy(&call.body).into_owned())
+        .collect();
+    assert!(
+        !bodies
+            .iter()
+            .any(|body| body.contains("STRKORR =") || body.contains("FROM E071"))
+    );
 }

@@ -13,13 +13,19 @@ use crate::operation::msag_lookup::{Findings, long_text_rows, lookup};
 use crate::operation::msag_plan::{ParsedFile, Plan, plan};
 use crate::operation::msag_put::put_body;
 use crate::operation::msag_simulate::{Pass, first_session};
+use crate::operation::read_table::CLI_MAX_ROWS;
 use crate::operation::text::squeeze;
+use crate::operation::transport_check::{CheckError, in_list, request_rows, statement, values};
 use crate::operation::transport_request::check_open_request;
+use crate::policy::Policies;
 use crate::transport::{Request, Response, SadtTransport, TransportError};
 use std::collections::{BTreeMap, BTreeSet};
 const CHANGED: &str = "STOP: the message class, its translations or its long texts changed since the first read: nothing was written";
 const BEFORE: &str = "CANCELED: interrupted before the lock was taken";
 const HELD: &str = "CANCELED: interrupted while the lock was held";
+const E070: &str = "E070";
+const E071: &str = "E071";
+const MAX_E070_ROWS: usize = 50;
 pub fn deploy(
     conn: &Connection,
     factories: &mut dyn Factories,
@@ -165,8 +171,10 @@ pub fn deploy(
                     Ok(back) => Some(prove_after_put(
                         &class,
                         &back.class,
+                        &back.plan,
                         &pass.plan,
                         name,
+                        chosen.as_deref(),
                         pass.backend,
                         &pass.master,
                         conn,
@@ -262,10 +270,16 @@ fn send_and_read_back(
 struct Proof {
     flags: Vec<String>,
     long_texts: Vec<String>,
-    warning: Option<String>,
+    warnings: Vec<String>,
+    recording: Option<Recording>,
     note: Option<String>,
 }
 
+enum Recording {
+    Recorded,
+    Missing(String),
+    NotChecked(String),
+}
 const PARTIAL_HEADER: &str = "PARTIAL: the message class still differs from the file after the PUT as listed below (flag and long text lines: before -> after); check with read before retrying";
 
 fn refused_put_line(sent: Option<&Response>) -> Option<String> {
@@ -300,15 +314,24 @@ fn result_lines(
             let proof = proof.expect("a readable read back has its proof");
             let differs = !proof.flags.is_empty() || !proof.long_texts.is_empty();
             let ok = sent.is_some_and(|response| (200..300).contains(&response.status));
+            let recording = proof.recording.as_ref();
             let mut lines = Vec::new();
             let code = if back.plan == Plan::default() && !differs {
-                lines.push(if ok {
-                    "ACTIVE".to_owned()
+                if let Some(Recording::Missing(line)) = recording {
+                    lines.push(line.clone());
+                    if let Some(line) = refused_put_line(sent) {
+                        lines.push(line);
+                    }
+                    1
                 } else {
-                    "ACTIVE (reconciled): the message class equals the file; check with read before retrying".to_owned()
-                });
-                lines.push(format!("hash {}", back.hash));
-                i32::from(!ok)
+                    lines.push(if ok {
+                        "ACTIVE".to_owned()
+                    } else {
+                        "ACTIVE (reconciled): the message class equals the file; check with read before retrying".to_owned()
+                    });
+                    lines.push(format!("hash {}", back.hash));
+                    i32::from(!ok)
+                }
             } else if back.plan != Plan::default() && back.hash == live_hash && !differs {
                 lines.push(match refused_put_line(sent) {
                     Some(line) => format!("REJECTED: {line}"),
@@ -328,14 +351,22 @@ fn result_lines(
                 }
                 lines.extend(proof.flags.iter().cloned());
                 lines.extend(proof.long_texts.iter().cloned());
+                if back.plan == Plan::default()
+                    && let Some(Recording::Missing(line)) = recording
+                {
+                    lines.push(line.clone());
+                }
                 1
             };
-            if let Some(warning) = &proof.warning {
-                lines.push(warning.clone());
-                report.extend(lines);
-                return 1;
+            lines.extend(proof.warnings.iter().cloned());
+            let not_checked = matches!(recording, Some(Recording::NotChecked(_)));
+            if let Some(Recording::NotChecked(line)) = recording {
+                lines.push(line.clone());
             }
             report.extend(lines);
+            if not_checked || !proof.warnings.is_empty() {
+                return 1;
+            }
             code
         }
     }
@@ -344,8 +375,10 @@ fn result_lines(
 fn prove_after_put(
     locked: &MessageClass,
     back: &MessageClass,
+    back_plan: &Plan,
     plan: &Plan,
     name: &str,
+    chosen: Option<&str>,
     backend: BackendKind,
     master: &str,
     conn: &Connection,
@@ -356,15 +389,28 @@ fn prove_after_put(
     let mut proof = Proof {
         flags,
         long_texts: Vec::new(),
-        warning: None,
+        warnings: Vec::new(),
+        recording: None,
         note: None,
     };
     if plan.added.is_empty() && plan.changed.is_empty() && plan.deleted.is_empty() {
         return proof;
     }
+    let request = chosen.filter(|_| *back_plan == Plan::default());
     let after = match open_language_session(backend, master, conn, factories) {
         Ok(mut c) => {
             let rows = long_text_rows(&mut *c, name, plan, &conn.policies);
+            if rows.is_ok()
+                && let Some(request) = request
+            {
+                proof.recording = Some(check_recording(
+                    &mut *c,
+                    request,
+                    name,
+                    plan,
+                    &conn.policies,
+                ));
+            }
             proof.note = end_session(&mut *c);
             rows
         }
@@ -372,9 +418,141 @@ fn prove_after_put(
     };
     match after {
         Ok(after) => proof.long_texts = long_text_differences(plan, back, before, &after),
-        Err(reason) => proof.warning = Some(format!("W: long texts not checked ({reason})")),
+        Err(reason) => {
+            proof
+                .warnings
+                .push(format!("W: long texts not checked ({reason})"));
+            if let Some(request) = request {
+                proof
+                    .warnings
+                    .push(format!("W: request {request} not checked ({reason})"));
+            }
+        }
     }
     proof
+}
+fn check_reason(table: &str, error: CheckError) -> String {
+    let message = match error {
+        CheckError::Stop(message) | CheckError::Unusable(message) => message,
+        CheckError::Read(PreviewError::Refused(message))
+        | CheckError::Read(PreviewError::Rejected(message))
+        | CheckError::Read(PreviewError::Failed { message, .. }) => message,
+    };
+    format!("{table}: {message}")
+}
+fn plan_numbers(plan: &Plan) -> BTreeSet<String> {
+    plan.added
+        .iter()
+        .map(|(number, _)| number.clone())
+        .chain(plan.changed.iter().map(|(number, ..)| number.clone()))
+        .chain(plan.deleted.iter().map(|(number, _)| number.clone()))
+        .collect()
+}
+fn check_recording(
+    transport: &mut dyn SadtTransport,
+    request: &str,
+    class: &str,
+    plan: &Plan,
+    policies: &Policies,
+) -> Recording {
+    let warn = |reason: String| {
+        Recording::NotChecked(format!("W: request {request} not checked ({reason})"))
+    };
+    let mut incomplete = Vec::new();
+    let data = match request_rows(transport, request, policies, &mut incomplete) {
+        Ok(data) => data,
+        Err(error) => return warn(check_reason(E070, error)),
+    };
+    if data.rows.len() > MAX_E070_ROWS {
+        return warn(format!(
+            "{E070}: the reply has more than {MAX_E070_ROWS} rows"
+        ));
+    }
+    let trkorr = match values(&data, "TRKORR") {
+        Ok(values) => values,
+        Err(error) => return warn(check_reason(E070, error)),
+    };
+    let strkorr = match values(&data, "STRKORR") {
+        Ok(values) => values,
+        Err(error) => return warn(check_reason(E070, error)),
+    };
+    let Some(head) = trkorr
+        .iter()
+        .position(|value| value.eq_ignore_ascii_case(request))
+    else {
+        return warn(format!("{E070}: the reply lacks the request {request}"));
+    };
+    let mut own = vec![request.to_owned()];
+    let mut tasks: Vec<String> = trkorr
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| *at != head && strkorr[*at].eq_ignore_ascii_case(request))
+        .map(|(_, task)| task.clone())
+        .collect();
+    tasks.sort();
+    own.extend(tasks);
+    let text = format!(
+        "SELECT PGMID, OBJECT, OBJ_NAME FROM {E071} WHERE TRKORR IN ( {} ) AND OBJ_NAME LIKE '{class}%'",
+        in_list(&own)
+    );
+    let data = match statement(transport, E071, &text, policies, &mut incomplete) {
+        Ok(data) => data,
+        Err(error) => return warn(check_reason(E071, error)),
+    };
+    if data.rows.len() >= CLI_MAX_ROWS as usize {
+        return warn(format!(
+            "{E071}: the reply reached the {CLI_MAX_ROWS} row limit"
+        ));
+    }
+    let pgmid = match values(&data, "PGMID") {
+        Ok(values) => values,
+        Err(error) => return warn(check_reason(E071, error)),
+    };
+    let object = match values(&data, "OBJECT") {
+        Ok(values) => values,
+        Err(error) => return warn(check_reason(E071, error)),
+    };
+    let names = match values(&data, "OBJ_NAME") {
+        Ok(values) => values,
+        Err(error) => return warn(check_reason(E071, error)),
+    };
+    let numbers = plan_numbers(plan);
+    let expected: BTreeMap<String, String> = numbers
+        .iter()
+        .map(|number| {
+            (
+                format!("{class}{number}").to_ascii_uppercase(),
+                number.clone(),
+            )
+        })
+        .collect();
+    let mut found = BTreeSet::new();
+    for at in 0..pgmid.len() {
+        let name: String = names[at].chars().filter(|c| !c.is_whitespace()).collect();
+        if pgmid[at].eq_ignore_ascii_case("R3TR")
+            && object[at].eq_ignore_ascii_case("MSAG")
+            && name.eq_ignore_ascii_case(class)
+        {
+            return Recording::Recorded;
+        }
+        if pgmid[at].eq_ignore_ascii_case("LIMU")
+            && object[at].eq_ignore_ascii_case("MESS")
+            && let Some(number) = expected.get(&name.to_ascii_uppercase())
+        {
+            found.insert(number.clone());
+        }
+    }
+    if found.len() == numbers.len() {
+        return Recording::Recorded;
+    }
+    let missing: Vec<String> = numbers
+        .into_iter()
+        .filter(|number| !found.contains(number))
+        .collect();
+    Recording::Missing(format!(
+        "PARTIAL: not recorded in the request {request} (neither R3TR MSAG {class} nor LIMU MESS for {}); check the request before releasing it",
+        missing.join(", ")
+    ))
 }
 fn flag_text(flag: Option<&str>) -> String {
     match flag {

@@ -125,6 +125,19 @@ pub struct Owners {
     pub incomplete: Vec<String>,
 }
 
+/// The `E070` reply for the request `number` and its tasks.
+pub(crate) fn request_rows(
+    transport: &mut dyn SadtTransport,
+    number: &str,
+    policies: &Policies,
+    incomplete: &mut Vec<String>,
+) -> Result<TableData, CheckError> {
+    let text = format!(
+        "SELECT TRKORR, STRKORR, TRFUNCTION, TRSTATUS, AS4USER, AS4DATE FROM {E070} WHERE TRKORR = '{number}' OR STRKORR = '{number}'"
+    );
+    statement(transport, E070, &text, policies, incomplete)
+}
+
 /// Reads the request `number`, its tasks and its objects. An unknown request or a task number is
 /// a STOP, so a task never reports its siblings as conflicts.
 pub fn read_request(
@@ -135,10 +148,7 @@ pub fn read_request(
     let number = normalize_request(number).map_err(CheckError::Stop)?;
     let mut incomplete = Vec::new();
 
-    let text = format!(
-        "SELECT TRKORR, STRKORR, TRFUNCTION, TRSTATUS, AS4USER, AS4DATE FROM {E070} WHERE TRKORR = '{number}' OR STRKORR = '{number}'"
-    );
-    let data = statement(transport, E070, &text, policies, &mut incomplete)?;
+    let data = request_rows(transport, &number, policies, &mut incomplete)?;
     let trkorr = values(&data, "TRKORR")?;
     let strkorr = values(&data, "STRKORR")?;
     let function = values(&data, "TRFUNCTION")?;
