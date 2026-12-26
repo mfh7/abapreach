@@ -1342,8 +1342,8 @@ fn write_off_refusal(command: &Command) -> Option<String> {
             RunKind::Clas => None,
             RunKind::Prog | RunKind::Snippet => Some(format!("run {}", kind.token())),
         },
+        Command::Export { runner, .. } => runner.then(|| "export --runner".to_owned()),
         Command::Check { .. }
-        | Command::Export { .. }
         | Command::Drift { .. }
         | Command::ReadTable { .. }
         | Command::Sql { .. }
@@ -1738,6 +1738,7 @@ fn execute(
             dir,
             force,
             no_text,
+            runner,
             backend,
             ..
         } => {
@@ -1751,6 +1752,7 @@ fn execute(
                     .map_or(0, |elapsed| elapsed.as_secs()),
             );
             let shared = SharedFactories::new(factories);
+            let pinned = backend.is_some();
 
             route(
                 OperationKind::Export,
@@ -1758,7 +1760,48 @@ fn execute(
                 false,
                 connection,
                 &mut shared.lend(),
-                |transport, selection, _, fresh| {
+                |transport, selection, cancel, fresh| {
+                    if runner {
+                        let shared_fresh = RefCell::new(fresh);
+                        let mut open = || {
+                            let mut guard = shared_fresh.borrow_mut();
+                            (**guard)()
+                        };
+                        let mut runner_open = || {
+                            let mut guard = shared_fresh.borrow_mut();
+                            (**guard)()
+                        };
+                        let mut session = RenewingSession::new(transport, &mut open);
+                        let result = with_master_logon(selection, connection, &shared, |logon| {
+                            export::export_package_with_runner(
+                                &mut session,
+                                &package,
+                                &dir,
+                                force,
+                                &connection.id,
+                                &exported_at,
+                                logon,
+                                &connection.policies,
+                                !no_text,
+                                connection,
+                                selection.backend,
+                                &mut runner_open,
+                                cancel,
+                                announce_on_stderr,
+                            )
+                        });
+
+                        // A failed close of the export session is only a note.
+                        let warnings: Vec<String> = session.warnings().to_vec();
+                        let note = end_session(&mut session);
+                        let attempt = runner_export_attempt(result, connection, pinned);
+
+                        return warnings
+                            .into_iter()
+                            .fold(attempt, |attempt, line| attempt.noted(Some(line)))
+                            .noted(note);
+                    }
+
                     let mut open = || fresh();
                     let mut session = RenewingSession::new(transport, &mut open);
                     let read = with_master_logon(selection, connection, &shared, |logon| {
@@ -3351,6 +3394,77 @@ fn delete_with_extension(
             )
         },
     )
+}
+
+/// One attempt of `export --runner`: the outcome, the reader notes, the exit rule and the
+/// fallback gates.
+fn runner_export_attempt(
+    result: export::RunnerExport,
+    connection: &Connection,
+    pinned: bool,
+) -> Attempt {
+    let export::RunnerExport {
+        exported,
+        notes,
+        class_left,
+        interrupted,
+    } = result;
+    let mut attempt = match exported {
+        Ok(exported) => {
+            let report = export::report(&exported);
+
+            Attempt {
+                outcome: Outcome {
+                    status: None,
+                    exit: i32::from(!exported.passed),
+                    stdout: report.lines.join("\n"),
+                    stderr: report.warnings.join("\n"),
+                },
+                failure: None,
+                fallback_allowed: false,
+                detail: None,
+            }
+        }
+        Err(ExportError::Folder(message)) => stop_attempt(&message),
+        Err(ExportError::Collect(CollectError::List(error))) => match error {
+            CheckError::Stop(message) => stop_attempt(&message),
+            CheckError::Read(error) => preview_error_attempt(error),
+            CheckError::Unusable(message) => Attempt::failed(message, Failure::Validation),
+        },
+        Err(ExportError::Collect(CollectError::Read(error))) if error.stop => {
+            let stateless = error.failure == Failure::CapabilityUnavailable
+                && !pinned
+                && connection.rfc.is_some()
+                && !class_left
+                && !interrupted;
+            if stateless {
+                Attempt {
+                    fallback_allowed: true,
+                    ..Attempt::failed(error.message, Failure::CapabilityUnavailable)
+                }
+            } else {
+                stop_attempt(&error.message)
+            }
+        }
+        Err(ExportError::Collect(CollectError::Read(error))) => {
+            Attempt::failed(error.message, error.failure)
+        }
+        Err(ExportError::Write(message)) => Attempt::failed(message, Failure::Validation),
+    };
+    // A stayed class or a signal blocks the RFC fallback of a pre-send failure.
+    if attempt.failure == Some(Failure::PreSendConnectivity) && (class_left || interrupted) {
+        attempt.fallback_allowed = false;
+    }
+    for line in notes {
+        attempt = attempt.noted(Some(line));
+    }
+    if interrupted {
+        attempt.outcome.exit = 130;
+    } else if class_left {
+        attempt.outcome.exit = 1;
+    }
+
+    attempt
 }
 
 /// The master-language logon of an export or drift run: a second session on the backend that

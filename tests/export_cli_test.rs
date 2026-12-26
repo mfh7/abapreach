@@ -5,21 +5,179 @@
 mod common;
 
 use abapreach::config::Connection;
-use abapreach::operation::deploy::CancelFlag;
+use abapreach::operation::deploy::{CancelFlag, InterruptAction};
 use abapreach::operation::manifest::{self, FILE};
-use abapreach::transport::{Response, TransportError};
+use abapreach::operation::runner::STATELESS;
+use abapreach::operation::runner_template::payload_literal;
+use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
+use common::runner_fake::{Shared, World, http_session, new_sap, rfc_session};
 use common::{CloseFails, ScriptedTransport, preview};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
+use std::time::Duration;
 
 type Reply = Result<Response, TransportError>;
 
 const CONFIG_WRITE_OFF: &str = r#"{"policies":{"write":"off"},"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"}}]}"#;
 const CONFIG_ADT: &str =
     r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"]}]}"#;
+const CONFIG_ADT_RFC: &str = r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"}}]}"#;
+
+const DTEL_XML: &str = include_str!("fixtures/m6/read_dtel.xml");
+const DTEL_HASH: &str = "20039b6579a46ebe9fa56621124d686a39cc568aa00aa1545705cfb6faa2c9b3";
+const PRESENT: World = World {
+    definition: true,
+    directory: true,
+    inactive: false,
+    broken: false,
+};
+
+fn base64_decode(text: &str) -> String {
+    let mut out = Vec::new();
+
+    for chunk in text.trim_end_matches('=').as_bytes().chunks(4) {
+        let bits = chunk.iter().enumerate().fold(0u32, |bits, (index, byte)| {
+            let value = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                _ => 63,
+            };
+
+            bits | u32::from(value) << (18 - 6 * index)
+        });
+
+        out.extend((0..chunk.len() - 1).map(|index| (bits >> (16 - 8 * index)) as u8));
+    }
+
+    String::from_utf8(out).unwrap()
+}
+
+/// The classrun output of a successful DTEL read, for the nonce in the generated class source.
+fn dtel_output(source: &str) -> String {
+    let encoded: String = source.lines().filter_map(payload_literal).collect();
+    let payload = base64_decode(&encoded);
+    let nonce = payload
+        .lines()
+        .find_map(|line| line.strip_prefix("NONCE="))
+        .unwrap_or_default();
+    let hex = |text: &str| -> String { text.bytes().map(|b| format!("{b:02X}")).collect() };
+    let mut rows: Vec<String> = DTEL_XML.lines().map(str::to_owned).collect();
+
+    rows[2].push_str("  ");
+    rows.push(String::new());
+    rows.push(String::new());
+    let mut out = vec!["BEGIN:READ".to_owned()];
+    out.extend(rows.iter().map(|row| format!("LINE:{}", hex(row))));
+    out.push(format!("FACT:HASH:{}", hex(DTEL_HASH)));
+    out.push("STATUS:OK".to_owned());
+    out.push(format!("END:{}", out.len()));
+
+    out.iter()
+        .map(|rest| format!("ABAPREACH:{nonce}:{rest}\n\n"))
+        .collect()
+}
+
+#[derive(Clone, Default)]
+struct RunnerCtl {
+    /// The next runner session open: 0 session, 1 signal then session, 2 fail, 3 fail with signal.
+    next_open: Rc<Cell<u8>>,
+    fail_after_post: Rc<Cell<bool>>,
+    stateless_after_post: bool,
+    signal_on_delete: bool,
+}
+
+struct Responder {
+    inner: Box<dyn SadtTransport>,
+    sap: Shared,
+    ctl: RunnerCtl,
+    cancel: CancelFlag,
+}
+
+impl SadtTransport for Responder {
+    fn request(&mut self, request: Request) -> Result<Response, TransportError> {
+        let post = request.method == "POST" && request.uri.starts_with("/sap/bc/adt/oo/classrun/");
+
+        if request.method == "DELETE" && self.ctl.signal_on_delete && !self.cancel.is_set() {
+            self.cancel.on_interrupt();
+        }
+        let result = self.inner.request(request);
+        if post {
+            if self.ctl.stateless_after_post {
+                self.sap.borrow_mut().stateful = false;
+            }
+            if self.ctl.fail_after_post.replace(false) {
+                self.ctl.next_open.set(2);
+            }
+        }
+        result
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        self.inner.close()
+    }
+
+    fn stateful_supported(&self) -> Option<bool> {
+        self.inner.stateful_supported()
+    }
+}
+
+fn runner_sap(stateful: bool) -> Shared {
+    let sap = new_sap(
+        stateful,
+        &Rc::new(Cell::new(Duration::ZERO)),
+        Box::new(|_| PRESENT),
+    );
+    sap.borrow_mut().reply_with = Some(Box::new(dtel_output));
+    sap
+}
+
+fn runner_creates(sap: &Shared) -> usize {
+    sap.borrow()
+        .log
+        .iter()
+        .filter(|(_, line)| line == "POST /sap/bc/adt/oo/classes")
+        .count()
+}
+
+fn temp_out() -> (tempfile::TempDir, std::path::PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out");
+    fs::create_dir(&out).unwrap();
+    (directory, out)
+}
+
+fn dtels(names: &[&str]) -> Vec<Vec<Reply>> {
+    let rows: Vec<(&str, &str)> = names.iter().map(|name| ("DTEL", *name)).collect();
+    vec![package_replies(vec![tadir(&rows)])]
+}
+
+fn runner_fake(adt: Vec<Vec<Reply>>, rfc: Vec<Vec<Reply>>, sap: &Shared) -> Fake {
+    Fake {
+        adt: adt.into_iter().map(Ok).collect(),
+        rfc: rfc.into_iter().map(Ok).collect(),
+        runner_sap: Some(sap.clone()),
+        ..Fake::default()
+    }
+}
+
+fn export_runner(
+    flags: &[&str],
+    directory: &Path,
+    out: &Path,
+    config: &str,
+    fake: &mut Fake,
+) -> Exit {
+    let out = out.to_str().unwrap();
+    let mut rest = vec!["--package", "ZPKG", out];
+    rest.extend(flags);
+    go(&rest, config, directory, fake)
+}
 
 struct Fake {
     adt: VecDeque<Result<Vec<Reply>, TransportError>>,
@@ -29,6 +187,10 @@ struct Fake {
     calls: Cell<usize>,
     adt_languages: Vec<Option<String>>,
     adt_close_fails: VecDeque<bool>,
+    cancel: CancelFlag,
+    runner_sap: Option<Shared>,
+    ctl: RunnerCtl,
+    interrupts: Rc<RefCell<Vec<InterruptAction>>>,
 }
 
 impl Default for Fake {
@@ -41,6 +203,10 @@ impl Default for Fake {
             calls: Cell::new(0),
             adt_languages: Vec::new(),
             adt_close_fails: VecDeque::new(),
+            cancel: CancelFlag::default(),
+            runner_sap: None,
+            ctl: RunnerCtl::default(),
+            interrupts: Rc::new(RefCell::new(Vec::new())),
         }
     }
 }
@@ -52,40 +218,74 @@ impl Fake {
             ..Self::default()
         }
     }
+
+    fn runner_open(&mut self, adt: bool) -> Option<abapreach::Opened> {
+        let sap = self.runner_sap.clone()?;
+        let action = self.ctl.next_open.replace(0);
+
+        if matches!(action, 1 | 3) {
+            let interrupt = self.cancel.on_interrupt();
+            self.interrupts.borrow_mut().push(interrupt);
+        }
+        if action >= 2 {
+            return Some(Err(TransportError::PreSendConnectivity(
+                "no route".to_owned(),
+            )));
+        }
+        let inner = if adt {
+            http_session(&sap)
+        } else {
+            rfc_session(&sap)
+        };
+        Some(inner.map(|inner| {
+            Box::new(Responder {
+                inner,
+                sap: sap.clone(),
+                ctl: self.ctl.clone(),
+                cancel: self.cancel.clone(),
+            }) as Box<dyn SadtTransport>
+        }))
+    }
 }
 
 impl Factories for Fake {
     fn adt(&mut self, connection: &Connection) -> abapreach::Opened {
         self.calls.set(self.calls.get() + 1);
-        self.adt_opened += 1;
         self.adt_languages.push(connection.http_language.clone());
 
-        match self.adt.pop_front() {
-            Some(Ok(replies)) => {
+        if let Some(script) = self.adt.pop_front() {
+            self.adt_opened += 1;
+            return script.map(|replies| {
                 let transport = ScriptedTransport::replies(replies);
                 if self.adt_close_fails.pop_front() == Some(true) {
-                    Ok(Box::new(CloseFails {
+                    Box::new(CloseFails {
                         inner: transport,
                         error: TransportError::PreSendConnectivity("logoff refused".to_owned()),
-                    }))
+                    }) as Box<dyn SadtTransport>
                 } else {
-                    Ok(Box::new(transport))
+                    Box::new(transport) as Box<dyn SadtTransport>
                 }
-            }
-            Some(Err(error)) => Err(error),
-            None => panic!("unexpected ADT open"),
+            });
         }
+        if let Some(opened) = self.runner_open(true) {
+            return opened;
+        }
+        panic!("unexpected ADT open")
     }
 
     fn rfc(&mut self, _: &Connection) -> abapreach::Opened {
         self.calls.set(self.calls.get() + 1);
-        self.rfc_opened += 1;
 
-        match self.rfc.pop_front() {
-            Some(Ok(replies)) => Ok(Box::new(ScriptedTransport::replies(replies))),
-            Some(Err(error)) => Err(error),
-            None => panic!("unexpected RFC open"),
+        if let Some(script) = self.rfc.pop_front() {
+            self.rfc_opened += 1;
+            return script.map(|replies| {
+                Box::new(ScriptedTransport::replies(replies)) as Box<dyn SadtTransport>
+            });
         }
+        if let Some(opened) = self.runner_open(false) {
+            return opened;
+        }
+        panic!("unexpected RFC open")
     }
 
     fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
@@ -99,7 +299,7 @@ impl Factories for Fake {
     fn cancel(&self) -> CancelFlag {
         self.calls.set(self.calls.get() + 1);
 
-        CancelFlag::default()
+        self.cancel.clone()
     }
 }
 
@@ -552,4 +752,227 @@ fn export_command_reports_the_warnings_of_a_renewed_session() {
         let file = format!("{}.prog.abap", name.to_ascii_lowercase());
         assert!(out.join("zpkg").join(&file).exists(), "{file}");
     }
+}
+
+#[test]
+fn export_command_with_runner_writes_ddic_objects_and_honours_no_text() {
+    let (directory, out) = temp_out();
+    let sap = runner_sap(true);
+    let mut fake = runner_fake(
+        vec![package_replies(vec![
+            tadir(&[("DTEL", "ZDTEL"), ("PROG", "ZPROG_A")]),
+            ok("REPORT zprog_a.\n"),
+        ])],
+        Vec::new(),
+        &sap,
+    );
+    let exit = export_runner(
+        &["--runner", "--no-text"],
+        directory.path(),
+        &out,
+        CONFIG_ADT,
+        &mut fake,
+    );
+    let folder = out.join("zpkg");
+    let manifest = manifest::parse(&fs::read(folder.join(FILE)).unwrap()).unwrap();
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(runner_creates(&sap), 1);
+    assert_eq!(
+        fs::read(folder.join("zdtel.dtel.xml")).unwrap(),
+        DTEL_XML.as_bytes()
+    );
+    assert!(manifest.runner && !manifest.text);
+    assert!(
+        manifest
+            .objects
+            .keys()
+            .chain(manifest.skipped.keys())
+            .all(|key| !key.starts_with("TEXT "))
+    );
+}
+
+#[test]
+fn export_command_with_runner_is_stop_on_a_write_off_connection() {
+    let (directory, out) = temp_out();
+    let mut fake = Fake::default();
+    let exit = export_runner(
+        &["--runner"],
+        directory.path(),
+        &out,
+        CONFIG_WRITE_OFF,
+        &mut fake,
+    );
+
+    assert_eq!((exit.code, exit.stdout.as_str()), (2, ""));
+    assert_eq!(
+        exit.stderr,
+        "STOP: export --runner is refused for DEV_100 (policy write: off)"
+    );
+    assert_eq!(fake.calls.get(), 0, "a Factories call was made");
+}
+
+#[test]
+fn export_command_with_runner_exits_1_when_a_class_stayed_and_130_after_a_signal() {
+    let (directory, out) = temp_out();
+    let sap = runner_sap(true);
+    sap.borrow_mut().failing_deletes = 100;
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), Vec::new(), &sap);
+    let exit = export_runner(&["--runner"], directory.path(), &out, CONFIG_ADT, &mut fake);
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(sap.borrow().classes.len(), 1, "the class stays");
+
+    let (directory, out) = temp_out();
+    let sap = runner_sap(true);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), Vec::new(), &sap);
+    fake.ctl.next_open.set(1);
+    let exit = export_runner(&["--runner"], directory.path(), &out, CONFIG_ADT, &mut fake);
+    assert_eq!(exit.code, 130, "{}", exit.stderr);
+    assert!(
+        exit.stderr
+            .contains("CANCELED: interrupted before the classrun POST; nothing ran"),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(runner_creates(&sap), 0);
+    assert_eq!(*fake.interrupts.borrow(), [InterruptAction::Deferred]);
+
+    let (directory, out) = temp_out();
+    let sap = runner_sap(true);
+    sap.borrow_mut().failing_deletes = 100;
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), Vec::new(), &sap);
+    fake.ctl.signal_on_delete = true;
+    let exit = export_runner(&["--runner"], directory.path(), &out, CONFIG_ADT, &mut fake);
+    assert_eq!(exit.code, 130, "{}", exit.stderr);
+    assert_eq!(sap.borrow().classes.len(), 1, "the class stays too");
+    assert!(out.join("zpkg").join("zdtel.dtel.xml").exists());
+}
+
+#[test]
+fn export_command_with_runner_falls_back_to_rfc_on_a_stateless_session() {
+    let (directory, out) = temp_out();
+    let sap = runner_sap(false);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), dtels(&["ZDTEL"]), &sap);
+    let exit = export_runner(
+        &["--runner"],
+        directory.path(),
+        &out,
+        CONFIG_ADT_RFC,
+        &mut fake,
+    );
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(
+        fs::read(out.join("zpkg").join("zdtel.dtel.xml")).unwrap(),
+        DTEL_XML.as_bytes()
+    );
+    assert_eq!(fake.rfc_opened, 1);
+    assert!(
+        exit.stderr.contains("falling back to RFC SADT"),
+        "{}",
+        exit.stderr
+    );
+
+    let (directory, out) = temp_out();
+    let sap = runner_sap(false);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), Vec::new(), &sap);
+    let exit = export_runner(
+        &["--runner", "--backend", "adt"],
+        directory.path(),
+        &out,
+        CONFIG_ADT_RFC,
+        &mut fake,
+    );
+    assert_eq!((exit.code, fake.rfc_opened), (2, 0), "{}", exit.stderr);
+    assert_eq!(exit.stderr, format!("STOP: {STATELESS}"));
+
+    let (directory, out) = temp_out();
+    let sap = runner_sap(false);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), Vec::new(), &sap);
+    let exit = export_runner(&["--runner"], directory.path(), &out, CONFIG_ADT, &mut fake);
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert_eq!(
+        exit.stderr,
+        "STOP: read DTEL needs a stateful ADT session or the RFC path"
+    );
+}
+
+#[test]
+fn export_command_with_runner_falls_back_to_rfc_on_presend_only_without_class_or_signal() {
+    let (directory, out) = temp_out();
+    let sap = runner_sap(true);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), dtels(&["ZDTEL"]), &sap);
+    fake.ctl.next_open.set(2);
+    let exit = export_runner(
+        &["--runner"],
+        directory.path(),
+        &out,
+        CONFIG_ADT_RFC,
+        &mut fake,
+    );
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(
+        fs::read(out.join("zpkg").join("zdtel.dtel.xml")).unwrap(),
+        DTEL_XML.as_bytes()
+    );
+    assert_eq!(fake.rfc_opened, 1, "the export repeats once over RFC");
+    assert!(
+        exit.stderr.contains("falling back to RFC SADT"),
+        "{}",
+        exit.stderr
+    );
+
+    let (directory, out) = temp_out();
+    let sap = runner_sap(true);
+    sap.borrow_mut().failing_deletes = 100;
+    let mut fake = runner_fake(dtels(&["ZDTEL_A", "ZDTEL_B"]), Vec::new(), &sap);
+    fake.ctl.fail_after_post.set(true);
+    let exit = export_runner(
+        &["--runner"],
+        directory.path(),
+        &out,
+        CONFIG_ADT_RFC,
+        &mut fake,
+    );
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(fake.rfc_opened, 0, "RFC is not opened");
+    assert_eq!(sap.borrow().classes.len(), 1, "the class stays");
+
+    let (directory, out) = temp_out();
+    let sap = runner_sap(true);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), dtels(&["ZDTEL"]), &sap);
+    fake.ctl.next_open.set(3);
+    let exit = export_runner(
+        &["--runner"],
+        directory.path(),
+        &out,
+        CONFIG_ADT_RFC,
+        &mut fake,
+    );
+    assert_eq!(exit.code, 130, "{}", exit.stderr);
+    assert_eq!(fake.rfc_opened, 0, "RFC is not opened");
+    assert!(sap.borrow().classes.is_empty());
+}
+
+#[test]
+fn export_command_with_runner_class_stayed_under_a_stop_exits_1() {
+    let (directory, out) = temp_out();
+    let sap = runner_sap(true);
+    sap.borrow_mut().failing_deletes = 100;
+    let mut fake = runner_fake(dtels(&["ZDTEL_A", "ZDTEL_B"]), Vec::new(), &sap);
+    fake.ctl.stateless_after_post = true;
+    let exit = export_runner(
+        &["--runner", "--backend", "adt"],
+        directory.path(),
+        &out,
+        CONFIG_ADT_RFC,
+        &mut fake,
+    );
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert!(
+        exit.stderr.starts_with(&format!("STOP: {STATELESS}")),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(sap.borrow().classes.len(), 1, "the class stays");
+    assert_eq!(fake.rfc_opened, 0);
 }

@@ -1,4 +1,4 @@
-Exports the sources of one package into DIR/<package>; it writes nothing in SAP
+Exports the sources of one package into DIR/<package>; --runner also exports DDIC objects and text pools
 
 Usage: abapreach export [OPTIONS] --package <PACKAGE> --conn <CONN> <DIR>
 
@@ -9,8 +9,9 @@ Options:
       --package <PACKAGE>  The package to export
       --force              
       --no-text            Leaves text pools out of the export
+      --runner             Reads DDIC objects and text pools through one temporary class in $TMP, which it creates and removes
       --backend <BACKEND>  [possible values: adt, rfc]
       --conn <CONN>        
   -h, --help               Print help
 
-DDIC objects, text pools and function group includes are not exported.
+DDIC objects and text pools need --runner; it reads them through one temporary class in $TMP, which it creates and removes. Function group includes are not exported.

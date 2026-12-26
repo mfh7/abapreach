@@ -195,9 +195,9 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
-    /// Exports the sources of one package into DIR/<package>; it writes nothing in SAP
+    /// Exports the sources of one package into DIR/<package>; --runner also exports DDIC objects and text pools
     #[command(
-        after_help = "DDIC objects, text pools and function group includes are not exported."
+        after_help = "DDIC objects and text pools need --runner; it reads them through one temporary class in $TMP, which it creates and removes. Function group includes are not exported."
     )]
     Export {
         /// The package to export
@@ -213,6 +213,10 @@ pub enum Command {
         /// Leaves text pools out of the export
         #[arg(long)]
         no_text: bool,
+
+        /// Reads DDIC objects and text pools through one temporary class in $TMP, which it creates and removes
+        #[arg(long)]
+        runner: bool,
 
         #[arg(long)]
         backend: Option<Backend>,
