@@ -8,11 +8,14 @@ use crate::hash::validate_name_within;
 use crate::operation::call_describe::describe_lines;
 use crate::operation::read_table::{ReadTableError, fetch};
 use crate::operation::run::{Stop, check_client};
+use crate::operation::run_plan::{plan_changed_text, plan_mismatch_text};
 use crate::operation::transport_check::printable;
 use crate::policy::RunPolicy;
 use crate::transport::SadtTransport;
 use crate::transport::rfc::FunctionApi;
 use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 /// The object kinds `call` accepts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -99,6 +102,77 @@ fn with_note(mut exit: Exit, note: Option<String>) -> Exit {
     append_note(&mut exit.stderr, note);
 
     exit
+}
+
+/// The version of the call plan file; a file of another version is refused.
+const PLAN_VERSION: u32 = 1;
+
+/// The plan file of a `call`: written by `--simulate`, read by the call that follows. It binds
+/// the connection, the client, the module, its active source hash and the arguments hash, and
+/// holds no argument value.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallPlan {
+    pub version: u32,
+    pub conn: String,
+    pub client: String,
+    /// The backend token the simulate ran on; the call is pinned to it.
+    pub backend: String,
+    pub kind: String,
+    pub name: String,
+    pub hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_sha256: Option<String>,
+}
+
+impl CallPlan {
+    /// Reads the plan file of a call.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("plan file cannot be read: {}: {error}", path.display()))?;
+        let plan: Self = serde_json::from_str(&text)
+            .map_err(|error| format!("plan file cannot be read: {}: {error}", path.display()))?;
+
+        if plan.version != PLAN_VERSION {
+            return Err(format!(
+                "plan file {} has version {}; this program writes version {PLAN_VERSION}; \
+                 simulate again",
+                path.display(),
+                plan.version
+            ));
+        }
+
+        Ok(plan)
+    }
+
+    /// Writes the plan file; an existing file is replaced.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
+
+        std::fs::write(path, json)
+            .map_err(|error| format!("plan file cannot be written: {}: {error}", path.display()))
+    }
+
+    /// The first argument field this plan and `expected` differ on, as the mismatch text, or
+    /// `None` when they agree. The source hash is not looked at here.
+    pub fn argument_mismatch(&self, expected: &Self) -> Option<String> {
+        [
+            ("conn", self.conn == expected.conn),
+            ("client", self.client == expected.client),
+            ("backend", self.backend == expected.backend),
+            ("kind", self.kind == expected.kind),
+            ("name", self.name == expected.name),
+            ("args_sha256", self.args_sha256 == expected.args_sha256),
+        ]
+        .into_iter()
+        .find_map(|(field, equal)| (!equal).then(|| plan_mismatch_text(field)))
+    }
+
+    /// The changed-source text when `live_hash` is not the hash the plan binds, or `None` when
+    /// they match.
+    pub fn source_mismatch(&self, live_hash: &str) -> Option<String> {
+        (self.hash != live_hash).then(|| plan_changed_text("source hash"))
+    }
 }
 
 /// Prints the parameter lines of a remote-enabled function module without calling it.

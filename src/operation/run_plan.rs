@@ -400,10 +400,11 @@ pub fn plan_changed_text(field: &str) -> String {
     format!("plan changed since simulate ({field}); simulate again")
 }
 
-/// The CLI gate of the `run` policy: whether `run` may start, and whether it needs a plan file.
-/// `simulate` writes the plan under `plan`, a real run needs it under `plan`; `direct` needs it
-/// for neither; `off` refuses both.
-pub fn cli_gate(
+/// The CLI gate of a command that follows the `run` policy: whether `command` may start, and
+/// whether it needs a plan file. `simulate` writes the plan under `plan`, a real run needs it
+/// under `plan`; `direct` needs it for neither; `off` refuses both.
+pub fn cli_gate_for(
+    command: &str,
     policies: &Policies,
     conn: &str,
     simulate: bool,
@@ -417,9 +418,19 @@ pub fn cli_gate(
             "--simulate needs --plan <FILE> to write the plan for {conn} (policy run is plan)"
         )),
         RunPolicy::Plan => Err(format!(
-            "run needs --plan <FILE> from run --simulate for {conn} (policy run is plan)"
+            "{command} needs --plan <FILE> from {command} --simulate for {conn} (policy run is plan)"
         )),
     }
+}
+
+/// The CLI gate of `run`: [`cli_gate_for`] with the command word `run`.
+pub fn cli_gate(
+    policies: &Policies,
+    conn: &str,
+    simulate: bool,
+    plan: Option<&Path>,
+) -> Result<(), String> {
+    cli_gate_for("run", policies, conn, simulate, plan)
 }
 
 /// The MCP gate: `run: off` refuses first, whatever `mcp_run` says; then `mcp_run`, the snippet
