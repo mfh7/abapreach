@@ -32,6 +32,7 @@ pub mod manifest;
 pub mod mirror;
 pub mod msag;
 pub mod msag_deploy;
+pub mod msag_evidence;
 pub mod msag_lookup;
 pub mod msag_plan;
 pub mod msag_put;

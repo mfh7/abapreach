@@ -10,7 +10,7 @@ use crate::policy::Policies;
 use crate::transport::SadtTransport;
 use std::collections::{BTreeMap, BTreeSet};
 
-const CHUNK_NUMBERS: usize = 100;
+pub(crate) const CHUNK_NUMBERS: usize = 100;
 
 fn numbers(plan: &Plan) -> BTreeSet<String> {
     plan.added
@@ -83,7 +83,7 @@ fn reason(error: PreviewError) -> String {
     }
 }
 
-fn run_select(
+pub(crate) fn run_select(
     transport: &mut dyn SadtTransport,
     table: &str,
     text: &str,
