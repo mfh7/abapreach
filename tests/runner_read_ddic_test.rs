@@ -1,5 +1,6 @@
-//! `read` of `DTEL`, `DOMA`, `TABL`, and `TTYP` over the temporary runner class (M6 Task 18),
-//! driven through the command line against a fake SAP. The fake keeps the runner class state,
+//! `read` of `DTEL`, `DOMA`, `TABL`, and `TTYP`, over the RFC reader where the command uses it
+//! and otherwise over the temporary runner class (M6 Task 18), driven through the command line
+//! against a fake SAP. The fake keeps the runner class state,
 //! answers the data previews, and answers the classrun POST with a run bound to the nonce that the
 //! generated payload carries, so the product code sees exactly what a real run would send. No SAP.
 //!
@@ -26,10 +27,15 @@ use abapreach::backend::{BackendKind, Failure};
 use abapreach::cli::Owner;
 use abapreach::config::Connection;
 use abapreach::hash::source_hash;
+use abapreach::operation::ddic_reader::{read_doma, read_tabl};
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::payload::Kind;
 use abapreach::operation::read_ddic::{RunnerRead, RunnerReader};
 use abapreach::operation::runner::STATELESS;
+use abapreach::transport::rfc::{
+    AbapType, Direction, FieldType, FunctionApi, FunctionCall, FunctionInfo, FunctionResult,
+    TypedCall, TypedFunction, TypedParameter, TypedResult, TypedValue,
+};
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
 use common::preview;
@@ -49,6 +55,10 @@ const RUNNER_DONE: &str = "(temporary, $TMP, post via";
 const WRONG_HASH: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 const PREFLIGHT: &str =
     "RUNNER: preflight T000 CCCATEGORY=C CCCORACTIV=1 CCNOCLIIND=- TRNSPACE /0CUST/ EDITFLAG=X";
+const DOMA_FUNCTION: &str = "DD_DOMA_GET";
+const TABL_FUNCTION: &str = "RS_ABAP_GET_DDIF_TABL_E";
+const SYSTEM_INFO_FUNCTION: &str = "RFC_SYSTEM_INFO";
+const SYSTEM_INFO_STRUCTURE: &str = "RFCSI_EXPORT";
 /// The text pool fixture of a program, its literal hash and the row debris the client rule cuts.
 const TEXT_XML: &str = include_str!("fixtures/m6/text_pool.xml");
 const TEXT_HASH: &str = "b9b0c87dc25bbeb1a333ef02b8a96808814cad07f361f214300b2a4a5278d9c8";
@@ -195,6 +205,171 @@ fn payload_of(source: &str) -> BTreeMap<String, String> {
 
 type Script = Rc<dyn Fn(&str) -> PostReply>;
 
+fn no_class() -> Script {
+    Rc::new(|_| panic!("this read expects no class"))
+}
+
+#[derive(Default)]
+struct Trace {
+    asked: RefCell<Vec<String>>,
+    events: RefCell<Vec<&'static str>>,
+}
+
+/// A small typed RFC stub: it answers release `758` (or the scripted release), the active state
+/// and minimal parts, and records the object name it was asked for and its drop.
+struct Stub {
+    release: String,
+    trace: Rc<Trace>,
+}
+
+impl Stub {
+    fn description(&self, function: &str) -> Option<TypedFunction> {
+        use AbapType::{Char, Structure, Table};
+        use Direction::{Export, Import, Tables};
+        let rows: &[(&str, Direction, AbapType, &[&str])] = match function {
+            DOMA_FUNCTION => &[
+                ("DOMAIN_NAME", Import, Char, &[]),
+                ("GET_STATE", Import, Structure, &["DOMA"]),
+                ("LANGU", Import, Char, &[]),
+                ("WITHTEXT", Import, Char, &[]),
+                ("DD07V_TAB_A", Tables, Table, &[]),
+                ("DD07V_TAB_N", Tables, Table, &[]),
+                ("DD01V_WA_A", Export, Structure, &["VALEXI"]),
+                ("GOT_STATE", Export, Structure, &["DOMA"]),
+            ],
+            TABL_FUNCTION => &[
+                ("P_NAME", Import, Char, &[]),
+                ("P_STATE", Import, Char, &[]),
+                ("P_LANGU", Import, Char, &[]),
+                ("P_GOTSTATE", Export, Char, &[]),
+                ("P_DD02V_WA", Export, Structure, &[]),
+                ("P_DD09L_WA", Export, Structure, &[]),
+                (
+                    "P_DD03P_TAB",
+                    Tables,
+                    Table,
+                    &["ADMINFIELD", "ROLLNAME", "COMPTYPE"],
+                ),
+                ("P_DD05M_TAB", Tables, Table, &[]),
+                ("P_DD08V_TAB", Tables, Table, &[]),
+                ("P_DD35V_TAB", Tables, Table, &[]),
+                ("P_DD36M_TAB", Tables, Table, &[]),
+            ],
+            _ => return None,
+        };
+        let parameters = rows
+            .iter()
+            .map(|(parameter, direction, abap_type, fields)| TypedParameter {
+                name: (*parameter).to_owned(),
+                direction: *direction,
+                abap_type: *abap_type,
+                length: 1,
+                decimals: 0,
+                optional: false,
+                fields: fields
+                    .iter()
+                    .map(|field| FieldType {
+                        name: (*field).to_owned(),
+                        abap_type: Char,
+                        length: 1,
+                        decimals: 0,
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        Some(TypedFunction {
+            name: function.to_owned(),
+            parameters,
+        })
+    }
+
+    fn reply(&self, function: &str) -> TypedResult {
+        let description = self
+            .description(function)
+            .expect("the stub knows the module");
+        let mut outputs = Vec::new();
+
+        for parameter in description.parameters {
+            if !matches!(parameter.direction, Direction::Export | Direction::Tables) {
+                continue;
+            }
+            let value = match parameter.abap_type {
+                AbapType::Char => TypedValue::Text("A".to_owned()),
+                AbapType::Table => TypedValue::Table(Vec::new()),
+                AbapType::Structure => {
+                    let mut fields = Vec::new();
+                    for field in parameter.fields {
+                        let text = if field.name == "DOMA" { "A" } else { "" };
+                        fields.push((field.name, TypedValue::Text(text.to_owned())));
+                    }
+                    TypedValue::Structure(fields)
+                }
+                other => panic!("the stub has no default for {other:?}"),
+            };
+            outputs.push((parameter.name, value));
+        }
+
+        TypedResult { outputs }
+    }
+}
+
+impl FunctionApi for Stub {
+    fn describe_function(&mut self, _: &str) -> Result<Option<FunctionInfo>, TransportError> {
+        panic!("the DDIC reader does not call describe_function")
+    }
+
+    fn describe_function_types(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<TypedFunction>, TransportError> {
+        Ok(self.description(name))
+    }
+
+    fn call_function(&mut self, _: &FunctionCall) -> Result<FunctionResult, TransportError> {
+        panic!("the DDIC reader does not call call_function")
+    }
+
+    fn call_function_typed(&mut self, call: &TypedCall) -> Result<TypedResult, TransportError> {
+        if call.function == SYSTEM_INFO_FUNCTION {
+            let release = TypedValue::Text(self.release.clone());
+            let info = TypedValue::Structure(vec![("RFCSAPRL".to_owned(), release)]);
+            let outputs = vec![(SYSTEM_INFO_STRUCTURE.to_owned(), info)];
+            return Ok(TypedResult { outputs });
+        }
+        if let Some((_, TypedValue::Text(name))) = call
+            .inputs
+            .iter()
+            .find(|(name, _)| name == "P_NAME" || name == "DOMAIN_NAME")
+        {
+            self.trace.asked.borrow_mut().push(name.clone());
+        }
+
+        Ok(self.reply(&call.function))
+    }
+}
+
+impl Drop for Stub {
+    fn drop(&mut self) {
+        self.trace.events.borrow_mut().push("drop");
+    }
+}
+
+fn rfc_fixture(kind: Kind, name: &str) -> (Vec<String>, String) {
+    let mut stub = Stub {
+        release: "758".to_owned(),
+        trace: Rc::default(),
+    };
+    let read = match kind {
+        Kind::Doma => read_doma,
+        Kind::Tabl => read_tabl,
+        _ => unreachable!("only DOMA and TABL read over RFC"),
+    };
+    let source = read(&mut stub, name, "EN").expect("the stub reads");
+
+    (source.rows, source.hash)
+}
+
 /// Wraps a session: when the classrun POST arrives it reads the nonce from the class source that
 /// the product wrote and queues the scripted reply for it, then lets the fake SAP answer.
 struct Responder {
@@ -254,6 +429,14 @@ struct Fake {
     adt_down: bool,
     adt_opens: usize,
     rfc_opens: usize,
+    /// The scripted answer of `rfc_ping`; without one `rfc_ping` panics.
+    ping: Option<Result<(), TransportError>>,
+    /// The release the stub answers; `758` when unset.
+    stub_release: Option<&'static str>,
+    /// The trace shared with the stub of `function_api`.
+    trace: Rc<Trace>,
+    /// Writes this file when an ADT session opens, as a file that appears during a preview.
+    write_out_on_adt_open: Option<(PathBuf, &'static str)>,
 }
 
 impl Fake {
@@ -270,6 +453,11 @@ impl Fake {
 impl Factories for Fake {
     fn adt(&mut self, _: &Connection) -> Opened {
         self.adt_opens += 1;
+        self.trace.events.borrow_mut().push("adt");
+
+        if let Some((path, content)) = &self.write_out_on_adt_open {
+            fs::write(path, content).unwrap();
+        }
 
         if self.adt_down {
             return Err(TransportError::PreSendConnectivity("no route".to_owned()));
@@ -280,6 +468,7 @@ impl Factories for Fake {
 
     fn rfc(&mut self, _: &Connection) -> Opened {
         self.rfc_opens += 1;
+        self.trace.events.borrow_mut().push("rfc");
 
         self.wrap(rfc_session(&self.sap))
     }
@@ -289,7 +478,21 @@ impl Factories for Fake {
     }
 
     fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> {
-        panic!("a read pings nothing")
+        self.trace.events.borrow_mut().push("ping");
+
+        match &self.ping {
+            Some(result) => result.clone(),
+            None => panic!("a read pings nothing"),
+        }
+    }
+
+    fn function_api(&mut self, _: &Connection) -> Result<Box<dyn FunctionApi>, TransportError> {
+        self.trace.events.borrow_mut().push("function_api");
+
+        Ok(Box::new(Stub {
+            release: self.stub_release.unwrap_or("758").to_owned(),
+            trace: self.trace.clone(),
+        }))
     }
 
     fn cancel(&self) -> CancelFlag {
@@ -323,7 +526,9 @@ fn env_in(directory: &Path) -> BTreeMap<String, String> {
         r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"#,
         r#""rfc":{"ashost":"example.com","sysnr":"00"}},"#,
         r#"{"systemId":"QAS","clients":["100"],"#,
-        r#""rfc":{"ashost":"example.com","sysnr":"02"}}]}"#,
+        r#""rfc":{"ashost":"example.com","sysnr":"02"}},"#,
+        r#"{"systemId":"DEV","id":"DEV_NORFC","host":"example.com","port":443,"#,
+        r#""clients":["100"]}]}"#,
     );
 
     fs::write(directory.join("connections.json"), config).unwrap();
@@ -337,6 +542,8 @@ fn env_in(directory: &Path) -> BTreeMap<String, String> {
         ("DEV_100_PASS".to_owned(), "secret-pw".to_owned()),
         ("QAS_100_USER".to_owned(), "user".to_owned()),
         ("QAS_100_PASS".to_owned(), "secret-pw".to_owned()),
+        ("DEV_NORFC_100_USER".to_owned(), "user".to_owned()),
+        ("DEV_NORFC_100_PASS".to_owned(), "secret-pw".to_owned()),
     ])
 }
 
@@ -368,6 +575,10 @@ struct Case {
     cancel: CancelFlag,
     /// An existing file the command may not overwrite, when set.
     existing: Option<&'static str>,
+    ping: Option<Result<(), TransportError>>,
+    stub_release: Option<&'static str>,
+    trace: Rc<Trace>,
+    write_out_on_adt_open: Option<&'static str>,
 }
 
 struct Done {
@@ -377,6 +588,7 @@ struct Done {
     out: PathBuf,
     adt_opens: usize,
     rfc_opens: usize,
+    trace: Rc<Trace>,
 }
 
 impl Done {
@@ -408,6 +620,10 @@ impl Case {
             adt_down: false,
             cancel: CancelFlag::new(),
             existing: None,
+            ping: None,
+            stub_release: None,
+            trace: Rc::default(),
+            write_out_on_adt_open: None,
         }
     }
 
@@ -428,6 +644,7 @@ impl Case {
         args.extend(self.extra.iter().map(|argument| (*argument).to_owned()));
         args.extend(["--conn".to_owned(), self.conn.to_owned()]);
 
+        let trace = self.trace.clone();
         let mut fake = Fake {
             sap: self.sap.clone(),
             script: self.script,
@@ -436,6 +653,12 @@ impl Case {
             adt_down: self.adt_down,
             adt_opens: 0,
             rfc_opens: 0,
+            ping: self.ping,
+            stub_release: self.stub_release,
+            trace: trace.clone(),
+            write_out_on_adt_open: self
+                .write_out_on_adt_open
+                .map(|content| (out.clone(), content)),
         };
         let exit = run(args, env_in(directory.path()), &mut fake);
 
@@ -446,6 +669,7 @@ impl Case {
             out,
             adt_opens: fake.adt_opens,
             rfc_opens: fake.rfc_opens,
+            trace,
         }
     }
 }
@@ -498,7 +722,13 @@ fn runner_line(stdout: &str, post: &str) -> String {
 #[test]
 fn the_xml_is_written_and_printed_for_each_type_on_adt_http() {
     for (kind, xml, name, hash) in FIXTURES {
-        let done = Case::new(kind, name, fixture_reply(xml, hash)).go();
+        let mut case = Case::new(kind, name, fixture_reply(xml, hash));
+
+        if matches!(kind, "DOMA" | "TABL") {
+            case.extra = vec!["--backend", "adt"];
+        }
+
+        let done = case.go();
 
         assert_eq!(done.exit.code, 0, "{kind}: {}", done.exit.stderr);
         assert_eq!(done.exit.stderr, "", "{kind}");
@@ -532,6 +762,9 @@ fn the_xml_is_written_and_printed_for_each_type_on_rfc_sadt() {
         let mut case = Case::new(kind, name, fixture_reply(xml, hash));
 
         case.extra = vec!["--backend", "rfc"];
+        case.ping = Some(Err(TransportError::PreSendConnectivity(
+            "no RFC logon in this test".to_owned(),
+        )));
 
         let done = case.go();
 
@@ -692,6 +925,186 @@ fn a_read_sends_at_most_the_preview_budget() {
     assert_eq!(done.sap.borrow().previews, 7);
 }
 
+// ---- reads over RFC --------------------------------------------------------------------------------
+
+#[test]
+fn a_tabl_and_a_doma_read_over_rfc_write_the_file_without_a_class() {
+    for (kind, typed, name, upper) in [
+        ("DOMA", Kind::Doma, "zdoma", "ZDOMA"),
+        ("TABL", Kind::Tabl, "ztabl", "ZTABL"),
+    ] {
+        let (rows, hash) = rfc_fixture(typed, upper);
+        let mut case = Case::new(kind, name, no_class());
+
+        case.ping = Some(Ok(()));
+
+        let done = case.go();
+        let xml = format!("{}\n", rows.join("\n"));
+        let out = done.out.display();
+        let expected = format!("{} lines -> {}\npackage $TMP\nhash {hash}", rows.len(), out);
+
+        assert_eq!(done.exit.code, 0, "{kind}: {}", done.exit.stderr);
+        assert_eq!(done.exit.stderr, "", "{kind}");
+        assert_eq!(done.trace.asked.borrow().as_slice(), [upper], "{kind}");
+        assert_eq!(done.file().as_deref(), Some(xml.as_str()), "{kind}");
+        assert_eq!(done.exit.stdout, expected, "{kind}");
+        assert_eq!((done.creates(), done.sap.borrow().posts), (0, 0), "{kind}");
+        assert_clean(&done);
+    }
+}
+
+#[test]
+fn a_failed_tadir_preview_only_warns_on_the_rfc_read() {
+    let (rows, hash) = rfc_fixture(Kind::Doma, "ZDOMA");
+    let mut case = Case::new("DOMA", "ZDOMA", no_class());
+
+    case.ping = Some(Ok(()));
+    case.sap = sap(
+        true,
+        World {
+            broken: true,
+            ..PRESENT
+        },
+    );
+
+    let done = case.go();
+    let xml = format!("{}\n", rows.join("\n"));
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert_eq!(done.file().as_deref(), Some(xml.as_str()));
+    assert!(done.exit.stdout.ends_with(&format!("hash {hash}")));
+    assert!(done.exit.stderr.starts_with("W: package not read: "));
+}
+
+#[test]
+fn a_file_that_appears_during_the_preview_is_not_overwritten() {
+    let mut case = Case::new("DOMA", "ZDOMA", no_class());
+
+    case.ping = Some(Ok(()));
+    case.write_out_on_adt_open = Some("keep me");
+
+    let done = case.go();
+
+    assert_eq!(done.exit.code, 1);
+    let out = done.out.display();
+    let expected = format!("ERROR: {out} already exists; use --force to overwrite");
+
+    assert_eq!(done.exit.stderr, expected);
+    assert_eq!(done.exit.stdout, "");
+    assert_eq!(done.file().as_deref(), Some("keep me"));
+    assert_eq!(done.creates(), 0);
+}
+
+#[test]
+fn an_unavailable_rfc_read_prints_the_note_and_reads_through_the_class() {
+    let (kind, xml, name, hash) = FIXTURES[1];
+    let causes = [
+        (
+            "ping",
+            Err(TransportError::PreSendConnectivity("no route".to_owned())),
+            None,
+            "the RFC logon failed",
+        ),
+        (
+            "release",
+            Ok(()),
+            Some("740"),
+            "the system release is not 758: the DDIC read is unavailable",
+        ),
+    ];
+
+    for (label, ping, stub_release, reason) in causes {
+        let mut case = Case::new(kind, name, fixture_reply(xml, hash));
+
+        case.ping = Some(ping);
+        case.stub_release = stub_release;
+
+        let done = case.go();
+
+        assert_eq!(done.exit.code, 0, "{label}: {}", done.exit.stderr);
+        assert_eq!(done.file().as_deref(), Some(xml), "{label}");
+        let note = format!(
+            "NOTE: read {kind} over RFC is not available ({reason}); using the temporary class"
+        );
+
+        assert_eq!(done.exit.stderr, note, "{label}");
+        runner_line(&done.exit.stdout, "http");
+        assert_clean(&done);
+
+        if label == "release" {
+            let events = done.trace.events.borrow();
+            let drops = events.iter().filter(|event| **event == "drop").count();
+            let drop = events.iter().position(|event| *event == "drop").unwrap();
+            let is_open = |event: &&str| matches!(*event, "adt" | "rfc");
+            let open = events.iter().position(is_open).unwrap();
+
+            assert_eq!(drops, 1, "{label}");
+            assert!(drop < open, "{events:?}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_logon_opens_nothing_more() {
+    let mut case = Case::new("DOMA", "ZDOMA", no_class());
+
+    case.ping = Some(Err(TransportError::Authorization("HTTP 401".to_owned())));
+
+    let done = case.go();
+
+    assert_eq!(done.exit.code, 1);
+    assert_eq!(done.exit.stderr, "ERROR: authorization failed: HTTP 401");
+    assert_eq!(done.exit.stdout, "");
+    assert!(done.file().is_none() && done.creates() == 0);
+    assert_eq!((done.adt_opens, done.rfc_opens), (0, 0));
+    assert_eq!(&done.trace.events.borrow()[..], ["ping"]);
+}
+
+#[test]
+fn a_pinned_adt_backend_or_no_rfc_reads_as_today() {
+    let (kind, xml, name, hash) = FIXTURES[2];
+
+    for (label, conn, extra) in [
+        ("pinned adt", "DEV_100", vec!["--backend", "adt"]),
+        ("no rfc", "DEV_NORFC_100", Vec::new()),
+    ] {
+        let mut case = Case::new(kind, name, fixture_reply(xml, hash));
+
+        case.conn = conn;
+        case.extra = extra;
+
+        let done = case.go();
+
+        assert_eq!(done.exit.code, 0, "{label}: {}", done.exit.stderr);
+        assert_eq!(done.file().as_deref(), Some(xml), "{label}");
+        assert_eq!(done.exit.stderr, "", "{label}");
+        runner_line(&done.exit.stdout, "http");
+        let hash_line = format!("hash {hash}");
+        assert!(done.exit.stdout.contains(&hash_line), "{label}");
+        assert_clean(&done);
+        assert_eq!(done.creates(), 1, "{label}");
+        let events = done.trace.events.borrow();
+        assert!(events.iter().all(|event| *event != "ping"), "{label}");
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out.xml");
+    let mut args: Vec<String> = "abapreach read TABL ZTABL --no-write --conn DEV_100"
+        .split(' ')
+        .map(str::to_owned)
+        .collect();
+    args.insert(4, out.display().to_string());
+    let exit = run(args, env_in(directory.path()), &mut NoTransport);
+
+    assert_eq!(exit.code, 2);
+    assert_eq!(
+        exit.stderr,
+        "STOP: read TABL needs a temporary class in $TMP, which --no-write refuses"
+    );
+    assert_eq!(exit.stdout, "");
+    assert!(!out.exists());
+}
+
 // ---- the file rules ---------------------------------------------------------------------------------
 
 #[test]
@@ -731,7 +1144,7 @@ fn force_overwrites_an_existing_file() {
     let mut case = Case::new(kind, name, fixture_reply(xml, hash));
 
     case.existing = Some("old content");
-    case.extra = vec!["--force"];
+    case.extra = vec!["--force", "--backend", "adt"];
 
     let done = case.go();
 
@@ -825,7 +1238,7 @@ fn not_found_is_exit_1_with_the_sap_message_and_no_file() {
 fn a_serialization_failure_is_rejected_and_never_not_found() {
     // What the template answers when the XML transformation raises: the error message, then
     // REJECTED (task 18 defect: it used to end with NOT_FOUND).
-    let done = Case::new(
+    let mut case = Case::new(
         "TABL",
         "TSTCT",
         reply(|nonce| {
@@ -838,8 +1251,11 @@ fn a_serialization_failure_is_rejected_and_never_not_found() {
                 "REJECTED",
             )
         }),
-    )
-    .go();
+    );
+
+    case.extra = vec!["--backend", "adt"];
+
+    let done = case.go();
 
     assert_eq!(done.exit.code, 1);
     assert!(done.file().is_none());

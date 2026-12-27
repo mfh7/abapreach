@@ -1,4 +1,6 @@
-//! `read` of a `DTEL`, `DOMA`, `TABL`, or `TTYP` through the temporary runner class (M6 Task 18).
+//! `read` of a `DTEL`, `DOMA`, `TABL`, or `TTYP`: a CLI `DOMA` or `TABL` read uses the RFC reader
+//! of `ddic_reader` when it can, and every other read goes through the temporary runner class
+//! (M6 Task 18).
 //!
 //! One run of the runner cycle (`runner.rs`) in mode `READ`: the class is generated from the
 //! constant DDIC template and one encoded payload that holds the object and the nonce, and the run
@@ -12,9 +14,9 @@
 //! `PARTIAL`; a preview that cannot be read is a note, because a read changes nothing in SAP. A
 //! run whose reply is lost, cut, or broken has nothing to reconcile and is never resent.
 //!
-//! Differences from the Python tool, on purpose: the read creates and deletes a temporary class
-//! in `$TMP` (Python calls one function module), a status other than `OK` is exit 1 (Python stops
-//! with exit 2), a hash that differs from the runner hash is exit 1, and `--lines` is refused.
+//! Differences from the Python tool, on purpose: the class read creates and deletes a temporary
+//! class in `$TMP` (Python calls one function module), a status other than `OK` is exit 1 (Python
+//! stops with exit 2), a hash that differs from the runner hash is exit 1, and `--lines` is refused.
 //!
 //! A caller that reads many objects uses [`RunnerReader`]: one temporary class for all its reads,
 //! rewritten for each following object and removed in [`RunnerReader::close`]. Each read applies
@@ -25,6 +27,7 @@ use crate::backend::{BackendKind, Failure};
 use crate::cli::Owner;
 use crate::config::Connection;
 use crate::hash::{normalize, source_hash};
+use crate::operation::ddic_reader::{DdicSource, RfcRead, read_from_probe};
 use crate::operation::delete_adt::Opener;
 use crate::operation::deploy::CancelFlag;
 use crate::operation::payload::{Kind, Mode, Request, encode};
@@ -94,6 +97,125 @@ pub fn read(
             .routed()
         },
     )
+}
+
+/// The CLI entry of a DDIC `read`: a `DOMA` or `TABL` read on a connection with `rfc`, when
+/// `--backend` is not `ADT`, tries the RFC reader first and falls back to the temporary class with
+/// a NOTE. Every other read is today's class read.
+pub(crate) fn read_cli(
+    connection: &Connection,
+    explicit: Option<BackendKind>,
+    request: &DdicRead<'_>,
+    factories: &mut dyn Factories,
+) -> Exit {
+    if !uses_rfc_reader(request.kind, connection, explicit) {
+        return read(connection, explicit, request, factories);
+    }
+
+    let name = request.name.to_ascii_uppercase();
+    if let Err(message) = payload(request.kind, &name, request.owner, CHECK_NONCE) {
+        return stop(message);
+    }
+
+    let probe = factories.rfc_probe(connection);
+
+    match read_from_probe(probe, request.kind, &name, &connection.lang) {
+        RfcRead::Refused(error) => Exit {
+            code: 1,
+            stdout: String::new(),
+            stderr: format!("ERROR: {error}"),
+        },
+        RfcRead::Unavailable(reason) => {
+            let mut exit = read(connection, explicit, request, factories);
+            let note = format!(
+                "NOTE: read {} over RFC is not available ({reason}); using the temporary class",
+                request.kind.token()
+            );
+
+            exit.stderr = if exit.stderr.is_empty() {
+                note
+            } else {
+                format!("{note}\n{}", exit.stderr)
+            };
+
+            exit
+        }
+        RfcRead::Read(source) => {
+            write_rfc_read(connection, explicit, request, factories, &name, source)
+        }
+    }
+}
+
+fn uses_rfc_reader(kind: Kind, connection: &Connection, explicit: Option<BackendKind>) -> bool {
+    matches!(kind, Kind::Doma | Kind::Tabl)
+        && connection.rfc.is_some()
+        && explicit != Some(BackendKind::AdtHttp)
+}
+
+/// Writes the rows of a read over RFC and stamps the package. Without `--force`, a file that
+/// appeared during the package preview is not overwritten.
+fn write_rfc_read(
+    connection: &Connection,
+    explicit: Option<BackendKind>,
+    request: &DdicRead<'_>,
+    factories: &mut dyn Factories,
+    name: &str,
+    source: DdicSource,
+) -> Exit {
+    let package = rfc_package(connection, explicit, request.kind, name, factories);
+
+    if !request.force && request.out.exists() {
+        return Exit {
+            code: 1,
+            stdout: String::new(),
+            stderr: format!(
+                "ERROR: {} already exists; use --force to overwrite",
+                request.out.display()
+            ),
+        };
+    }
+
+    match emit_lines(&source.rows, None, request.out, None) {
+        Ok(written) => {
+            let (stdout, warning) = stamp_package(&written.stdout, package);
+
+            Exit {
+                code: 0,
+                stdout,
+                stderr: warning.unwrap_or_default(),
+            }
+        }
+        Err(error) => Exit {
+            code: 1,
+            stdout: String::new(),
+            stderr: format!("ERROR: {}", error.message),
+        },
+    }
+}
+
+/// Today's TADIR package preview on the backend the command picks. A failed open or preview is the
+/// reason of today's warning, never a failed read.
+fn rfc_package(
+    connection: &Connection,
+    explicit: Option<BackendKind>,
+    kind: Kind,
+    name: &str,
+    factories: &mut dyn Factories,
+) -> PackageResult {
+    let backend = match explicit {
+        Some(backend) => backend,
+        None if connection.adt.is_some() => BackendKind::AdtHttp,
+        None => BackendKind::RfcSadt,
+    };
+    let opened = match backend {
+        BackendKind::AdtHttp => factories.adt(connection),
+        BackendKind::RfcSadt => factories.rfc(connection),
+    };
+    let mut session = opened.map_err(|error| format!("cannot open a new session: {error}"))?;
+    let result = tadir_package(&mut *session, kind.token(), name);
+    let _ = session.close();
+
+    result
 }
 
 pub(crate) fn template_of(kind: Kind) -> Option<&'static TypeTemplate> {

@@ -113,7 +113,8 @@ pub struct RfcLibraryIdentity {
     pub chars: String,
 }
 
-/// What the doctor's RFC probe found: the ping result and, after a passed ping, the logon behind it.
+/// What an RFC probe found: the ping result and, after a passed ping, the logon behind it. The
+/// doctor and the DDIC read keep the handle only after a passed ping.
 pub struct RfcProbe {
     pub ping: Result<(), TransportError>,
     /// `Some` only after a passed ping; an `Err` keeps the open error of that logon.
@@ -130,12 +131,12 @@ pub trait Factories {
     /// Loads the RFC library without opening a connection; used by the doctor probe.
     fn rfc_library(&mut self, connection: &Connection) -> Result<RfcLibraryInfo, String>;
 
-    /// One `RfcPing`: the only logon the doctor probe makes on RFC.
+    /// One `RfcPing`: a probe's only logon on RFC.
     fn rfc_ping(&mut self, connection: &Connection) -> Result<(), TransportError>;
 
-    /// The doctor's RFC probe for an extension: one ping and, only when it passed, the generic
-    /// function-call layer on that same logon, so a doctor run never logs on twice. A failed ping
-    /// opens nothing more. The default belongs to test doubles that count `rfc_ping` and
+    /// The RFC probe of the doctor and the DDIC read: one ping and, only when it passed, the
+    /// generic function-call layer on that same logon, so a probe run never logs on twice. A failed
+    /// ping opens nothing more. The default belongs to test doubles that count `rfc_ping` and
     /// `function_api` separately.
     fn rfc_probe(&mut self, connection: &Connection) -> RfcProbe {
         let ping = self.rfc_ping(connection);
@@ -2426,7 +2427,7 @@ fn execute(
                             owner,
                         };
 
-                        return read_ddic::read(
+                        return read_ddic::read_cli(
                             connection,
                             backend.map(backend_kind),
                             &request,
