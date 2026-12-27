@@ -20,6 +20,9 @@ const DOMA_HASH: &str = "ae68f8bac3df49e013631ea772c566842226932a223f5ecc8c5c94b
 const TABL_ST_JSON: &str = include_str!("fixtures/ddic_xml/tabl_st.json");
 const TABL_ST_XML: &str = include_str!("fixtures/ddic_xml/tabl_st.xml");
 const TABL_ST_HASH: &str = "10357a2311b41fc4c3fa49bd4a8e7c7c60c20fda69462147f995ad5f7a063425";
+const TABL_TB_JSON: &str = include_str!("fixtures/ddic_xml/tabl_tb.json");
+const TABL_TB_XML: &str = include_str!("fixtures/ddic_xml/tabl_tb.xml");
+const TABL_TB_HASH: &str = "74c02f8ecd06a038874f4bbbf0229e71a62f48e3572d42fcba8603c94d6c565c";
 
 fn abap_type(name: &str) -> AbapType {
     match name {
@@ -265,6 +268,24 @@ fn the_structure_xml_and_hash_equal_todays_read() {
 
     assert_eq!(lines.join("\n") + "\n", TABL_ST_XML);
     assert_eq!(source_hash(&lines), TABL_ST_HASH);
+}
+
+#[test]
+fn the_transparent_table_xml_and_hash_equal_todays_read() {
+    let parts = fixture(TABL_TB_JSON);
+    let lines = tabl_xml([
+        named(&parts, "P_DD02V_WA"),
+        named(&parts, "P_DD09L_WA"),
+        named(&parts, "P_DD03P_TAB"),
+        named(&parts, "P_DD05M_TAB"),
+        named(&parts, "P_DD08V_TAB"),
+        named(&parts, "P_DD35V_TAB"),
+        named(&parts, "P_DD36M_TAB"),
+    ])
+    .unwrap();
+
+    assert_eq!(lines.join("\n") + "\n", TABL_TB_XML);
+    assert_eq!(source_hash(&lines), TABL_TB_HASH);
 }
 
 #[test]
