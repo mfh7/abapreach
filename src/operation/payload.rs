@@ -12,6 +12,7 @@ use crate::cli::{AlvColumns, AlvMode, Owner};
 use crate::hash::{MAX_LINE, local_source_lines, normalize, validate_name_within};
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
+use std::collections::BTreeSet;
 
 /// Final file size limit (M6 Task 6): proven over ADT HTTP up to a 1 MiB payload.
 pub const MAX_XML_BYTES: usize = 256 * 1024;
@@ -298,20 +299,8 @@ pub struct RunProg<'a> {
 /// STOP with exit 2 and means no connection was made.
 pub fn encode_run(request: &RunRequest<'_>) -> Result<Vec<String>, String> {
     let nonce = nonce(request.nonce)?;
-    let user = token(
-        "logon user",
-        request.user,
-        MAX_USER,
-        "A-Z 0-9 _ # $ & @ . / -",
-        |c| c.is_ascii_uppercase() || c.is_ascii_digit() || "_#$&@./-".contains(c),
-    )?;
-
-    if request.expires.len() != 14 || !request.expires.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "the run expiry must be 14 digits YYYYMMDDHHMMSS: {:?}",
-            request.expires
-        ));
-    }
+    let user = logon_user(request.user)?;
+    let expires = expiry(request.expires)?;
 
     if request.max_bytes == 0 || request.max_bytes > MAX_RUN_OUTPUT {
         return Err(format!(
@@ -330,7 +319,7 @@ pub fn encode_run(request: &RunRequest<'_>) -> Result<Vec<String>, String> {
         format!("NONCE={nonce}"),
         format!("MODE={mode}"),
         format!("USER={user}"),
-        format!("EXPIRES={}", request.expires),
+        format!("EXPIRES={expires}"),
         format!("MAXBYTES={}", request.max_bytes),
     ];
 
@@ -355,6 +344,146 @@ pub fn encode_run(request: &RunRequest<'_>) -> Result<Vec<String>, String> {
 
         lines.push(format!("ALV={}", prog.alv.token()));
         lines.push(format!("ALVCOLS={}", prog.alv_columns.token()));
+    }
+
+    let mut document = lines.join("\n");
+    document.push('\n');
+
+    Ok(wrap(&base64(document.as_bytes())))
+}
+
+fn logon_user(value: &str) -> Result<String, String> {
+    token(
+        "logon user",
+        value,
+        MAX_USER,
+        "A-Z 0-9 _ # $ & @ . / -",
+        |c| c.is_ascii_uppercase() || c.is_ascii_digit() || "_#$&@./-".contains(c),
+    )
+}
+
+fn expiry(value: &str) -> Result<&str, String> {
+    if value.len() != 14 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "the run expiry must be 14 digits YYYYMMDDHHMMSS: {:?}",
+            value
+        ));
+    }
+
+    Ok(value)
+}
+
+/// One message of an `MSAG` run payload: its three-digit number and its text.
+#[derive(Clone, Copy, Debug)]
+pub struct MsagMessage<'a> {
+    pub number: &'a str,
+    pub text: &'a str,
+}
+
+/// What the `MSAG` runner mode carries: the class, its master language, package, optional request
+/// and the messages to write.
+#[derive(Clone, Debug)]
+pub struct MsagRequest<'a> {
+    pub nonce: &'a str,
+    /// The logon user; the class refuses a run by another user.
+    pub user: &'a str,
+    /// UTC `YYYYMMDDHHMMSS` after which the class refuses to run.
+    pub expires: &'a str,
+    pub name: &'a str,
+    /// The one-character master language key.
+    pub language: &'a str,
+    pub package: &'a str,
+    pub tr: Option<&'a str>,
+    pub messages: &'a [MsagMessage<'a>],
+}
+
+/// The text of one message fits `T100-TEXT`.
+const MAX_MSAG_TEXT: usize = 73;
+
+/// Validates an `MSAG` run request and returns the encoded payload lines, like [`encode`]. An
+/// `Err` is a STOP with exit 2 and means no connection was made.
+pub fn encode_msag(request: &MsagRequest<'_>) -> Result<Vec<String>, String> {
+    let nonce = nonce(request.nonce)?;
+    let user = logon_user(request.user)?;
+    let expires = expiry(request.expires)?;
+    let name = object_name(request.name, 20, true)?;
+    let language = token("master language", request.language, 1, "A-Z 0-9", |c| {
+        c.is_ascii_uppercase() || c.is_ascii_digit()
+    })?;
+    let package = token(
+        "--package",
+        request.package,
+        MAX_PACKAGE,
+        "A-Z 0-9 _ $ /",
+        |c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '_' | '$' | '/'),
+    )?;
+    let tr = request
+        .tr
+        .map(|value| {
+            token("--tr", value, MAX_TR, "A-Z 0-9", |c| {
+                c.is_ascii_uppercase() || c.is_ascii_digit()
+            })
+        })
+        .transpose()?;
+
+    if request.messages.is_empty() {
+        return Err("an MSAG payload needs at least one message".to_owned());
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut lines = vec![
+        "FORMAT=1".to_owned(),
+        format!("NONCE={nonce}"),
+        "MODE=MSAG".to_owned(),
+        format!("USER={user}"),
+        format!("EXPIRES={expires}"),
+        format!("NAME={name}"),
+        format!("LANG={language}"),
+        format!("PACKAGE={package}"),
+    ];
+
+    if let Some(tr) = tr {
+        lines.push(format!("TR={tr}"));
+    }
+
+    for message in request.messages {
+        if message.number.len() != 3 || !message.number.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "message number must be 3 digits: {:?}",
+                message.number
+            ));
+        }
+
+        if !seen.insert(message.number) {
+            return Err(format!(
+                "message number {} appears more than once",
+                message.number
+            ));
+        }
+
+        if message.text.is_empty() {
+            return Err(format!("message {} has an empty text", message.number));
+        }
+
+        if message.text.encode_utf16().count() > MAX_MSAG_TEXT {
+            return Err(format!(
+                "message {} is over {MAX_MSAG_TEXT} UTF-16 units",
+                message.number
+            ));
+        }
+
+        if message
+            .text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            return Err(format!(
+                "message {} text holds a control character or line break",
+                message.number
+            ));
+        }
+
+        lines.push(format!("MSG={}={}", message.number, message.text));
     }
 
     let mut document = lines.join("\n");
