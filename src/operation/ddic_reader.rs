@@ -1,9 +1,9 @@
-//! Reads a table, structure, table type or domain definition over RFC, without the temporary
-//! runner class.
+//! Reads a table, structure, table type, data element or domain definition over RFC, without the
+//! temporary runner class.
 
 use crate::app::RfcProbe;
 use crate::hash::source_hash;
-use crate::operation::ddic_xml::{Part, doma_xml, tabl_xml, ttyp_xml};
+use crate::operation::ddic_xml::{Part, doma_xml, dtel_xml, tabl_xml, ttyp_xml};
 use crate::operation::language::sap_language;
 use crate::operation::payload::Kind;
 use crate::transport::TransportError;
@@ -18,6 +18,8 @@ const TABL_FUNCTION: &str = "RS_ABAP_GET_DDIF_TABL_E";
 const DOMA_FUNCTION: &str = "DD_DOMA_GET";
 /// The standard function module that returns the definition of a table type.
 const TTYP_FUNCTION: &str = "SCI_GET_TTYP";
+/// The standard function module that returns the definition of a data element.
+const DTEL_FUNCTION: &str = "SRTT_GET_REMOTE_DTEL_DEF";
 /// The system release whose reply layout the reader knows.
 const RELEASE: &str = "758";
 /// The `RFCSI_EXPORT` field that holds the release.
@@ -37,10 +39,20 @@ const TTYP_LANGU: &str = "LANGU";
 const TTYP_GOTSTATE: &str = "GOTSTATE";
 /// The table type output that holds the header of the table type.
 const DD40V_WA: &str = "DD40V_WA";
-/// The table type table that holds the secondary keys, requested empty and read back.
+/// The table type table that holds the key fields, requested empty and read back.
 const DD42V_TAB: &str = "DD42V_TAB";
 /// The table type table that holds the secondary key descriptions, requested empty and read back.
 const DD43V_TAB: &str = "DD43V_TAB";
+/// The data element input that names the object to read.
+const DTEL_NAME: &str = "IV_DTEL_NAME";
+/// The data element output that holds the TADIR entry of the object.
+const ET_TADIR: &str = "ET_TADIR";
+/// The data element output that holds the header of the data element.
+const EV_DD04V: &str = "EV_DD04V";
+/// The data element output that reports which state of the definition was read.
+const EV_GOTSTATE: &str = "EV_GOTSTATE";
+/// The TADIR field that carries the master language of the object.
+const MASTERLANG: &str = "MASTERLANG";
 /// The domain input that names the object to read.
 const DOMAIN_NAME: &str = "DOMAIN_NAME";
 /// The domain input whose structure holds the state to read.
@@ -103,8 +115,13 @@ const DOMA_OUTPUTS: [&str; 3] = [DD01V_WA, GOT_STATE, DD07V_TAB_A];
 const TTYP_INPUTS: [&str; 5] = [TTYP_NAME, TTYP_STATE, TTYP_LANGU, DD42V_TAB, DD43V_TAB];
 /// Every output the table type module call asks for, in order.
 const TTYP_OUTPUTS: [&str; 4] = [DD40V_WA, TTYP_GOTSTATE, DD42V_TAB, DD43V_TAB];
+/// The inputs of the data element module call, in order.
+const DTEL_INPUTS: [&str; 1] = [DTEL_NAME];
+/// Every output the data element module call asks for, in order.
+const DTEL_OUTPUTS: [&str; 3] = [ET_TADIR, EV_DD04V, EV_GOTSTATE];
 
-/// The XML rows of a table, structure, table type or domain read over RFC and their source hash.
+/// The XML rows of a table, structure, table type, data element or domain read over RFC and their
+/// source hash.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DdicSource {
     pub rows: Vec<String>,
@@ -152,6 +169,7 @@ pub fn read_from_probe(probe: RfcProbe, kind: Kind, name: &str, lang: &str) -> R
         Kind::Doma => read_doma(api.as_mut(), name, lang),
         Kind::Tabl => read_tabl(api.as_mut(), name, lang),
         Kind::Ttyp => read_ttyp(api.as_mut(), name, lang),
+        Kind::Dtel => read_dtel(api.as_mut(), name, lang),
         _ => return RfcRead::Unavailable("this DDIC type has no RFC reader".to_owned()),
     };
     match read {
@@ -193,6 +211,35 @@ pub fn read_tabl(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<Dd
         part(&description, &result, TABL_FUNCTION, PARTS[6])?,
     ];
     let rows = tabl_xml(parts).map_err(|message| format!("the table XML: {message}"))?;
+    let hash = source_hash(&rows);
+
+    Ok(DdicSource { rows, hash })
+}
+
+/// Reads the active definition of the data element `name` over one `FunctionApi` handle. `lang`
+/// is the connection's ISO language code. `Err` is the reason the read is unavailable; it holds
+/// no reply value. The module reads in the master language of the object, so a read in another
+/// master language is unavailable.
+pub fn read_dtel(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<DdicSource, String> {
+    let (key, description) = described_module(api, lang, DTEL_FUNCTION)?;
+    require_parameters(&description, DTEL_FUNCTION, &DTEL_INPUTS, &DTEL_OUTPUTS)?;
+
+    let call = TypedCall {
+        function: DTEL_FUNCTION.to_owned(),
+        inputs: vec![(DTEL_NAME.to_owned(), TypedValue::Text(name.to_owned()))],
+        outputs: DTEL_OUTPUTS
+            .iter()
+            .map(|output| (*output).to_owned())
+            .collect(),
+    };
+    let result = call_module(api, &call)?;
+
+    check_gotstate(&result, DTEL_FUNCTION, EV_GOTSTATE, None)?;
+    let (_, tadir) = part(&description, &result, DTEL_FUNCTION, ET_TADIR)?;
+    check_masterlang(tadir, DTEL_FUNCTION, ET_TADIR, MASTERLANG, &key)?;
+
+    let dd04v = part(&description, &result, DTEL_FUNCTION, EV_DD04V)?;
+    let rows = dtel_xml(dd04v).map_err(|message| format!("the data element XML: {message}"))?;
     let hash = source_hash(&rows);
 
     Ok(DdicSource { rows, hash })
@@ -416,8 +463,29 @@ fn check_gotstate(
     Ok(())
 }
 
-/// One `tabl_xml`, `doma_xml` or `ttyp_xml` part: its parameter from the description and its value
-/// from the reply.
+/// Accepts only a `MASTERLANG` field equal to the connection language key. A missing, blank or
+/// other value is unavailable with one fixed sentence that holds no reply value.
+fn check_masterlang(
+    tadir: &TypedValue,
+    function: &str,
+    output: &str,
+    field: &str,
+    key: &str,
+) -> Result<(), String> {
+    let TypedValue::Structure(entries) = tadir else {
+        return Err(format!("{function}: {output} is not a structure"));
+    };
+    let matches = entries.iter().any(|(name, value)| {
+        name == field && matches!(value, TypedValue::Text(text) if text == key)
+    });
+    if !matches {
+        return Err("the data element master language is not the connection language".to_owned());
+    }
+    Ok(())
+}
+
+/// One `tabl_xml`, `doma_xml`, `ttyp_xml` or `dtel_xml` part: its parameter from the description
+/// and its value from the reply.
 fn part<'a>(
     description: &'a TypedFunction,
     result: &'a TypedResult,

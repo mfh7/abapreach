@@ -3,7 +3,7 @@
 
 use abapreach::app::RfcProbe;
 use abapreach::operation::ddic_reader::{
-    DdicSource, RfcRead, read_doma, read_from_probe, read_tabl, read_ttyp,
+    DdicSource, RfcRead, read_doma, read_dtel, read_from_probe, read_tabl, read_ttyp,
 };
 use abapreach::operation::payload::Kind;
 use abapreach::transport::TransportError;
@@ -28,10 +28,17 @@ const TTYP_AR47_HASH: &str = "f909e129e4dbd4a34cf57789ec395fbfe69b8f40d3e787ba1a
 const TTYP_SDBP_JSON: &str = include_str!("fixtures/ddic_xml/ttyp_sdbp.json");
 const TTYP_SDBP_XML: &str = include_str!("fixtures/ddic_xml/ttyp_sdbp.xml");
 const TTYP_SDBP_HASH: &str = "dbaa9c42c7a5d9c5f1055ad14e2e16a9da69076201b3f1c43e6a4e9fc8a7cd59";
+const DTEL_DTDOM_JSON: &str = include_str!("fixtures/ddic_xml/dtel_dtdom.json");
+const DTEL_DTDOM_XML: &str = include_str!("fixtures/ddic_xml/dtel_dtdom.xml");
+const DTEL_DTDOM_HASH: &str = "57587788b40288fe9e14ba5eaaa91f61937ad5ee9a3e1a9b3ab95f5ec080cd6d";
+const DTEL_DTBI_JSON: &str = include_str!("fixtures/ddic_xml/dtel_dtbi.json");
+const DTEL_DTBI_XML: &str = include_str!("fixtures/ddic_xml/dtel_dtbi.xml");
+const DTEL_DTBI_HASH: &str = "a5446ec4f52c1ecc0ad2d5774664d20cb24c8fe2f2aa9ce1078e8d045286e445";
 
 const TABL_FUNCTION: &str = "RS_ABAP_GET_DDIF_TABL_E";
 const DOMA_FUNCTION: &str = "DD_DOMA_GET";
 const TTYP_FUNCTION: &str = "SCI_GET_TTYP";
+const DTEL_FUNCTION: &str = "SRTT_GET_REMOTE_DTEL_DEF";
 const SYSTEM_INFO_FUNCTION: &str = "RFC_SYSTEM_INFO";
 const SYSTEM_INFO_STRUCTURE: &str = "RFCSI_EXPORT";
 
@@ -46,6 +53,7 @@ struct FakeApi {
     recorded: Vec<Recorded>,
     release: String,
     got_state: String,
+    masterlang: String,
     module_missing: bool,
     call_error: Option<TransportError>,
 }
@@ -57,6 +65,7 @@ impl FakeApi {
             recorded: Vec::new(),
             release: "758".to_owned(),
             got_state: "A".to_owned(),
+            masterlang: "E".to_owned(),
             module_missing: false,
             call_error: None,
         }
@@ -69,6 +78,11 @@ impl FakeApi {
 
     fn with_got_state(mut self, got_state: &str) -> Self {
         self.got_state = got_state.to_owned();
+        self
+    }
+
+    fn with_masterlang(mut self, masterlang: &str) -> Self {
+        self.masterlang = masterlang.to_owned();
         self
     }
 
@@ -143,6 +157,31 @@ impl FakeApi {
         }
     }
 
+    fn data_element_description(&self) -> TypedFunction {
+        let mut parameters = vec![scalar("IV_DTEL_NAME", Direction::Import)];
+        parameters.extend(self.parts.iter().map(|(parameter, _)| parameter.clone()));
+        parameters.push(TypedParameter {
+            name: "ET_TADIR".to_owned(),
+            direction: Direction::Export,
+            abap_type: AbapType::Structure,
+            length: 0,
+            decimals: 0,
+            optional: false,
+            fields: vec![FieldType {
+                name: "MASTERLANG".to_owned(),
+                abap_type: AbapType::Char,
+                length: 1,
+                decimals: 0,
+            }],
+        });
+        parameters.push(scalar("EV_GOTSTATE", Direction::Export));
+
+        TypedFunction {
+            name: DTEL_FUNCTION.to_owned(),
+            parameters,
+        }
+    }
+
     fn module_reply(&self, function: &str) -> TypedResult {
         let mut outputs: Vec<(String, TypedValue)> = self
             .parts
@@ -165,6 +204,19 @@ impl FakeApi {
                 "GOTSTATE".to_owned(),
                 TypedValue::Text(self.got_state.clone()),
             )),
+            DTEL_FUNCTION => {
+                outputs.push((
+                    "ET_TADIR".to_owned(),
+                    TypedValue::Structure(vec![(
+                        "MASTERLANG".to_owned(),
+                        TypedValue::Text(self.masterlang.clone()),
+                    )]),
+                ));
+                outputs.push((
+                    "EV_GOTSTATE".to_owned(),
+                    TypedValue::Text(self.got_state.clone()),
+                ));
+            }
             other => panic!("the reader called an unexpected module {other}"),
         }
 
@@ -218,6 +270,7 @@ impl FunctionApi for FakeApi {
             TABL_FUNCTION => Ok(Some(self.table_description())),
             DOMA_FUNCTION => Ok(Some(self.domain_description())),
             TTYP_FUNCTION => Ok(Some(self.table_type_description())),
+            DTEL_FUNCTION => Ok(Some(self.data_element_description())),
             other => panic!("the reader described an unexpected module {other}"),
         }
     }
@@ -552,6 +605,76 @@ fn the_table_type_read_sends_exactly_these_calls() {
 }
 
 #[test]
+fn the_data_element_rows_and_hash_over_rfc_equal_the_fixtures() {
+    let cases = [
+        (
+            Kind::Dtel,
+            DTEL_DTDOM_JSON,
+            DTEL_DTDOM_XML,
+            DTEL_DTDOM_HASH,
+            "YTEST_AR47_DTDOM",
+        ),
+        (
+            Kind::Dtel,
+            DTEL_DTBI_JSON,
+            DTEL_DTBI_XML,
+            DTEL_DTBI_HASH,
+            "YTEST_AR47_DTBI",
+        ),
+    ];
+
+    for (kind, json, xml, hash, name) in cases {
+        let probe = passed_probe(FakeApi::new(fixture(json)));
+        let RfcRead::Read(source) = read_from_probe(probe, kind, name, "EN") else {
+            panic!("the passed probe is not a read");
+        };
+
+        assert_eq!(source.rows.join("\n") + "\n", xml);
+        assert_eq!(source.hash, hash);
+    }
+}
+
+#[test]
+fn the_data_element_read_sends_exactly_these_calls() {
+    let mut api = FakeApi::new(fixture(DTEL_DTDOM_JSON));
+    read_dtel(&mut api, "YTEST_AR47_DTDOM", "EN").expect("the data element read");
+
+    let text = |value: &str| TypedValue::Text(value.to_owned());
+
+    assert_eq!(
+        api.recorded,
+        vec![
+            Recorded::Call(TypedCall {
+                function: SYSTEM_INFO_FUNCTION.to_owned(),
+                inputs: Vec::new(),
+                outputs: vec![SYSTEM_INFO_STRUCTURE.to_owned()],
+            }),
+            Recorded::Describe(DTEL_FUNCTION.to_owned()),
+            Recorded::Call(TypedCall {
+                function: DTEL_FUNCTION.to_owned(),
+                inputs: vec![("IV_DTEL_NAME".to_owned(), text("YTEST_AR47_DTDOM"))],
+                outputs: vec![
+                    "ET_TADIR".to_owned(),
+                    "EV_DD04V".to_owned(),
+                    "EV_GOTSTATE".to_owned(),
+                ],
+            }),
+        ]
+    );
+}
+
+#[test]
+fn a_data_element_in_another_master_language_is_unavailable() {
+    let mut api = FakeApi::new(fixture(DTEL_DTDOM_JSON)).with_masterlang("D");
+    let reason = read_dtel(&mut api, "YTEST_AR47_DTDOM", "EN")
+        .expect_err("a data element in another master language is unavailable");
+
+    assert!(!reason.is_empty());
+    assert!(!reason.contains('D'), "{reason}");
+    assert!(!reason.contains('E'), "{reason}");
+}
+
+#[test]
 fn the_domain_rows_and_hash_over_rfc_equal_the_fixture() {
     let mut api = FakeApi::new(fixture(DOMA_JSON));
     let source: DdicSource = read_doma(&mut api, "YTEST_AR47_DOMA", "EN").expect("the domain read");
@@ -639,7 +762,7 @@ fn an_unavailable_read_gives_a_reason_without_values() {
         Probe::Language,
         Probe::Apostrophe,
     ];
-    let objects: [(Reader, &str, &str, &str, &str, &str); 3] = [
+    let objects: [(Reader, &str, &str, &str, &str, &str); 4] = [
         (
             read_doma,
             DOMA_JSON,
@@ -662,6 +785,14 @@ fn an_unavailable_read_gives_a_reason_without_values() {
             TTYP_FUNCTION,
             "DD40V_WA",
             "DD40V",
+            "DDTEXT",
+        ),
+        (
+            read_dtel,
+            DTEL_DTDOM_JSON,
+            DTEL_FUNCTION,
+            "EV_DD04V",
+            "DD04V",
             "DDTEXT",
         ),
     ];
