@@ -1,6 +1,7 @@
-//! The RFC table reader: the rows and hash against the DDIC XML fixtures, and the calls it sends.
+//! The RFC DDIC reader: the rows and hash against the DDIC XML fixtures, the calls it sends and
+//! the reasons of an unavailable read.
 
-use abapreach::operation::ddic_reader::{DdicSource, read_tabl};
+use abapreach::operation::ddic_reader::{DdicSource, read_doma, read_tabl};
 use abapreach::transport::TransportError;
 use abapreach::transport::rfc::{
     AbapType, Direction, FieldType, FunctionApi, FunctionCall, FunctionInfo, FunctionResult,
@@ -8,6 +9,9 @@ use abapreach::transport::rfc::{
 };
 use serde_json::Value;
 
+const DOMA_JSON: &str = include_str!("fixtures/ddic_xml/doma.json");
+const DOMA_XML: &str = include_str!("fixtures/ddic_xml/doma.xml");
+const DOMA_HASH: &str = "ae68f8bac3df49e013631ea772c566842226932a223f5ecc8c5c94b0f867dc71";
 const TABL_ST_JSON: &str = include_str!("fixtures/ddic_xml/tabl_st.json");
 const TABL_ST_XML: &str = include_str!("fixtures/ddic_xml/tabl_st.xml");
 const TABL_ST_HASH: &str = "10357a2311b41fc4c3fa49bd4a8e7c7c60c20fda69462147f995ad5f7a063425";
@@ -16,6 +20,7 @@ const TABL_TB_XML: &str = include_str!("fixtures/ddic_xml/tabl_tb.xml");
 const TABL_TB_HASH: &str = "74c02f8ecd06a038874f4bbbf0229e71a62f48e3572d42fcba8603c94d6c565c";
 
 const TABL_FUNCTION: &str = "RS_ABAP_GET_DDIF_TABL_E";
+const DOMA_FUNCTION: &str = "DD_DOMA_GET";
 const SYSTEM_INFO_FUNCTION: &str = "RFC_SYSTEM_INFO";
 const SYSTEM_INFO_STRUCTURE: &str = "RFCSI_EXPORT";
 
@@ -28,6 +33,10 @@ enum Recorded {
 struct FakeApi {
     parts: Vec<(TypedParameter, TypedValue)>,
     recorded: Vec<Recorded>,
+    release: String,
+    got_state: String,
+    module_missing: bool,
+    call_error: Option<TransportError>,
 }
 
 impl FakeApi {
@@ -35,10 +44,34 @@ impl FakeApi {
         Self {
             parts,
             recorded: Vec::new(),
+            release: "758".to_owned(),
+            got_state: "A".to_owned(),
+            module_missing: false,
+            call_error: None,
         }
     }
 
-    fn description(&self) -> TypedFunction {
+    fn with_release(mut self, release: &str) -> Self {
+        self.release = release.to_owned();
+        self
+    }
+
+    fn with_got_state(mut self, got_state: &str) -> Self {
+        self.got_state = got_state.to_owned();
+        self
+    }
+
+    fn with_missing_module(mut self) -> Self {
+        self.module_missing = true;
+        self
+    }
+
+    fn with_call_error(mut self, error: TransportError) -> Self {
+        self.call_error = Some(error);
+        self
+    }
+
+    fn table_description(&self) -> TypedFunction {
         let mut parameters = vec![
             scalar("P_NAME", Direction::Import),
             scalar("P_STATE", Direction::Import),
@@ -53,13 +86,57 @@ impl FakeApi {
         }
     }
 
-    fn module_reply(&self) -> TypedResult {
+    fn domain_description(&self) -> TypedFunction {
+        let mut parameters = vec![
+            scalar("DOMAIN_NAME", Direction::Import),
+            state_structure("GET_STATE", Direction::Import),
+            scalar("LANGU", Direction::Import),
+            scalar("WITHTEXT", Direction::Import),
+        ];
+        parameters.extend(self.parts.iter().map(|(parameter, _)| parameter.clone()));
+        let dd07v_fields = self
+            .parts
+            .iter()
+            .find(|(parameter, _)| parameter.name == "DD07V_TAB_A")
+            .map(|(parameter, _)| parameter.fields.clone())
+            .unwrap_or_default();
+        parameters.push(TypedParameter {
+            name: "DD07V_TAB_N".to_owned(),
+            direction: Direction::Tables,
+            abap_type: AbapType::Table,
+            length: 0,
+            decimals: 0,
+            optional: false,
+            fields: dd07v_fields,
+        });
+        parameters.push(state_structure("GOT_STATE", Direction::Export));
+
+        TypedFunction {
+            name: DOMA_FUNCTION.to_owned(),
+            parameters,
+        }
+    }
+
+    fn module_reply(&self, function: &str) -> TypedResult {
         let mut outputs: Vec<(String, TypedValue)> = self
             .parts
             .iter()
             .map(|(parameter, value)| (parameter.name.clone(), value.clone()))
             .collect();
-        outputs.push(("P_GOTSTATE".to_owned(), TypedValue::Text("A".to_owned())));
+        match function {
+            TABL_FUNCTION => outputs.push((
+                "P_GOTSTATE".to_owned(),
+                TypedValue::Text(self.got_state.clone()),
+            )),
+            DOMA_FUNCTION => outputs.push((
+                "GOT_STATE".to_owned(),
+                TypedValue::Structure(vec![(
+                    "DOMA".to_owned(),
+                    TypedValue::Text(self.got_state.clone()),
+                )]),
+            )),
+            other => panic!("the reader called an unexpected module {other}"),
+        }
 
         TypedResult { outputs }
     }
@@ -77,9 +154,26 @@ fn scalar(name: &str, direction: Direction) -> TypedParameter {
     }
 }
 
+fn state_structure(name: &str, direction: Direction) -> TypedParameter {
+    TypedParameter {
+        name: name.to_owned(),
+        direction,
+        abap_type: AbapType::Structure,
+        length: 0,
+        decimals: 0,
+        optional: false,
+        fields: vec![FieldType {
+            name: "DOMA".to_owned(),
+            abap_type: AbapType::Char,
+            length: 1,
+            decimals: 0,
+        }],
+    }
+}
+
 impl FunctionApi for FakeApi {
     fn describe_function(&mut self, _: &str) -> Result<Option<FunctionInfo>, TransportError> {
-        panic!("the table reader does not call describe_function")
+        panic!("the DDIC reader does not call describe_function")
     }
 
     fn describe_function_types(
@@ -87,12 +181,18 @@ impl FunctionApi for FakeApi {
         name: &str,
     ) -> Result<Option<TypedFunction>, TransportError> {
         self.recorded.push(Recorded::Describe(name.to_owned()));
-
-        Ok(Some(self.description()))
+        if self.module_missing {
+            return Ok(None);
+        }
+        match name {
+            TABL_FUNCTION => Ok(Some(self.table_description())),
+            DOMA_FUNCTION => Ok(Some(self.domain_description())),
+            other => panic!("the reader described an unexpected module {other}"),
+        }
     }
 
     fn call_function(&mut self, _: &FunctionCall) -> Result<FunctionResult, TransportError> {
-        panic!("the table reader does not call call_function")
+        panic!("the DDIC reader does not call call_function")
     }
 
     fn call_function_typed(&mut self, call: &TypedCall) -> Result<TypedResult, TransportError> {
@@ -104,12 +204,15 @@ impl FunctionApi for FakeApi {
                     SYSTEM_INFO_STRUCTURE.to_owned(),
                     TypedValue::Structure(vec![(
                         "RFCSAPRL".to_owned(),
-                        TypedValue::Text("758".to_owned()),
+                        TypedValue::Text(self.release.clone()),
                     )]),
                 )],
             });
         }
-        Ok(self.module_reply())
+        if let Some(error) = &self.call_error {
+            return Err(error.clone());
+        }
+        Ok(self.module_reply(&call.function))
     }
 }
 
@@ -186,6 +289,22 @@ fn fixture(json: &str) -> Vec<(TypedParameter, TypedValue)> {
         .collect()
 }
 
+/// Replaces one field of a structure part of a reply.
+fn set_field(parts: &mut [(TypedParameter, TypedValue)], part: &str, field: &str, text: &str) {
+    let (_, value) = parts
+        .iter_mut()
+        .find(|(parameter, _)| parameter.name == part)
+        .unwrap_or_else(|| panic!("no part {part}"));
+    let TypedValue::Structure(entries) = value else {
+        panic!("{part} is not a structure");
+    };
+    let (_, value) = entries
+        .iter_mut()
+        .find(|(name, _)| name == field)
+        .unwrap_or_else(|| panic!("{part} has no field {field}"));
+    *value = TypedValue::Text(text.to_owned());
+}
+
 #[test]
 fn the_table_rows_and_hash_over_rfc_equal_the_fixtures() {
     let cases = [
@@ -241,4 +360,173 @@ fn the_table_read_sends_exactly_these_calls() {
             }),
         ]
     );
+}
+
+#[test]
+fn the_domain_rows_and_hash_over_rfc_equal_the_fixture() {
+    let mut api = FakeApi::new(fixture(DOMA_JSON));
+    let source: DdicSource = read_doma(&mut api, "YTEST_AR47_DOMA", "EN").expect("the domain read");
+
+    assert_eq!(source.rows.join("\n") + "\n", DOMA_XML);
+    assert_eq!(source.hash, DOMA_HASH);
+}
+
+#[test]
+fn the_domain_read_sends_exactly_these_calls() {
+    let mut api = FakeApi::new(fixture(DOMA_JSON));
+    read_doma(&mut api, "YTEST_AR47_DOMA", "EN").expect("the domain read");
+
+    let text = |value: &str| TypedValue::Text(value.to_owned());
+    let empty = TypedValue::Table(Vec::new());
+
+    assert_eq!(
+        api.recorded,
+        vec![
+            Recorded::Call(TypedCall {
+                function: SYSTEM_INFO_FUNCTION.to_owned(),
+                inputs: Vec::new(),
+                outputs: vec![SYSTEM_INFO_STRUCTURE.to_owned()],
+            }),
+            Recorded::Describe(DOMA_FUNCTION.to_owned()),
+            Recorded::Call(TypedCall {
+                function: DOMA_FUNCTION.to_owned(),
+                inputs: vec![
+                    ("DOMAIN_NAME".to_owned(), text("YTEST_AR47_DOMA")),
+                    (
+                        "GET_STATE".to_owned(),
+                        TypedValue::Structure(vec![("DOMA".to_owned(), text("A"))]),
+                    ),
+                    ("LANGU".to_owned(), text("E")),
+                    ("WITHTEXT".to_owned(), text("X")),
+                    ("DD07V_TAB_A".to_owned(), empty.clone()),
+                    ("DD07V_TAB_N".to_owned(), empty),
+                ],
+                outputs: vec![
+                    "DD01V_WA_A".to_owned(),
+                    "GOT_STATE".to_owned(),
+                    "DD07V_TAB_A".to_owned(),
+                ],
+            }),
+        ]
+    );
+}
+
+#[test]
+fn fixed_values_are_dropped_when_valexi_is_blank() {
+    let mut parts = fixture(DOMA_JSON);
+    set_field(&mut parts, "DD01V_WA_A", "VALEXI", " ");
+    let mut api = FakeApi::new(parts);
+
+    let source = read_doma(&mut api, "YTEST_AR47_DOMA", "EN").expect("the domain read");
+    let output = source.rows.join("\n");
+
+    assert!(output.contains("<DD07V_TAB/>"), "{output}");
+    assert!(!output.contains("<DD07V>"), "{output}");
+}
+
+#[test]
+fn an_unavailable_read_gives_a_reason_without_values() {
+    const NAME: &str = "ZABSENT_PROBE";
+    const ERROR_TEXT: &str = "sentinel_error_token";
+    const APOSTROPHE: &str = "sentinel's_text";
+
+    type Reader = fn(&mut dyn FunctionApi, &str, &str) -> Result<DdicSource, String>;
+
+    #[derive(Clone, Copy)]
+    enum Probe {
+        Release,
+        MissingModule,
+        GotState,
+        CallError,
+        Language,
+        Apostrophe,
+    }
+
+    let probes = [
+        Probe::Release,
+        Probe::MissingModule,
+        Probe::GotState,
+        Probe::CallError,
+        Probe::Language,
+        Probe::Apostrophe,
+    ];
+    let objects: [(Reader, &str, &str, &str, &str, &str); 2] = [
+        (
+            read_doma,
+            DOMA_JSON,
+            DOMA_FUNCTION,
+            "DD01V_WA_A",
+            "DD01V",
+            "DDTEXT",
+        ),
+        (
+            read_tabl,
+            TABL_ST_JSON,
+            TABL_FUNCTION,
+            "P_DD02V_WA",
+            "DD02V",
+            "DDTEXT",
+        ),
+    ];
+
+    for (reader, json, function, part, element, field) in objects {
+        for probe in probes {
+            let mut parts = fixture(json);
+            if matches!(probe, Probe::Apostrophe) {
+                set_field(&mut parts, part, field, APOSTROPHE);
+            }
+            let mut api = FakeApi::new(parts);
+            api = match probe {
+                Probe::Release => api.with_release("740"),
+                Probe::MissingModule => api.with_missing_module(),
+                Probe::GotState => api.with_got_state("Q"),
+                Probe::CallError => {
+                    api.with_call_error(TransportError::Authorization(ERROR_TEXT.to_owned()))
+                }
+                Probe::Language | Probe::Apostrophe => api,
+            };
+            let lang = if matches!(probe, Probe::Language) {
+                "ZZ"
+            } else {
+                "EN"
+            };
+            let reason = reader(&mut api, NAME, lang).expect_err("the read is unavailable");
+
+            assert!(!reason.is_empty());
+            assert!(!reason.chars().any(char::is_control), "{reason}");
+            for value in [NAME, ERROR_TEXT, APOSTROPHE, "740", "Q"] {
+                assert!(!reason.contains(value), "{reason} holds {value}");
+            }
+            if matches!(probe, Probe::Apostrophe) {
+                assert!(
+                    reason.contains(element) && reason.contains(field),
+                    "{reason} names neither {element} nor {field}"
+                );
+            }
+
+            let mut expected = Vec::new();
+            match probe {
+                Probe::Language => {}
+                Probe::Release => expected.push(format!("call {SYSTEM_INFO_FUNCTION}")),
+                Probe::MissingModule => {
+                    expected.push(format!("call {SYSTEM_INFO_FUNCTION}"));
+                    expected.push(format!("describe {function}"));
+                }
+                Probe::GotState | Probe::CallError | Probe::Apostrophe => {
+                    expected.push(format!("call {SYSTEM_INFO_FUNCTION}"));
+                    expected.push(format!("describe {function}"));
+                    expected.push(format!("call {function}"));
+                }
+            }
+            let steps: Vec<String> = api
+                .recorded
+                .iter()
+                .map(|recorded| match recorded {
+                    Recorded::Describe(name) => format!("describe {name}"),
+                    Recorded::Call(call) => format!("call {}", call.function),
+                })
+                .collect();
+            assert_eq!(steps, expected, "{reason}");
+        }
+    }
 }

@@ -1,7 +1,7 @@
-//! Reads a table or structure definition over RFC, without the temporary runner class.
+//! Reads a table, structure or domain definition over RFC, without the temporary runner class.
 
 use crate::hash::source_hash;
-use crate::operation::ddic_xml::tabl_xml;
+use crate::operation::ddic_xml::{Part, doma_xml, tabl_xml};
 use crate::operation::language::sap_language;
 use crate::transport::rfc::{
     FunctionApi, SYSTEM_INFO_FUNCTION, SYSTEM_INFO_STRUCTURE, TypedCall, TypedFunction,
@@ -10,6 +10,8 @@ use crate::transport::rfc::{
 
 /// The standard function module that returns the definition of a table or structure.
 const TABL_FUNCTION: &str = "RS_ABAP_GET_DDIF_TABL_E";
+/// The standard function module that returns the definition of a domain and its fixed values.
+const DOMA_FUNCTION: &str = "DD_DOMA_GET";
 /// The system release whose reply layout the reader knows.
 const RELEASE: &str = "758";
 /// The `RFCSI_EXPORT` field that holds the release.
@@ -17,10 +19,34 @@ const RELEASE_FIELD: &str = "RFCSAPRL";
 const P_NAME: &str = "P_NAME";
 const P_STATE: &str = "P_STATE";
 const P_LANGU: &str = "P_LANGU";
-/// The output that reports which state of the definition was read.
+/// The table output that reports which state of the definition was read.
 const GOTSTATE: &str = "P_GOTSTATE";
+/// The domain input that names the object to read.
+const DOMAIN_NAME: &str = "DOMAIN_NAME";
+/// The domain input whose structure holds the state to read.
+const GET_STATE: &str = "GET_STATE";
+/// The structure field that carries the state of the definition.
+const DOMA_FIELD: &str = "DOMA";
+/// The domain input that carries the language key.
+const LANGU: &str = "LANGU";
+/// The domain input that selects reading the texts of the fixed values too.
+const WITHTEXT: &str = "WITHTEXT";
+/// The value that asks the domain module for the texts of the fixed values.
+const WITH_TEXT: &str = "X";
+/// The domain output that holds the header of the domain.
+const DD01V_WA: &str = "DD01V_WA_A";
+/// The domain output that holds the state of the definition.
+const GOT_STATE: &str = "GOT_STATE";
+/// The domain table that holds the fixed values, requested empty and read back.
+const DD07V_TAB_A: &str = "DD07V_TAB_A";
+/// The domain table the module reads the texts of the fixed values into, requested empty.
+const DD07V_TAB_N: &str = "DD07V_TAB_N";
+/// The `DD01V` field whose blank value means the domain has no fixed values.
+const VALEXI: &str = "VALEXI";
 /// The state the reader asks for and the one the module must report.
 const ACTIVE: &str = "A";
+/// The inputs of the table module call, in order.
+const TABL_INPUTS: [&str; 3] = [P_NAME, P_STATE, P_LANGU];
 /// The seven outputs `tabl_xml` takes, in its order.
 const PARTS: [&str; 7] = [
     "P_DD02V_WA",
@@ -31,8 +57,8 @@ const PARTS: [&str; 7] = [
     "P_DD35V_TAB",
     "P_DD36M_TAB",
 ];
-/// Every output the module call asks for, in order.
-const OUTPUTS: [&str; 8] = [
+/// Every output the table module call asks for, in order.
+const TABL_OUTPUTS: [&str; 8] = [
     "P_DD02V_WA",
     "P_DD09L_WA",
     "P_GOTSTATE",
@@ -42,17 +68,116 @@ const OUTPUTS: [&str; 8] = [
     "P_DD35V_TAB",
     "P_DD36M_TAB",
 ];
+/// The inputs of the domain module call, in order.
+const DOMA_INPUTS: [&str; 6] = [
+    DOMAIN_NAME,
+    GET_STATE,
+    LANGU,
+    WITHTEXT,
+    DD07V_TAB_A,
+    DD07V_TAB_N,
+];
+/// Every output the domain module call asks for, in order.
+const DOMA_OUTPUTS: [&str; 3] = [DD01V_WA, GOT_STATE, DD07V_TAB_A];
 
-/// The XML rows of a table or structure read over RFC and their source hash.
+/// The XML rows of a table, structure or domain read over RFC and their source hash.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DdicSource {
     pub rows: Vec<String>,
     pub hash: String,
 }
 
-/// Reads the active definition of `name` over one `FunctionApi` handle. `lang` is the connection's
-/// ISO language code. `Err` is the reason the read is unavailable; it holds no reply value.
+/// Reads the active definition of the table or structure `name` over one `FunctionApi` handle.
+/// `lang` is the connection's ISO language code. `Err` is the reason the read is unavailable; it
+/// holds no reply value.
 pub fn read_tabl(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<DdicSource, String> {
+    let (key, description) = described_module(api, lang, TABL_FUNCTION)?;
+    require_parameters(&description, TABL_FUNCTION, &TABL_INPUTS, &TABL_OUTPUTS)?;
+
+    let call = TypedCall {
+        function: TABL_FUNCTION.to_owned(),
+        inputs: vec![
+            (P_NAME.to_owned(), TypedValue::Text(name.to_owned())),
+            (P_STATE.to_owned(), TypedValue::Text(ACTIVE.to_owned())),
+            (P_LANGU.to_owned(), TypedValue::Text(key)),
+        ],
+        outputs: TABL_OUTPUTS
+            .iter()
+            .map(|output| (*output).to_owned())
+            .collect(),
+    };
+    let result = call_module(api, &call)?;
+
+    check_gotstate(&result, TABL_FUNCTION, GOTSTATE, None)?;
+
+    let parts = [
+        part(&description, &result, TABL_FUNCTION, PARTS[0])?,
+        part(&description, &result, TABL_FUNCTION, PARTS[1])?,
+        part(&description, &result, TABL_FUNCTION, PARTS[2])?,
+        part(&description, &result, TABL_FUNCTION, PARTS[3])?,
+        part(&description, &result, TABL_FUNCTION, PARTS[4])?,
+        part(&description, &result, TABL_FUNCTION, PARTS[5])?,
+        part(&description, &result, TABL_FUNCTION, PARTS[6])?,
+    ];
+    let rows = tabl_xml(parts).map_err(|message| format!("the table XML: {message}"))?;
+    let hash = source_hash(&rows);
+
+    Ok(DdicSource { rows, hash })
+}
+
+/// Reads the active definition of the domain `name` and its fixed values over one `FunctionApi`
+/// handle. `lang` is the connection's ISO language code. `Err` is the reason the read is
+/// unavailable; it holds no reply value.
+pub fn read_doma(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<DdicSource, String> {
+    let (key, description) = described_module(api, lang, DOMA_FUNCTION)?;
+    require_parameters(&description, DOMA_FUNCTION, &DOMA_INPUTS, &DOMA_OUTPUTS)?;
+
+    let call = TypedCall {
+        function: DOMA_FUNCTION.to_owned(),
+        inputs: vec![
+            (DOMAIN_NAME.to_owned(), TypedValue::Text(name.to_owned())),
+            (
+                GET_STATE.to_owned(),
+                TypedValue::Structure(vec![(
+                    DOMA_FIELD.to_owned(),
+                    TypedValue::Text(ACTIVE.to_owned()),
+                )]),
+            ),
+            (LANGU.to_owned(), TypedValue::Text(key)),
+            (WITHTEXT.to_owned(), TypedValue::Text(WITH_TEXT.to_owned())),
+            (DD07V_TAB_A.to_owned(), TypedValue::Table(Vec::new())),
+            (DD07V_TAB_N.to_owned(), TypedValue::Table(Vec::new())),
+        ],
+        outputs: DOMA_OUTPUTS
+            .iter()
+            .map(|output| (*output).to_owned())
+            .collect(),
+    };
+    let result = call_module(api, &call)?;
+
+    check_gotstate(&result, DOMA_FUNCTION, GOT_STATE, Some(DOMA_FIELD))?;
+
+    let dd01v = part(&description, &result, DOMA_FUNCTION, DD01V_WA)?;
+    let dd07v = part(&description, &result, DOMA_FUNCTION, DD07V_TAB_A)?;
+    let dropped = TypedValue::Table(Vec::new());
+    let dd07v = if fixed_values_present(dd01v)? {
+        dd07v
+    } else {
+        (dd07v.0, &dropped)
+    };
+    let rows = doma_xml(dd01v, dd07v).map_err(|message| format!("the domain XML: {message}"))?;
+    let hash = source_hash(&rows);
+
+    Ok(DdicSource { rows, hash })
+}
+
+/// Checks the connection language key and the system release, then describes `function`. The
+/// returned key is the SAP language key of the module call.
+fn described_module(
+    api: &mut dyn FunctionApi,
+    lang: &str,
+    function: &str,
+) -> Result<(String, TypedFunction), String> {
     let Some(key) = sap_language(lang) else {
         return Err("the connection language has no SAP language key".to_owned());
     };
@@ -60,39 +185,36 @@ pub fn read_tabl(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<Dd
     check_release(api)?;
 
     let description = api
-        .describe_function_types(TABL_FUNCTION)
-        .map_err(|_| format!("the description of {TABL_FUNCTION} failed"))?
-        .ok_or_else(|| format!("function module {TABL_FUNCTION} is missing"))?;
-    require_parameters(&description)?;
+        .describe_function_types(function)
+        .map_err(|_| format!("the description of {function} failed"))?
+        .ok_or_else(|| format!("function module {function} is missing"))?;
 
-    let call = TypedCall {
-        function: TABL_FUNCTION.to_owned(),
-        inputs: vec![
-            (P_NAME.to_owned(), TypedValue::Text(name.to_owned())),
-            (P_STATE.to_owned(), TypedValue::Text(ACTIVE.to_owned())),
-            (P_LANGU.to_owned(), TypedValue::Text(key.to_string())),
-        ],
-        outputs: OUTPUTS.iter().map(|output| (*output).to_owned()).collect(),
+    Ok((key.to_string(), description))
+}
+
+/// Calls one described module. Every failure, an authorization refusal included, is unavailable
+/// with a fixed sentence that holds no text of the transport.
+fn call_module(api: &mut dyn FunctionApi, call: &TypedCall) -> Result<TypedResult, String> {
+    api.call_function_typed(call)
+        .map_err(|_| format!("the call of {} failed", call.function))
+}
+
+/// Whether `DD01V_WA_A` says the domain has fixed values. A missing `VALEXI` field is unavailable.
+fn fixed_values_present(part: Part<'_>) -> Result<bool, String> {
+    let (_, value) = part;
+    let TypedValue::Structure(entries) = value else {
+        return Err(format!("{DOMA_FUNCTION}: {DD01V_WA} is not a structure"));
     };
-    let result = api
-        .call_function_typed(&call)
-        .map_err(|_| format!("the call of {TABL_FUNCTION} failed"))?;
+    let Some((_, value)) = entries.iter().find(|(field, _)| field == VALEXI) else {
+        return Err(format!("{DOMA_FUNCTION}: {DD01V_WA} {VALEXI} is missing"));
+    };
+    let TypedValue::Text(text) = value else {
+        return Err(format!(
+            "{DOMA_FUNCTION}: {DD01V_WA} {VALEXI} is not a text value"
+        ));
+    };
 
-    check_gotstate(&result)?;
-
-    let parts = [
-        part(&description, &result, PARTS[0])?,
-        part(&description, &result, PARTS[1])?,
-        part(&description, &result, PARTS[2])?,
-        part(&description, &result, PARTS[3])?,
-        part(&description, &result, PARTS[4])?,
-        part(&description, &result, PARTS[5])?,
-        part(&description, &result, PARTS[6])?,
-    ];
-    let rows = tabl_xml(parts).map_err(|message| format!("the table XML: {message}"))?;
-    let hash = source_hash(&rows);
-
-    Ok(DdicSource { rows, hash })
+    Ok(!text.trim_end_matches(' ').is_empty())
 }
 
 /// Asks `RFC_SYSTEM_INFO` for `RFCSI_EXPORT` and accepts only release `758`.
@@ -136,54 +258,75 @@ fn check_release(api: &mut dyn FunctionApi) -> Result<(), String> {
 }
 
 /// Checks that the module describes every input and output the call names.
-fn require_parameters(description: &TypedFunction) -> Result<(), String> {
-    let needed = [P_NAME, P_STATE, P_LANGU].into_iter().chain(OUTPUTS);
-
-    for name in needed {
+fn require_parameters(
+    description: &TypedFunction,
+    function: &str,
+    inputs: &[&str],
+    outputs: &[&str],
+) -> Result<(), String> {
+    for name in inputs.iter().chain(outputs.iter()).copied() {
         if !description
             .parameters
             .iter()
             .any(|parameter| parameter.name == name)
         {
-            return Err(format!("{TABL_FUNCTION}: parameter {name} is missing"));
+            return Err(format!("{function}: parameter {name} is missing"));
         }
     }
     Ok(())
 }
 
-/// Accepts only the active state as the module's got-state.
-fn check_gotstate(result: &TypedResult) -> Result<(), String> {
-    let Some((_, value)) = result.outputs.iter().find(|(output, _)| output == GOTSTATE) else {
-        return Err(format!("{TABL_FUNCTION}: output {GOTSTATE} is missing"));
+/// Accepts only the active state as the module's got-state. `field` is the field of a structure
+/// output that holds the state, or `None` when the output holds the state as a text.
+fn check_gotstate(
+    result: &TypedResult,
+    function: &str,
+    output: &str,
+    field: Option<&str>,
+) -> Result<(), String> {
+    let Some((_, value)) = result.outputs.iter().find(|(name, _)| name == output) else {
+        return Err(format!("{function}: output {output} is missing"));
+    };
+    let (label, value) = match field {
+        Some(field) => {
+            let TypedValue::Structure(entries) = value else {
+                return Err(format!("{function}: {output} is not a structure"));
+            };
+            let Some((_, value)) = entries.iter().find(|(name, _)| name == field) else {
+                return Err(format!("{function}: {output} {field} is missing"));
+            };
+            (format!("{output} {field}"), value)
+        }
+        None => (output.to_owned(), value),
     };
     let TypedValue::Text(text) = value else {
-        return Err(format!("{TABL_FUNCTION}: {GOTSTATE} is not a text value"));
+        return Err(format!("{function}: {label} is not a text value"));
     };
     if text != ACTIVE {
-        return Err(format!(
-            "{TABL_FUNCTION}: did not return the active definition"
-        ));
+        return Err(format!("{function}: did not return the active definition"));
     }
     Ok(())
 }
 
-/// One `tabl_xml` part: its parameter from the description and its value from the reply.
+/// One `tabl_xml` or `doma_xml` part: its parameter from the description and its value from the
+/// reply.
 fn part<'a>(
     description: &'a TypedFunction,
     result: &'a TypedResult,
+    function: &str,
     name: &str,
 ) -> Result<(&'a TypedParameter, &'a TypedValue), String> {
     let parameter = description
         .parameters
         .iter()
         .find(|parameter| parameter.name == name)
-        .ok_or_else(|| format!("{TABL_FUNCTION}: parameter {name} is missing"))?;
+        .ok_or_else(|| format!("{function}: parameter {name} is missing"))?;
     let value = result
         .outputs
         .iter()
         .find(|(output, _)| output == name)
         .map(|(_, value)| value)
-        .ok_or_else(|| format!("{TABL_FUNCTION}: output {name} is missing"))?;
+        .ok_or_else(|| format!("{function}: output {name} is missing"))?;
 
     Ok((parameter, value))
 }
