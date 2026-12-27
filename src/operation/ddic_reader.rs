@@ -1,8 +1,9 @@
-//! Reads a table, structure or domain definition over RFC, without the temporary runner class.
+//! Reads a table, structure, table type or domain definition over RFC, without the temporary
+//! runner class.
 
 use crate::app::RfcProbe;
 use crate::hash::source_hash;
-use crate::operation::ddic_xml::{Part, doma_xml, tabl_xml};
+use crate::operation::ddic_xml::{Part, doma_xml, tabl_xml, ttyp_xml};
 use crate::operation::language::sap_language;
 use crate::operation::payload::Kind;
 use crate::transport::TransportError;
@@ -15,6 +16,8 @@ use crate::transport::rfc::{
 const TABL_FUNCTION: &str = "RS_ABAP_GET_DDIF_TABL_E";
 /// The standard function module that returns the definition of a domain and its fixed values.
 const DOMA_FUNCTION: &str = "DD_DOMA_GET";
+/// The standard function module that returns the definition of a table type.
+const TTYP_FUNCTION: &str = "SCI_GET_TTYP";
 /// The system release whose reply layout the reader knows.
 const RELEASE: &str = "758";
 /// The `RFCSI_EXPORT` field that holds the release.
@@ -24,6 +27,20 @@ const P_STATE: &str = "P_STATE";
 const P_LANGU: &str = "P_LANGU";
 /// The table output that reports which state of the definition was read.
 const GOTSTATE: &str = "P_GOTSTATE";
+/// The table type input that names the object to read.
+const TTYP_NAME: &str = "NAME";
+/// The table type input whose value is the state to read.
+const TTYP_STATE: &str = "STATE";
+/// The table type input that carries the language key.
+const TTYP_LANGU: &str = "LANGU";
+/// The table type output that reports which state of the definition was read.
+const TTYP_GOTSTATE: &str = "GOTSTATE";
+/// The table type output that holds the header of the table type.
+const DD40V_WA: &str = "DD40V_WA";
+/// The table type table that holds the secondary keys, requested empty and read back.
+const DD42V_TAB: &str = "DD42V_TAB";
+/// The table type table that holds the secondary key descriptions, requested empty and read back.
+const DD43V_TAB: &str = "DD43V_TAB";
 /// The domain input that names the object to read.
 const DOMAIN_NAME: &str = "DOMAIN_NAME";
 /// The domain input whose structure holds the state to read.
@@ -82,8 +99,12 @@ const DOMA_INPUTS: [&str; 6] = [
 ];
 /// Every output the domain module call asks for, in order.
 const DOMA_OUTPUTS: [&str; 3] = [DD01V_WA, GOT_STATE, DD07V_TAB_A];
+/// The inputs of the table type module call, in order.
+const TTYP_INPUTS: [&str; 5] = [TTYP_NAME, TTYP_STATE, TTYP_LANGU, DD42V_TAB, DD43V_TAB];
+/// Every output the table type module call asks for, in order.
+const TTYP_OUTPUTS: [&str; 4] = [DD40V_WA, TTYP_GOTSTATE, DD42V_TAB, DD43V_TAB];
 
-/// The XML rows of a table, structure or domain read over RFC and their source hash.
+/// The XML rows of a table, structure, table type or domain read over RFC and their source hash.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DdicSource {
     pub rows: Vec<String>,
@@ -130,6 +151,7 @@ pub fn read_from_probe(probe: RfcProbe, kind: Kind, name: &str, lang: &str) -> R
     let read = match kind {
         Kind::Doma => read_doma(api.as_mut(), name, lang),
         Kind::Tabl => read_tabl(api.as_mut(), name, lang),
+        Kind::Ttyp => read_ttyp(api.as_mut(), name, lang),
         _ => return RfcRead::Unavailable("this DDIC type has no RFC reader".to_owned()),
     };
     match read {
@@ -171,6 +193,41 @@ pub fn read_tabl(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<Dd
         part(&description, &result, TABL_FUNCTION, PARTS[6])?,
     ];
     let rows = tabl_xml(parts).map_err(|message| format!("the table XML: {message}"))?;
+    let hash = source_hash(&rows);
+
+    Ok(DdicSource { rows, hash })
+}
+
+/// Reads the active definition of the table type `name` over one `FunctionApi` handle. `lang` is
+/// the connection's ISO language code. `Err` is the reason the read is unavailable; it holds no
+/// reply value.
+pub fn read_ttyp(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<DdicSource, String> {
+    let (key, description) = described_module(api, lang, TTYP_FUNCTION)?;
+    require_parameters(&description, TTYP_FUNCTION, &TTYP_INPUTS, &TTYP_OUTPUTS)?;
+
+    let call = TypedCall {
+        function: TTYP_FUNCTION.to_owned(),
+        inputs: vec![
+            (TTYP_NAME.to_owned(), TypedValue::Text(name.to_owned())),
+            (TTYP_STATE.to_owned(), TypedValue::Text(ACTIVE.to_owned())),
+            (TTYP_LANGU.to_owned(), TypedValue::Text(key)),
+            (DD42V_TAB.to_owned(), TypedValue::Table(Vec::new())),
+            (DD43V_TAB.to_owned(), TypedValue::Table(Vec::new())),
+        ],
+        outputs: TTYP_OUTPUTS
+            .iter()
+            .map(|output| (*output).to_owned())
+            .collect(),
+    };
+    let result = call_module(api, &call)?;
+
+    check_gotstate(&result, TTYP_FUNCTION, TTYP_GOTSTATE, None)?;
+
+    let dd40v = part(&description, &result, TTYP_FUNCTION, DD40V_WA)?;
+    let dd42v = part(&description, &result, TTYP_FUNCTION, DD42V_TAB)?;
+    let dd43v = part(&description, &result, TTYP_FUNCTION, DD43V_TAB)?;
+    let rows = ttyp_xml(dd40v, dd42v, dd43v)
+        .map_err(|message| format!("the table type XML: {message}"))?;
     let hash = source_hash(&rows);
 
     Ok(DdicSource { rows, hash })
@@ -359,8 +416,8 @@ fn check_gotstate(
     Ok(())
 }
 
-/// One `tabl_xml` or `doma_xml` part: its parameter from the description and its value from the
-/// reply.
+/// One `tabl_xml`, `doma_xml` or `ttyp_xml` part: its parameter from the description and its value
+/// from the reply.
 fn part<'a>(
     description: &'a TypedFunction,
     result: &'a TypedResult,

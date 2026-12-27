@@ -3,7 +3,7 @@
 
 use abapreach::app::RfcProbe;
 use abapreach::operation::ddic_reader::{
-    DdicSource, RfcRead, read_doma, read_from_probe, read_tabl,
+    DdicSource, RfcRead, read_doma, read_from_probe, read_tabl, read_ttyp,
 };
 use abapreach::operation::payload::Kind;
 use abapreach::transport::TransportError;
@@ -22,9 +22,16 @@ const TABL_ST_HASH: &str = "10357a2311b41fc4c3fa49bd4a8e7c7c60c20fda69462147f995
 const TABL_TB_JSON: &str = include_str!("fixtures/ddic_xml/tabl_tb.json");
 const TABL_TB_XML: &str = include_str!("fixtures/ddic_xml/tabl_tb.xml");
 const TABL_TB_HASH: &str = "74c02f8ecd06a038874f4bbbf0229e71a62f48e3572d42fcba8603c94d6c565c";
+const TTYP_AR47_JSON: &str = include_str!("fixtures/ddic_xml/ttyp_ar47.json");
+const TTYP_AR47_XML: &str = include_str!("fixtures/ddic_xml/ttyp_ar47.xml");
+const TTYP_AR47_HASH: &str = "f909e129e4dbd4a34cf57789ec395fbfe69b8f40d3e787ba1ac4b8ff975285c1";
+const TTYP_SDBP_JSON: &str = include_str!("fixtures/ddic_xml/ttyp_sdbp.json");
+const TTYP_SDBP_XML: &str = include_str!("fixtures/ddic_xml/ttyp_sdbp.xml");
+const TTYP_SDBP_HASH: &str = "dbaa9c42c7a5d9c5f1055ad14e2e16a9da69076201b3f1c43e6a4e9fc8a7cd59";
 
 const TABL_FUNCTION: &str = "RS_ABAP_GET_DDIF_TABL_E";
 const DOMA_FUNCTION: &str = "DD_DOMA_GET";
+const TTYP_FUNCTION: &str = "SCI_GET_TTYP";
 const SYSTEM_INFO_FUNCTION: &str = "RFC_SYSTEM_INFO";
 const SYSTEM_INFO_STRUCTURE: &str = "RFCSI_EXPORT";
 
@@ -121,6 +128,21 @@ impl FakeApi {
         }
     }
 
+    fn table_type_description(&self) -> TypedFunction {
+        let mut parameters = vec![
+            scalar("NAME", Direction::Import),
+            scalar("STATE", Direction::Import),
+            scalar("LANGU", Direction::Import),
+        ];
+        parameters.extend(self.parts.iter().map(|(parameter, _)| parameter.clone()));
+        parameters.push(scalar("GOTSTATE", Direction::Export));
+
+        TypedFunction {
+            name: TTYP_FUNCTION.to_owned(),
+            parameters,
+        }
+    }
+
     fn module_reply(&self, function: &str) -> TypedResult {
         let mut outputs: Vec<(String, TypedValue)> = self
             .parts
@@ -138,6 +160,10 @@ impl FakeApi {
                     "DOMA".to_owned(),
                     TypedValue::Text(self.got_state.clone()),
                 )]),
+            )),
+            TTYP_FUNCTION => outputs.push((
+                "GOTSTATE".to_owned(),
+                TypedValue::Text(self.got_state.clone()),
             )),
             other => panic!("the reader called an unexpected module {other}"),
         }
@@ -191,6 +217,7 @@ impl FunctionApi for FakeApi {
         match name {
             TABL_FUNCTION => Ok(Some(self.table_description())),
             DOMA_FUNCTION => Ok(Some(self.domain_description())),
+            TTYP_FUNCTION => Ok(Some(self.table_type_description())),
             other => panic!("the reader described an unexpected module {other}"),
         }
     }
@@ -458,6 +485,73 @@ fn the_table_read_sends_exactly_these_calls() {
 }
 
 #[test]
+fn the_table_type_rows_and_hash_over_rfc_equal_the_fixtures() {
+    let cases = [
+        (
+            Kind::Ttyp,
+            TTYP_AR47_JSON,
+            TTYP_AR47_XML,
+            TTYP_AR47_HASH,
+            "YTEST_AR47_TTYP",
+        ),
+        (
+            Kind::Ttyp,
+            TTYP_SDBP_JSON,
+            TTYP_SDBP_XML,
+            TTYP_SDBP_HASH,
+            "SDBP_T_ROOT",
+        ),
+    ];
+
+    for (kind, json, xml, hash, name) in cases {
+        let probe = passed_probe(FakeApi::new(fixture(json)));
+        let RfcRead::Read(source) = read_from_probe(probe, kind, name, "EN") else {
+            panic!("the passed probe is not a read");
+        };
+
+        assert_eq!(source.rows.join("\n") + "\n", xml);
+        assert_eq!(source.hash, hash);
+    }
+}
+
+#[test]
+fn the_table_type_read_sends_exactly_these_calls() {
+    let mut api = FakeApi::new(fixture(TTYP_AR47_JSON));
+    read_ttyp(&mut api, "YTEST_AR47_TTYP", "EN").expect("the table type read");
+
+    let text = |value: &str| TypedValue::Text(value.to_owned());
+    let empty = TypedValue::Table(Vec::new());
+
+    assert_eq!(
+        api.recorded,
+        vec![
+            Recorded::Call(TypedCall {
+                function: SYSTEM_INFO_FUNCTION.to_owned(),
+                inputs: Vec::new(),
+                outputs: vec![SYSTEM_INFO_STRUCTURE.to_owned()],
+            }),
+            Recorded::Describe(TTYP_FUNCTION.to_owned()),
+            Recorded::Call(TypedCall {
+                function: TTYP_FUNCTION.to_owned(),
+                inputs: vec![
+                    ("NAME".to_owned(), text("YTEST_AR47_TTYP")),
+                    ("STATE".to_owned(), text("A")),
+                    ("LANGU".to_owned(), text("E")),
+                    ("DD42V_TAB".to_owned(), empty.clone()),
+                    ("DD43V_TAB".to_owned(), empty),
+                ],
+                outputs: vec![
+                    "DD40V_WA".to_owned(),
+                    "GOTSTATE".to_owned(),
+                    "DD42V_TAB".to_owned(),
+                    "DD43V_TAB".to_owned(),
+                ],
+            }),
+        ]
+    );
+}
+
+#[test]
 fn the_domain_rows_and_hash_over_rfc_equal_the_fixture() {
     let mut api = FakeApi::new(fixture(DOMA_JSON));
     let source: DdicSource = read_doma(&mut api, "YTEST_AR47_DOMA", "EN").expect("the domain read");
@@ -545,7 +639,7 @@ fn an_unavailable_read_gives_a_reason_without_values() {
         Probe::Language,
         Probe::Apostrophe,
     ];
-    let objects: [(Reader, &str, &str, &str, &str, &str); 2] = [
+    let objects: [(Reader, &str, &str, &str, &str, &str); 3] = [
         (
             read_doma,
             DOMA_JSON,
@@ -560,6 +654,14 @@ fn an_unavailable_read_gives_a_reason_without_values() {
             TABL_FUNCTION,
             "P_DD02V_WA",
             "DD02V",
+            "DDTEXT",
+        ),
+        (
+            read_ttyp,
+            TTYP_AR47_JSON,
+            TTYP_FUNCTION,
+            "DD40V_WA",
+            "DD40V",
             "DDTEXT",
         ),
     ];
