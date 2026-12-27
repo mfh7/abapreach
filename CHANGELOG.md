@@ -90,6 +90,18 @@ internal repository where that implementation was developed. See the
   or `policy write: off`, and `capability deploy PROG: none (write: off)` for such a connection.
   In the tool list, the four simulate MCP tools follow `mcp_write`; the four executing tools need
   `mcp_write` `token` or `confirm` and `write` `on`.
+- `abapreach call FUNC <NAME>` describes a remote-enabled module (`--describe`), checks the
+  arguments and the active source (`--simulate [--plan <FILE>]`), or calls it once; it needs an RFC
+  connection and the SAP RFC library. `--args <FILE>` holds the JSON sections `IMPORTING`,
+  `CHANGING` and `TABLES`; `--rows` (1 to 100000, default 100) limits each result table. The call
+  is not a dry run and is never retried. See
+  [Call a function module](docs/getting-started.md#call-a-function-module).
+- The MCP tool `abap_call` takes `conn`, `name`, `describe`, `simulate`, `args` and `rows`. It is
+  listed with `abap_run` and `abap_aunit`, needs the exact `FUNC:NAME` on `mcp_run_allow`, and asks
+  the human to type the module name for every call; `describe` and `simulate` ask nobody. See
+  [MCP server](docs/mcp.md#mcp_run).
+- `mcp_run_allow` accepts `FUNC:NAME` entries for a function module name of at most 30 characters.
+  See [MCP server](docs/mcp.md#mcp_run).
 
 ### Changed
 - `check` checks an empty class include as the one comment line `*` and leaves the file on disk
@@ -115,6 +127,13 @@ internal repository where that implementation was developed. See the
   a class-pool include only when the fallback `DELETE REPORT ... STATE 'I'` fails too; when the
   fallback succeeds, only `REMOVED <include>: inactive version` is printed. A `--remains` plan
   made with 0.19.1 for `CLAS` rows must be simulated again; a plan for `PROG` rows stays valid.
+- On upgrade, every connection with an RFC connection whose `run` is `plan` (the default) or
+  `direct` gains `call`, `write: off` connections included (there with the question); `run: off`
+  refuses it.
+- A 0.19.1 or earlier binary stops at start on a configuration with a `FUNC:NAME` entry in
+  `mcp_run_allow`; 0.20.0 reads it.
+- A server with `mcp_run: confirm` lists `abap_call` after an upgrade; it admits no module until a
+  `FUNC:NAME` entry is added to `mcp_run_allow`.
 
 ## [0.19.1] - 2026-12-23
 

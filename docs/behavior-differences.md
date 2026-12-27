@@ -321,6 +321,18 @@ the run could not read live, such as a DDIC object or text pool in a folder expo
 source into each `SAP` file and its hash into the manifest, and adds no `pulled_at` field.
 Matrix: not exercised.
 
+### 21. `call FUNC` against the reference `rfc-call` (0.20.0)
+
+`call FUNC` accepts standard modules too; the reference `rfc-call` takes only names that start with
+`Z` or `Y`. It uses a plan file and `--simulate` instead of a dry run and `--yes`, so without
+`--simulate` the command does call. A productive client is refused. A required `TABLES` parameter
+must be given (`[]` for an empty table), where the reference checks only importing ones. A flat
+object is not read as `IMPORTING`. Names match exactly, while the reference ignores the case of
+parameter names. `--rows` defaults to 100 and takes 1 to 100000, with no 0 for all (the reference
+defaults to 50, where 0 means all). A table is a plain array of row objects, not the reference's
+`count` and `rows` object.
+Matrix: not exercised.
+
 ## `create PROG` grammar (0.15.0)
 
 The 0.15.0 grammar covers the create and delete cases of the reference test suite

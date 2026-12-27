@@ -396,12 +396,16 @@ The command line still allows these commands with `write: off`:
 - Reads of every other type, including `read TRAN`, which reads through data preview. If the
   preview is refused, the read stops instead of using a temporary class.
 - `export` and `drift` without `--runner`, which write nothing in SAP.
+- [`call`](#call-a-function-module) in every form: `--describe` and `--simulate` do not ask; every
+  real call asks on the terminal. Without a terminal it stops with exit 2 before any request.
 
 `run CLAS` and `aunit` stay under their own policies. They run code, and that code can change data.
+`call` asks on the terminal every time with `write: off`: a called module can change the system
+also with `write: off`.
 
 ADT HTTP and RFC SADT also check every ADT request. They refuse every request that is not an
 allowed read or the run of an existing class, including `LOCK`, `PUT`, `DELETE` and the run of a
-temporary runner class.
+temporary runner class. A confirmed `call` is an RFC function call, which this check does not stop.
 
 `doctor` prints `policy write: on` or `policy write: off`. For a connection with `write: off`, the
 deploy capability line is `capability deploy PROG: none (write: off)`.
@@ -2423,8 +2427,8 @@ print( |count: { lv_count }| ).
   of `A-Z`, `0-9` and `_`, and defaults to `YCL_ABAPREACH_RUN_`; a runner class is that prefix plus
   the eight generated characters (at most 30 characters).
 - The connection policy `run` decides how: `plan` (the default) needs the two steps above;
-  `direct` lets the CLI run without `--plan`; `off` refuses `run` (and `aunit`) on the CLI and in
-  MCP. See [MCP server: `mcp_run`](mcp.md#mcp_run) for the MCP opt-in.
+  `direct` lets the CLI run without `--plan`; `off` refuses `run`, `aunit` and `call` on the CLI and
+  in MCP. See [MCP server: `mcp_run`](mcp.md#mcp_run) for the MCP opt-in.
 - `--timeout <seconds>` (default 600, at most 3600) bounds the run request over ADT HTTP. The
   connect timeout stays at 45 s. The RFC library has no call timeout and no cancel, so `--timeout`
   on RFC is `STOP: --timeout is not supported over RFC` and an RFC run waits until SAP answers,
@@ -2484,6 +2488,99 @@ short text of a known dump (a report that sends a screen: `Screen output without
 on the 7.50 system, or on the ADT page of the 758 system
 `Sending of dynpro <program> <screen> not possible: No window system type specified`; seen live with
 an English logon language); any other 500 counts as `RUN_UNKNOWN`.
+
+## Call a function module
+
+`call` works with a remote-enabled function module over RFC: `--describe` prints its parameters,
+`--simulate` checks the arguments and the source, and the plain form calls it once. It needs an RFC
+connection and the SAP RFC library, and has no `--backend` option. `run: off` refuses every form.
+The three forms are:
+
+```sh
+abapreach call FUNC Z_EXAMPLE_FM --describe --conn DEV_100
+abapreach call FUNC Z_EXAMPLE_FM --args call.json --simulate --plan call.plan --conn DEV_100
+abapreach call FUNC Z_EXAMPLE_FM --args call.json --plan call.plan --rows 50 --conn DEV_100
+```
+
+Any remote-enabled module can be called, standard or custom. A productive client, or a client role
+that cannot be read, is `REJECTED`. `--simulate` and the call also need an active source. Under the
+default policy `run: plan`, `--simulate` needs `--plan` to write the plan file and the call needs
+that file. With `run: direct`, `--plan` is optional and is checked when given.
+
+`--describe` prints one line per parameter (section, name, type, length, decimals, optional or
+required for input parameters, `UNSUPPORTED: <reason>`) and one indented line per field.
+
+`--args` names a JSON file; without it the arguments are `{}`. The object holds the sections
+`IMPORTING`, `CHANGING` and `TABLES`:
+
+```json
+{
+  "IMPORTING": { "IV_KEY": "A1" },
+  "TABLES": { "ET_ITEMS": [] }
+}
+```
+
+A required parameter must be given, `TABLES` included; the message is `parameter <NAME> is
+required; an empty table is []`. Section, parameter and field names match exactly what `--describe`
+prints; another case is refused. Values are text or integers; write a fraction or exponent as text,
+and `true`, `false` and `null` are refused. `RAW` and `XSTRING` take hex text. A structure is an
+object and a table an array of objects with at most 100000 rows; a field left out is not set.
+Unknown sections, parameters and fields, a parameter in the wrong section, a repeated key and a
+value that is too long are refused. Scalars, flat structures and tables of flat structures are
+supported. A module with an exporting, changing or tables parameter of another type cannot be
+called; an unsupported importing parameter matters only when it is given.
+
+`--simulate` checks the arguments and the active source, calls no module, and prints
+`SIMULATED_OK call FUNC <NAME>`, `HASH` and `CLIENT <n> (not productive)`. It adds
+`plan -> <file>` only when `--plan` is given, so `run: direct --simulate` without `--plan` prints no
+plan line.
+
+The plan file binds the connection, client, module, source hash and the hash of the bytes of the
+`--args` file. Any byte change in that file, or adding or dropping `--args`, needs a new simulate.
+The plan holds no argument value, is replaced by the next simulate and is not used up by a call. A
+mismatch is a `STOP`: `plan does not match the arguments (<field>); simulate again` or `plan changed
+since simulate (source hash); simulate again`.
+
+The call sends the request once and never retries. It is not a dry run: ABAPReach calls the one
+module and sends no commit or rollback. The result is one JSON object with `EXPORTING`, `CHANGING`
+and `TABLES` (empty sections are left out); numbers are text and bytes are hex. On stderr it prints
+`W: call is not a dry run: what the module writes stays written`.
+
+`--rows` takes 1 to 100000 (default 100) and applies to each result table. The JSON is also held to
+1 MiB by dropping rows. Each cut prints `W: table <NAME>: <n> rows left out by the row limit` or
+`byte limit`; if still over the limit the command prints `ERROR` and `the module has run`. A result
+that holds a configured secret, rows cut by a limit included, gives `REJECTED: payload contains a
+configured secret; the module has run` and nothing of the result.
+
+An ABAP exception or runtime error gives `ERROR:` with the SAP text. A lost reply gives
+`RUN_UNKNOWN: the reply was lost; the code may have run`: check in SAP before calling again. A reply
+that arrived but whose result cannot be read (for example, a table over 100000 rows) is an `ERROR:`
+saying `the module has run and the result cannot be read`, not `RUN_UNKNOWN`; do not call again to
+read it. The module runs with the logon user's authorizations: `read_table_denied` does not cover
+`call`, and any remote-enabled module can be called, including `RFC_READ_TABLE` and
+`RFC_ABAP_INSTALL_AND_RUN`, which runs ABAP source given as an argument.
+
+Exit codes are 0 for `--describe`, `SIMULATED_OK` or a printed result; 1 for `REJECTED`, `ERROR` or
+`RUN_UNKNOWN`; 2 for `STOP`, including a bad arguments file or `--rows`; 130 for an interrupt. With
+`write: off`, every real call asks, for every module and under `run: plan` and `run: direct`; no
+flag skips the question. `--describe` and `--simulate` do not ask, and `write: on` does not ask.
+stdin and stderr must be a terminal, else the command stops with exit 2 before any request:
+`STOP: call on <id> asks before it calls and needs a terminal (policy write: off)`.
+
+The prompt shows the connection, SAP system and client, backend, logon user, module, source hash,
+the arguments text with a configured secret shown as `***` and hidden characters shown escaped,
+`the module can change the system, also with write: off` and `Call? [y/N]`. Only `y` or `yes` (any
+case) counts; anything else gives `REJECTED: call declined at the prompt; nothing was sent`, with
+exit 1. After a yes the source and the plan file are checked again; a change is a `STOP` without a
+call. The arguments sent are the bytes of the `--args` file as first read.
+
+While the call is in flight, the first Ctrl-C prints `I: run in progress on the server; waiting for
+the reply (Ctrl-C again to leave)` and waits. A successful result is printed and the exit is 130;
+an error keeps exit 1. Both add `I: interrupted; the call had finished before the reply was read`,
+except after `RUN_UNKNOWN`. A second Ctrl-C leaves at once with 130, and the module may keep
+running.
+
+`abap_call` is the MCP tool for the same operation; see [MCP server: `mcp_run`](mcp.md#mcp_run).
 
 ## Tested environment
 

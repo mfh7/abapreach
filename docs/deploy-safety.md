@@ -702,7 +702,7 @@ Safeguards, in the order they apply:
   stops when the arguments (name, parameters, variant, ALV options, snippet text), the source hash,
   `SUBC` or the package differ from it. The class also compares the active source hash of a report
   with the plan right before `SUBMIT`.
-- Policy: `run: off` refuses `run` on the CLI and in MCP; `direct` allows the CLI without a plan.
+- Policy: `run: off` refuses `run` and `call` on the CLI and in MCP; `direct` allows the CLI without a plan.
 - The run request is sent once. A lost reply is `RUN_UNKNOWN`, never a second request.
 - `run PROG` and `run SNIPPET` create a temporary runner class in `$TMP`, so a system or client that
   does not allow repository changes stops them with the reason before any request that changes
@@ -726,6 +726,42 @@ of the client only; it does not stop the code.
 `read_table_denied` and the other read policies do not apply inside a report or a snippet: the code
 reads with the authorizations of the logon user.
 
+## Call a function module
+
+`call FUNC` makes one typed RFC call to a remote-enabled function module. It is not a dry run:
+ABAPReach calls the one module and sends no commit or rollback. A called module can change the
+system also with `write: off`.
+
+- RFC only: `call` needs an RFC connection and the SAP RFC library, and has no `--backend`.
+  `run: off` refuses every form, `--describe` included. A productive client, or a client role that
+  cannot be read, is `REJECTED`. `--simulate` and the call need an active source.
+- Any remote-enabled module, standard or custom. `read_table_denied` does not cover `call` or
+  `abap_call`: `RFC_READ_TABLE` called this way can read a denied table. `RFC_ABAP_INSTALL_AND_RUN`,
+  which runs ABAP source given as an argument, can be called. Over MCP both points apply to a
+  module on `mcp_run_allow`.
+- Plan: under the default `run: plan`, `--simulate` needs `--plan` and so does the call; with
+  `run: direct`, `--plan` is optional and checked when given. The plan binds the connection, client,
+  module, active source hash and the hash of the bytes of the `--args` file; any change, adding or
+  dropping `--args` included, is a `STOP`.
+- One call, never retried. A lost reply is `RUN_UNKNOWN`; check in SAP before calling again. A reply
+  whose result cannot be read is an `ERROR` that says the module has run; do not call again to read
+  it. `--rows` (1 to 100000, default 100; `rows` in MCP) applies to each result table and the JSON
+  is held to 1 MiB by dropping rows, each cut with a `W:` line. A result that holds a configured
+  secret is `REJECTED`, nothing of it is shown, and the module has run.
+- Question: with `write: off`, every real call asks on the terminal, for every module and under
+  `run: plan` and `run: direct`; no flag skips it. Without a terminal it is a `STOP` before any
+  request. Only `y` or `yes` counts; after a yes the source and plan are checked again. `--describe`
+  and `--simulate` do not ask, and `write: on` does not ask.
+- MCP: `abap_call` is listed when `mcp_run: confirm` and `run` is not `off`; every module needs its
+  exact `FUNC:NAME` on `mcp_run_allow`. Every real call shows a form with every argument and asks
+  the human to type the module name; no setting waives it, and a client that cannot answer a form is
+  refused before any request. `describe` and `simulate` ask nobody. Simulate and call refuse a text
+  over 6000 characters, control or invisible characters, and a configured secret; nothing is cut or
+  cleaned, and nothing is called. After the yes the source is read again. `abap_call` takes the
+  single in-flight slot; the RFC call has no timeout or cancel.
+- Upgrade: every connection with an RFC connection whose `run` is `plan` (the default) or `direct`
+  gains `call`, `write: off` connections included (there with the question). `run: off` refuses it.
+
 ## Cancellation and SIGKILL
 
 - A write cancelled while it runs ends at its safe point with exit 130: unlock and nothing
@@ -746,7 +782,7 @@ reads with the authorizations of the logon user.
 
 | Result | Exit | Meaning |
 | :--- | :---: | :--- |
-| `ACTIVE`, `SIMULATED_OK`, `no changes` | 0 | done |
+| `ACTIVE`, `SIMULATED_OK`, `no changes`; `call` `--describe` lines or a result JSON | 0 | done |
 | `CREATE: ACTIVE`, `CREATE_SIM: SIMULATED_OK` | 0 | created, or simulated without a write |
 | `CREATE: TR <number>`, `WILL CREATE TR` | 0 | request confirmed by read-back, or simulated without a POST |
 | `CREATE: UNKNOWN` | 1 | request outcome uncertain; check SAP before rerunning |
@@ -759,7 +795,7 @@ reads with the authorizations of the logon user.
 | `STOP: ...` | 2 | input, configuration, or guard |
 | interrupt (Ctrl-C, or SIGTERM or SIGHUP on Unix) | 130 | a deploy that holds the lock releases it first, and exits 1 if the release fails; an interrupt after the activation started reports the real result; SIGKILL is not caught; see [Cancellation and SIGKILL](#cancellation-and-sigkill) and [Trace files and interrupts](getting-started.md#trace-files-and-interrupts) |
 | `run CLAS` reply; `run PROG` and `run SNIPPET`: CLI stderr ends in `RAN` | 0 | code ran and answered |
-| `RUN_FAILED`, `RUN_UNKNOWN` | 1 | the code ended in a runtime error or an exception, or the reply was lost; see [Run](#run) |
+| `RUN_FAILED`, `RUN_UNKNOWN`; `call` `ERROR` | 1 | the code ended in a runtime error or an exception, or the reply was lost; see [Run](#run) and [Call a function module](#call-a-function-module) |
 | `SNIPPET_ERROR: line <n>: ...` | 2 | the snippet does not compile; nothing ran |
 
 Exit code 3 is not used by this release.
