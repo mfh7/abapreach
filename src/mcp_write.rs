@@ -26,7 +26,7 @@ use crate::mcp_read::{
     required, status_token,
 };
 use crate::object::{
-    check_create, check_create_extension, check_deploy_options, check_deploy_source,
+    check_create, check_create_extension, check_deploy_options, check_deploy_source, check_request,
 };
 use crate::operation::create::{CreateInput, CreateProg};
 use crate::operation::delete::{self, Context, DeleteBackend, DeleteReport, Plan, sha256_hex};
@@ -805,7 +805,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
     }
 
     /// `abap_simulate` of a message class: the CLI report over the live class, with the local
-    /// option rules of the file and no plan_token.
+    /// option rules of the file, and a plan_token of a passed simulate whose backend can deploy.
     fn msag_simulate(
         &mut self,
         connection: Connection,
@@ -816,7 +816,6 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         for key in [
             "edits",
             "base",
-            "tr",
             "include",
             "fugr",
             "main",
@@ -836,6 +835,12 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         let name = msag::prepare(None, None, None, None, &name)?;
         let source = required(arguments, "source")?;
         let file = msag_plan::parse_file(source, &name)?;
+        let tr = optional(arguments, "tr")?;
+        if let Some(tr) = tr
+            && let Err(reason) = check_request(tr)
+        {
+            return Err(reason);
+        }
         let cancel = session.cancel();
 
         Self::proceed(&deadline, &cancel, self.limits)?;
@@ -845,7 +850,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             cancel: cancel.clone(),
             opened: None,
         };
-        let exit =
+        let (exit, pass) =
             msag_simulate::simulate_mcp(&connection, &mut factories, None, &name, &file, None);
 
         drop(factories);
@@ -855,8 +860,31 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         }
 
         let status = msag_status(&exit);
+        let fields = bind([
+            ("type", Some("MSAG".to_owned())),
+            ("name", Some(name.clone())),
+            ("source_sha256", Some(sha256_hex(source))),
+            ("tr", tr.map(str::to_ascii_uppercase)),
+        ]);
+        let ticket = Ticket::new(Operation::Deploy, connection.id.clone(), fields);
+        let issue = pass.filter(|pass| pass.note.is_none()).map(|pass| {
+            let mut listing = vec![format!(
+                "messages: added {}, changed {}, deleted {}",
+                pass.plan.added.len(),
+                pass.plan.changed.len(),
+                pass.plan.deleted.len()
+            )];
+            listing.extend(pass.lines);
 
-        Ok(self.finish(&connection, &exit, status, None, json!({}), false, None))
+            Ticket {
+                backend: Some(pass.backend),
+                base: Some(pass.live_hash),
+                listing,
+                ..ticket
+            }
+        });
+
+        Ok(self.finish(&connection, &exit, status, issue, json!({}), false, None))
     }
 
     fn create(
@@ -2108,6 +2136,23 @@ pub fn confirmation_summary_with(
 
         if let Some(main) = ticket.fields.get("main").or(ticket.main.as_ref()) {
             lines.push(format!("main: {}", sanitize(main, SUMMARY_LINE)));
+        }
+
+        if !ticket.listing.is_empty() {
+            lines.extend(
+                ticket
+                    .listing
+                    .iter()
+                    .take(SUMMARY_OBJECT_LINES)
+                    .map(|line| sanitize(line, SUMMARY_LINE)),
+            );
+
+            if ticket.listing.len() > SUMMARY_OBJECT_LINES {
+                lines.push(format!(
+                    "... {} more lines omitted",
+                    ticket.listing.len() - SUMMARY_OBJECT_LINES
+                ));
+            }
         }
     }
 

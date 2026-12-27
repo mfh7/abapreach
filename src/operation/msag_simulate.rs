@@ -59,7 +59,7 @@ pub fn simulate(
     file: &ParsedFile,
     base: Option<&str>,
 ) -> Exit {
-    run_operation(connection, factories, backend, name, file, base, false)
+    run_operation(connection, factories, backend, name, file, base, false).0
 }
 
 /// The MCP simulate: [`simulate`] plus the secret guard on the raw description and message texts
@@ -71,7 +71,7 @@ pub(crate) fn simulate_mcp(
     name: &str,
     file: &ParsedFile,
     base: Option<&str>,
-) -> Exit {
+) -> (Exit, Option<Pass>) {
     run_operation(connection, factories, backend, name, file, base, true)
 }
 
@@ -83,7 +83,7 @@ fn run_operation(
     file: &ParsedFile,
     base: Option<&str>,
     guard_secrets: bool,
-) -> Exit {
+) -> (Exit, Option<Pass>) {
     first_session(
         SimulateMsag,
         connection,
@@ -94,7 +94,6 @@ fn run_operation(
         base,
         guard_secrets,
     )
-    .0
 }
 
 #[allow(clippy::too_many_arguments)]

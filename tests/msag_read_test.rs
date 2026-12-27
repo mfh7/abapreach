@@ -8,7 +8,9 @@ use abapreach::backend::BackendKind;
 use abapreach::config::{Config, ConfigPaths, Connection};
 use abapreach::mcp::{ToolHandler, ToolResult, holds_slot, tool_list};
 use abapreach::mcp_read::ReadTools;
-use abapreach::mcp_write::{Limits, McpTools, TokenGate};
+use abapreach::mcp_write::{
+    Limits, McpTools, Operation, Ticket, TokenGate, WriteGate, confirmation_summary,
+};
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::msag::{dokil_select, render};
 use abapreach::operation::msag_deploy::deploy;
@@ -17,6 +19,7 @@ use abapreach::operation::msag_simulate::simulate;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -203,6 +206,13 @@ impl Rig {
         .with_limits(limits);
         tools.call(name, arguments.as_object().unwrap())
     }
+    fn write_with_gate(&mut self, gate: RecordingGate, name: &str, arguments: Value) -> ToolResult {
+        let mut tools = McpTools::new(
+            ReadTools::new(self.config(), self.env.clone(), &mut self.fake),
+            gate,
+        );
+        tools.call(name, arguments.as_object().unwrap())
+    }
     fn out(&self) -> PathBuf {
         self.dir.path().join("zmsg.msag.xml")
     }
@@ -347,6 +357,26 @@ fn parsed(master: &str, description: &str, rows: &[(&str, &str)]) -> ParsedFile 
 }
 fn connect(rig: &Rig) -> Connection {
     rig.config().resolve("DEV_100", &rig.env).unwrap()
+}
+fn sha256(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[derive(Clone, Default)]
+struct RecordingGate(Rc<RefCell<Vec<Ticket>>>);
+
+impl WriteGate for RecordingGate {
+    fn issue(&mut self, ticket: Ticket) -> Option<String> {
+        self.0.borrow_mut().push(ticket);
+        Some("tok-1".to_owned())
+    }
+
+    fn admit(&mut self, _: &str, _: &Ticket) -> Result<Ticket, String> {
+        Err("no deploy in this test".to_owned())
+    }
 }
 fn simulate_http(
     rig: &mut Rig,
@@ -1868,7 +1898,7 @@ fn over_stateless_http_thirteen_statements_pass() {
 }
 
 #[test]
-fn abap_simulate_msag_gives_the_cli_report_without_a_plan_token() {
+fn abap_simulate_msag_gives_the_cli_report_and_a_plan_token() {
     let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "false"));
     let file = msag_xml("ZMSG", "DE", &[("001", "New")]);
     let mut cli_rig = make_rig(r#"{"mcp_write":"token"}"#);
@@ -1896,18 +1926,157 @@ fn abap_simulate_msag_gives_the_cli_report_without_a_plan_token() {
     rig.adt_replies(replies);
     let result = rig.write(
         "abap_simulate",
-        json!({"conn": "DEV_100", "type": "MSAG", "name": "zmsg", "source": file}),
+        json!({
+            "conn": "DEV_100", "type": "MSAG", "name": "zmsg", "source": file, "tr": TR,
+        }),
     );
     assert!(!result.is_error, "{}", result.text);
     assert_eq!(result.structured["output"], cli.stdout);
     assert_eq!(result.structured["status"], "SIMULATED_OK");
-    assert!(result.structured.get("plan_token").is_none());
+    let token = result.structured["plan_token"]
+        .as_str()
+        .expect("a plan_token");
+    assert!(!token.is_empty());
+    assert!(
+        result.text.ends_with(&format!("plan_token {token}")),
+        "{}",
+        result.text
+    );
     assert!(
         result.structured["output"]
             .as_str()
             .unwrap()
             .ends_with("SIMULATED_OK")
     );
+}
+
+#[test]
+fn abap_simulate_msag_gives_no_plan_token_when_a_deploy_cannot_follow() {
+    // A refused number.
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "true"));
+    let file = msag_xml("ZMSG", "DE", &[("001", "New")]);
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.adt(ok(&live));
+    let mut replies = vec![ok(&live)];
+    replies.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
+    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    replies.extend(statement("DOKIL", dokil_rows(&[("ZMSG001", "E", "A", "")])));
+    rig.adt_replies(replies);
+    let result = rig.write(
+        "abap_simulate",
+        json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": file}),
+    );
+    assert!(result.is_error, "{}", result.text);
+    assert_eq!(result.structured["status"], "REJECTED");
+    assert!(result.structured.get("plan_token").is_none());
+
+    // No changes.
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Same", "false"));
+    let file = msag_xml("ZMSG", "DE", &[("001", "Same")]);
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.adt(ok(&live));
+    rig.adt_replies(vec![ok(&live)]);
+    let result = rig.write(
+        "abap_simulate",
+        json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": file}),
+    );
+    assert!(!result.is_error, "{}", result.text);
+    assert!(result.structured["status"].is_null());
+    assert_eq!(result.structured["output"], "no changes");
+    assert!(result.structured.get("plan_token").is_none());
+
+    // Stateless ADT HTTP without an RFC connection: the pass carries a note.
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "false"));
+    let file = msag_xml("ZMSG", "DE", &[("001", "New")]);
+    let mut rig = make_rig_rfc(r#"{"mcp_write":"token"}"#, false);
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    let mut replies = vec![ok(&live)];
+    replies.extend(lookup_ok_for_one());
+    rig.adt_replies_stateful(replies, Some(false));
+    let result = rig.write(
+        "abap_simulate",
+        json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": file}),
+    );
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.structured["status"], "SIMULATED_OK");
+    assert!(result.text.contains(NOTE_NO_RFC), "{}", result.text);
+    assert!(result.structured.get("plan_token").is_none());
+}
+
+#[test]
+fn abap_simulate_msag_refuses_an_invalid_tr_before_connect() {
+    let source = msag_xml("ZMSG", "DE", &[]);
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    let result = rig.write(
+        "abap_simulate",
+        json!({
+            "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": source,
+            "tr": "DEVK 900001",
+        }),
+    );
+    assert!(result.is_error, "{}", result.text);
+    assert_eq!(result.text, "STOP: invalid --tr: DEVK 900001");
+    assert!(rig.none_opened());
+}
+
+#[test]
+fn a_msag_ticket_binds_the_call_and_its_confirmation_lists_the_change() {
+    let messages = format!(
+        "{}{}",
+        flagged("001", "Old", "false"),
+        flagged("002", "Gone", "false")
+    );
+    let live = reply_xml("ZMSG", "DE", "DE", &messages);
+    let source = msag_xml("ZMSG", "DE", &[("001", "New"), ("003", "New3")]);
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.adt(ok(&live));
+    let mut replies = vec![ok(&live)];
+    replies.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
+    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
+    replies.extend(statement(
+        "DOKIL",
+        empty(&["OBJECT", "LANGU", "DOKSTATE", "SELFDEF"]),
+    ));
+    replies.extend(statement(
+        "DOKIL",
+        empty(&["OBJECT", "ID", "LANGU", "DOKSTATE", "SELFDEF"]),
+    ));
+    rig.adt_replies(replies);
+    let gate = RecordingGate::default();
+    let result = rig.write_with_gate(
+        gate.clone(),
+        "abap_simulate",
+        json!({
+            "conn": "DEV_100", "type": "MSAG", "name": "zmsg", "source": source.clone(),
+            "tr": "devk900001",
+        }),
+    );
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.structured["plan_token"], "tok-1");
+
+    let issued = gate.0.borrow();
+    assert_eq!(issued.len(), 1);
+    let ticket = &issued[0];
+    assert_eq!(ticket.operation, Operation::Deploy);
+    assert_eq!(ticket.conn, "DEV_100");
+    assert_eq!(
+        ticket.fields,
+        BTreeMap::from([
+            ("type".to_owned(), "MSAG".to_owned()),
+            ("name".to_owned(), "ZMSG".to_owned()),
+            ("source_sha256".to_owned(), sha256(&source)),
+            ("tr".to_owned(), TR.to_owned()),
+        ])
+    );
+    assert_eq!(ticket.backend, Some(BackendKind::AdtHttp));
+    assert_eq!(ticket.base.as_deref(), Some(rendered(&live).hash.as_str()));
+
+    let summary = confirmation_summary(&connect(&rig), ticket);
+    assert!(
+        summary.contains("messages: added 1, changed 1, deleted 1"),
+        "{summary}"
+    );
+    assert!(summary.contains(r#"deleted 002: "Gone""#), "{summary}");
 }
 
 #[test]
@@ -2004,7 +2173,6 @@ fn abap_simulate_msag_refuses_each_foreign_argument_before_connect() {
     let cases: Vec<(&str, Option<Value>)> = vec![
         ("edits", Some(json!([{"old": "a", "new": "b"}]))),
         ("base", Some(json!("abc"))),
-        ("tr", Some(json!("ZREQ"))),
         ("include", Some(json!("CCIMP"))),
         ("fugr", Some(json!("ZFG"))),
         ("main", Some(json!("ZPROG"))),

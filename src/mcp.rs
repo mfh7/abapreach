@@ -1308,7 +1308,7 @@ fn build_tools(
         tools.extend([
             write_tool(
                 "abap_simulate",
-                "Simulate a source or XML deploy, or an edits deploy (diff and checks). For DTEL, DOMA, TABL, TTYP and TEXT it creates and deletes a temporary class in $TMP (no definition is written); a TEXT simulate takes no tr. Issues a plan_token only if the simulation is OK. For MSAG it reads T100, T100U and DOKIL, saves nothing, creates no temporary class and issues no plan_token yet.",
+                "Simulate a source or XML deploy, or an edits deploy (diff and checks). For DTEL, DOMA, TABL, TTYP and TEXT it creates and deletes a temporary class in $TMP (no definition is written); a TEXT simulate takes no tr. Issues a plan_token only if the simulation is OK. For MSAG it reads T100, T100U and DOKIL, saves nothing, creates no temporary class; a passed MSAG simulate issues a `plan_token` that binds `tr`; `abap_deploy` does not take MSAG yet.",
                 simulate_properties.clone(),
                 &["conn", "type", "name"],
             ),
