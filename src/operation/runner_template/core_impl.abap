@@ -178,6 +178,8 @@
       WHEN `READ` OR `SIMULATE` OR `DEPLOY` OR `CREATE_SIM` OR `CREATE` OR `DELETE_SIM` OR `DELETE`
         OR `RUN_PROG` OR `RUN_SNIPPET`.
         rv_ok = abap_true.
+      WHEN `MSAG`.
+        rv_ok = abap_true.
       WHEN OTHERS.
         mo_out->write( |The payload has no valid mode| ).
     ENDCASE.
@@ -214,9 +216,12 @@
           APPEND ls_pair-pvalue TO mt_params.
         WHEN `XML`.
           APPEND ls_pair-pvalue TO mt_xml.
+        WHEN `MSG`.
+          " Repeated message rows stay in mt_pairs for the MSAG template.
+          CONTINUE.
         WHEN `FORMAT` OR `NONCE` OR `MODE` OR `TYPE` OR `NAME` OR `PACKAGE` OR `TR` OR `BASE`
           OR `PLAN` OR `REPORT` OR `TEXT` OR `XMLROWS` OR `USER` OR `EXPIRES` OR `MAXBYTES`
-          OR `VARIANT` OR `ALV` OR `ALVCOLS` OR `OWNER`.
+          OR `VARIANT` OR `ALV` OR `ALVCOLS` OR `OWNER` OR `LANG`.
           IF line_exists( lt_seen[ table_line = ls_pair-pname ] ).
             reject( `A payload value is repeated` ).
             RETURN.
@@ -239,6 +244,10 @@
     ENDIF.
     IF mv_mode = `RUN_PROG` OR mv_mode = `RUN_SNIPPET`.
       rv_ok = check_run_values( ).
+      RETURN.
+    ENDIF.
+    IF mv_mode = `MSAG`.
+      rv_ok = abap_true.
       RETURN.
     ENDIF.
     mv_type = value_of( `TYPE` ).

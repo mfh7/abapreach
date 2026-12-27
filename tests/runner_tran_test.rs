@@ -13,7 +13,7 @@ const NONCE: &str = "0123456789ABCDEF0123456789ABCDEF";
 const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// The pinned hash of the `TRAN` template: a template line that changes is a deliberate act.
-const PINNED: &str = "c69c77272c08ac218b821f93c74e3a811c15da29b704b2f8637530120649bdae";
+const PINNED: &str = "5edb6ce56539e7ba2cdc0126c62720b0200535515b12fdb8ea25045376cf9c0f";
 
 /// The text of one method of the `TRAN` part, from `METHOD` to `ENDMETHOD.`.
 fn body(method: &str) -> String {

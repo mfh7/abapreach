@@ -117,7 +117,14 @@ pub static SNIPPET_TEMPLATE: TypeTemplate = TypeTemplate {
     methods: include_str!("runner_template/snippet_impl.abap"),
 };
 
-pub static TEMPLATES: [&TypeTemplate; 8] = [
+/// The `MSAG` template: `MODE=MSAG` writes the text of each existing message of a message class.
+pub static MSAG_TEMPLATE: TypeTemplate = TypeTemplate {
+    name: "MSAG",
+    declarations: include_str!("runner_template/msag_decl.abap"),
+    methods: include_str!("runner_template/msag_impl.abap"),
+};
+
+pub static TEMPLATES: [&TypeTemplate; 9] = [
     &CORE_ONLY,
     &TRAN_TEMPLATE,
     &DTEL_TEMPLATE,
@@ -126,6 +133,7 @@ pub static TEMPLATES: [&TypeTemplate; 8] = [
     &TTYP_TEMPLATE,
     &RUN_PROG_TEMPLATE,
     &SNIPPET_TEMPLATE,
+    &MSAG_TEMPLATE,
 ];
 
 /// The one line of the `SNIPPET` template that the snippet replaces. It is a comment, so the

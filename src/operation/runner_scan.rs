@@ -39,15 +39,19 @@ pub const ALLOWED_FUNCTIONS: &[&str] = &[
 /// UTF-8 for the output protocol, `CL_ABAP_MESSAGE_DIGEST` gives the SHA-256 of a live
 /// definition (the plan hash of `TRAN`), `CL_ABAP_TYPEDESCR` and `CL_ABAP_STRUCTDESCR` list the
 /// components of a DDIC structure so that a failed proof names the first difference, and
-/// `CX_ROOT` catches an unexpected exception; all are proven live in Task 12A.
+/// `CX_ROOT` catches an unexpected exception; those are proven live in Task 12A.
+/// `CL_ADT_MESSAGE_CLASS_API` and `IF_ADT_MC_RES_CONTROLLER` are not proven live: the probe of
+/// D-1069 used them on release 758, and 740 and 750 stay unproven.
 pub const ALLOWED_CLASSES: &[&str] = &[
     "CL_ABAP_CONV_IN_CE",
     "CL_ABAP_CONV_OUT_CE",
     "CL_ABAP_MESSAGE_DIGEST",
     "CL_ABAP_STRUCTDESCR",
     "CL_ABAP_TYPEDESCR",
+    "CL_ADT_MESSAGE_CLASS_API",
     "CL_HTTP_UTILITY",
     "CX_ROOT",
+    "IF_ADT_MC_RES_CONTROLLER",
     "IF_OO_ADT_CLASSRUN",
     "IF_OO_ADT_CLASSRUN_OUT",
     "IF_OO_ADT_INTRNL_CLASSRUN",

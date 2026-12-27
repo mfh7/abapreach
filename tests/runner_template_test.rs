@@ -19,75 +19,83 @@ const NONCE: &str = "0123456789ABCDEF0123456789ABCDEF";
 const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// One pinned hash per shipped template: adding or changing a template line is a deliberate act.
-const PINNED: [(&str, &str); 8] = [
+const PINNED: [(&str, &str); 9] = [
     (
         "CORE",
-        "1568bcae7a59c065ac25fb10f7e0b378435867974362db27aa754cceca8f5e85",
+        "82318eb70331eccb868a9b136c99f9632e88e70e21886ef4ef2d96dad4e39644",
     ),
     (
         "TRAN",
-        "c69c77272c08ac218b821f93c74e3a811c15da29b704b2f8637530120649bdae",
+        "5edb6ce56539e7ba2cdc0126c62720b0200535515b12fdb8ea25045376cf9c0f",
     ),
     (
         "DTEL",
-        "9a079f2a85fcf72fdfab2ef4c6ae6d9844890e0b5f5a5a9e7f0d8cd69974dc24",
+        "ab757d43f9420eacdbe825e863e1e84992ced8c89d6842eae4ba4f6dc5775a61",
     ),
     (
         "DOMA",
-        "9a079f2a85fcf72fdfab2ef4c6ae6d9844890e0b5f5a5a9e7f0d8cd69974dc24",
+        "ab757d43f9420eacdbe825e863e1e84992ced8c89d6842eae4ba4f6dc5775a61",
     ),
     (
         "TABL",
-        "9a079f2a85fcf72fdfab2ef4c6ae6d9844890e0b5f5a5a9e7f0d8cd69974dc24",
+        "ab757d43f9420eacdbe825e863e1e84992ced8c89d6842eae4ba4f6dc5775a61",
     ),
     (
         "TTYP",
-        "9a079f2a85fcf72fdfab2ef4c6ae6d9844890e0b5f5a5a9e7f0d8cd69974dc24",
+        "ab757d43f9420eacdbe825e863e1e84992ced8c89d6842eae4ba4f6dc5775a61",
     ),
     (
         "RUN_PROG",
-        "135ede992fbfe9a4bb978adf12deeb07e96f97160228dcfb9f918d7cae8edb83",
+        "4ff748edaccb82a23b4b137fc4881aedde7846e7d47eafe567afece4fb4f644a",
     ),
     (
         "SNIPPET",
-        "c8a1956fc49b295fbaea9744ca0252bc5affdc5f6fa68a76f03d86509e4d309a",
+        "86866d6df9aff474dfcdd0dd76cc9cec66b05fd7be4f68ffd0d8ef6000a0797e",
+    ),
+    (
+        "MSAG",
+        "e85a44ba7bd69ca513844ee0c020750c1e57b75e184ecf0eef7f4f1a6a68fbfb",
     ),
 ];
 
 /// The generated source of every template for `NAME` and `payload()`. The 0.16.0 values moved with
 /// 0.17.0, which added the run-mode lines to the shared core.
-const GENERATED: [(&str, &str); 8] = [
+const GENERATED: [(&str, &str); 9] = [
     (
         "CORE",
-        "9fc2b9595a1f15afa350e48a1d27f89cf63bb6632e6a18d1bdd86b870604b2f5",
+        "b70d2ba32b01d98543ae3def46f706bb66e60a1498e483470fd7f3415792ed14",
     ),
     (
         "TRAN",
-        "85071af4cc2d87b44ef703ddd1a24120c6e5dbadee52b43ac9abb9323aba6c8a",
+        "babf2bca7825a8041c4f32a116a0b251bb897c1b5dc08daab87a0852c53f0847",
     ),
     (
         "DTEL",
-        "8de34014569e861f9ab12d7865cc5c85a77e40a081216656c8d813d972a55076",
+        "8cb33ee95102304e192d35b4f01a01816554ef277c2578a345647ecfd8e7b52d",
     ),
     (
         "DOMA",
-        "8de34014569e861f9ab12d7865cc5c85a77e40a081216656c8d813d972a55076",
+        "8cb33ee95102304e192d35b4f01a01816554ef277c2578a345647ecfd8e7b52d",
     ),
     (
         "TABL",
-        "8de34014569e861f9ab12d7865cc5c85a77e40a081216656c8d813d972a55076",
+        "8cb33ee95102304e192d35b4f01a01816554ef277c2578a345647ecfd8e7b52d",
     ),
     (
         "TTYP",
-        "8de34014569e861f9ab12d7865cc5c85a77e40a081216656c8d813d972a55076",
+        "8cb33ee95102304e192d35b4f01a01816554ef277c2578a345647ecfd8e7b52d",
     ),
     (
         "RUN_PROG",
-        "920ab5eaf7faf0bb4f50524d1f6078f1af5693760bacecf8a93b1d992c8b7d72",
+        "536a1942da7cf840f912517a6721c7dbaa2faacb4de0581f506022b13a29b083",
     ),
     (
         "SNIPPET",
-        "e1c6588a56fb1186b196b6967f2e6814ce1ab710d54a3386927ea7e37518709a",
+        "a98a798311724df8884204f1c1432925c7d71f1398ab7ce2e2a3ed78011d9297",
+    ),
+    (
+        "MSAG",
+        "dcba9fd89d8cac89b3079bbdb31c36e8d1f2003fdcd5f553a278e50fe811f5f9",
     ),
 ];
 
@@ -1058,4 +1066,213 @@ fn the_out_type_changes_exactly_the_one_declaration_line_and_still_scans() {
 fn the_scanner_allow_lists_both_out_interfaces() {
     assert!(ALLOWED_CLASSES.contains(&"IF_OO_ADT_INTRNL_CLASSRUN"));
     assert!(ALLOWED_CLASSES.contains(&"IF_OO_ADT_CLASSRUN_OUT"));
+}
+
+// ---- the MSAG template ---------------------------------------------------------------------------
+
+fn msag_body(method: &str) -> String {
+    use abapreach::operation::runner_template::MSAG_TEMPLATE;
+
+    let start = format!("  METHOD {method}.");
+    let lines: Vec<&str> = MSAG_TEMPLATE
+        .methods
+        .lines()
+        .skip_while(|line| *line != start)
+        .take_while(|line| *line != "  ENDMETHOD.")
+        .collect();
+
+    assert!(!lines.is_empty(), "method {method} is not implemented");
+
+    lines.join("\n")
+}
+
+fn msag_in_order(text: &str, needles: &[&str]) {
+    let mut from = 0;
+
+    for needle in needles {
+        match text[from..].find(needle) {
+            Some(at) => from += at + needle.len(),
+            None => panic!("{needle:?} is missing or out of order in:\n{text}"),
+        }
+    }
+}
+
+#[test]
+fn the_msag_template_checks_user_and_expiry_and_calls_update_message_once_per_message_without_the_flag_switch()
+ {
+    use abapreach::operation::runner_template::MSAG_TEMPLATE;
+
+    let run_type = msag_body("run_type");
+
+    msag_in_order(
+        &run_type,
+        &[
+            "CASE mv_mode.",
+            "WHEN `MSAG`.",
+            "msag_run( )",
+            "WHEN OTHERS.",
+            "reject(",
+        ],
+    );
+
+    let check = msag_body("msag_check");
+
+    msag_in_order(
+        &check,
+        &[
+            "mv_user = value_of( `USER` )",
+            "mv_expires = value_of( `EXPIRES` )",
+            "`[_#$&@./0-9A-Z-]{1,12}`",
+            "`[0-9]{14}`",
+            "GET TIME STAMP FIELD lv_now",
+            "lv_limit = CONV timestamp( mv_expires )",
+            "to_upper( CONV string( sy-uname ) )",
+            "lv_now > lv_limit",
+            "reject(",
+        ],
+    );
+    assert!(
+        check.contains("mv_user <> to_upper( CONV string( sy-uname ) )"),
+        "a foreign user is rejected"
+    );
+
+    let write = msag_body("msag_write");
+
+    msag_in_order(
+        &write,
+        &[
+            "LOOP AT mt_msgs INTO DATA(ls_msg).",
+            "ls_message-message_no = ls_msg-number.",
+            "ls_message-text = ls_msg-text.",
+            "APPEND ls_message TO lt_message.",
+            "IF lv_trkorr IS INITIAL.",
+            "cl_adt_message_class_api=>update_message(",
+            "ELSE.",
+            "cl_adt_message_class_api=>update_message(",
+            "iv_transport_request = lv_trkorr",
+            "IF lv_ok = abap_false.",
+            "data_line( |{ ls_msg-number } failed| )",
+            "IF lv_done = 0.",
+            "finish( `REJECTED` )",
+            "finish( `PARTIAL` )",
+            "data_line( |{ ls_msg-number } done| )",
+            "lv_done = lv_done + 1.",
+            "finish( `ACTIVE` )",
+        ],
+    );
+    assert!(
+        !MSAG_TEMPLATE.methods.contains("iv_update_u_tab"),
+        "the flag switch is never passed"
+    );
+    assert!(
+        !MSAG_TEMPLATE.methods.contains("corrno") && !MSAG_TEMPLATE.methods.contains("lock_handle"),
+        "the row carries only the number and the text"
+    );
+    assert_eq!(
+        MSAG_TEMPLATE
+            .methods
+            .matches("cl_adt_message_class_api=>update_message(")
+            .count(),
+        2,
+        "one call without a request and one with it"
+    );
+}
+
+#[test]
+fn the_msag_template_holds_the_name_language_package_and_request_patterns_before_the_call() {
+    use abapreach::operation::runner_template::MSAG_TEMPLATE;
+
+    let check = msag_body("msag_check");
+
+    msag_in_order(
+        &check,
+        &[
+            "mv_name = value_of( `NAME` )",
+            "mv_lang = value_of( `LANG` )",
+            "mv_package = value_of( `PACKAGE` )",
+            "mv_tr = value_of( `TR` )",
+            "`[Y-Z][_0-9A-Z]{0,19}`",
+            "`[0-9A-Z]`",
+            "`[0-9A-Z$/_]{1,30}`",
+            "IF mv_tr IS NOT INITIAL.",
+            "`[0-9A-Z]{1,20}`",
+            "IF sy-langu <> mv_lang.",
+            "check_transport( mv_package )",
+            "rv_ok = abap_true.",
+        ],
+    );
+    assert!(
+        !check.contains("update_message"),
+        "no call before the checks"
+    );
+    assert!(
+        MSAG_TEMPLATE
+            .methods
+            .matches("check_transport( mv_package )")
+            .count()
+            == 1,
+        "the transport check runs once"
+    );
+
+    let run = msag_body("msag_run");
+
+    msag_in_order(
+        &run,
+        &["IF msag_check( ) = abap_false.", "RETURN.", "msag_write( )"],
+    );
+
+    // The write guard runs for every mode except READ, so MSAG takes it in the shared main.
+    let core = template_lines(&CORE_ONLY).join("\n");
+    assert!(core.contains("IF guard_system( ) = abap_false."));
+    assert!(core.contains("IF mv_mode = `READ`."));
+}
+
+#[test]
+fn the_msag_template_checks_every_message_row_before_the_first_call() {
+    use abapreach::operation::runner_template::MSAG_TEMPLATE;
+
+    let check = msag_body("msag_check");
+
+    msag_in_order(
+        &check,
+        &[
+            "lv_breaks = cl_abap_conv_in_ce=>uccp( '2028' ) && cl_abap_conv_in_ce=>uccp( '2029' ).",
+            "LOOP AT mt_pairs INTO DATA(ls_pair) WHERE pname = `MSG`.",
+            "lv_split = find( val = lv_row sub = `=` )",
+            "lv_text = substring( val = lv_row off = lv_split + 1 )",
+            "`[0-9]{3}`",
+            "line_exists( lt_seen[ table_line = lv_number ] )",
+            "lv_text IS INITIAL",
+            "`[[:cntrl:]]`",
+            "lv_text CA lv_breaks",
+            "strlen( lv_text ) > 73",
+            "APPEND VALUE #( number = lv_number text = lv_text ) TO mt_msgs.",
+            "IF mt_msgs IS INITIAL.",
+            "reject(",
+        ],
+    );
+    assert!(
+        !check.contains("update_message"),
+        "no call during the checks"
+    );
+
+    let run = msag_body("msag_run");
+
+    msag_in_order(&run, &["msag_check( )", "msag_write( )"]);
+
+    let write = msag_body("msag_write");
+    let first_check = MSAG_TEMPLATE
+        .methods
+        .find("LOOP AT mt_pairs INTO DATA(ls_pair) WHERE pname = `MSG`.")
+        .expect("the row loop");
+    let first_call = MSAG_TEMPLATE
+        .methods
+        .find("cl_adt_message_class_api=>update_message(")
+        .expect("the call");
+
+    assert!(
+        first_check < first_call,
+        "every row is checked before any call"
+    );
+    assert!(write.contains("cl_adt_message_class_api=>update_message("));
 }
