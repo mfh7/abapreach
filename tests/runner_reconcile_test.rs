@@ -410,6 +410,17 @@ fn a_state_that_moves_is_read_again_until_two_reads_agree() {
 }
 
 #[test]
+fn a_clock_already_past_give_up_still_reads_until_two_agree() {
+    let now = Rc::new(Cell::new(secs(200)));
+    let mut clock = FakeClock::new(&now);
+    let mut script = vec!["a", "b", "b"].into_iter();
+    let result = stable_state(&mut clock, &|| false, || script.next().unwrap());
+
+    assert_eq!(result, Stable::Settled("b"));
+    assert_eq!(clock.waits, [FIRST_WAIT, READ_INTERVAL, READ_INTERVAL]);
+}
+
+#[test]
 fn a_state_that_never_settles_is_given_up_at_120_seconds() {
     let now = Rc::new(Cell::new(Duration::ZERO));
     let mut clock = FakeClock::new(&now);

@@ -41,6 +41,7 @@ pub mod msag_put;
 pub mod msag_report;
 pub mod msag_route;
 pub mod msag_simulate;
+pub mod msag_wait;
 pub mod package;
 pub mod payload;
 pub mod ping;

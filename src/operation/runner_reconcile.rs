@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 pub const FIRST_WAIT: Duration = Duration::from_secs(20);
 /// The time between two reads.
 pub const READ_INTERVAL: Duration = Duration::from_secs(10);
-/// The wait ends without a verdict at this time (above the HTTP timeout of about 73 s).
+/// The limit of a wait, counted from its start (above the 60 s that ADT HTTP allows per request).
+/// It is checked only after a read that does not settle the wait, the first one included, so a wait
+/// can end, and can still settle, later than this.
 pub const GIVE_UP: Duration = Duration::from_secs(120);
 
 const ADVICE: &str = "check with read before retrying";
@@ -330,7 +332,8 @@ impl ReadRun {
 pub trait Clock {
     /// Waits `duration`, or returns `false` at once when `abort` is true.
     fn wait(&mut self, duration: Duration, abort: &dyn Fn() -> bool) -> bool;
-    /// The time since the reconciliation began.
+    /// The time since the clock was created. A wait counts its 120 s from the value it reads at
+    /// the start of the wait.
     fn elapsed(&self) -> Duration;
 }
 
@@ -382,19 +385,23 @@ impl Clock for SystemClock {
 pub enum Stable<T> {
     /// Two reads in a row were identical.
     Settled(T),
-    /// No two reads agreed by [`GIVE_UP`].
+    /// A read that did not settle the wait returned 120 s or more after the start of the wait.
     GaveUp,
     /// `abort` was true.
     Skipped,
 }
 
-/// Waits [`FIRST_WAIT`], then reads every [`READ_INTERVAL`] until two reads in a row are
-/// identical, and gives up when the clock reaches [`GIVE_UP`].
+/// Waits [`FIRST_WAIT`], then reads every [`READ_INTERVAL`] until two reads in a row are identical.
+/// It gives up when a read that does not settle the wait, the first one included, returns
+/// [`GIVE_UP`] or more after the start of this wait. A wait or a read can run past that limit, and
+/// a read that equals the read before settles even then.
 pub fn stable_state<T: PartialEq>(
     clock: &mut dyn Clock,
     abort: &dyn Fn() -> bool,
     mut read: impl FnMut() -> T,
 ) -> Stable<T> {
+    let started = clock.elapsed();
+
     if !clock.wait(FIRST_WAIT, abort) {
         return Stable::Skipped;
     }
@@ -414,7 +421,7 @@ pub fn stable_state<T: PartialEq>(
 
         previous = Some(current);
 
-        if clock.elapsed() >= GIVE_UP {
+        if clock.elapsed().saturating_sub(started) >= GIVE_UP {
             return Stable::GaveUp;
         }
 
