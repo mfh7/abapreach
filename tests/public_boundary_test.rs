@@ -1,7 +1,7 @@
 //! The boundary of the public product. The custom function module and the private extension crate
 //! are not part of it, so nothing public may name them; the generic function-call layer is, but only
-//! the transport, the extension module, the locks and call operations and the two factory files
-//! may name it.
+//! the transport, the extension module, the locks, call, DDIC reader and job operations and the two
+//! factory files may name it.
 //!
 //! The forbidden strings are spelled out of pieces, so this file needs no exception of its own.
 
@@ -200,9 +200,9 @@ fn the_token_and_identifier_checks_find_what_they_should() {
 
 // ---- the function-call layer -------------------------------------------------------------------
 
-/// Only the RFC transport, the extension module, the locks, call and DDIC reader operations and
-/// the two factory files may name the generic function-call layer; in the factory files it is the
-/// factory methods and their forwarders, so they never call it.
+/// Only the RFC transport, the extension module, the locks, call, DDIC reader and job operations
+/// and the two factory files may name the generic function-call layer; in the factory files it is
+/// the factory methods and their forwarders, so they never call it.
 #[test]
 fn only_the_transport_the_extension_module_and_the_factories_name_the_function_layer() {
     let named = ["FunctionApi", "call_function", "describe_function"];
@@ -211,6 +211,7 @@ fn only_the_transport_the_extension_module_and_the_factories_name_the_function_l
         "src/operation/locks.rs",
         "src/operation/call.rs",
         "src/operation/ddic_reader.rs",
+        "src/operation/job.rs",
         "src/app.rs",
         "src/mcp_write.rs",
     ];

@@ -29,6 +29,7 @@ mod func_source;
 pub mod gate;
 pub mod inactive;
 pub mod include;
+pub mod job;
 pub mod language;
 pub mod locks;
 pub mod manifest;
