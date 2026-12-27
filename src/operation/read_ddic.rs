@@ -1,6 +1,6 @@
-//! `read` of a `DTEL`, `DOMA`, `TABL`, or `TTYP`: a CLI `DOMA` or `TABL` read uses the RFC reader
-//! of `ddic_reader` when it can, and every other read goes through the temporary runner class
-//! (M6 Task 18).
+//! `read` of a `DTEL`, `DOMA`, `TABL`, or `TTYP`: an eligible CLI `DOMA` or `TABL` read uses the
+//! RFC reader of `ddic_reader` when it can, and falls back to the temporary runner class unless a
+//! write guard refuses the class; every other read goes through the class (M6 Task 18).
 //!
 //! One run of the runner cycle (`runner.rs`) in mode `READ`: the class is generated from the
 //! constant DDIC template and one encoded payload that holds the object and the nonce, and the run
@@ -99,14 +99,26 @@ pub fn read(
     )
 }
 
+/// Where a CLI read goes when the RFC reader is unavailable.
+pub(crate) enum Fallback<'a> {
+    /// No guard: today's read through the temporary class.
+    Class,
+    /// `--no-write`: the NOTE, then today's STOP, exit 2.
+    NoWrite,
+    /// A `write: off` connection: the NOTE, then the policy STOP, exit 2.
+    WriteOff(&'a str),
+}
+
 /// The CLI entry of a DDIC `read`: a `DOMA` or `TABL` read on a connection with `rfc`, when
-/// `--backend` is not `ADT`, tries the RFC reader first and falls back to the temporary class with
-/// a NOTE. Every other read is today's class read.
+/// `--backend` is not `ADT`, tries the RFC reader first. A guard does not stop it before the
+/// reader; when the reader answers, the read is done without a class. Every other read is today's
+/// class read.
 pub(crate) fn read_cli(
     connection: &Connection,
     explicit: Option<BackendKind>,
     request: &DdicRead<'_>,
     factories: &mut dyn Factories,
+    fallback: Fallback<'_>,
 ) -> Exit {
     if !uses_rfc_reader(request.kind, connection, explicit) {
         return read(connection, explicit, request, factories);
@@ -126,19 +138,46 @@ pub(crate) fn read_cli(
             stderr: format!("ERROR: {error}"),
         },
         RfcRead::Unavailable(reason) => {
-            let mut exit = read(connection, explicit, request, factories);
             let note = format!(
                 "NOTE: read {} over RFC is not available ({reason}); using the temporary class",
                 request.kind.token()
             );
 
-            exit.stderr = if exit.stderr.is_empty() {
-                note
-            } else {
-                format!("{note}\n{}", exit.stderr)
-            };
+            match fallback {
+                Fallback::Class => {
+                    let mut exit = read(connection, explicit, request, factories);
 
-            exit
+                    exit.stderr = if exit.stderr.is_empty() {
+                        note
+                    } else {
+                        format!("{note}\n{}", exit.stderr)
+                    };
+
+                    exit
+                }
+                Fallback::NoWrite => {
+                    let stopped = stop(format!(
+                        "read {} needs a temporary class in $TMP, which --no-write refuses",
+                        request.kind.token()
+                    ));
+
+                    Exit {
+                        stderr: format!("{note}\n{}", stopped.stderr),
+                        ..stopped
+                    }
+                }
+                Fallback::WriteOff(conn) => {
+                    let stopped = stop(crate::app::write_off_refusal_text(
+                        conn,
+                        &format!("read {}", request.kind.token()),
+                    ));
+
+                    Exit {
+                        stderr: format!("{note}\n{}", stopped.stderr),
+                        ..stopped
+                    }
+                }
+            }
         }
         RfcRead::Read(source) => {
             write_rfc_read(connection, explicit, request, factories, &name, source)
@@ -146,7 +185,11 @@ pub(crate) fn read_cli(
     }
 }
 
-fn uses_rfc_reader(kind: Kind, connection: &Connection, explicit: Option<BackendKind>) -> bool {
+pub(crate) fn uses_rfc_reader(
+    kind: Kind,
+    connection: &Connection,
+    explicit: Option<BackendKind>,
+) -> bool {
     matches!(kind, Kind::Doma | Kind::Tabl)
         && connection.rfc.is_some()
         && explicit != Some(BackendKind::AdtHttp)

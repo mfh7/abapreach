@@ -1349,9 +1349,25 @@ pub(crate) fn write_off_refusal_text(connection: &str, command: &str) -> String 
     format!("{command} is refused for {connection} (policy write: off)")
 }
 
-/// The command name a connection with `write: off` refuses before any connection, or `None`
-/// when the command sends no repository write. The match names every `Command` variant: a new
-/// command must be classified here to compile.
+/// Whether `command` is the CLI `read` the RFC reader takes: a `DOMA` or `TABL` read on a
+/// connection with `rfc` and without `--backend adt`.
+fn eligible_rfc_read(command: &Command, connection: &Connection) -> bool {
+    let Command::Read {
+        kind: TypeArg::Runner(kind),
+        backend,
+        ..
+    } = command
+    else {
+        return false;
+    };
+
+    read_ddic::uses_rfc_reader(*kind, connection, backend.map(backend_kind))
+}
+
+/// The command name a connection with `write: off` refuses, or `None` when the command sends no
+/// repository write. A CLI `read` of DOMA or TABL over RFC is the one exception: it reaches the
+/// reader first, and `read_ddic::read_cli` refuses it only when the reader is unavailable. The
+/// match names every `Command` variant: a new command must be classified here to compile.
 fn write_off_refusal(command: &Command) -> Option<String> {
     match command {
         Command::Deploy {
@@ -1437,8 +1453,11 @@ fn execute(
     }
 
     // A connection with `write: off` refuses every command that would send a repository write
-    // before any connection and before its argument rules.
+    // before any connection and before its argument rules. The CLI `read` of DOMA or TABL over
+    // RFC is the exception: it reaches the reader first, and `read_cli` applies the refusal only
+    // when the reader is unavailable.
     if connection.policies.write == WritePolicy::Off
+        && !eligible_rfc_read(&command, connection)
         && let Some(refused) = write_off_refusal(&command)
     {
         return stop(write_off_refusal_text(&connection.id, &refused));
@@ -2411,7 +2430,10 @@ fn execute(
                         );
                     }
 
-                    if no_write && checked.is_ok() {
+                    let eligible_rfc =
+                        read_ddic::uses_rfc_reader(kind, connection, backend.map(backend_kind));
+
+                    if no_write && !eligible_rfc && checked.is_ok() {
                         return stop(format!(
                             "read {} needs a temporary class in $TMP, which --no-write refuses",
                             kind.token()
@@ -2419,6 +2441,13 @@ fn execute(
                     }
 
                     if kind != Kind::Tran && checked.is_ok() {
+                        let fallback = if connection.policies.write == WritePolicy::Off {
+                            read_ddic::Fallback::WriteOff(&connection.id)
+                        } else if no_write {
+                            read_ddic::Fallback::NoWrite
+                        } else {
+                            read_ddic::Fallback::Class
+                        };
                         let request = DdicRead {
                             kind,
                             name: &name,
@@ -2432,6 +2461,7 @@ fn execute(
                             backend.map(backend_kind),
                             &request,
                             factories,
+                            fallback,
                         );
                     }
 

@@ -528,7 +528,12 @@ fn env_in(directory: &Path) -> BTreeMap<String, String> {
         r#"{"systemId":"QAS","clients":["100"],"#,
         r#""rfc":{"ashost":"example.com","sysnr":"02"}},"#,
         r#"{"systemId":"DEV","id":"DEV_NORFC","host":"example.com","port":443,"#,
-        r#""clients":["100"]}]}"#,
+        r#""clients":["100"]},"#,
+        r#"{"systemId":"DEV","id":"DEV_NORFC_OFF","host":"example.com","port":443,"#,
+        r#""clients":["100"],"policies":{"write":"off"}},"#,
+        r#"{"systemId":"DEV","id":"DEV_OFF","host":"example.com","port":443,"#,
+        r#""clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"},"#,
+        r#""policies":{"write":"off"}}]}"#,
     );
 
     fs::write(directory.join("connections.json"), config).unwrap();
@@ -544,6 +549,10 @@ fn env_in(directory: &Path) -> BTreeMap<String, String> {
         ("QAS_100_PASS".to_owned(), "secret-pw".to_owned()),
         ("DEV_NORFC_100_USER".to_owned(), "user".to_owned()),
         ("DEV_NORFC_100_PASS".to_owned(), "secret-pw".to_owned()),
+        ("DEV_NORFC_OFF_100_USER".to_owned(), "user".to_owned()),
+        ("DEV_NORFC_OFF_100_PASS".to_owned(), "secret-pw".to_owned()),
+        ("DEV_OFF_100_USER".to_owned(), "user".to_owned()),
+        ("DEV_OFF_100_PASS".to_owned(), "secret-pw".to_owned()),
     ])
 }
 
@@ -1060,6 +1069,95 @@ fn a_refused_logon_opens_nothing_more() {
     assert_eq!(&done.trace.events.borrow()[..], ["ping"]);
 }
 
+/// The three write guard cases of a CLI read: `--no-write`, a `write: off` connection, and both.
+const GUARDS: [(&str, &str, &[&str]); 3] = [
+    ("--no-write", "DEV_100", &["--no-write"]),
+    ("write: off", "DEV_OFF_100", &[]),
+    ("both", "DEV_OFF_100", &["--no-write"]),
+];
+
+#[test]
+fn no_write_and_write_off_read_over_rfc_without_a_class() {
+    let (rows, hash) = rfc_fixture(Kind::Doma, "ZDOMA");
+    let xml = format!("{}\n", rows.join("\n"));
+
+    for (label, conn, extra) in GUARDS {
+        let mut case = Case::new("DOMA", "zdoma", no_class());
+
+        case.conn = conn;
+        case.extra = extra.to_vec();
+        case.ping = Some(Ok(()));
+
+        let done = case.go();
+        let out = done.out.display();
+        let expected = format!("{} lines -> {}\npackage $TMP\nhash {hash}", rows.len(), out);
+
+        assert_eq!(done.exit.code, 0, "{label}: {}", done.exit.stderr);
+        assert_eq!(done.exit.stderr, "", "{label}");
+        assert_eq!(done.trace.asked.borrow().as_slice(), ["ZDOMA"], "{label}");
+        assert_eq!(done.file().as_deref(), Some(xml.as_str()), "{label}");
+        assert_eq!(done.exit.stdout, expected, "{label}");
+        assert_eq!((done.creates(), done.sap.borrow().posts), (0, 0), "{label}");
+        assert_clean(&done);
+    }
+}
+
+#[test]
+fn no_write_and_write_off_stop_when_the_reader_is_unavailable() {
+    let note = "NOTE: read TABL over RFC is not available (the RFC logon failed); \
+                using the temporary class";
+
+    for (label, conn, extra) in GUARDS {
+        let mut case = Case::new("TABL", "ZTABL", no_class());
+
+        case.conn = conn;
+        case.extra = extra.to_vec();
+        case.ping = Some(Err(TransportError::PreSendConnectivity(
+            "no route".to_owned(),
+        )));
+
+        let done = case.go();
+        let stopped = if label == "--no-write" {
+            "STOP: read TABL needs a temporary class in $TMP, which --no-write refuses"
+        } else {
+            "STOP: read TABL is refused for DEV_OFF_100 (policy write: off)"
+        };
+
+        assert_eq!(done.exit.code, 2, "{label}: {}", done.exit.stderr);
+        assert_eq!(done.exit.stderr, format!("{note}\n{stopped}"), "{label}");
+        assert_eq!(done.exit.stdout, "", "{label}");
+        assert!(done.file().is_none(), "{label}");
+        assert_eq!(done.creates(), 0, "{label}");
+        assert_eq!((done.adt_opens, done.rfc_opens), (0, 0), "{label}");
+        assert_eq!(&done.trace.events.borrow()[..], ["ping"], "{label}");
+        assert_clean(&done);
+    }
+}
+
+#[test]
+fn no_write_and_write_off_open_nothing_more_after_a_refused_logon() {
+    for (label, conn, extra) in GUARDS {
+        let mut case = Case::new("DOMA", "ZDOMA", no_class());
+
+        case.conn = conn;
+        case.extra = extra.to_vec();
+        case.ping = Some(Err(TransportError::Authorization("HTTP 401".to_owned())));
+
+        let done = case.go();
+
+        assert_eq!(done.exit.code, 1, "{label}");
+        assert_eq!(
+            done.exit.stderr, "ERROR: authorization failed: HTTP 401",
+            "{label}"
+        );
+        assert_eq!(done.exit.stdout, "", "{label}");
+        assert!(done.file().is_none() && done.creates() == 0, "{label}");
+        assert_eq!((done.adt_opens, done.rfc_opens), (0, 0), "{label}");
+        assert_eq!(&done.trace.events.borrow()[..], ["ping"], "{label}");
+        assert_clean(&done);
+    }
+}
+
 #[test]
 fn a_pinned_adt_backend_or_no_rfc_reads_as_today() {
     let (kind, xml, name, hash) = FIXTURES[2];
@@ -1087,22 +1185,42 @@ fn a_pinned_adt_backend_or_no_rfc_reads_as_today() {
         assert!(events.iter().all(|event| *event != "ping"), "{label}");
     }
 
-    let directory = tempfile::tempdir().unwrap();
-    let out = directory.path().join("out.xml");
-    let mut args: Vec<String> = "abapreach read TABL ZTABL --no-write --conn DEV_100"
-        .split(' ')
-        .map(str::to_owned)
-        .collect();
-    args.insert(4, out.display().to_string());
-    let exit = run(args, env_in(directory.path()), &mut NoTransport);
+    let pins = [
+        (
+            "no rfc, write off",
+            vec!["--conn", "DEV_NORFC_OFF_100"],
+            "STOP: read TABL is refused for DEV_NORFC_OFF_100 (policy write: off)",
+        ),
+        (
+            "pinned adt, write off",
+            vec!["--backend", "adt", "--conn", "DEV_OFF_100"],
+            "STOP: read TABL is refused for DEV_OFF_100 (policy write: off)",
+        ),
+        (
+            "pinned adt, no-write",
+            vec!["--backend", "adt", "--no-write", "--conn", "DEV_100"],
+            "STOP: read TABL needs a temporary class in $TMP, which --no-write refuses",
+        ),
+    ];
 
-    assert_eq!(exit.code, 2);
-    assert_eq!(
-        exit.stderr,
-        "STOP: read TABL needs a temporary class in $TMP, which --no-write refuses"
-    );
-    assert_eq!(exit.stdout, "");
-    assert!(!out.exists());
+    for (label, extra, expected) in pins {
+        let directory = tempfile::tempdir().unwrap();
+        let out = directory.path().join("out.xml");
+        let mut args: Vec<String> = ["abapreach", "read", "TABL", "ZTABL"]
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .collect();
+
+        args.push(out.display().to_string());
+        args.extend(extra.iter().map(|argument| (*argument).to_owned()));
+
+        let exit = run(args, env_in(directory.path()), &mut NoTransport);
+
+        assert_eq!(exit.code, 2, "{label}");
+        assert_eq!(exit.stderr, expected, "{label}");
+        assert_eq!(exit.stdout, "", "{label}");
+        assert!(!out.exists(), "{label}");
+    }
 }
 
 // ---- the file rules ---------------------------------------------------------------------------------
