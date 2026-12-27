@@ -1,0 +1,1 @@
+<?xml version="1.0" encoding="utf-8"?><atc:customizing xmlns:atc="http://www.sap.com/adt/atc"><properties><property name="ciCheckFlavour" value="true"/><property name="systemCheckVariant" value="DEFAULT"/><property name="isCCSTunnelEnabled" value="false"/></properties></atc:customizing>
