@@ -1980,7 +1980,8 @@ fn the_tool_list_offers_the_type_and_the_option_where_the_hook_says() {
         );
     }
 
-    // A read and a simulate never list the extension type; MSAG is built in for those two alone.
+    // A read, a simulate and a deploy never list the extension type; MSAG is built in for those
+    // three alone.
     assert_eq!(
         find("abap_read_source")["inputSchema"]["properties"]["type"]["enum"],
         json!([
@@ -1996,7 +1997,7 @@ fn the_tool_list_offers_the_type_and_the_option_where_the_hook_says() {
     assert_eq!(
         find("abap_deploy")["inputSchema"]["properties"]["type"]["enum"],
         json!([
-            "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"
+            "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT", "MSAG"
         ])
     );
 

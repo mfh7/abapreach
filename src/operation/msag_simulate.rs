@@ -5,7 +5,7 @@ use crate::adt::MessageClass;
 use crate::app::{Attempt, Exit, Factories, exit_of, preview_error_attempt, stop};
 use crate::backend::{BackendKind, OperationKind, OperationKind::SimulateMsag};
 use crate::config::Connection;
-use crate::domain::Outcome;
+use crate::domain::{Origin, Outcome};
 use crate::hash::BASE_FORM;
 use crate::operation::dictionary::PreviewError;
 use crate::operation::msag::{holds_raw_secret, master_session, render};
@@ -84,6 +84,11 @@ fn run_operation(
     base: Option<&str>,
     guard_secrets: bool,
 ) -> (Exit, Option<Pass>) {
+    let origin = if guard_secrets {
+        Origin::Mcp
+    } else {
+        Origin::Cli
+    };
     first_session(
         SimulateMsag,
         connection,
@@ -92,7 +97,7 @@ fn run_operation(
         name,
         file,
         base,
-        guard_secrets,
+        origin,
     )
 }
 
@@ -105,7 +110,7 @@ pub(crate) fn first_session(
     name: &str,
     file: &ParsedFile,
     base: Option<&str>,
-    guard: bool,
+    origin: Origin,
 ) -> (Exit, Option<Pass>) {
     let upper = name.to_ascii_uppercase();
 
@@ -129,7 +134,7 @@ pub(crate) fn first_session(
             conn,
             factories,
             name,
-            |t, c, m, on| match check_session(t, c, name, file, base, backend, conn, guard, on) {
+            |t, c, m, on| match check_session(t, c, name, file, base, backend, conn, origin, on) {
                 Checked::Finished(a) => a,
                 Checked::Report { lines, code, note } => output(lines, code).noted(note),
                 Checked::RerunOverRfc => {
@@ -194,10 +199,10 @@ pub(crate) fn check_session(
     base: Option<&str>,
     backend: Option<BackendKind>,
     connection: &Connection,
-    guard_secrets: bool,
+    origin: Origin,
     live_backend: BackendKind,
 ) -> Checked {
-    if guard_secrets {
+    if origin == Origin::Mcp {
         let live = std::iter::once(class.description.as_str()).chain(
             class
                 .messages
@@ -224,10 +229,14 @@ pub(crate) fn check_session(
     if let Some(base) = base
         && !base.eq_ignore_ascii_case(&live.hash)
     {
-        return Checked::Finished(preview_error_attempt(PreviewError::Refused(format!(
-            "live changed: live hash {} != --base {base} ({BASE_FORM})",
-            live.hash
-        ))));
+        let message = match origin {
+            Origin::Cli => format!(
+                "live changed: live hash {} != --base {base} ({BASE_FORM})",
+                live.hash
+            ),
+            Origin::Mcp => "live changed since your read: base does not match".to_owned(),
+        };
+        return Checked::Finished(preview_error_attempt(PreviewError::Refused(message)));
     }
     let plan = match plan(file, class) {
         Ok(plan) => plan,

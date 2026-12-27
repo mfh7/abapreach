@@ -355,8 +355,8 @@ fn the_tool_schemas_carry_the_m5_arguments() {
         );
     }
 
-    // A read and a simulate offer the source types, the DDIC and transaction types, TEXT and
-    // MSAG; a deploy offers the same without MSAG.
+    // A read, a simulate and a deploy offer the source types, the DDIC and transaction types,
+    // TEXT and MSAG.
     assert_eq!(
         find("abap_read_source")["inputSchema"]["properties"]["type"]["enum"],
         json!([
@@ -372,7 +372,7 @@ fn the_tool_schemas_carry_the_m5_arguments() {
     assert_eq!(
         find("abap_deploy")["inputSchema"]["properties"]["type"]["enum"],
         json!([
-            "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"
+            "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT", "MSAG"
         ])
     );
 

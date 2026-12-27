@@ -557,17 +557,14 @@ fn the_schemas_name_the_new_types_the_arguments_and_the_footprint() {
     let find = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
     let types = |name: &str| find(name)["inputSchema"]["properties"]["type"]["enum"].clone();
     let source = json!([
-        "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"
-    ]);
-    let read_source = json!([
         "PROG", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT", "MSAG"
     ]);
     let create = json!([
         "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN", "TEXT"
     ]);
 
-    assert_eq!(types("abap_read_source"), read_source);
-    assert_eq!(types("abap_simulate"), read_source);
+    assert_eq!(types("abap_read_source"), source);
+    assert_eq!(types("abap_simulate"), source);
     assert_eq!(types("abap_deploy"), source);
 
     for name in ["abap_create_simulate", "abap_create"] {

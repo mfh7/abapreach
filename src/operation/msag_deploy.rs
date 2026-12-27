@@ -2,6 +2,7 @@ use crate::adt::{MessageClass, parse_message_class};
 use crate::app::{Exit, Factories, append_note, end_session, preview_error_attempt};
 use crate::backend::{BackendKind, Failure, OperationKind::DeployMsag};
 use crate::config::Connection;
+use crate::domain::Origin;
 use crate::object::check_request;
 use crate::operation::deploy::{
     INTERRUPT_EXIT_CODE, LOCK_ACCEPT, LockInfo, NO_REQUEST, encode_lock_handle, parse_lock,
@@ -35,6 +36,33 @@ pub fn deploy(
     base: Option<&str>,
     tr: Option<&str>,
 ) -> Exit {
+    run_deploy(conn, factories, backend, name, file, base, tr, Origin::Cli)
+}
+
+/// The MCP deploy: [`deploy`] with the secret guard on and the MCP base text.
+pub(crate) fn deploy_mcp(
+    conn: &Connection,
+    factories: &mut dyn Factories,
+    backend: Option<BackendKind>,
+    name: &str,
+    file: &ParsedFile,
+    base: Option<&str>,
+    tr: Option<&str>,
+) -> Exit {
+    run_deploy(conn, factories, backend, name, file, base, tr, Origin::Mcp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_deploy(
+    conn: &Connection,
+    factories: &mut dyn Factories,
+    backend: Option<BackendKind>,
+    name: &str,
+    file: &ParsedFile,
+    base: Option<&str>,
+    tr: Option<&str>,
+    origin: Origin,
+) -> Exit {
     if let Some(tr) = tr
         && let Err(reason) = check_request(tr)
     {
@@ -46,7 +74,7 @@ pub fn deploy(
     }
     let cancel = factories.cancel();
     let (exit, pass) = first_session(
-        DeployMsag, conn, factories, backend, name, file, base, false,
+        DeployMsag, conn, factories, backend, name, file, base, origin,
     );
     let Some(pass) = pass else { return exit };
     let head = exit.stderr;

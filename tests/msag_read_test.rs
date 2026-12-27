@@ -213,6 +213,26 @@ impl Rig {
         );
         tools.call(name, arguments.as_object().unwrap())
     }
+    fn simulate_then_deploy(
+        &mut self,
+        arguments: Value,
+        edit: impl FnOnce(&mut Value),
+    ) -> (ToolResult, ToolResult) {
+        let mut tools = McpTools::new(
+            ReadTools::new(self.config(), self.env.clone(), &mut self.fake),
+            TokenGate::new(),
+        );
+        let first = tools.call("abap_simulate", arguments.as_object().unwrap());
+        let token = first.structured["plan_token"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let mut deploy = arguments;
+        deploy["plan_token"] = json!(token);
+        edit(&mut deploy);
+        let second = tools.call("abap_deploy", deploy.as_object().unwrap());
+        (first, second)
+    }
     fn out(&self) -> PathBuf {
         self.dir.path().join("zmsg.msag.xml")
     }
@@ -507,6 +527,32 @@ fn assert_exit(exit: &Exit, code: i32, stderr: &str) {
 }
 fn has(calls: &[Request], part: &str) -> bool {
     calls.iter().any(|call| call.uri.contains(part))
+}
+fn simulate_replies(rig: &mut Rig, live: &str) {
+    rig.adt(ok(live));
+    let mut replies = vec![ok(live)];
+    replies.extend(lookup_ok_for_one());
+    rig.adt_replies(replies);
+}
+#[allow(clippy::too_many_arguments)]
+fn deploy_replies(
+    rig: &mut Rig,
+    live: &str,
+    lock: Reply,
+    request: Option<Reply>,
+    put: Reply,
+    back: Reply,
+    proof: Vec<Reply>,
+) {
+    rig.adt(ok(live));
+    let mut replies = vec![ok(live)];
+    replies.extend(lookup_ok_for_one());
+    rig.adt_replies(replies);
+    rig.adt_replies(b_write_replies(lock, live, put, back));
+    if let Some(request) = request {
+        rig.adt(request);
+    }
+    rig.adt_replies(proof);
 }
 fn many_live(count: usize) -> String {
     let messages: String = (0..count)
@@ -1165,7 +1211,6 @@ fn msag_is_refused_by_every_other_command_and_write_tool() {
         rig.write(tool, a)
     };
     for (tool, extra) in [
-        ("abap_deploy", json!({"source": "x", "plan_token": "t"})),
         ("abap_create_simulate", json!({"text": "t"})),
         ("abap_create", json!({"text": "t", "plan_token": "t"})),
         ("abap_delete_simulate", json!({"objects": ["MSAG:ZMSG"]})),
@@ -2231,19 +2276,181 @@ fn abap_simulate_msag_refuses_a_bad_name_or_file_before_connect() {
 }
 
 #[test]
-fn abap_deploy_msag_stops_before_connect_and_before_the_token() {
+fn abap_deploy_msag_writes_the_class_with_the_token_of_the_simulate() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let file = msag_xml("ZMSG", "EN", &[("001", "New")]);
     let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
-    let source = msag_xml("ZMSG", "DE", &[]);
-    let result = rig.write(
-        "abap_deploy",
-        json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": source}),
+    simulate_replies(&mut rig, &live);
+    deploy_replies(
+        &mut rig,
+        &live,
+        lock_reply("h1", false, TR),
+        Some(open_request(TR, "D", "user")),
+        ok(""),
+        ok(&updated),
+        proof_steps(
+            e070_rows(&[(TR, "")]),
+            e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+        ),
     );
-    assert!(result.is_error);
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": file, "tr": TR,
+    });
+    let (simulated, deployed) = rig.simulate_then_deploy(arguments, |_| {});
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert!(simulated.structured["plan_token"].is_string());
+    assert!(!deployed.is_error, "{}", deployed.text);
+    assert_eq!(deployed.structured["status"], "ACTIVE");
+    assert!(deployed.text.contains("ACTIVE"), "{}", deployed.text);
+    assert!(
+        deployed
+            .text
+            .contains(&format!("hash {}", rendered(&updated).hash)),
+        "{}",
+        deployed.text
+    );
+    let calls = logged(&rig);
+    let puts: Vec<&Request> = calls.iter().filter(|call| call.method == "PUT").collect();
+    assert_eq!(puts.len(), 1, "{calls:?}");
+    assert!(
+        puts[0].uri.ends_with(&format!("&corrNr={TR}")),
+        "{}",
+        puts[0].uri
+    );
+}
+
+#[test]
+fn abap_deploy_msag_refuses_a_token_for_other_arguments_before_connect() {
+    let live = class_with_package("Old");
+    let file = msag_xml("ZMSG", "EN", &[("001", "New")]);
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": file, "tr": TR,
+    });
+    for (key, value) in [
+        ("source", json!(msag_xml("ZMSG", "EN", &[("001", "Other")]))),
+        ("tr", json!("DEVK900002")),
+    ] {
+        let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+        simulate_replies(&mut rig, &live);
+        let (simulated, deployed) = rig.simulate_then_deploy(arguments.clone(), |a| {
+            a[key] = value.clone();
+        });
+        assert!(!simulated.is_error, "{key}: {}", simulated.text);
+        assert!(deployed.is_error, "{key}: {}", deployed.text);
+        assert!(
+            deployed.text.contains("does not match this call"),
+            "{key}: {}",
+            deployed.text
+        );
+        assert_eq!(rig.fake.log.adt.borrow().len(), 2, "{key}");
+        assert!(rig.fake.log.rfc.borrow().is_empty(), "{key}");
+    }
+}
+
+#[test]
+fn abap_deploy_msag_answers_a_stale_base_without_a_hash() {
+    let live = class_with_package("Old");
+    let changed = class_with_package("New");
+    let file = msag_xml("ZMSG", "EN", &[("001", "New")]);
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    simulate_replies(&mut rig, &live);
+    rig.adt(ok(&changed));
+    rig.adt(ok(&changed));
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": file,
+    });
+    let (simulated, deployed) = rig.simulate_then_deploy(arguments, |_| {});
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert!(deployed.is_error, "{}", deployed.text);
     assert_eq!(
-        result.text,
-        "STOP: deploy for message classes is not available yet; use abap_simulate"
+        deployed.text,
+        "STOP: live changed since your read: base does not match"
     );
-    assert!(rig.none_opened());
+    assert!(!deployed.text.contains(&rendered(&live).hash));
+    assert!(!deployed.text.contains(&rendered(&changed).hash));
+    assert!(!has(&logged(&rig), "_action=LOCK"));
+    assert!(!logged(&rig).iter().any(|call| call.method == "PUT"));
+}
+
+#[test]
+fn abap_deploy_msag_answers_a_secret_with_secret_rejected_and_no_lock() {
+    let live = class_with_package("Old");
+    let secret = class_with_package("secret-pw");
+    let file = msag_xml("ZMSG", "EN", &[("001", "New")]);
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    simulate_replies(&mut rig, &live);
+    rig.adt(ok(&secret));
+    rig.adt(ok(&secret));
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": file,
+    });
+    let (simulated, deployed) = rig.simulate_then_deploy(arguments, |_| {});
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert!(deployed.is_error, "{}", deployed.text);
+    assert_eq!(deployed.text, SECRET_REJECTED);
+    assert_eq!(deployed.structured, json!({"message": SECRET_REJECTED}));
+    assert!(!has(&logged(&rig), "_action=LOCK"));
+    assert!(!logged(&rig).iter().any(|call| call.method == "PUT"));
+}
+
+#[test]
+fn abap_deploy_msag_status_is_rejected_or_partial_from_the_report() {
+    let live = class_with_package("Old");
+    let file = msag_xml("ZMSG", "EN", &[("001", "New")]);
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": file,
+    });
+    let failed = Ok(Response::text(
+        403,
+        "<err><localizedMessage>Locked by user</localizedMessage></err>",
+    ));
+    let other = class_with_package("Other");
+    let cases = [
+        ("REJECTED", failed, ok(&live)),
+        ("PARTIAL", ok(""), ok(&other)),
+    ];
+    for (status, put, back) in cases {
+        let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+        simulate_replies(&mut rig, &live);
+        deploy_replies(
+            &mut rig,
+            &live,
+            lock_reply("h1", true, ""),
+            None,
+            put,
+            back,
+            long_texts(&[]),
+        );
+        let (simulated, deployed) = rig.simulate_then_deploy(arguments.clone(), |_| {});
+        assert!(!simulated.is_error, "{status}: {}", simulated.text);
+        assert!(deployed.is_error, "{status}: {}", deployed.text);
+        assert_eq!(deployed.structured["status"], status, "{}", deployed.text);
+        assert!(deployed.text.contains(status), "{}", deployed.text);
+    }
+}
+
+#[test]
+fn abap_deploy_msag_under_confirm_refuses_a_client_that_cannot_ask() {
+    let live = class_with_package("Old");
+    let file = msag_xml("ZMSG", "EN", &[("001", "New")]);
+    let mut rig = make_rig(r#"{"mcp_write":"confirm"}"#);
+    simulate_replies(&mut rig, &live);
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": file,
+    });
+    let (simulated, deployed) = rig.simulate_then_deploy(arguments, |_| {});
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert!(deployed.is_error, "{}", deployed.text);
+    assert!(
+        deployed
+            .text
+            .contains("mcp_write is confirm for DEV_100 and this client cannot answer"),
+        "{}",
+        deployed.text
+    );
+    assert_eq!(rig.fake.log.adt.borrow().len(), 2);
+    assert!(rig.fake.log.rfc.borrow().is_empty());
 }
 
 #[test]

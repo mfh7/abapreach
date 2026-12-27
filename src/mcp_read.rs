@@ -30,12 +30,7 @@ use std::fmt::Write;
 use std::ops::RangeInclusive;
 use std::path::Path;
 
-/// The refusal of a type `abap_deploy` does not know; `abap_read_source` and `abap_simulate` use
-/// [`READ_SOURCE_TYPES`], which adds `MSAG`.
-pub(crate) const READ_TYPES: &str =
-    "type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT";
-
-/// The refusal of a type `abap_read_source` or `abap_simulate` does not know.
+/// The refusal of a type `abap_read_source`, `abap_simulate` or `abap_deploy` does not know.
 pub(crate) const READ_SOURCE_TYPES: &str =
     "type must be one of PROG, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG";
 

@@ -22,8 +22,8 @@ use crate::extension::{
 use crate::hash::local_source_lines;
 use crate::mcp::{Answer, Form, NoSession, Session, ToolHandler, ToolResult};
 use crate::mcp_read::{
-    READ_SOURCE_TYPES, READ_TYPES, ReadTools, SECRET_REJECTED, diagnostic, holds_secret, optional,
-    required, status_token,
+    READ_SOURCE_TYPES, ReadTools, SECRET_REJECTED, diagnostic, holds_secret, optional, required,
+    status_token,
 };
 use crate::object::{
     check_create, check_create_extension, check_deploy_options, check_deploy_source, check_request,
@@ -38,6 +38,7 @@ use crate::operation::deploy::{
     known_lock_handles,
 };
 use crate::operation::msag;
+use crate::operation::msag_deploy;
 use crate::operation::msag_plan;
 use crate::operation::msag_simulate;
 use crate::operation::runner_reconcile::Clock as WaitClock;
@@ -589,22 +590,12 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         }
 
         if arguments.get("type").and_then(Value::as_str) == Some("MSAG") {
-            if execute {
-                return Err(
-                    "deploy for message classes is not available yet; use abap_simulate".to_owned(),
-                );
-            }
-            return self.msag_simulate(connection, arguments, session, deadline);
+            return self.msag(connection, arguments, execute, session, deadline);
         }
 
         runner::owner_of(arguments, None)?;
 
-        let types = if execute {
-            READ_TYPES
-        } else {
-            READ_SOURCE_TYPES
-        };
-        let kind = parse::<ObjectKind>(required(arguments, "type")?, types)?;
+        let kind = parse::<ObjectKind>(required(arguments, "type")?, READ_SOURCE_TYPES)?;
         let name = required(arguments, "name")?;
         let source = optional(arguments, "source")?;
         let edits = match arguments.get("edits") {
@@ -804,14 +795,16 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         ))
     }
 
-    /// `abap_simulate` of a message class: the CLI report over the live class, with the local
-    /// option rules of the file, and a plan_token of a passed simulate whose backend can deploy.
-    fn msag_simulate(
+    /// `abap_simulate` and `abap_deploy` of a message class: the CLI report over the live class,
+    /// with the local option rules of the file, and a plan_token of a passed simulate whose
+    /// backend can deploy; a deploy redeems that token and writes through `msag_deploy`.
+    fn msag(
         &mut self,
         connection: Connection,
         arguments: &Map<String, Value>,
+        execute: bool,
         session: &mut dyn Session,
-        deadline: Deadline,
+        mut deadline: Deadline,
     ) -> Result<ToolResult, String> {
         for key in [
             "edits",
@@ -841,15 +834,58 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         {
             return Err(reason);
         }
+        let fields = bind([
+            ("type", Some("MSAG".to_owned())),
+            ("name", Some(name.clone())),
+            ("source_sha256", Some(sha256_hex(source))),
+            ("tr", tr.map(str::to_ascii_uppercase)),
+        ]);
+        let ticket = Ticket::new(Operation::Deploy, connection.id.clone(), fields);
+        let stored = if execute {
+            Some(self.authorize(&connection, arguments, &ticket, session, &mut deadline)?)
+        } else {
+            None
+        };
         let cancel = session.cancel();
 
         Self::proceed(&deadline, &cancel, self.limits)?;
 
+        let _write = execute.then(|| cancel.hold_write());
         let mut factories = WithCancel {
             inner: self.read.factories(),
             cancel: cancel.clone(),
             opened: None,
         };
+
+        if execute {
+            let stored = stored.expect("authorize returns the stored ticket");
+            let exit = msag_deploy::deploy_mcp(
+                &connection,
+                &mut factories,
+                stored.backend,
+                &name,
+                &file,
+                stored.base.as_deref(),
+                tr,
+            );
+            drop(factories);
+
+            if exit.stderr.lines().any(|line| line == SECRET_STOP) {
+                return Ok(ToolResult::error(SECRET_REJECTED.to_owned()));
+            }
+
+            let status = msag_status(&exit);
+            return Ok(self.finish(
+                &connection,
+                &exit,
+                status,
+                None,
+                json!({}),
+                false,
+                Some(Settled::new("abap_deploy", &name, &cancel, session)),
+            ));
+        }
+
         let (exit, pass) =
             msag_simulate::simulate_mcp(&connection, &mut factories, None, &name, &file, None);
 
@@ -860,13 +896,6 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         }
 
         let status = msag_status(&exit);
-        let fields = bind([
-            ("type", Some("MSAG".to_owned())),
-            ("name", Some(name.clone())),
-            ("source_sha256", Some(sha256_hex(source))),
-            ("tr", tr.map(str::to_ascii_uppercase)),
-        ]);
-        let ticket = Ticket::new(Operation::Deploy, connection.id.clone(), fields);
         let issue = pass.filter(|pass| pass.note.is_none()).map(|pass| {
             let mut listing = vec![format!(
                 "messages: added {}, changed {}, deleted {}",
@@ -2279,17 +2308,22 @@ impl<G: WriteGate> McpTools<'_, G> {
     }
 }
 
-/// The status of a message class simulate: a pass says SIMULATED_OK on stdout, a refusal is a
-/// `REJECTED:` line on either stream and no changes has no status.
+/// The status of a message class call: a simulate pass says SIMULATED_OK; a deploy report says
+/// PARTIAL, ACTIVE (reconciled) or REJECTED; no changes and a stop with no report have no status.
 fn msag_status(exit: &Exit) -> Option<Status> {
-    if exit.code == 0 && exit.stdout.lines().any(|line| line == "SIMULATED_OK") {
+    let out = &exit.stdout;
+    let any = || out.lines().chain(exit.stderr.lines());
+
+    if exit.code == 0 && out.lines().any(|line| line == "SIMULATED_OK") {
         Some(Status::SimulatedOk)
-    } else if exit
-        .stdout
+    } else if any().any(|line| line.starts_with("PARTIAL:")) {
+        Some(Status::Partial)
+    } else if out
         .lines()
-        .chain(exit.stderr.lines())
-        .any(|line| line.starts_with("REJECTED:"))
+        .any(|line| line == "ACTIVE" || line.starts_with("ACTIVE (reconciled):"))
     {
+        Some(Status::Active)
+    } else if any().any(|line| line.starts_with("REJECTED:")) {
         Some(Status::Rejected)
     } else {
         None

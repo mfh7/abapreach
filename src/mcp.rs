@@ -1111,8 +1111,8 @@ fn build_tools(
     let source_kinds: Vec<&str> = ["PROG", "FUNC", "CLAS", "INTF"]
         .into_iter()
         .chain(runner_tokens.iter().copied())
+        .chain(["MSAG"])
         .collect();
-    let read_kinds: Vec<&str> = source_kinds.iter().copied().chain(["MSAG"]).collect();
     let with_verb = |verb: Verbs| {
         kinds
             .iter()
@@ -1141,7 +1141,7 @@ fn build_tools(
         "items": {"type": "string"},
     });
     let simulate_properties = json!({
-        "conn": conn, "type": object_type(&read_kinds), "name": name, "source": source,
+        "conn": conn, "type": object_type(&source_kinds), "name": name, "source": source,
         "edits": edits, "base": base,
         "tr": tr, "include": include, "fugr": fugr, "create_include": create_include,
         "main": main, "owner": owner,
@@ -1188,7 +1188,7 @@ fn build_tools(
             "abap_read_source",
             "Read live source and its hash. Read-only for PROG, FUNC, CLAS, INTF and MSAG; a message class is read in its master language, the file holds no translations, numbers that exist only in other languages or are not 3 digits, self-explanatory flags or long texts, and a `W:` note counts them or says `not checked`. For DTEL, DOMA, TABL, TTYP, TRAN and TEXT it takes the single in-flight slot and returns the XML (TRAN: six lines) and its hash: DTEL, DOMA, TABL, TTYP and TEXT create and delete a temporary class in $TMP on the SAP system (no definition is written), and TRAN is read by data preview and uses the class only when the preview is refused.",
             json!({
-                "conn": conn, "type": object_type(&read_kinds), "name": name,
+                "conn": conn, "type": object_type(&source_kinds), "name": name,
                 "include": include, "fugr": fugr, "main": main, "owner": owner,
                 "lines": property("string", "Line range A-B (one-based, inclusive); returns a partial excerpt and the hash of the whole source"),
             }),
@@ -1308,13 +1308,13 @@ fn build_tools(
         tools.extend([
             write_tool(
                 "abap_simulate",
-                "Simulate a source or XML deploy, or an edits deploy (diff and checks). For DTEL, DOMA, TABL, TTYP and TEXT it creates and deletes a temporary class in $TMP (no definition is written); a TEXT simulate takes no tr. Issues a plan_token only if the simulation is OK. For MSAG it reads T100, T100U and DOKIL, saves nothing, creates no temporary class; a passed MSAG simulate issues a `plan_token` that binds `tr`; `abap_deploy` does not take MSAG yet.",
+                "Simulate a source or XML deploy, or an edits deploy (diff and checks). For DTEL, DOMA, TABL, TTYP and TEXT it creates and deletes a temporary class in $TMP (no definition is written); a TEXT simulate takes no tr. Issues a plan_token only if the simulation is OK. For MSAG it reads T100, T100U and DOKIL, saves nothing, creates no temporary class; a passed MSAG simulate issues a `plan_token` that binds `tr`.",
                 simulate_properties.clone(),
                 &["conn", "type", "name"],
             ),
             write_tool(
                 "abap_deploy",
-                "Deploy source, XML or edits to SAP (WRITE). TRAN has no deploy. TEXT replaces the text pool of the logon language and takes tr on this call only (the simulate takes none and the token does not bind it). Needs a plan_token from abap_simulate with identical arguments; single use, 15 minutes.",
+                "Deploy source, XML or edits to SAP (WRITE). TRAN has no deploy. TEXT replaces the text pool of the logon language and takes tr on this call only (the simulate takes none and the token does not bind it). For MSAG it is one PUT, live at once and with no activation; pass the same tr to both calls. Needs a plan_token from abap_simulate with identical arguments; single use, 15 minutes.",
                 with_token(&deploy_properties, &deploy_token),
                 &["conn", "type", "name", "plan_token"],
             ),
