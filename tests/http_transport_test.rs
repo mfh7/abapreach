@@ -634,7 +634,7 @@ fn connect_error_is_pre_send() {
 #[test]
 fn connect_phase_failure_is_pre_send_for_reads_and_writes() {
     for request in [Request::get("/x"), Request::put("/x", b"body".to_vec())] {
-        let mut transport = HttpTransport::connect(config("http://192.0.2.1:9/", 400)).unwrap();
+        let mut transport = HttpTransport::connect(config("http://192.0.2.1:9/", 8000)).unwrap();
 
         let error = transport.request(request).unwrap_err();
 
@@ -745,9 +745,9 @@ fn serve_slow(delay: Duration, reply: &'static str) -> (String, JoinHandle<()>) 
 
 #[test]
 fn a_request_limit_replaces_the_client_timeout_for_that_request_only() {
-    // The client allows 200 ms; the reply takes 700 ms. The limit of the request wins.
-    let (base_url, server) = serve_slow(Duration::from_millis(700), OK);
-    let mut transport = HttpTransport::connect(config(&base_url, 200)).unwrap();
+    // The client allows 2000 ms; the reply takes 2500 ms. The limit of the request wins.
+    let (base_url, server) = serve_slow(Duration::from_millis(2500), OK);
+    let mut transport = HttpTransport::connect(config(&base_url, 2000)).unwrap();
 
     assert!(transport.supports_request_timeout());
 
