@@ -3029,6 +3029,26 @@ fn function_check(
     }
 }
 
+/// A typed output that cannot be read after `RfcInvoke` succeeded: the module has run and the reply
+/// arrived, so the call is sent but not uncertain.
+fn typed_read_error(error: TransportError) -> TransportError {
+    let reason = match error {
+        TransportError::PreSendConnectivity(reason)
+        | TransportError::NoResponse(reason)
+        | TransportError::RequestNotAllowed(reason)
+        | TransportError::Authorization(reason)
+        | TransportError::Protocol(reason)
+        | TransportError::PostSendUncertain(reason) => reason,
+        TransportError::Sent(inner) => return typed_read_error(*inner),
+        other => other.to_string(),
+    };
+    let reason = reason.strip_prefix("RFC call: ").unwrap_or(&reason);
+    TransportError::Protocol(format!(
+        "RFC call: the module has run and the result cannot be read: {reason}"
+    ))
+    .after_send()
+}
+
 /// Byte offsets inside `RFC_PARAMETER_DESC` for a character size and a pointer size, following
 /// the field order of `sapnwrfc.h`: `name[31]`, `type`, `direction`, `nucLength`, `ucLength`,
 /// `decimals`, `typeDescHandle`, `defaultValue[31]`, `parameterText[80]`, `optional`,
@@ -3410,7 +3430,8 @@ impl DynamicRfcApi {
                     self.typed_value(&read, function, parameter)?,
                 ))
             })
-            .collect::<Result<Vec<_>, TransportError>>()?;
+            .collect::<Result<Vec<_>, TransportError>>()
+            .map_err(typed_read_error)?;
         Ok(TypedResult { outputs })
     }
 

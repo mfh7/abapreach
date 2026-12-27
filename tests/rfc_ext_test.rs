@@ -64,13 +64,14 @@ const FN_COMPOSITE: usize = 0xc0;
 const FN_REFUSED: usize = 0xd0;
 const FN_LIMITS: usize = 0xe0;
 const FN_INPUTS: usize = 0xf0;
+const FN_INVOKE_FAIL: usize = 0x110;
 
 /// The typed functions the fake serves: scalar outputs, composite outputs, refused descriptions,
-/// over-limit outputs and typed inputs.
+/// over-limit outputs, typed inputs and one whose invoke fails.
 fn typed_function(function: usize) -> bool {
     matches!(
         function,
-        FN_SCALARS | FN_COMPOSITE | FN_REFUSED | FN_LIMITS | FN_INPUTS
+        FN_SCALARS | FN_COMPOSITE | FN_REFUSED | FN_LIMITS | FN_INPUTS | FN_INVOKE_FAIL
     )
 }
 
@@ -206,6 +207,7 @@ pub unsafe extern "C" fn RfcGetFunctionDesc(_: *mut c_void, name: *const c_void,
         "YTEST_REFUSED" => FN_REFUSED as *mut c_void,
         "YTEST_LIMITS" => FN_LIMITS as *mut c_void,
         "YTEST_INPUTS" => FN_INPUTS as *mut c_void,
+        "YTEST_INVOKE_FAIL" => FN_INVOKE_FAIL as *mut c_void,
         "MISSING_FM" => { fail_key(info, 5, "FU_NOT_FOUND", "function module not found"); std::ptr::null_mut() }
         _ => { fail(info, 20, "bad function"); std::ptr::null_mut() }
     }
@@ -547,6 +549,7 @@ pub unsafe extern "C" fn RfcInvoke(_: *mut c_void, function: *mut c_void, info: 
             function.children.insert("ET_ITEMS".into(), items as *mut Node); 0
         }
         FN_REFUSED => { function.fields.insert("EV_GOOD".into(), Value::Text("ok".into())); 0 }
+        FN_INVOKE_FAIL => fail(info, 1, "fake communication failure"),
         FN_LIMITS => { let table = node(2, FN_LIMITS) as *mut Node; at(table as *mut c_void).huge = true; function.children.insert("ET_HUGE".into(), table); 0 }
         FN_INPUTS => {
             if function.fields.contains_key("IV_TEXT") {
@@ -751,7 +754,7 @@ pub unsafe extern "C" fn RfcSetChars(container: *mut c_void, name: *const c_void
         r#"
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetParameterCount(descriptor: *mut c_void, count: *mut c_uint, info: *mut c_void) -> c_int {
-    *count = match descriptor as usize { FN_TYPED => 3, FN_TYPED_MANY => 1, FN_SCALARS => 17, FN_COMPOSITE => 3, FN_REFUSED => 8, FN_LIMITS => 3, FN_INPUTS => 22, FN_YFM => 4, _ => return fail(info, 20, "bad descriptor") };
+    *count = match descriptor as usize { FN_TYPED => 3, FN_TYPED_MANY => 1, FN_SCALARS => 17, FN_COMPOSITE => 3, FN_REFUSED => 8, FN_LIMITS => 3, FN_INPUTS => 22, FN_INVOKE_FAIL => 1, FN_YFM => 4, _ => return fail(info, 20, "bad descriptor") };
     0
 }
 "#,
@@ -761,7 +764,7 @@ pub unsafe extern "C" fn RfcGetParameterCount(descriptor: *mut c_void, count: *m
         r#"
 #[no_mangle]
 pub unsafe extern "C" fn RfcGetParameterDescByIndex(descriptor: *mut c_void, index: c_uint, out: *mut c_void, info: *mut c_void) -> c_int {
-    if matches!(descriptor as usize, FN_TYPED | FN_TYPED_MANY | FN_SCALARS | FN_COMPOSITE | FN_REFUSED | FN_LIMITS | FN_INPUTS) {
+    if matches!(descriptor as usize, FN_TYPED | FN_TYPED_MANY | FN_SCALARS | FN_COMPOSITE | FN_REFUSED | FN_LIMITS | FN_INPUTS | FN_INVOKE_FAIL) {
         // (name, RFCTYPE, RFC_DIRECTION, nucLength, ucLength, optional, decimals, typeDescHandle)
         let rows: &[(&str, u32, u32, u32, u32, u8, u32, u64)] = match descriptor as usize {
             FN_TYPED => &[("IV_AMOUNT", 2, 1, 8, 16, 0, 2, 0), ("EV_STATUS", 17, 2, 40, 80, 0, 0, 0x100), ("IT_ELEMENTARY", 5, 7, 30, 60, 0, 0, 0x300)],
@@ -786,6 +789,7 @@ pub unsafe extern "C" fn RfcGetParameterDescByIndex(descriptor: *mut c_void, ind
                 ("IV_CHAR", 0, 1, 4, 8, 0, 0, 0), ("IV_NUM", 8, 1, 4, 8, 0, 0, 0), ("EV_GOOD", 0, 2, 4, 8, 0, 0, 0), ("EV_OTHER", 99, 2, 4, 8, 0, 0, 0),
                 ("EV_NESTED", 17, 2, 12, 24, 0, 0, 0x100), ("EV_UNNAMED", 5, 2, 10, 20, 0, 0, 0x300), ("EV_TABLEFIELD", 17, 2, 8, 16, 0, 0, 0x220), ("EV_OTHERFIELD", 17, 2, 8, 16, 0, 0, 0x230),
             ],
+            FN_INVOKE_FAIL => &[("EV_OUT", 0, 2, 4, 8, 0, 0, 0)],
             _ => &[("EV_STRING", 29, 2, 0, 0, 0, 0, 0), ("EV_XSTRING", 30, 2, 0, 0, 0, 0, 0), ("ET_HUGE", 5, 7, 10, 20, 0, 0, 0x240)],
         };
         let Some(&(name, kind, direction, nuc, uc, optional, decimals, handle)) = rows.get(index as usize) else {
@@ -2203,28 +2207,79 @@ fn a_typed_call_that_cannot_be_served_is_refused_before_anything_is_created() {
 }
 
 #[test]
-fn a_typed_output_over_a_limit_is_an_uncertain_error_not_an_allocation() {
+fn a_typed_table_over_the_row_limit_is_sent_and_says_the_module_ran() {
     for wide in WIDTHS {
-        for (output, needle) in [
-            ("EV_STRING", "1048576"),
-            ("EV_XSTRING", "1048576"),
-            ("ET_HUGE", "1000000"),
-        ] {
+        let mut fixture = Fixture::new(wide, &[]);
+        let call = tcall("YTEST_LIMITS", &[], &["ET_HUGE"]);
+        let error = fixture.api.call_function_typed(&call).unwrap_err();
+        let text = error.to_string();
+
+        assert!(error.was_sent(), "wide {wide}: {error:?}");
+        assert!(!error.is_post_send_uncertain(), "wide {wide}: {error:?}");
+        assert!(text.contains("the module has run"), "wide {wide}: {text}");
+        assert!(text.contains("cannot be read"), "wide {wide}: {text}");
+        assert!(text.contains("ET_HUGE"), "wide {wide}: {text}");
+        assert!(text.contains("1000000"), "wide {wide}: {text}");
+        assert!(
+            !text.contains("post-send outcome uncertain"),
+            "wide {wide}: {text}"
+        );
+        assert_eq!(fixture.counter(b"fake_invokes\0"), 1, "wide: {wide}");
+        assert_eq!(fixture.counter(b"fake_string_gets\0"), 0, "wide: {wide}");
+        assert_clean(&fixture, &format!("ET_HUGE wide {wide}"));
+    }
+}
+
+#[test]
+fn a_typed_field_that_cannot_be_read_is_sent_and_says_the_module_ran() {
+    for wide in WIDTHS {
+        for output in ["EV_STRING", "EV_XSTRING"] {
             let mut fixture = Fixture::new(wide, &[]);
             let call = tcall("YTEST_LIMITS", &[], &[output]);
             let error = fixture.api.call_function_typed(&call).unwrap_err();
+            let text = error.to_string();
 
+            assert!(error.was_sent(), "{output} wide {wide}: {error:?}");
             assert!(
-                error.is_post_send_uncertain(),
+                !error.is_post_send_uncertain(),
                 "{output} wide {wide}: {error:?}"
             );
             assert!(
-                error.to_string().contains(needle),
-                "{output} wide {wide}: {error}"
+                text.contains("the module has run"),
+                "{output} wide {wide}: {text}"
             );
-            assert_eq!(fixture.counter(b"fake_string_gets\0"), 0);
+            assert!(
+                text.contains("cannot be read"),
+                "{output} wide {wide}: {text}"
+            );
+            assert!(text.contains(output), "{output} wide {wide}: {text}");
+            assert!(text.contains("1048576"), "{output} wide {wide}: {text}");
+            assert!(
+                !text.contains("post-send outcome uncertain"),
+                "{output} wide {wide}: {text}"
+            );
+            assert_eq!(fixture.counter(b"fake_invokes\0"), 1, "wide: {wide}");
+            assert_eq!(fixture.counter(b"fake_string_gets\0"), 0, "wide: {wide}");
             assert_clean(&fixture, &format!("{output} wide {wide}"));
         }
+    }
+}
+
+#[test]
+fn a_failed_invoke_of_a_typed_call_stays_uncertain() {
+    for wide in WIDTHS {
+        let mut fixture = Fixture::new(wide, &[]);
+        let call = tcall("YTEST_INVOKE_FAIL", &[], &["EV_OUT"]);
+        let error = fixture.api.call_function_typed(&call).unwrap_err();
+
+        assert!(error.was_sent(), "wide {wide}: {error:?}");
+        assert!(error.is_post_send_uncertain(), "wide {wide}: {error:?}");
+        assert!(
+            error.to_string().contains("fake communication failure"),
+            "wide {wide}: {error}"
+        );
+        assert_eq!(fixture.counter(b"fake_invokes\0"), 1, "wide: {wide}");
+        assert_clean(&fixture, &format!("wide {wide}"));
     }
 }
 
