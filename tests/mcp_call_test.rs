@@ -301,6 +301,19 @@ fn example_function() -> TypedFunction {
     }
 }
 
+fn text_function() -> TypedFunction {
+    TypedFunction {
+        name: "ZTEST".to_owned(),
+        parameters: vec![parameter(
+            "IV_TEXT",
+            Direction::Import,
+            AbapType::String,
+            0,
+            true,
+        )],
+    }
+}
+
 fn names(tools: &[Value]) -> Vec<&str> {
     tools
         .iter()
@@ -488,6 +501,113 @@ fn abap_call_refuses_a_bad_argument_without_its_value() {
     assert!(result.is_error);
     assert_eq!(result.text, "STOP: abap_call args must be an object");
     assert_eq!(rig.fake.activity(), [0, 0, 0]);
+}
+
+#[test]
+fn abap_call_simulate_refuses_arguments_the_form_cannot_show() {
+    let mut rig = rig_for(
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        true,
+    );
+    let api = FakeApi::new(Ok(Some(text_function())));
+    rig.fake.rfc_replies.push_back(simulate_replies());
+    rig.fake.logon.push_back(api.clone());
+    let hidden = "A\u{202e}B";
+    let result = rig.call(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "name": "ztest",
+            "simulate": true,
+            "args": {"IMPORTING": {"IV_TEXT": hidden}}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert!(result.text.starts_with("STOP: "), "{}", result.text);
+    assert!(result.text.contains("form cannot show"), "{}", result.text);
+    assert!(!result.text.contains(hidden));
+    assert!(!result.structured.to_string().contains('\u{202e}'));
+    assert_eq!(api.0.borrow().called, 0);
+
+    let api = FakeApi::new(Ok(Some(text_function())));
+    rig.fake.rfc_replies.push_back(simulate_replies());
+    rig.fake.logon.push_back(api.clone());
+    let long = "A".repeat(7000);
+    let result = rig.call(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "name": "ztest",
+            "simulate": true,
+            "args": {"IMPORTING": {"IV_TEXT": long}}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert!(result.text.starts_with("STOP: "), "{}", result.text);
+    assert!(result.text.contains("6000"), "{}", result.text);
+    assert!(!result.text.contains(&long));
+    assert!(!result.structured.to_string().contains(&long));
+    assert_eq!(api.0.borrow().called, 0);
+}
+
+#[test]
+fn abap_call_simulate_refuses_a_configured_secret_in_an_argument() {
+    let mut rig = rig_for(
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        true,
+    );
+    let api = FakeApi::new(Ok(Some(text_function())));
+    rig.fake.rfc_replies.push_back(simulate_replies());
+    rig.fake.logon.push_back(api.clone());
+    let result = rig.call(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "name": "ztest",
+            "simulate": true,
+            "args": {"IMPORTING": {"IV_TEXT": format!("value {PASSWORD}")}}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "REJECTED: payload contains a configured secret"
+    );
+    assert!(!result.text.contains(PASSWORD));
+    assert!(!result.structured.to_string().contains(PASSWORD));
+    assert_eq!(api.0.borrow().called, 0);
+
+    let escaped = "sec\"ret";
+    let mut rig = rig_for(
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        true,
+    );
+    rig.env
+        .insert("DEV_100_PASS".to_owned(), escaped.to_owned());
+    let api = FakeApi::new(Ok(Some(text_function())));
+    rig.fake.rfc_replies.push_back(simulate_replies());
+    rig.fake.logon.push_back(api.clone());
+    let result = rig.call(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "name": "ztest",
+            "simulate": true,
+            "args": {"IMPORTING": {"IV_TEXT": format!("value {escaped}")}}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "REJECTED: payload contains a configured secret"
+    );
+    assert!(!result.text.contains(escaped));
+    assert!(!result.structured.to_string().contains(escaped));
+    assert_eq!(api.0.borrow().called, 0);
 }
 
 #[test]
