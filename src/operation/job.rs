@@ -1,6 +1,7 @@
-//! Opens a background job through the XBP function modules. `open_job` returns the `JOBCOUNT` and
-//! leaves the XMI session open for the caller; a failed open sends `BAPI_XMI_LOGOFF` when the
-//! logon succeeded and no transport error happened.
+//! Opens and submits a background job through the XBP function modules. `open_job` returns the
+//! `JOBCOUNT` and leaves the XMI session open for the caller; a failed open sends
+//! `BAPI_XMI_LOGOFF` when the logon succeeded and no transport error happened. `submit` adds one
+//! ABAP step, closes the job and starts it as soon as possible.
 
 use crate::app::{Exit, append_note};
 use crate::operation::locks::printable;
@@ -9,9 +10,22 @@ use crate::transport::rfc::{FunctionApi, TypedCall, TypedValue};
 
 const LOGON: &str = "BAPI_XMI_LOGON";
 const JOB_OPEN: &str = "BAPI_XBP_JOB_OPEN";
+const JOB_ADD_STEP: &str = "BAPI_XBP_JOB_ADD_ABAP_STEP";
+const JOB_CLOSE: &str = "BAPI_XBP_JOB_CLOSE";
+const JOB_START_ASAP: &str = "BAPI_XBP_JOB_START_ASAP";
 const LOGOFF: &str = "BAPI_XMI_LOGOFF";
 const RETURN: &str = "RETURN";
 const XBP: &str = "XBP";
+
+/// One ABAP step of a background job: a report, an optional variant and selection screen
+/// parameters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobStep {
+    pub program: String,
+    pub jobname: String,
+    pub variant: Option<String>,
+    pub params: Vec<(String, String)>,
+}
 
 enum Reply {
     /// `TYPE` is neither `E` nor `A`.
@@ -161,4 +175,232 @@ pub fn open_job(api: &mut dyn FunctionApi, user: &str, jobname: &str) -> Result<
             format!("{JOB_OPEN}: empty JOBCOUNT"),
         )),
     }
+}
+
+fn not_started(jobname: &str, count: &str, why: &str) -> String {
+    format!(
+        "PARTIAL: job {} {} stays in SAP, not started: {}",
+        printable(jobname),
+        printable(count),
+        printable(why)
+    )
+}
+
+fn start_unknown(jobname: &str, count: &str) -> String {
+    format!(
+        "PARTIAL: job {} {} stays in SAP; whether it started is unknown",
+        printable(jobname),
+        printable(count)
+    )
+}
+
+fn finished(
+    api: &mut dyn FunctionApi,
+    mut exit: Exit,
+    variant_note: Option<String>,
+    logoff_needed: bool,
+) -> Exit {
+    append_note(&mut exit.stderr, variant_note);
+    if logoff_needed {
+        append_note(&mut exit.stderr, logoff(api));
+    }
+    exit
+}
+
+fn partial_not_started(
+    api: &mut dyn FunctionApi,
+    step: &JobStep,
+    count: &str,
+    why: String,
+    variant_note: Option<String>,
+    logoff_needed: bool,
+) -> Exit {
+    let exit = Exit {
+        code: 1,
+        stdout: not_started(&step.jobname, count, &why),
+        stderr: String::new(),
+    };
+    finished(api, exit, variant_note, logoff_needed)
+}
+
+/// Adds one ABAP step to the job `step.jobname`, closes the job and starts it as soon as possible,
+/// then logs off. A job already opened stays in SAP on any failure after `open_job`.
+pub fn submit(api: &mut dyn FunctionApi, user: &str, step: &JobStep) -> Exit {
+    let user = user.to_uppercase();
+    let count = match open_job(api, &user, &step.jobname) {
+        Ok(count) => count,
+        Err(exit) => return exit,
+    };
+    let mut step_inputs = vec![
+        input("JOBNAME", &step.jobname),
+        input("JOBCOUNT", &count),
+        input("EXTERNAL_USER_NAME", &user),
+        input("ABAP_PROGRAM_NAME", &step.program),
+    ];
+    if let Some(variant) = &step.variant {
+        step_inputs.push(input("ABAP_VARIANT_NAME", variant));
+    }
+    if !step.params.is_empty() {
+        let rows = step
+            .params
+            .iter()
+            .map(|(name, value)| {
+                vec![
+                    input("SELNAME", name),
+                    input("KIND", "P"),
+                    input("SIGN", "I"),
+                    input("OPTION", "EQ"),
+                    input("LOW", value),
+                ]
+            })
+            .collect();
+        step_inputs.push(("SELINFO".to_owned(), TypedValue::Table(rows)));
+    }
+    let add = TypedCall {
+        function: JOB_ADD_STEP.to_owned(),
+        inputs: step_inputs,
+        outputs: vec![
+            "STEP_NUMBER".to_owned(),
+            "TEMP_VARIANT".to_owned(),
+            RETURN.to_owned(),
+        ],
+    };
+    let reply = match api.call_function_typed(&add) {
+        Ok(reply) => reply,
+        Err(error) => {
+            let why = format!("{JOB_ADD_STEP}: {error}");
+            let note = if step.params.is_empty() || !error.was_sent() {
+                None
+            } else {
+                Some("W: a temporary variant may stay in SAP".to_owned())
+            };
+            return partial_not_started(api, step, &count, why, note, false);
+        }
+    };
+    let variant_note = if step.params.is_empty() {
+        None
+    } else {
+        Some(match field_text(&reply.outputs, "TEMP_VARIANT") {
+            Some(name) if !name.trim().is_empty() => {
+                format!("W: temporary variant {} stays in SAP", printable(name))
+            }
+            _ => "W: a temporary variant may stay in SAP".to_owned(),
+        })
+    };
+    match returned(JOB_ADD_STEP, &reply.outputs) {
+        Reply::Pass => {}
+        Reply::Refused(why) => {
+            return partial_not_started(api, step, &count, why, variant_note, true);
+        }
+        Reply::NoReturn => {
+            return partial_not_started(
+                api,
+                step,
+                &count,
+                format!("{JOB_ADD_STEP}: no RETURN"),
+                variant_note,
+                true,
+            );
+        }
+    }
+
+    let close = TypedCall {
+        function: JOB_CLOSE.to_owned(),
+        inputs: vec![
+            input("JOBNAME", &step.jobname),
+            input("JOBCOUNT", &count),
+            input("EXTERNAL_USER_NAME", &user),
+        ],
+        outputs: vec![RETURN.to_owned()],
+    };
+    let reply = match api.call_function_typed(&close) {
+        Ok(reply) => reply,
+        Err(error) => {
+            let why = format!("{JOB_CLOSE}: {error}");
+            return partial_not_started(api, step, &count, why, variant_note, false);
+        }
+    };
+    match returned(JOB_CLOSE, &reply.outputs) {
+        Reply::Pass => {}
+        Reply::Refused(why) => {
+            return partial_not_started(api, step, &count, why, variant_note, true);
+        }
+        Reply::NoReturn => {
+            return partial_not_started(
+                api,
+                step,
+                &count,
+                format!("{JOB_CLOSE}: no RETURN"),
+                variant_note,
+                true,
+            );
+        }
+    }
+
+    let start = TypedCall {
+        function: JOB_START_ASAP.to_owned(),
+        inputs: vec![
+            input("JOBNAME", &step.jobname),
+            input("JOBCOUNT", &count),
+            input("EXTERNAL_USER_NAME", &user),
+            input("TARGET_SERVER", ""),
+        ],
+        outputs: vec![RETURN.to_owned()],
+    };
+    let reply = match api.call_function_typed(&start) {
+        Ok(reply) => reply,
+        Err(error) if error.is_post_send_uncertain() => {
+            let exit = Exit {
+                code: 1,
+                stdout: start_unknown(&step.jobname, &count),
+                stderr: RUN_UNKNOWN.to_owned(),
+            };
+            return finished(api, exit, variant_note, false);
+        }
+        Err(error) if error.was_sent() => {
+            let why = format!("{JOB_START_ASAP}: {error}");
+            let exit = Exit {
+                code: 1,
+                stdout: format!(
+                    "{}: {}",
+                    start_unknown(&step.jobname, &count),
+                    printable(&why)
+                ),
+                stderr: String::new(),
+            };
+            return finished(api, exit, variant_note, false);
+        }
+        Err(error) => {
+            let why = format!("{JOB_START_ASAP}: {error}");
+            return partial_not_started(api, step, &count, why, variant_note, false);
+        }
+    };
+    let exit = match returned(JOB_START_ASAP, &reply.outputs) {
+        Reply::Pass => Exit {
+            code: 0,
+            stdout: format!(
+                "SUBMITTED job {} {}",
+                printable(&step.jobname),
+                printable(&count)
+            ),
+            stderr: "W: the job, its spool request and the XMI log entry stay in SAP".to_owned(),
+        },
+        Reply::Refused(why) => {
+            return partial_not_started(api, step, &count, why, variant_note, true);
+        }
+        Reply::NoReturn => {
+            let why = format!("{JOB_START_ASAP}: no RETURN");
+            let exit = Exit {
+                code: 1,
+                stdout: format!(
+                    "{}: {}",
+                    start_unknown(&step.jobname, &count),
+                    printable(&why)
+                ),
+                stderr: String::new(),
+            };
+            return finished(api, exit, variant_note, true);
+        }
+    };
+    finished(api, exit, variant_note, true)
 }

@@ -1,7 +1,7 @@
 //! The job opening on the typed function layer: the XMI logon, the XBP open, the logoff and their
 //! outcomes, against a fake that records each call.
 
-use abapreach::operation::job::open_job;
+use abapreach::operation::job::{JobStep, open_job, submit};
 use abapreach::transport::TransportError;
 use abapreach::transport::rfc::{
     FunctionApi, FunctionCall, FunctionInfo, FunctionResult, TypedCall, TypedResult, TypedValue,
@@ -200,4 +200,239 @@ fn an_open_without_a_clear_answer_may_have_opened_the_job() {
         "ERROR: job submit: BAPI_XBP_JOB_OPEN: empty JOBCOUNT\nW: job ZJOB may have been opened"
     );
     assert_eq!(api.calls.len(), 3);
+}
+
+#[test]
+fn a_submit_sends_the_six_calls_once_with_the_step_arguments() {
+    let mut api = FakeApi::new(vec![
+        logon_ok(),
+        ok(vec![
+            text("JOBCOUNT", "12345678"),
+            ("RETURN".to_owned(), return_structure("S", "", "000", "")),
+        ]),
+        ok(vec![
+            text("STEP_NUMBER", "1"),
+            text("TEMP_VARIANT", "TMPVAR1"),
+            ("RETURN".to_owned(), return_structure("S", "", "000", "")),
+        ]),
+        logon_ok(),
+        logon_ok(),
+        logoff_ok(),
+    ]);
+    let step = JobStep {
+        program: "ZREPORT".to_owned(),
+        jobname: "ZJOB".to_owned(),
+        variant: Some("ZVAR".to_owned()),
+        params: vec![
+            ("P_DATE".to_owned(), "20260101".to_owned()),
+            ("P_USER".to_owned(), "SAPUSER".to_owned()),
+        ],
+    };
+
+    let exit = submit(&mut api, "sapuser", &step);
+
+    assert_eq!(exit.code, 0);
+    assert_eq!(exit.stdout, "SUBMITTED job ZJOB 12345678");
+    assert_eq!(
+        exit.stderr,
+        "W: the job, its spool request and the XMI log entry stay in SAP\nW: temporary variant TMPVAR1 stays in SAP"
+    );
+    let functions: Vec<&str> = api
+        .calls
+        .iter()
+        .map(|call| call.function.as_str())
+        .collect();
+    assert_eq!(
+        functions,
+        vec![
+            "BAPI_XMI_LOGON",
+            "BAPI_XBP_JOB_OPEN",
+            "BAPI_XBP_JOB_ADD_ABAP_STEP",
+            "BAPI_XBP_JOB_CLOSE",
+            "BAPI_XBP_JOB_START_ASAP",
+            "BAPI_XMI_LOGOFF",
+        ]
+    );
+    assert_eq!(
+        api.calls[1].inputs,
+        vec![
+            text("JOBNAME", "ZJOB"),
+            text("EXTERNAL_USER_NAME", "SAPUSER")
+        ]
+    );
+    assert_eq!(
+        api.calls[2].inputs,
+        vec![
+            text("JOBNAME", "ZJOB"),
+            text("JOBCOUNT", "12345678"),
+            text("EXTERNAL_USER_NAME", "SAPUSER"),
+            text("ABAP_PROGRAM_NAME", "ZREPORT"),
+            text("ABAP_VARIANT_NAME", "ZVAR"),
+            (
+                "SELINFO".to_owned(),
+                TypedValue::Table(vec![
+                    vec![
+                        text("SELNAME", "P_DATE"),
+                        text("KIND", "P"),
+                        text("SIGN", "I"),
+                        text("OPTION", "EQ"),
+                        text("LOW", "20260101"),
+                    ],
+                    vec![
+                        text("SELNAME", "P_USER"),
+                        text("KIND", "P"),
+                        text("SIGN", "I"),
+                        text("OPTION", "EQ"),
+                        text("LOW", "SAPUSER"),
+                    ],
+                ]),
+            ),
+        ]
+    );
+    assert_eq!(
+        api.calls[2].outputs,
+        vec![
+            "STEP_NUMBER".to_owned(),
+            "TEMP_VARIANT".to_owned(),
+            "RETURN".to_owned(),
+        ]
+    );
+    assert_eq!(
+        api.calls[3].inputs,
+        vec![
+            text("JOBNAME", "ZJOB"),
+            text("JOBCOUNT", "12345678"),
+            text("EXTERNAL_USER_NAME", "SAPUSER"),
+        ]
+    );
+    assert_eq!(api.calls[3].outputs, vec!["RETURN".to_owned()]);
+    assert_eq!(
+        api.calls[4].inputs,
+        vec![
+            text("JOBNAME", "ZJOB"),
+            text("JOBCOUNT", "12345678"),
+            text("EXTERNAL_USER_NAME", "SAPUSER"),
+            text("TARGET_SERVER", ""),
+        ]
+    );
+    assert_eq!(api.calls[4].outputs, vec!["RETURN".to_owned()]);
+    assert_eq!(api.calls[5].function, "BAPI_XMI_LOGOFF");
+    assert_eq!(api.calls[5].inputs, vec![text("INTERFACE", "XBP")]);
+}
+
+#[test]
+fn a_return_of_type_e_after_open_names_the_job_and_logs_off() {
+    let mut api = FakeApi::new(vec![
+        logon_ok(),
+        ok(vec![
+            text("JOBCOUNT", "12345678"),
+            ("RETURN".to_owned(), return_structure("S", "", "000", "")),
+        ]),
+        ok(vec![
+            text("STEP_NUMBER", "0"),
+            text("TEMP_VARIANT", "  "),
+            (
+                "RETURN".to_owned(),
+                return_structure("E", "ZBAPI", "001", "step refused"),
+            ),
+        ]),
+        logoff_ok(),
+    ]);
+    let step = JobStep {
+        program: "ZREPORT".to_owned(),
+        jobname: "ZJOB".to_owned(),
+        variant: None,
+        params: vec![("P_DATE".to_owned(), "20260101".to_owned())],
+    };
+
+    let exit = submit(&mut api, "sapuser", &step);
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(
+        exit.stdout,
+        "PARTIAL: job ZJOB 12345678 stays in SAP, not started: BAPI_XBP_JOB_ADD_ABAP_STEP: ZBAPI 001 step refused"
+    );
+    assert_eq!(exit.stderr, "W: a temporary variant may stay in SAP");
+    let functions: Vec<&str> = api
+        .calls
+        .iter()
+        .map(|call| call.function.as_str())
+        .collect();
+    assert_eq!(
+        functions,
+        vec![
+            "BAPI_XMI_LOGON",
+            "BAPI_XBP_JOB_OPEN",
+            "BAPI_XBP_JOB_ADD_ABAP_STEP",
+            "BAPI_XMI_LOGOFF",
+        ]
+    );
+}
+
+#[test]
+fn a_start_without_a_clear_answer_is_unknown() {
+    let step = || JobStep {
+        program: "ZREPORT".to_owned(),
+        jobname: "ZJOB".to_owned(),
+        variant: None,
+        params: Vec::new(),
+    };
+    let opened = || {
+        vec![
+            logon_ok(),
+            ok(vec![
+                text("JOBCOUNT", "12345678"),
+                ("RETURN".to_owned(), return_structure("S", "", "000", "")),
+            ]),
+            logon_ok(),
+            logon_ok(),
+        ]
+    };
+
+    // Lost reply: RUN_UNKNOWN and no logoff.
+    let mut replies = opened();
+    replies.push(Err(TransportError::PostSendUncertain("timeout".to_owned())));
+    let mut api = FakeApi::new(replies);
+    let exit = submit(&mut api, "sapuser", &step());
+    assert_eq!(exit.code, 1);
+    assert_eq!(
+        exit.stdout,
+        "PARTIAL: job ZJOB 12345678 stays in SAP; whether it started is unknown"
+    );
+    assert_eq!(
+        exit.stderr,
+        "RUN_UNKNOWN: the reply was lost; the code may have run"
+    );
+    assert_eq!(api.calls.len(), 5);
+
+    // A reply that arrived but cannot be read: unknown with the reason, no RUN_UNKNOWN.
+    let mut replies = opened();
+    replies.push(Err(TransportError::Protocol(
+        "RFC call: the module has run and the result cannot be read: boom".to_owned(),
+    )
+    .after_send()));
+    let mut api = FakeApi::new(replies);
+    let exit = submit(&mut api, "sapuser", &step());
+    assert_eq!(exit.code, 1);
+    assert_eq!(
+        exit.stdout,
+        "PARTIAL: job ZJOB 12345678 stays in SAP; whether it started is unknown: BAPI_XBP_JOB_START_ASAP: protocol error: RFC call: the module has run and the result cannot be read: boom"
+    );
+    assert_eq!(exit.stderr, "");
+    assert_eq!(api.calls.len(), 5);
+
+    // A reply without RETURN: unknown with the reason, no RUN_UNKNOWN, with the logoff.
+    let mut replies = opened();
+    replies.push(ok(vec![]));
+    replies.push(logoff_ok());
+    let mut api = FakeApi::new(replies);
+    let exit = submit(&mut api, "sapuser", &step());
+    assert_eq!(exit.code, 1);
+    assert_eq!(
+        exit.stdout,
+        "PARTIAL: job ZJOB 12345678 stays in SAP; whether it started is unknown: BAPI_XBP_JOB_START_ASAP: no RETURN"
+    );
+    assert_eq!(exit.stderr, "");
+    assert_eq!(api.calls.len(), 6);
+    assert_eq!(api.calls[5].function, "BAPI_XMI_LOGOFF");
 }
