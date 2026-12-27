@@ -12,7 +12,7 @@ use crate::mcp_read::SECRET_REJECTED;
 use crate::operation::call_args::typed_call;
 use crate::operation::call_describe::describe_lines;
 use crate::operation::call_result::call_result;
-use crate::operation::deploy::INTERRUPT_EXIT_CODE;
+use crate::operation::deploy::{CancelFlag, INTERRUPT_EXIT_CODE};
 use crate::operation::read::resolve_group;
 use crate::operation::read_table::{MAX_OUTPUT_BYTES, ReadTableError, fetch};
 use crate::operation::run::{RUN_UNKNOWN, Stop, WAIT_TEXT, check_client, get, join_lines};
@@ -454,8 +454,7 @@ pub(crate) fn call_with_confirmer(
         return with_note(stop(printable(&message)), note);
     }
 
-    let mut note = note;
-    let (mut api, function, typed) = if asks {
+    if asks {
         let prepared = match describe_and_type(connection, &name, &arguments, factories) {
             Ok(prepared) => prepared,
             Err(exit) => return with_note(exit, note),
@@ -472,34 +471,80 @@ pub(crate) fn call_with_confirmer(
             Ok(plan) => plan,
             Err(message) => return with_note(stop(printable(&message)), note),
         };
-        let (live_hash, close_note) = match read_facts(connection, &name, factories) {
+
+        return execute_call(
+            connection,
+            &name,
+            &arguments,
+            reloaded.as_ref(),
+            Some(&hash),
+            rows,
+            factories,
+            note,
+            hold_run_guard,
+        );
+    }
+
+    execute_call(
+        connection,
+        &name,
+        &arguments,
+        loaded.as_ref(),
+        None,
+        rows,
+        factories,
+        note,
+        hold_run_guard,
+    )
+}
+
+/// Calls the module once with the typed arguments and prints the result as JSON. With
+/// `expected_hash`, `read_facts` runs first and its hash must match; the plan, when given, must
+/// still bind that hash. The guard holds its interrupt scope around the one call.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_call<F>(
+    connection: &Connection,
+    name: &str,
+    arguments: &[u8],
+    plan: Option<&CallPlan>,
+    expected_hash: Option<&str>,
+    rows: usize,
+    factories: &mut dyn Factories,
+    note: Option<String>,
+    guard: F,
+) -> Exit
+where
+    F: FnOnce(
+        &CancelFlag,
+        &mut dyn FnMut() -> Result<TypedResult, TransportError>,
+    ) -> Result<TypedResult, TransportError>,
+{
+    let mut note = note;
+    if let Some(expected_hash) = expected_hash {
+        let (live_hash, close_note) = match read_facts(connection, name, factories) {
             Ok(result) => result,
             Err(exit) => return with_note(exit, note),
         };
         merge_note(&mut note, close_note);
-        if live_hash != hash {
+        if live_hash != expected_hash {
             return with_note(stop(printable(&plan_changed_text("source hash"))), note);
         }
-        if let Some(plan) = &reloaded
+        if let Some(plan) = plan
             && let Some(message) = plan.source_mismatch(&live_hash)
         {
             return with_note(stop(printable(&message)), note);
         }
-        match describe_and_type(connection, &name, &arguments, factories) {
-            Ok(prepared) => prepared,
-            Err(exit) => return with_note(exit, note),
-        }
-    } else {
-        match describe_and_type(connection, &name, &arguments, factories) {
-            Ok(prepared) => prepared,
-            Err(exit) => return with_note(exit, note),
-        }
+    }
+    let (mut api, function, typed) = match describe_and_type(connection, name, arguments, factories)
+    {
+        Ok(prepared) => prepared,
+        Err(exit) => return with_note(exit, note),
     };
     let cancel = factories.cancel();
     let result = {
-        let _running = cancel.hold_run(WAIT_TEXT);
+        let mut send = || api.call_function_typed(&typed);
 
-        api.call_function_typed(&typed)
+        guard(&cancel, &mut send)
     };
     let interrupted = cancel.run_interrupted();
     let result = match result {
@@ -558,6 +603,15 @@ pub(crate) fn call_with_confirmer(
         interrupted,
         note,
     )
+}
+
+fn hold_run_guard(
+    cancel: &CancelFlag,
+    send: &mut dyn FnMut() -> Result<TypedResult, TransportError>,
+) -> Result<TypedResult, TransportError> {
+    let _running = cancel.hold_run(WAIT_TEXT);
+
+    send()
 }
 fn merge_note(note: &mut Option<String>, extra: Option<String>) {
     let Some(extra) = extra else { return };
