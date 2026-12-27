@@ -127,6 +127,15 @@ internal repository where that implementation was developed. See the
   a class-pool include only when the fallback `DELETE REPORT ... STATE 'I'` fails too; when the
   fallback succeeds, only `REMOVED <include>: inactive version` is printed. A `--remains` plan
   made with 0.19.1 for `CLAS` rows must be simulated again; a plan for `PROG` rows stays valid.
+- `delete PROG:<NAME> --remains` (also `remains: true` in MCP) can remove a complete program in
+  any package if its `TRDIR` row has `SUBC` 1, there is no `TADIR` row for the program, and no
+  `TSTC` row names it in `PGMNA`. No transport request records the delete. If the read after the
+  run still finds a `TRDIR` row, the result is `PARTIAL`. See
+  [Remove leftover class or program data](docs/deploy-safety.md#remove-leftover-class-or-program-data). (#46)
+- After a lost reply to a DDIC deploy, create or delete, or to a `TRAN` create or delete,
+  ABAPReach counts 120 s from the start of each wait for SAP state to settle, instead of from
+  when the clock was created. It checks elapsed time only after a read that does not settle the
+  wait, so 120 s is not a hard timeout. A DDIC or `TRAN` delete batch can take longer.
 - On upgrade, every connection with an RFC connection whose `run` is `plan` (the default) or
   `direct` gains `call`, `write: off` connections included (there with the question); `run: off`
   refuses it.

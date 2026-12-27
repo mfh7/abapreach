@@ -389,8 +389,9 @@ their transport request and where-used references; no object is changed.
 
 ### Remove leftover class or program data
 
-Use `--remains` when SAP has removed the class or program but left source or an object directory
-entry behind. Simulate first to write the plan, then use that plan to run the delete.
+Use `--remains` to clean up a half-deleted class or program. It can also remove a complete program
+that has no object directory entry and meets the checks below. Simulate first to write the plan,
+then use that plan to run the delete.
 
 #### Remove the remains of a half-deleted class
 
@@ -417,18 +418,42 @@ version. That can remove an include that exists only as inactive source.
 
 #### Remove the remains of a half-deleted program
 
-Use `PROG:<NAME>` in place of `CLAS:<NAME>` in both commands. The simulation reads the object
-entry (`TADIR`), source (`REPOSRC`) and program directory (`TRDIR`). With no `TRDIR` row, it can
-plan removal of inactive-only source, a `TADIR` entry, or both. It rejects a row if `TRDIR` still
-has an entry, if any source is in another state, or if a read fails. If nothing is left, it
-reports `NOT_FOUND`. It prints `WILL REMOVE <NAME>` for inactive source and
+Use `PROG:<NAME>` in place of `CLAS:<NAME>` in both commands. For each program, the simulation
+reads the object directory (`TADIR`), source (`REPOSRC`), program directory (`TRDIR`) and
+transaction table (`TSTC`). If any read fails, ABAPReach rejects the row.
+
+With no `TRDIR` row, ABAPReach can plan removal of inactive-only source, a `TADIR` entry not
+flagged `DELFLAG = X`, or both. It rejects source in any other state. If neither kind of remnant
+is present, it reports `NOT_FOUND`. The plan prints `WILL REMOVE <NAME>` for inactive source and
 `WILL REMOVE TADIR entry of <NAME> if its package is $TMP` for a directory entry.
+
+With a `TRDIR` row, ABAPReach can remove a complete program in any package if `SUBC` is `1`,
+there is no `TADIR` row for the program (even one flagged `DELFLAG = X`), and no `TSTC` row has
+the program name in `PGMNA`. The `REPOSRC` read still has to succeed. Its reply must include
+both the `PROGNAME` and `R3STATE` columns and contain fewer than three rows. The source state
+values do not affect eligibility when there is a `TRDIR` row.
+
+After the reads succeed, ABAPReach checks for these reasons to reject a program with a `TRDIR`
+row, in order:
+
+1. A `TADIR` row of any flag:
+   `PROG <NAME> still exists; --remains removes only the remains of a half-deleted program; delete it without --remains`
+2. A program type other than `SUBC` 1:
+   `PROG <NAME> has TRDIR type SUBC <subc>; --remains removes only a complete program of type SUBC 1 without a directory entry`
+3. A transaction with this program in `TSTC-PGMNA`:
+   `PROG <NAME> has transaction <code>; --remains does not remove a program with a transaction`
+
+For an eligible complete program, the plan prints just one removal line:
+`WILL REMOVE program <NAME> (no object directory entry; no transport request records this delete)`.
+The snippet first tries to lock the program with `ENQUEUE_ESRDIRE`. If the lock fails, it skips
+that program and continues with the other rows. If the lock succeeds, the snippet calls
+`RS_DELETE_PROGRAM`, prints the result, commits the step and releases the lock.
 
 #### Batch limits and recovery
 
-For both kinds, ABAPReach removes inactive source regardless of package. It removes the object
-directory entry (`TADIR`) only if the package is `$TMP` and no planned source removal failed.
-A `TADIR` row marked `DELFLAG = X` does not count as a remnant.
+For both kinds, ABAPReach removes inactive source regardless of package. It removes a leftover
+object directory entry (`TADIR`) only if the package is `$TMP` and no planned source removal
+failed. A `TADIR` row flagged `DELFLAG = X` does not count as a remnant in the read after the run.
 
 - The command takes one kind per batch (`CLAS` or `PROG`). The limit is 8 rows that pass the
   name and protected-object checks. Other kinds, names outside the `Z` or `Y` scope and the tool's
@@ -464,25 +489,33 @@ A `TADIR` row marked `DELFLAG = X` does not count as a remnant.
   library has no call timeout, so the command waits for SAP. If the run is refused before the
   snippet starts, every row is `REJECTED` with the run's reason.
 - After the run, ABAPReach opens a new session. For `CLAS` it reads `TADIR`, `SEOCLASS`, `REPOSRC`
-  and `TRDIR`; for `PROG` it reads only `TADIR` and `REPOSRC`. It stops at the first read failure.
+  and `TRDIR`; for `PROG` it reads `TADIR`, `REPOSRC` and `TRDIR`. It stops at the first read failure.
   A row prints any `REMOVED` or `NOT_REMOVED` messages before its status. For example,
   `REMOVED <name>: inactive version` and `REMOVED <name>: TADIR entry` report those steps separately.
   For an include whose `RS_DELETE_PROGRAM` call reports `sy-subrc 2`, the fallback
   `DELETE REPORT ... STATE 'I'` decides what prints: when it succeeds, only
   `REMOVED <include>: inactive version` is printed; when it fails too, the
   `NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 ...` line is printed first, then the
-  `NOT_REMOVED <include>: DELETE REPORT STATE I sy-subrc ...` line. These lines do not show
-  whether anything is left. The read after the run determines the row status.
+  `NOT_REMOVED <include>: DELETE REPORT STATE I sy-subrc ...` line. For a complete program, the
+  snippet prints one of these lines:
+  - `NOT_REMOVED <NAME>: ENQUEUE_ESRDIRE sy-subrc <n>` if the lock fails.
+  - `REMOVED <NAME>` if `RS_DELETE_PROGRAM` succeeds.
+  - `NOT_REMOVED <NAME>: RS_DELETE_PROGRAM sy-subrc <n> message <id> <number>` if the call fails.
+
+  These lines do not show whether anything is left. The read after the run determines the row status.
   A lost or timed-out reply after sending the POST gives `RUN_UNKNOWN`. If the run ended
   `RUN_FAILED` or `RUN_UNKNOWN`, ABAPReach adds this warning to each row it reports from the read:
   `W: the snippet run ended <verdict>; the answer comes from the read after the run`
   - `DELETED`: the read found no remnants.
   - `HALF_DELETED`: the error names what is left. If only a `TADIR` entry remains outside `$TMP`,
     remove it in SE03 (Change Object Directory Entries) or ask your SAP administrator.
-  - `PARTIAL`: the read failed. The row reports:
+  - `PARTIAL`: the read failed or a program still has a `TRDIR` row. A failed read gives:
     `status unknown: the read after the run failed for <KIND> <NAME>: <reason>; the run verdict was <verdict>; the batch members were <list>`
-    Later rows are `SKIPPED` and have no verdict. ABAPReach sent the snippet for the whole batch,
-    so inspect the skipped rows in SAP too.
+    If the program still has a `TRDIR` row, the message is:
+    `status unknown: PROG <NAME> is still there after the run: <parts>`
+    ABAPReach stops the batch and marks later rows `SKIPPED` without reporting their outcomes.
+    It sent the snippet for the whole batch, so those rows may already have changed. Inspect
+    them in SAP and simulate again to see what is left.
 - The snippet commits each removal step separately. If the process stops during the run, some
   remnants may already be gone. A temporary class may also be left in `$TMP`; see
   [runner cleanup](#ddic-and-tran). After a crash or `PARTIAL`, inspect SAP and simulate again

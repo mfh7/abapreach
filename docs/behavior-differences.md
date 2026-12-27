@@ -280,6 +280,13 @@ inactive version. If source cleanup succeeds, it can remove the leftover `TADIR`
 a `$TMP` directory entry, or both. See
 [Remove leftover class or program data](deploy-safety.md#remove-leftover-class-or-program-data).
 
+In 0.20.0, `delete PROG:<NAME> --remains` also removes a complete program in any package when
+`TRDIR` has `SUBC` 1, `TADIR` has no entry for it, and no `TSTC` row names it in `PGMNA`. No
+transport request records the delete. See the
+[program removal checks](deploy-safety.md#remove-the-remains-of-a-half-deleted-program).
+On SAP_BASIS 758, a live check verified only the ABAP steps for removing the complete program;
+it did not run the ABAPReach command. The ABAP steps remain unverified on SAP 7.50 and 7.40.
+
 Live `delete --remains` checks used test leftovers in `$TMP` on the 758 system and a local build
 of `7529de3`:
 

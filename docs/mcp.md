@@ -230,12 +230,14 @@ Write tools (listed according to `mcp_write` and `write`; see [`write`](#write))
   program, the default, or `I` for an include) applies to `PROG`.
 - `abap_delete_simulate`, `abap_delete`: simulate and delete objects, as `delete`. `objects` take
   `TYPE:NAME` with `TYPE` `PROG`, `FUGR`, `FUNC`, `CLAS`, `INTF`, `DTEL`, `DOMA`, `TABL`, `TTYP` or
-  `TRAN`. Set the optional boolean `remains` to `true` to clean up a half-deleted class or program,
-  as with `delete --remains`. This can remove inactive-only source in any package. It removes a
-  leftover object directory entry (`TADIR`) only in `$TMP` after any planned source cleanup succeeds.
+  `TRAN`. Set the optional boolean `remains` to `true` to use the same rules as `delete --remains`.
+  It can clean up a half-deleted class or program, or remove a complete program with `TRDIR`
+  type `SUBC` 1, no `TADIR` entry and no `TSTC` row naming it in `PGMNA`. Inactive-only source
+  and eligible complete programs can be removed in any package. ABAPReach removes a leftover
+  object directory entry (`TADIR`) only in `$TMP` after any planned source cleanup succeeds.
   See [Remove leftover class or program data](deploy-safety.md#remove-leftover-class-or-program-data)
-  for which remnants qualify. The default is `false`: a normal delete reports `HALF_DELETED`
-  when it finds remnants and does not remove them.
+  for the eligibility checks and what happens after the run. The default is `false`: a normal
+  delete reports `HALF_DELETED` when it finds remnants and does not remove them.
   A call with `remains: true` takes one kind (`CLAS` or `PROG`) and up to 8 rows whose names start
   with `Z` or `Y` and are not protected as ABAPReach's own objects. If more than 8 qualify, the
   server replies `STOP: --remains takes at most 8 rows per command; split the batch`. If both kinds
