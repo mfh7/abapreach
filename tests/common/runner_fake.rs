@@ -2,6 +2,7 @@
 //! `$TMP`, the classrun POST with a scripted reply, and data previews of the DDIC tables whose
 //! rows follow a `World` that may change with the time and with the POSTs that ran. No SAP.
 
+use abapreach::runner_protocol::hex_text;
 use abapreach::transport::http::HttpTransport;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError, runner_verdict};
 use std::cell::{Cell, RefCell};
@@ -107,6 +108,57 @@ pub struct Sap {
 
 /// Builds the output of a classrun POST from the class source it ran.
 pub type ReplyWith = Box<dyn Fn(&str) -> String>;
+
+/// Builds the reply of an `MSAG` run from the posted class source: `BEGIN:MSAG`, one `LINE` for
+/// each message line, the status, and the closing count, bound to the nonce of the source.
+pub fn msag_reply_with<S: AsRef<str>>(lines: &[S], status: &str) -> ReplyWith {
+    let lines: Vec<String> = lines
+        .iter()
+        .map(|line| format!("LINE:{}", hex_text(line.as_ref())))
+        .collect();
+    let status = status.to_owned();
+
+    Box::new(move |source: &str| {
+        let nonce = nonce_of(source);
+        let mut framed = vec!["BEGIN:MSAG".to_owned()];
+
+        framed.extend(lines.iter().cloned());
+        framed.push(format!("STATUS:{status}"));
+        framed.push(format!("END:{}", framed.len()));
+
+        framed
+            .iter()
+            .map(|line| format!("ABAPREACH:{nonce}:{line}\n\n"))
+            .collect()
+    })
+}
+
+/// The nonce of the payload inside a generated runner class source.
+fn nonce_of(source: &str) -> String {
+    const PREFIX: &str = "    lv_b64 = lv_b64 && '";
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let encoded: String = source
+        .lines()
+        .filter_map(|line| line.strip_prefix(PREFIX)?.strip_suffix("'."))
+        .collect();
+    let (mut bytes, mut buffer, mut bits) = (Vec::new(), 0u32, 0);
+
+    for character in encoded.bytes().filter(|byte| *byte != b'=') {
+        buffer = (buffer << 6) | ALPHABET.iter().position(|key| *key == character).unwrap() as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+
+    String::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("NONCE=").map(str::to_owned))
+        .expect("nonce in the posted payload")
+}
 
 pub type Shared = Rc<RefCell<Sap>>;
 
