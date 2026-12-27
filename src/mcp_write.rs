@@ -2279,7 +2279,7 @@ impl<G: WriteGate> McpTools<'_, G> {
             "abap_activate" => self.activate(arguments, true, session),
             "abap_aunit" => self.aunit(arguments, session),
             "abap_run" => self.run(arguments, session),
-            "abap_call" => self.call_module(arguments),
+            "abap_call" => self.call_module(arguments, session),
             "abap_read_source" if runner::runner_read_type_of(arguments).is_some() => {
                 self.runner_read(arguments, session)
             }

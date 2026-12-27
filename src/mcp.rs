@@ -1016,10 +1016,13 @@ pub fn call_tool(runnable: &[String]) -> Value {
     tool(
         "abap_call",
         &format!(
-            "Describe a remote-enabled function module, or check arguments with simulate: the \
-             parameters it takes and returns, and no module is called. Only names on the \
-             connection's mcp_run_allow list as FUNC:NAME are accepted. The call takes the single \
-             in-flight slot. Runnable connections: {}.",
+            "Describe a remote-enabled function module, check arguments with simulate, or call \
+             it. A call reaches a remote-enabled function module, standard or custom; it is NOT \
+             a dry run. describe prints the parameters it takes and returns and simulate checks \
+             the arguments, both call nothing. Only names on the connection's mcp_run_allow list \
+             as FUNC:NAME are accepted. Without describe and simulate the user always confirms \
+             in a form that shows every argument, and the call takes the single in-flight slot. \
+             Runnable connections: {}.",
             runnable.join(", ")
         ),
         json!({
@@ -1032,7 +1035,7 @@ pub fn call_tool(runnable: &[String]) -> Value {
             ),
             "args": {
                 "type": "object",
-                "description": "Arguments for simulate, by section: IMPORTING, CHANGING and TABLES",
+                "description": "Arguments for the call or simulate, by section: IMPORTING, CHANGING and TABLES",
                 "properties": {
                     "IMPORTING": {"type": "object"},
                     "CHANGING": {"type": "object"},

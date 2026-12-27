@@ -14,7 +14,7 @@ use abapreach::mcp_write::{McpTools, TokenGate};
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::transport::rfc::{
     AbapType, Direction, FunctionApi, FunctionCall, FunctionInfo, FunctionResult, TypedCall,
-    TypedFunction, TypedParameter, TypedResult,
+    TypedFunction, TypedParameter, TypedResult, TypedValue,
 };
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Factories, Opened, RfcLibraryIdentity, RfcLibraryInfo};
@@ -44,6 +44,8 @@ struct ApiState {
     reply: Result<Option<TypedFunction>, TransportError>,
     described: Vec<String>,
     called: usize,
+    sent: Vec<TypedCall>,
+    call_reply: Result<TypedResult, TransportError>,
 }
 
 #[derive(Clone)]
@@ -51,10 +53,24 @@ struct FakeApi(Rc<RefCell<ApiState>>);
 
 impl FakeApi {
     fn new(reply: Result<Option<TypedFunction>, TransportError>) -> Self {
+        Self::with_call(
+            reply,
+            Ok(TypedResult {
+                outputs: vec![("EV_COUNT".to_owned(), TypedValue::Text("7".to_owned()))],
+            }),
+        )
+    }
+
+    fn with_call(
+        reply: Result<Option<TypedFunction>, TransportError>,
+        call_reply: Result<TypedResult, TransportError>,
+    ) -> Self {
         Self(Rc::new(RefCell::new(ApiState {
             reply,
             described: Vec::new(),
             called: 0,
+            sent: Vec::new(),
+            call_reply,
         })))
     }
 }
@@ -78,9 +94,11 @@ impl FunctionApi for FakeApi {
         panic!("abap_call never calls a module")
     }
 
-    fn call_function_typed(&mut self, _: &TypedCall) -> Result<TypedResult, TransportError> {
-        self.0.borrow_mut().called += 1;
-        panic!("abap_call never calls a module")
+    fn call_function_typed(&mut self, call: &TypedCall) -> Result<TypedResult, TransportError> {
+        let mut state = self.0.borrow_mut();
+        state.called += 1;
+        state.sent.push(call.clone());
+        state.call_reply.clone()
     }
 }
 
@@ -273,6 +291,65 @@ impl Session for Capable {
     fn log(&mut self, _: &str) {}
 }
 
+/// A client that answers every form with `answer` and keeps the forms it saw.
+struct Human {
+    answer: Answer,
+    can_elicit: bool,
+    forms: Vec<Form>,
+    timeouts: Vec<Duration>,
+    cancel: CancelFlag,
+}
+
+impl Human {
+    fn typing(text: &str) -> Self {
+        Self {
+            answer: Answer::Accepted(text.to_owned()),
+            can_elicit: true,
+            forms: Vec::new(),
+            timeouts: Vec::new(),
+            cancel: CancelFlag::new(),
+        }
+    }
+
+    fn answering(answer: Answer) -> Self {
+        Self {
+            answer,
+            ..Self::typing("")
+        }
+    }
+
+    fn blind() -> Self {
+        Self {
+            can_elicit: false,
+            ..Self::typing("ZTEST")
+        }
+    }
+}
+
+impl Session for Human {
+    fn can_elicit(&self) -> bool {
+        self.can_elicit
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        self.cancel.clone()
+    }
+
+    fn elicit(
+        &mut self,
+        form: &Form,
+        timeout: Duration,
+        _: &mut dyn FnMut(&str, &Map<String, Value>) -> ToolResult,
+    ) -> Answer {
+        self.forms.push(form.clone());
+        self.timeouts.push(timeout);
+
+        self.answer.clone()
+    }
+
+    fn log(&mut self, _: &str) {}
+}
+
 fn parameter(
     name: &str,
     direction: Direction,
@@ -298,6 +375,19 @@ fn example_function() -> TypedFunction {
             parameter("IV_TEXT", Direction::Import, AbapType::Char, 5, false),
             parameter("EV_COUNT", Direction::Export, AbapType::Int4, 4, true),
         ],
+    }
+}
+
+fn output_only_function() -> TypedFunction {
+    TypedFunction {
+        name: "ZTEST".to_owned(),
+        parameters: vec![parameter(
+            "EV_COUNT",
+            Direction::Export,
+            AbapType::Int4,
+            4,
+            true,
+        )],
     }
 }
 
@@ -336,6 +426,10 @@ fn abap_call_is_listed_with_the_run_tools_and_takes_the_slot() {
     let description = call["description"].as_str().unwrap();
 
     assert!(description.contains("function module"), "{description}");
+    assert!(description.contains("standard or custom"), "{description}");
+    assert!(description.contains("NOT a dry run"), "{description}");
+    assert!(description.contains("always confirms"), "{description}");
+    assert!(description.contains("every argument"), "{description}");
     assert!(description.contains("FUNC:NAME"), "{description}");
     assert!(description.contains("DEV_100"), "{description}");
     assert_eq!(call["inputSchema"]["required"], json!(["conn", "name"]));
@@ -374,7 +468,7 @@ fn abap_call_needs_mcp_run_and_the_func_entry_before_any_connection() {
         (
             r#"{"mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
             json!({"conn": "DEV_100", "name": "ztest"}),
-            "abap_call needs describe or simulate",
+            "abap_call always needs a human confirmation",
         ),
         (
             r#"{"mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
@@ -730,4 +824,230 @@ fn abap_call_describe_reports_a_stop_and_a_refusal_as_errors() {
         "REJECTED: payload contains a configured secret"
     );
     assert!(!result.text.contains(PASSWORD));
+}
+
+#[test]
+fn abap_call_shows_every_argument_and_calls_once_after_the_yes_also_with_write_off() {
+    for policies in [
+        r#"{"write":"on","run":"plan","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        r#"{"write":"off","run":"plan","mcp_write":"token","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+    ] {
+        let mut rig = rig_for(policies, true);
+        let pre = FakeApi::new(Ok(Some(example_function())));
+        let post = FakeApi::with_call(
+            Ok(Some(example_function())),
+            Ok(TypedResult {
+                outputs: vec![("EV_COUNT".to_owned(), TypedValue::Text("7".to_owned()))],
+            }),
+        );
+        rig.fake.rfc_replies.push_back(simulate_replies());
+        rig.fake.rfc_replies.push_back(simulate_replies());
+        rig.fake.logon.push_back(pre.clone());
+        rig.fake.logon.push_back(post.clone());
+
+        let mut human = Human::typing("ZTEST");
+        let result = rig.call(
+            &mut human,
+            json!({
+                "conn": "DEV_100",
+                "name": "ztest",
+                "args": {"IMPORTING": {"IV_TEXT": "HELLO"}}
+            }),
+        );
+
+        assert!(!result.is_error, "{policies}: {}", result.text);
+        let expected_form = format!(
+            "Module: ZTEST\nConnection: DEV_100\nSAP system: DEV client 100\nBackend: rfc\n\
+             Logon user: user\nSource hash: {SOURCE_HASH}\n\
+             the module can change the system, also with write: off\nArguments:\n\
+             {{\n  \"IMPORTING\": {{\n    \"IV_TEXT\": \"HELLO\"\n  }}\n}}\n\
+             Type ZTEST to confirm."
+        );
+        assert_eq!(human.forms.len(), 1, "{policies}");
+        assert_eq!(human.forms[0].message, expected_form, "{policies}");
+        assert_eq!(human.forms[0].label, "Type ZTEST to confirm", "{policies}");
+        assert_eq!(human.timeouts, [Duration::from_secs(300)], "{policies}");
+        assert_eq!(
+            result.text,
+            "{\"EXPORTING\":{\"EV_COUNT\":\"7\"}}\n\
+             W: call is not a dry run: what the module writes stays written",
+            "{policies}"
+        );
+        assert_eq!(result.structured["type"], "FUNC", "{policies}");
+        assert_eq!(result.structured["name"], "ZTEST", "{policies}");
+        assert_eq!(result.structured["exit"], 0, "{policies}");
+        assert_eq!(
+            result.structured["output"], "{\"EXPORTING\":{\"EV_COUNT\":\"7\"}}",
+            "{policies}"
+        );
+        assert!(result.structured.get("plan_token").is_none(), "{policies}");
+        assert_eq!(pre.0.borrow().described, ["ZTEST"], "{policies}");
+        assert_eq!(pre.0.borrow().called, 0, "{policies}");
+        assert_eq!(post.0.borrow().described, ["ZTEST"], "{policies}");
+        assert_eq!(post.0.borrow().called, 1, "{policies}");
+        assert_eq!(
+            post.0.borrow().sent,
+            [TypedCall {
+                function: "ZTEST".to_owned(),
+                inputs: vec![("IV_TEXT".to_owned(), TypedValue::Text("HELLO".to_owned()))],
+                outputs: vec!["EV_COUNT".to_owned()],
+            }],
+            "{policies}"
+        );
+        assert_eq!(rig.fake.activity(), [2, 1, 2], "{policies}");
+        assert_eq!(rig.fake.rfc_sessions.len(), 2, "{policies}");
+        for session in &rig.fake.rfc_sessions {
+            let session = session.borrow();
+            assert_eq!(session.closes, 1, "{policies}");
+            let bodies: Vec<String> = session
+                .calls
+                .iter()
+                .map(|call| String::from_utf8(call.body.clone()).unwrap())
+                .collect();
+            assert_eq!(
+                bodies[..2],
+                [
+                    "SELECT CCCATEGORY FROM T000 WHERE MANDT = '100'",
+                    "SELECT FMODE FROM TFDIR WHERE FUNCNAME = 'ZTEST'",
+                ],
+                "{policies}"
+            );
+        }
+    }
+}
+
+#[test]
+fn abap_call_without_a_yes_calls_nothing() {
+    for (answer, reason) in [
+        (Answer::Declined, "call not confirmed: declined"),
+        (Answer::Cancelled, "call not confirmed: cancelled"),
+        (
+            Answer::TimedOut,
+            "call not confirmed: timed out after 300 s",
+        ),
+        (
+            Answer::Accepted("ZCL_B".to_owned()),
+            "call not confirmed: the typed text did not match",
+        ),
+    ] {
+        let mut rig = rig_for(
+            r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+            true,
+        );
+        let pre = FakeApi::new(Ok(Some(output_only_function())));
+        rig.fake.rfc_replies.push_back(simulate_replies());
+        rig.fake.logon.push_back(pre.clone());
+
+        let mut human = Human::answering(answer);
+        let result = rig.call(&mut human, json!({"conn": "DEV_100", "name": "ztest"}));
+
+        assert!(result.is_error, "{reason}");
+        assert_eq!(result.text, format!("STOP: {reason}"));
+        assert_eq!(human.forms.len(), 1, "{reason}");
+        assert_eq!(human.timeouts, [Duration::from_secs(300)], "{reason}");
+        assert_eq!(pre.0.borrow().described, ["ZTEST"], "{reason}");
+        assert_eq!(pre.0.borrow().called, 0, "{reason}");
+        assert_eq!(rig.fake.activity(), [1, 1, 1], "{reason}");
+        assert_eq!(rig.fake.rfc_sessions[0].borrow().closes, 1, "{reason}");
+    }
+
+    let mut rig = rig_for(
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        true,
+    );
+    let pre = FakeApi::new(Ok(Some(output_only_function())));
+    rig.fake.rfc_replies.push_back(simulate_replies());
+    rig.fake.logon.push_back(pre.clone());
+    let mut human = Human::typing("ZTEST");
+
+    human.cancel.set();
+
+    let result = rig.call(&mut human, json!({"conn": "DEV_100", "name": "ztest"}));
+
+    assert!(result.is_error);
+    assert!(result.text.starts_with("CANCELED: "), "{}", result.text);
+    assert_eq!(pre.0.borrow().called, 0);
+    assert_eq!(rig.fake.activity(), [1, 1, 1]);
+}
+
+#[test]
+fn abap_call_for_a_client_that_cannot_answer_a_form_stops_before_any_request() {
+    let mut rig = rig_for(
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        true,
+    );
+    let result = rig.call(
+        &mut NoSession::new(),
+        json!({"conn": "DEV_100", "name": "ztest"}),
+    );
+
+    assert!(result.is_error);
+    assert!(result.text.starts_with("STOP: "), "{}", result.text);
+    assert!(
+        result
+            .text
+            .contains("abap_call always needs a human confirmation"),
+        "{}",
+        result.text
+    );
+    assert_eq!(rig.fake.activity(), [0, 0, 0]);
+
+    let mut human = Human::blind();
+    let result = rig.call(&mut human, json!({"conn": "DEV_100", "name": "ztest"}));
+
+    assert!(result.is_error);
+    assert!(
+        result
+            .text
+            .contains("abap_call always needs a human confirmation"),
+        "{}",
+        result.text
+    );
+    assert!(human.forms.is_empty());
+    assert_eq!(rig.fake.activity(), [0, 0, 0]);
+}
+
+#[test]
+fn abap_call_with_a_changed_source_after_the_yes_calls_nothing() {
+    let mut rig = rig_for(
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        true,
+    );
+    let pre = FakeApi::new(Ok(Some(output_only_function())));
+    let mut changed = simulate_replies();
+    changed[3] = reply("FUNCTION ztest.\n* changed\nENDFUNCTION.\n".to_owned());
+    rig.fake.rfc_replies.push_back(simulate_replies());
+    rig.fake.rfc_replies.push_back(changed);
+    rig.fake.logon.push_back(pre.clone());
+
+    let mut human = Human::typing("ZTEST");
+    let result = rig.call(&mut human, json!({"conn": "DEV_100", "name": "ztest"}));
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: plan changed since simulate (source hash); simulate again"
+    );
+    assert_eq!(human.forms.len(), 1);
+    assert_eq!(pre.0.borrow().described, ["ZTEST"]);
+    assert_eq!(pre.0.borrow().called, 0);
+    assert_eq!(rig.fake.activity(), [2, 1, 1]);
+    assert_eq!(rig.fake.rfc_sessions.len(), 2);
+    for session in &rig.fake.rfc_sessions {
+        assert_eq!(session.borrow().closes, 1);
+    }
+    let second: Vec<String> = rig.fake.rfc_sessions[1]
+        .borrow()
+        .calls
+        .iter()
+        .map(|call| String::from_utf8(call.body.clone()).unwrap())
+        .collect();
+    assert_eq!(
+        second[..2],
+        [
+            "SELECT CCCATEGORY FROM T000 WHERE MANDT = '100'",
+            "SELECT FMODE FROM TFDIR WHERE FUNCNAME = 'ZTEST'",
+        ]
+    );
 }

@@ -1,17 +1,18 @@
-//! The MCP tool `abap_call`: what a remote-enabled function module takes and returns, and the
-//! argument check of `simulate`.
+//! The MCP tool `abap_call`: what a remote-enabled function module takes and returns, the
+//! argument check of `simulate`, and the call after the human confirms.
 //!
 //! `describe` prints the parameter lines; `simulate` checks the arguments against the module.
-//! Neither calls a module or asks anyone, so a client without elicitation and a `write: off`
-//! connection both work. The tool sits behind `mcp_run` and the exact `FUNC:NAME` entry on
-//! `mcp_run_allow`.
+//! Both ask nobody and call nothing, so a client without elicitation and a `write: off`
+//! connection both work. Without either flag the tool reads the facts, shows a form with every
+//! argument, and after the typed module name calls the module once against the same hash. The
+//! tool sits behind `mcp_run` and the exact `FUNC:NAME` entry on `mcp_run_allow`.
 
-use super::{MAX_SUMMARY, McpTools, WriteGate, flag, sanitize};
+use super::{MAX_SUMMARY, McpTools, WriteGate, ask_form, flag, sanitize};
 use crate::app::{Exit, append_note};
 use crate::config::Connection;
-use crate::mcp::ToolResult;
+use crate::mcp::{Session, ToolHandler, ToolResult};
 use crate::mcp_read::{SECRET_REJECTED, required};
-use crate::operation::call::{describe, function_name, typed_facts};
+use crate::operation::call::{describe, execute_call, function_name, typed_facts};
 use crate::operation::run_plan::mcp_object_gate;
 use serde_json::{Map, Value, json};
 
@@ -19,6 +20,7 @@ impl<G: WriteGate> McpTools<'_, G> {
     pub(super) fn call_module(
         &mut self,
         arguments: &Map<String, Value>,
+        session: &mut dyn Session,
     ) -> Result<ToolResult, String> {
         let mut connection = self.read.connection(arguments)?;
 
@@ -44,8 +46,13 @@ impl<G: WriteGate> McpTools<'_, G> {
             Some(Value::Object(map)) => map.clone(),
             Some(_) => return Err("abap_call args must be an object".to_owned()),
         };
-        if !wants_describe && !simulate {
-            return Err("abap_call needs describe or simulate".to_owned());
+        if !wants_describe && !simulate && !session.can_elicit() {
+            return Err(format!(
+                "abap_call always needs a human confirmation and this client cannot answer one \
+                 (it did not advertise elicitation, or its protocol is older than 2025-06-18); \
+                 {} allows MCP calls only with it",
+                connection.id
+            ));
         }
 
         if wants_describe {
@@ -64,7 +71,7 @@ impl<G: WriteGate> McpTools<'_, G> {
                 return Ok(self.finish(&connection, &exit, None, None, data, false, None));
             }
         };
-        confirmation_text(
+        let summary = confirmation_text(
             &connection,
             &name,
             &facts.hash,
@@ -72,16 +79,55 @@ impl<G: WriteGate> McpTools<'_, G> {
             has_args,
             &args,
         )?;
+        let hash = facts.hash.clone();
+        let note = facts.note.clone();
+        drop(facts);
 
-        let mut exit = Exit {
-            code: 0,
-            stdout: format!(
-                "SIMULATED_OK call FUNC {name}\nHASH {}\nCLIENT {} (not productive)",
-                facts.hash, connection.client
-            ),
-            stderr: String::new(),
-        };
-        append_note(&mut exit.stderr, facts.note);
+        if simulate {
+            let mut exit = Exit {
+                code: 0,
+                stdout: format!(
+                    "SIMULATED_OK call FUNC {name}\nHASH {hash}\nCLIENT {} (not productive)",
+                    connection.client
+                ),
+                stderr: String::new(),
+            };
+            append_note(&mut exit.stderr, note);
+            let data = json!({"type": "FUNC", "name": name});
+
+            return Ok(self.finish(&connection, &exit, None, None, data, false, None));
+        }
+
+        let cancel = session.cancel();
+        let elicit = self.limits.elicit;
+        let read = &mut self.read;
+        ask_form(
+            &connection,
+            &summary,
+            &name,
+            elicit,
+            session,
+            &mut |name, args| read.call(name, args),
+        )
+        .map_err(|message| message.replacen("write not confirmed", "call not confirmed", 1))?;
+
+        if cancel.is_set() {
+            return Err("CANCELED: the request was cancelled before anything was sent".to_owned());
+        }
+
+        let _write = cancel.hold_write();
+        let factories = self.read.factories();
+        let exit = execute_call(
+            &connection,
+            &name,
+            bytes.as_bytes(),
+            None,
+            Some(&hash),
+            100,
+            factories,
+            note,
+            |_, send| send(),
+        );
         let data = json!({"type": "FUNC", "name": name});
 
         Ok(self.finish(&connection, &exit, None, None, data, false, None))
