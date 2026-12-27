@@ -214,6 +214,40 @@ fn call_preconditions(
     Ok(name)
 }
 
+/// What the facts step read and prepared: the active source hash, the session note and the
+/// module description with the typed arguments.
+pub struct CallFacts {
+    pub hash: String,
+    pub note: Option<String>,
+    pub api: Box<dyn FunctionApi>,
+    pub function: TypedFunction,
+    pub typed: TypedCall,
+}
+
+/// Runs the preconditions, reads the active source hash and the module description, and checks
+/// the arguments against the description. A failure is the `Exit` to return.
+pub fn typed_facts(
+    connection: &Connection,
+    name: &str,
+    arguments: &[u8],
+    factories: &mut dyn Factories,
+) -> Result<CallFacts, Exit> {
+    let name = call_preconditions(connection, name, factories)?;
+    let (hash, note) = read_facts(connection, &name, factories)?;
+    let (api, function, typed) = match describe_and_type(connection, &name, arguments, factories) {
+        Ok(prepared) => prepared,
+        Err(exit) => return Err(with_note(exit, note)),
+    };
+
+    Ok(CallFacts {
+        hash,
+        note,
+        api,
+        function,
+        typed,
+    })
+}
+
 /// Prints the parameter lines of a remote-enabled function module without calling it.
 pub fn describe(connection: &Connection, name: &str, factories: &mut dyn Factories) -> Exit {
     let name = match call_preconditions(connection, name, factories) {

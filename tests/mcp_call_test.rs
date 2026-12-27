@@ -1,11 +1,13 @@
 //! The MCP tool `abap_call` against a scripted SAP and a fake function layer: the listing, the
-//! `mcp_run` gate with the exact `FUNC:NAME` entry, `describe: true` and its errors.
+//! `mcp_run` gate with the exact `FUNC:NAME` entry, `describe: true`, the `simulate` argument
+//! check and their errors.
 
 mod common;
 
 use abapreach::config::{Config, ConfigPaths, Connection};
 use abapreach::mcp::{
-    NoSession, Session, ToolHandler, ToolResult, holds_slot, tool_list_for, tool_list_running,
+    Answer, Form, NoSession, Session, ToolHandler, ToolResult, holds_slot, tool_list_for,
+    tool_list_running,
 };
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{McpTools, TokenGate};
@@ -22,12 +24,21 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::rc::Rc;
+use std::time::Duration;
 
 type Reply = Result<Response, TransportError>;
 
 const PASSWORD: &str = "secret-pw";
 const DESCRIPTION: &str =
     "IMPORTING IV_TEXT CHAR 5 characters required\nEXPORTING EV_COUNT INT4 4 bytes";
+const SOURCE: &str = "FUNCTION ztest.\n* comment\nENDFUNCTION.\n";
+const SOURCE_HASH: &str = "3fd6afa557a3bfaf4bbc55e835e15678e263d8a31a6ef6aac2d95d0b2e5db45c";
+const SEARCH: &str = concat!(
+    r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core">"#,
+    r#"<adtcore:objectReference adtcore:type="FUGR/FF" adtcore:name="ZTEST" "#,
+    r#"adtcore:uri="/sap/bc/adt/functions/groups/zfg/fmodules/ztest"/>"#,
+    r#"</adtcore:objectReferences>"#
+);
 
 struct ApiState {
     reply: Result<Option<TypedFunction>, TransportError>,
@@ -64,12 +75,12 @@ impl FunctionApi for FakeApi {
 
     fn call_function(&mut self, _: &FunctionCall) -> Result<FunctionResult, TransportError> {
         self.0.borrow_mut().called += 1;
-        panic!("describe never calls a module")
+        panic!("abap_call never calls a module")
     }
 
     fn call_function_typed(&mut self, _: &TypedCall) -> Result<TypedResult, TransportError> {
         self.0.borrow_mut().called += 1;
-        panic!("describe never calls a module")
+        panic!("abap_call never calls a module")
     }
 }
 
@@ -230,6 +241,38 @@ fn ok_replies() -> Vec<Reply> {
     vec![client("C"), tfdir(Some("R"))]
 }
 
+fn simulate_replies() -> Vec<Reply> {
+    vec![
+        client("C"),
+        tfdir(Some("R")),
+        reply(SEARCH.to_owned()),
+        reply(SOURCE.to_owned()),
+    ]
+}
+
+struct Capable;
+
+impl Session for Capable {
+    fn can_elicit(&self) -> bool {
+        true
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        CancelFlag::new()
+    }
+
+    fn elicit(
+        &mut self,
+        _: &Form,
+        _: Duration,
+        _: &mut dyn FnMut(&str, &Map<String, Value>) -> ToolResult,
+    ) -> Answer {
+        panic!("simulate asks nobody")
+    }
+
+    fn log(&mut self, _: &str) {}
+}
+
 fn parameter(
     name: &str,
     direction: Direction,
@@ -318,7 +361,22 @@ fn abap_call_needs_mcp_run_and_the_func_entry_before_any_connection() {
         (
             r#"{"mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
             json!({"conn": "DEV_100", "name": "ztest"}),
-            "abap_call needs describe: true",
+            "abap_call needs describe or simulate",
+        ),
+        (
+            r#"{"mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+            json!({"conn": "DEV_100", "name": "ztest", "describe": true, "simulate": true}),
+            "abap_call takes describe or simulate, not both",
+        ),
+        (
+            r#"{"mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+            json!({
+                "conn": "DEV_100",
+                "name": "ztest",
+                "describe": true,
+                "args": {"IMPORTING": {"IV_TEXT": "HELLO"}}
+            }),
+            "abap_call takes args with simulate, not with describe",
         ),
         (
             r#"{"mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
@@ -336,6 +394,100 @@ fn abap_call_needs_mcp_run_and_the_func_entry_before_any_connection() {
         assert!(result.text.contains(reason), "{policies}: {}", result.text);
         assert_eq!(rig.fake.activity(), [0, 0, 0], "{policies}");
     }
+}
+
+#[test]
+fn abap_call_simulate_checks_the_arguments_calls_nothing_and_asks_nobody() {
+    let mut rig = rig_for(
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        true,
+    );
+    let arguments = json!({
+        "conn": "DEV_100",
+        "name": "ztest",
+        "simulate": true,
+        "args": {"IMPORTING": {"IV_TEXT": "HELLO"}}
+    });
+    let expected =
+        format!("SIMULATED_OK call FUNC ZTEST\nHASH {SOURCE_HASH}\nCLIENT 100 (not productive)");
+
+    let api = FakeApi::new(Ok(Some(example_function())));
+    rig.fake.rfc_replies.push_back(simulate_replies());
+    rig.fake.logon.push_back(api.clone());
+    let result = rig.call(&mut Capable, arguments.clone());
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.text, expected);
+    assert_eq!(result.structured["type"], "FUNC");
+    assert_eq!(result.structured["name"], "ZTEST");
+    assert_eq!(result.structured["output"], expected);
+    assert_eq!(result.structured["exit"], 0);
+    assert!(result.structured.get("plan_token").is_none());
+    assert_eq!(api.0.borrow().described, ["ZTEST"]);
+    assert_eq!(api.0.borrow().called, 0);
+    assert_eq!(rig.fake.activity(), [1, 1, 1]);
+
+    let api = FakeApi::new(Ok(Some(example_function())));
+    rig.fake.rfc_replies.push_back(simulate_replies());
+    rig.fake.logon.push_back(api.clone());
+    let result = rig.call(&mut NoSession::new(), arguments);
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.text, expected);
+    assert_eq!(api.0.borrow().called, 0);
+    assert_eq!(rig.fake.activity(), [2, 2, 2]);
+}
+
+#[test]
+fn abap_call_refuses_a_bad_argument_without_its_value() {
+    let api = FakeApi::new(Ok(Some(example_function())));
+    let mut rig = rig_for(
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        true,
+    );
+
+    rig.fake.rfc_replies.push_back(simulate_replies());
+    rig.fake.logon.push_back(api.clone());
+
+    let result = rig.call(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "name": "ztest",
+            "simulate": true,
+            "args": {"IMPORTING": {"IV_TEXT": "TOOLONG"}}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: IV_TEXT is over the limit of 5 characters"
+    );
+    assert!(!result.text.contains("TOOLONG"));
+    assert!(!result.structured.to_string().contains("TOOLONG"));
+    assert_eq!(api.0.borrow().described, ["ZTEST"]);
+    assert_eq!(api.0.borrow().called, 0);
+    assert_eq!(rig.fake.activity(), [1, 1, 1]);
+
+    let mut rig = rig_for(
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#,
+        true,
+    );
+
+    let result = rig.call(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "name": "ztest",
+            "simulate": true,
+            "args": "not an object"
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(result.text, "STOP: abap_call args must be an object");
+    assert_eq!(rig.fake.activity(), [0, 0, 0]);
 }
 
 #[test]

@@ -1016,15 +1016,29 @@ pub fn call_tool(runnable: &[String]) -> Value {
     tool(
         "abap_call",
         &format!(
-            "Describe a remote-enabled function module: the parameters it takes and returns, \
-             without calling it. Only names on the connection's mcp_run_allow list as FUNC:NAME \
-             are described. The call takes the single in-flight slot. Runnable connections: {}.",
+            "Describe a remote-enabled function module, or check arguments with simulate: the \
+             parameters it takes and returns, and no module is called. Only names on the \
+             connection's mcp_run_allow list as FUNC:NAME are accepted. The call takes the single \
+             in-flight slot. Runnable connections: {}.",
             runnable.join(", ")
         ),
         json!({
             "conn": property("string", "Connection id, e.g. DEV_100"),
             "name": property("string", "Function module name, at most 30 characters"),
-            "describe": property("boolean", "Describe the function module; must be true"),
+            "describe": property("boolean", "Describe the function module"),
+            "simulate": property(
+                "boolean",
+                "Check the arguments against the module; call nothing and ask nobody"
+            ),
+            "args": {
+                "type": "object",
+                "description": "Arguments for simulate, by section: IMPORTING, CHANGING and TABLES",
+                "properties": {
+                    "IMPORTING": {"type": "object"},
+                    "CHANGING": {"type": "object"},
+                    "TABLES": {"type": "object"},
+                },
+            },
         }),
         &["conn", "name"],
     )
