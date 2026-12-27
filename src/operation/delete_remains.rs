@@ -821,9 +821,10 @@ fn read_member(transport: &mut dyn SadtTransport, name: &str) -> Result<Answer, 
     })
 }
 
-/// The read after the run of a `PROG` row: any `TADIR` row, `REPOSRC` and `TRDIR`, three previews.
+/// The read after the run of a `PROG` row: a `TADIR` row not flagged `DELFLAG = X`, `REPOSRC` and
+/// `TRDIR`, three previews.
 fn read_member_program(transport: &mut dyn SadtTransport, name: &str) -> Result<Answer, String> {
-    let tadir = directory_entry(transport, "PROG", name)?.is_some();
+    let tadir = directory_row(transport, "PROG", name)?;
     let sources = program_source_rows(transport, name)?;
     let trdir = program_type(transport, name)?;
     let mut parts = Vec::new();

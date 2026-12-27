@@ -1562,10 +1562,10 @@ fn a_program_still_there_after_the_run_is_partial() {
     let row = row_output(&seen.report.outcome.stdout, "ZP_LOCK");
     assert!(row.contains(line) && row.contains("DELETE: DELETED"));
     let seen = run(Some("X"), None);
-    assert_eq!(seen.report.results[0].status, DeleteStatus::HalfDeleted);
+    assert_eq!(seen.report.results[0].status, DeleteStatus::Deleted);
     let row = row_output(&seen.report.outcome.stdout, "ZP_LOCK");
-    has(&row, &[line, "DELETE: HALF_DELETED", "TADIR"]);
-    assert!(!row.contains("DELETE: DELETED"), "{row}");
+    assert!(row.contains(line) && row.contains("DELETE: DELETED"));
+    assert!(!row.contains("HALF_DELETED"), "{row}");
 }
 #[test]
 fn the_prog_gate_decides_each_shape_by_trdir_reposrc_state_and_tadir() {
