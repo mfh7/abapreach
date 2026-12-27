@@ -687,8 +687,8 @@ fn a_get_dropped_before_its_reply_is_a_connectivity_failure() {
 
 #[test]
 fn a_get_timeout_is_a_connectivity_failure() {
-    let (base_url, server) = serve_silent(Duration::from_millis(1500));
-    let mut transport = HttpTransport::connect(config(&base_url, 300)).unwrap();
+    let (base_url, server) = serve_silent(Duration::from_millis(4000));
+    let mut transport = HttpTransport::connect(config(&base_url, 2000)).unwrap();
 
     let error = transport.request(Request::get("/x")).unwrap_err();
 
@@ -717,8 +717,8 @@ fn connection_dropped_after_send_is_uncertain() {
 
 #[test]
 fn timeout_after_send_is_uncertain() {
-    let (base_url, server) = serve_silent(Duration::from_millis(1500));
-    let mut transport = HttpTransport::connect(config(&base_url, 300)).unwrap();
+    let (base_url, server) = serve_silent(Duration::from_millis(4000));
+    let mut transport = HttpTransport::connect(config(&base_url, 2000)).unwrap();
 
     let error = transport
         .request(Request::put("/x", b"body".to_vec()))
