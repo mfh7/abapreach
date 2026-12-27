@@ -8,6 +8,7 @@ pub mod check;
 pub mod create;
 pub mod create_ddic;
 pub mod create_tr;
+pub mod ddic_reader;
 pub mod ddic_xml;
 pub mod delete;
 pub mod delete_adt;

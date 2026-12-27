@@ -22,7 +22,7 @@ pub const SADT_REST_RFC_ENDPOINT: &str = "SADT_REST_RFC_ENDPOINT";
 /// The standard function module that answers with the system and the instance of the logon.
 pub const SYSTEM_INFO_FUNCTION: &str = "RFC_SYSTEM_INFO";
 /// Its exporting structure; the fields below are the ones [`SystemInfo`] reads.
-const SYSTEM_INFO_STRUCTURE: &str = "RFCSI_EXPORT";
+pub(crate) const SYSTEM_INFO_STRUCTURE: &str = "RFCSI_EXPORT";
 
 /// The library reads this (through the C runtime's `getenv`) when it opens its log, which is its
 /// first call.
@@ -2644,8 +2644,9 @@ pub struct FunctionResult {
 /// The generic function-module primitive: metadata lookup and one invoke. The `locks` command and
 /// the `abap_locks` MCP tool reach it through the shared `locks` read in `app`, which hands the
 /// handle to the `locks` operation. The `call` command reaches it through the `call` operation,
-/// which owns the typed description. Only the transport, the extension module, the `locks` and
-/// `call` operations and the factory forwarders name it, and `tests/public_boundary_test.rs`
+/// which owns the typed description, and the DDIC table reader reaches it through the
+/// `ddic_reader` operation. Only the transport, the extension module, the `locks`, `call` and
+/// `ddic_reader` operations and the factory forwarders name it, and `tests/public_boundary_test.rs`
 /// fails when any other source file does.
 pub trait FunctionApi {
     /// `None` when the function module does not exist (`FU_NOT_FOUND`); any other failure is an error.

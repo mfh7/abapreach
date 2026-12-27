@@ -200,9 +200,9 @@ fn the_token_and_identifier_checks_find_what_they_should() {
 
 // ---- the function-call layer -------------------------------------------------------------------
 
-/// Only the RFC transport, the extension module, the locks and call operations and the two factory
-/// files may name the generic function-call layer; in the factory files it is the factory methods
-/// and their forwarders, so they never call it.
+/// Only the RFC transport, the extension module, the locks, call and DDIC reader operations and
+/// the two factory files may name the generic function-call layer; in the factory files it is the
+/// factory methods and their forwarders, so they never call it.
 #[test]
 fn only_the_transport_the_extension_module_and_the_factories_name_the_function_layer() {
     let named = ["FunctionApi", "call_function", "describe_function"];
@@ -210,6 +210,7 @@ fn only_the_transport_the_extension_module_and_the_factories_name_the_function_l
         "src/transport/rfc.rs",
         "src/operation/locks.rs",
         "src/operation/call.rs",
+        "src/operation/ddic_reader.rs",
         "src/app.rs",
         "src/mcp_write.rs",
     ];
