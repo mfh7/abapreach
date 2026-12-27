@@ -10,7 +10,8 @@ use crate::domain::{Origin, Outcome, Status};
 use crate::edit::{EditPlan, apply_edits};
 use crate::hash::{BASE_FORM, normalize, source_hash};
 use crate::object::{
-    check_deploy_source, check_request, context_uri, function_module_include_prefix,
+    check_deploy_source, check_request, context_uri, function_group_include,
+    function_module_include_prefix,
 };
 use crate::operation::include::{
     Located, MainProgram, ProgKind, ProgTarget, ResolveError, locate, resolve_main,
@@ -1394,6 +1395,11 @@ impl Run<'_> {
                 }
 
                 self.stdout.push(format!("main {}", main.name));
+                if let Some((uri, _)) = function_group_include(&main.name, &self.name) {
+                    self.source_uri = format!("{uri}/source/main");
+                    self.feeds = vec![format!("{}/versions", self.source_uri)];
+                    self.uri = uri;
+                }
                 self.include_main = Some(main);
 
                 Ok(response)
@@ -2287,10 +2293,12 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The URI a checkrun and an activation name: an include only under its main program.
+    /// The URI a checkrun and an activation name: an include under its main program, or the group
+    /// address with the group context.
     fn checked_uri(&self) -> String {
         match &self.include_main {
-            Some(main) => context_uri(&self.name, &main.name),
+            Some(main) => function_group_include(&main.name, &self.name)
+                .map_or_else(|| context_uri(&self.name, &main.name), |(_, uri)| uri),
             None => self.uri.clone(),
         }
     }

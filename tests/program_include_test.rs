@@ -22,6 +22,7 @@ use abapreach::operation::include::{
 };
 use abapreach::operation::read::{ReadProg, ReadTarget};
 use abapreach::policy::{ForeignInactive, Policies};
+use abapreach::transport::http::HttpTransport;
 use abapreach::transport::rfc::{FakeRfcApi, RfcTransport};
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use std::collections::VecDeque;
@@ -130,6 +131,16 @@ impl Fake {
 impl SadtTransport for Fake {
     fn request(&mut self, request: Request) -> Reply {
         self.calls.push(request.clone());
+
+        if request
+            .uri
+            .starts_with("/sap/bc/adt/programs/includes/lzfgf01?_action=LOCK")
+        {
+            return Ok(Response::text(
+                403,
+                "This syntax cannot be used for an object name",
+            ));
+        }
 
         let reply = self
             .rules
@@ -319,7 +330,7 @@ fn connection(policy: ForeignInactive) -> Connection {
 }
 
 fn run_with(
-    fake: &mut Fake,
+    fake: &mut dyn SadtTransport,
     name: &str,
     main: Option<&str>,
     mut input: DeployInput,
@@ -1067,9 +1078,8 @@ fn every_request_of_the_include_deploy_is_admitted_by_the_sadt_boundary() {
 
     run(&mut fake, None, deploy_input(file_text(), false, None));
 
+    let mut transport = RfcTransport::new(FakeRfcApi::ok());
     for request in &fake.calls {
-        let mut transport = RfcTransport::new(FakeRfcApi::ok());
-
         if let Err(TransportError::RequestNotAllowed(reason)) = transport.request(request.clone()) {
             panic!("not admitted: {request:?}: {reason}");
         }
@@ -1081,6 +1091,7 @@ fn a_function_group_include_is_simulated_and_deployed_under_its_group_context() 
     let include = "LZFGF01";
     let as_prog = prog_uri(include);
     let incl = include_uri(include);
+    let gi = "/sap/bc/adt/functions/groups/zfg/includes/lzfgf01";
     let mainprograms = mainprograms_uri(include);
     let listed = function_group_programs(&["/sap/bc/adt/functions/groups/zfg"]);
     let context = "?context=%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2Fzfg";
@@ -1091,13 +1102,13 @@ fn a_function_group_include_is_simulated_and_deployed_under_its_group_context() 
             .get(&incl, 200, "<include:abapInclude/>")
             .get(&active(&incl), 200, live_text())
             .get(&mainprograms, 200, &listed)
-            .get(&versions(&incl), 200, &no_inactive())
-            .post(&lock(&incl), 200, &lock_body("", true))
-            .get(&active(&incl), 200, live_text())
-            .get(&versions(&incl), 200, &no_inactive())
+            .get(&versions(gi), 200, &no_inactive())
+            .post(&lock(gi), 200, &lock_body("", true))
+            .get(&active(gi), 200, live_text())
+            .get(&versions(gi), 200, &no_inactive())
             .post(CHECKRUNS, 200, &processed())
     };
-    let mut fake = base().post(&unlock(&incl), 200, "");
+    let mut fake = base().post(&unlock(gi), 200, "");
     let result = run_with(
         &mut fake,
         include,
@@ -1114,17 +1125,22 @@ fn a_function_group_include_is_simulated_and_deployed_under_its_group_context() 
     assert!(result.outcome.stdout.contains("main SAPLZFG"));
     assert!(
         fake.body_of("POST", "checkruns")
-            .contains(&format!("{incl}{context}"))
+            .contains(&format!("{gi}{context}"))
+    );
+    assert!(
+        fake.body_of("POST", "checkruns")
+            .contains(&format!(r#"chkrun:uri="{gi}/source/main""#))
     );
     assert_eq!(fake.count("PUT", ""), 0);
     assert_eq!(fake.count("POST", "activation"), 0);
     fake.assert_clean();
+    let simulated = fake.calls.clone();
 
     let mut fake = base()
-        .put(&format!("{}?{HANDLE_QUERY}", source(&incl)), 200, "")
-        .post(&unlock(&incl), 200, "")
+        .put(&format!("{}?{HANDLE_QUERY}", source(gi)), 200, "")
+        .post(&unlock(gi), 200, "")
         .post(ACTIVATE, 200, "")
-        .get(&active(&incl), 200, file_text());
+        .get(&active(gi), 200, file_text());
     let result = run_with(
         &mut fake,
         include,
@@ -1136,16 +1152,85 @@ fn a_function_group_include_is_simulated_and_deployed_under_its_group_context() 
     assert_eq!(result.outcome.status, Some(Status::Active), "{result:?}");
     assert!(
         fake.body_of("POST", "checkruns")
-            .contains(&format!("{incl}{context}"))
+            .contains(&format!("{gi}{context}"))
     );
     assert!(
         fake.body_of("POST", "activation")
-            .contains(&format!("{incl}{context}"))
+            .contains(&format!("{gi}{context}"))
     );
     assert!(
         fake.calls.iter().all(|call| !call.uri.contains("context=")),
         "the context travels only in a body"
     );
+    for request in simulated.iter().chain(&fake.calls) {
+        let mut transport = RfcTransport::new(FakeRfcApi::ok());
+
+        if let Err(TransportError::RequestNotAllowed(reason)) = transport.request(request.clone()) {
+            panic!("not admitted: {request:?}: {reason}");
+        }
+    }
+    fake.assert_clean();
+}
+
+#[test]
+fn a_namespaced_group_include_is_locked_at_the_encoded_group_address() {
+    let include = "/NS/LZFGF01";
+    let gi = "/sap/bc/adt/functions/groups/%2fns%2fzfg/includes/%2fns%2flzfgf01";
+    let listed = function_group_programs(&["/sap/bc/adt/functions/groups/%2fns%2fzfg"]);
+    let mut properties = Response::text(200, "<include:abapInclude/>");
+    properties
+        .headers
+        .insert("Set-Cookie".into(), "sap-contextid".into());
+    let mut t = HttpTransport::for_test(vec![
+        Ok(Response::text(404, not_found(include))),
+        Ok(Response::text(404, not_found(include))),
+        Ok(properties),
+        Ok(Response::text(200, live_text())),
+        Ok(Response::text(200, listed)),
+        Ok(Response::text(200, no_inactive())),
+        Ok(Response::text(200, lock_body("", true))),
+        Ok(Response::text(200, live_text())),
+        Ok(Response::text(200, no_inactive())),
+        Ok(Response::text(200, processed())),
+        Ok(Response::empty(200)),
+    ]);
+    let input = deploy_input(file_text(), true, None);
+    let result = run_with(&mut t, include, None, input, ForeignInactive::Reject);
+    assert_eq!(
+        result.outcome.status,
+        Some(Status::SimulatedOk),
+        "{result:?}"
+    );
+    assert!(
+        t.recorded()
+            .iter()
+            .any(|call| call.uri == format!("{gi}?_action=LOCK&accessMode=MODIFY"))
+    );
+}
+
+#[test]
+fn an_include_of_another_name_under_a_function_pool_is_locked_at_the_program_address() {
+    let listed = function_group_programs(&["/sap/bc/adt/functions/groups/zfg"]);
+    let mut fake = is_include(live_text())
+        .get(&format!("{INCL}/mainprograms"), 200, &listed)
+        .get(&versions(INCL), 200, &no_inactive())
+        .post(&lock(INCL), 200, &lock_body("", true))
+        .get(&active(INCL), 200, live_text())
+        .get(&versions(INCL), 200, &no_inactive())
+        .post(CHECKRUNS, 200, &processed())
+        .post(&unlock(INCL), 200, "");
+    let input = deploy_input(file_text(), true, None);
+    let result = run_with(&mut fake, "ZINCL_A", None, input, ForeignInactive::Reject);
+    assert_eq!(
+        result.outcome.status,
+        Some(Status::SimulatedOk),
+        "{result:?}"
+    );
+    assert!(result.outcome.stdout.contains("main SAPLZFG"));
+    let body = fake.body_of("POST", "checkruns");
+    assert!(body.contains(&format!(
+        "{INCL}?context=%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2Fzfg"
+    )));
     fake.assert_clean();
 }
 

@@ -370,6 +370,26 @@ pub(crate) fn function_module_include_prefix(main: &str, include: &str) -> Optio
     (rest.chars().count() == 2).then_some(prefix)
 }
 
+/// The group address and contextual URI of a group's own include `L<g>???` under `main`.
+pub(crate) fn function_group_include(main: &str, include: &str) -> Option<(String, String)> {
+    let group = function_group_of_main(main)?;
+    let prefix = match group.rsplit_once('/') {
+        Some((namespace, name)) => format!("{namespace}/L{name}"),
+        None => format!("L{group}"),
+    };
+    let rest = include.to_ascii_uppercase();
+    if rest.strip_prefix(&prefix)?.chars().count() != 3 {
+        return None;
+    }
+    let base = function_group_uri(&group);
+    let object = format!(
+        "{base}/includes/{}",
+        include.to_ascii_lowercase().replace('/', "%2f")
+    );
+    let context = format!("{object}?context={}", query_value(&base));
+    Some((object, context))
+}
+
 /// The URI an include is checked or activated under: the include with its main program or
 /// function group as the only query, `?context=<encoded URI>`. Nothing else may carry it.
 pub fn context_uri(include: &str, main: &str) -> String {

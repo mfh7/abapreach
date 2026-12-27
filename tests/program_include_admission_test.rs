@@ -14,6 +14,8 @@ use abapreach::transport::{
 };
 
 const INCLUDE: &str = "/sap/bc/adt/programs/includes/zincl_a";
+const GROUP_INCLUDE: &str = "/sap/bc/adt/functions/groups/zfg/includes/lzfgf01";
+const GROUP_CONTEXT: &str = "%2Fsap%2Fbc%2Fadt%2Ffunctions%2Fgroups%2Fzfg";
 const PROGRAM: &str = "/sap/bc/adt/programs/programs/zprog_a";
 const CONTEXT: &str = "%2Fsap%2Fbc%2Fadt%2Fprograms%2Fprograms%2Fzprog_a";
 const CHECKRUNS: &str = "/sap/bc/adt/checkruns?reporters=abapCheckRun";
@@ -906,6 +908,42 @@ fn an_include_delete_is_admitted_in_the_program_delete_shape_only() {
         Request::delete(format!(
             "/sap/bc/adt/programs/includes/..?lockHandle={handle}"
         )),
+    ]);
+}
+
+#[test]
+fn only_the_deploy_requests_of_a_group_include_address_are_admitted() {
+    let h = handle();
+    let src = format!("{GROUP_INCLUDE}/source/main");
+    let lock = format!("{GROUP_INCLUDE}?_action=LOCK&accessMode=MODIFY");
+    let unlock = format!("{GROUP_INCLUDE}?_action=UNLOCK&lockHandle={h}");
+    let ctx = format!("{GROUP_INCLUDE}?context={GROUP_CONTEXT}");
+    let put = |uri: String| with_type(Request::put(uri, Vec::new()), "text/plain; charset=utf-8");
+    assert_admitted(&[
+        Request::post(lock.clone(), Vec::new()),
+        Request::post(unlock, Vec::new()),
+        Request::get(format!("{src}?version=active")),
+        Request::get(format!("{src}?version=inactive")),
+        Request::get(format!("{src}/versions")),
+        put(format!("{src}?lockHandle={h}")),
+        put(format!("{src}?lockHandle={h}&corrNr={TRANSPORTABLE}")),
+        checkrun(&ctx, &src),
+        checkrun(&ctx, &format!("{INCLUDE}/source/main")),
+        activation(&ctx),
+    ]);
+    assert_refused(&[
+        Request::post(lock, b"x".to_vec()),
+        Request::get(GROUP_INCLUDE),
+        Request::delete(format!("{GROUP_INCLUDE}?lockHandle={h}")),
+        activation(GROUP_INCLUDE),
+        activation(&format!("{GROUP_INCLUDE}?context={GROUP_CONTEXT}2")),
+        activation(&format!("{GROUP_INCLUDE}?context={CONTEXT}")),
+        checkrun(&ctx, &format!("{src}?context={GROUP_CONTEXT}")),
+        put(format!("{src}?lockHandle={h}&context={GROUP_CONTEXT}")),
+        Request::get(format!("{GROUP_INCLUDE}/mainprograms")),
+        Request::get(
+            "/sap/bc/adt/functions/groups/%2fns%2fzfg/includes/lzfgf01/source/main?version=active",
+        ),
     ]);
 }
 

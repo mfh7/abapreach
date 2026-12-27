@@ -581,6 +581,13 @@ fn activation_target(reference: &ObjectRef) -> Option<Path> {
 
     match split_query(&reference.uri) {
         (path, Some(query)) => {
+            if is_group_include_context(path, query) && reference.parent_uri.is_none() {
+                return Some(Path {
+                    kind: Kind::Incl,
+                    part: Part::Object,
+                });
+            }
+
             let parsed = parse_path(path)?;
 
             (parsed.kind == Kind::Incl
@@ -685,6 +692,7 @@ fn is_contextual_include(uri: &str) -> bool {
 
     parse_path(path).is_some_and(|parsed| parsed.kind == Kind::Incl && parsed.part == Part::Object)
         && query.is_some_and(|query| is_context(query) || is_group_context(query))
+        || query.is_some_and(|query| is_group_include_context(path, query))
 }
 
 /// The create body of a program or include names the endpoint's own object type and, for an
@@ -791,6 +799,13 @@ fn is_read(uri: &str, path: &str, query: Option<&str>) -> bool {
         return query.is_some_and(is_pattern_search);
     }
 
+    if let Some((_, tail)) = group_include(path) {
+        return matches!(
+            (tail, query),
+            ("/source/main", Some("version=active" | "version=inactive"))
+                | ("/source/main/versions", None)
+        );
+    }
     let Some(parsed) = parse_path(path) else {
         return namespaced_class_part(path).is_some_and(|part| {
             matches!(
@@ -1074,6 +1089,9 @@ fn is_group_members(query: &str) -> bool {
 }
 
 fn is_put(path: &str, query: Option<&str>) -> bool {
+    if let Some((_, tail)) = group_include(path) {
+        return tail == "/source/main" && query.is_some_and(is_lock_and_request);
+    }
     let Some(parsed) = parse_path(path) else {
         return false;
     };
@@ -1129,6 +1147,13 @@ fn is_post(request: &Request, uri: &str, path: &str, query: Option<&str>) -> boo
         return true;
     }
 
+    if let Some((_, tail)) = group_include(path) {
+        return tail.is_empty()
+            && request.body.is_empty()
+            && query.is_some_and(|query| {
+                query == LOCK || query.strip_prefix(UNLOCK).is_some_and(is_encoded_handle)
+            });
+    }
     let Some(parsed) = parse_path(path) else {
         return false;
     };
@@ -1376,6 +1401,25 @@ fn is_where_used_uri(uri: &str) -> bool {
                 parsed.kind,
                 Kind::Func | Kind::Clas | Kind::Intf | Kind::Group
             )
+    })
+}
+
+/// The plain group name and tail of `<GROUPS>/<g>/includes/<i>`, apart from `parse_path`.
+fn group_include(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix(GROUPS)?.strip_prefix('/')?;
+    let (group, rest) = rest.split_once("/includes/")?;
+    let (include, tail) = split_segment(rest);
+
+    (is_name(group, false) && is_name(include, false)).then_some((group, tail))
+}
+
+/// Whether `path` and `query` form `<gi>?context=<encoded URI of the same group>`.
+fn is_group_include_context(path: &str, query: &str) -> bool {
+    group_include(path).is_some_and(|(group, tail)| {
+        tail.is_empty()
+            && query
+                .strip_prefix(GROUP_CONTEXT_PREFIX)
+                .is_some_and(|name| is_name(name, false) && name.eq_ignore_ascii_case(group))
     })
 }
 
