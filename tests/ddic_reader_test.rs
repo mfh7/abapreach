@@ -1,7 +1,11 @@
 //! The RFC DDIC reader: the rows and hash against the DDIC XML fixtures, the calls it sends and
 //! the reasons of an unavailable read.
 
-use abapreach::operation::ddic_reader::{DdicSource, read_doma, read_tabl};
+use abapreach::app::RfcProbe;
+use abapreach::operation::ddic_reader::{
+    DdicSource, RfcRead, read_doma, read_from_probe, read_tabl,
+};
+use abapreach::operation::payload::Kind;
 use abapreach::transport::TransportError;
 use abapreach::transport::rfc::{
     AbapType, Direction, FieldType, FunctionApi, FunctionCall, FunctionInfo, FunctionResult,
@@ -303,6 +307,97 @@ fn set_field(parts: &mut [(TypedParameter, TypedValue)], part: &str, field: &str
         .find(|(name, _)| name == field)
         .unwrap_or_else(|| panic!("{part} has no field {field}"));
     *value = TypedValue::Text(text.to_owned());
+}
+
+fn passed_probe(api: FakeApi) -> RfcProbe {
+    RfcProbe {
+        ping: Ok(()),
+        function: Some(Ok(Box::new(api))),
+    }
+}
+
+#[test]
+fn a_passed_probe_reads_a_domain_and_a_table() {
+    let cases = [
+        (
+            Kind::Doma,
+            DOMA_JSON,
+            DOMA_XML,
+            DOMA_HASH,
+            "YTEST_AR47_DOMA",
+        ),
+        (
+            Kind::Tabl,
+            TABL_ST_JSON,
+            TABL_ST_XML,
+            TABL_ST_HASH,
+            "YTEST_AR47_ST",
+        ),
+    ];
+
+    for (kind, json, xml, hash, name) in cases {
+        let probe = passed_probe(FakeApi::new(fixture(json)));
+        let RfcRead::Read(source) = read_from_probe(probe, kind, name, "EN") else {
+            panic!("the passed probe is not a read");
+        };
+
+        assert_eq!(source.rows.join("\n") + "\n", xml);
+        assert_eq!(source.hash, hash);
+    }
+}
+
+#[test]
+fn a_refused_logon_is_refused() {
+    const DENIED: &str = "sentinel_authorization_token";
+
+    let probes = [
+        RfcProbe {
+            ping: Err(TransportError::Authorization(DENIED.to_owned())),
+            function: None,
+        },
+        RfcProbe {
+            ping: Ok(()),
+            function: Some(Err(TransportError::Authorization(DENIED.to_owned()))),
+        },
+    ];
+
+    for probe in probes {
+        let RfcRead::Refused(error) = read_from_probe(probe, Kind::Doma, "YTEST_AR47_DOMA", "EN")
+        else {
+            panic!("the authorization refusal is not a refused logon");
+        };
+
+        assert_eq!(error, TransportError::Authorization(DENIED.to_owned()));
+    }
+}
+
+#[test]
+fn an_unavailable_probe_or_read_gives_a_reason() {
+    const ERROR_TEXT: &str = "sentinel_error_token";
+
+    let probes = [
+        RfcProbe {
+            ping: Err(TransportError::PreSendConnectivity(ERROR_TEXT.to_owned())),
+            function: None,
+        },
+        passed_probe(FakeApi::new(fixture(DOMA_JSON)).with_release("740")),
+        passed_probe(
+            FakeApi::new(fixture(DOMA_JSON))
+                .with_call_error(TransportError::Authorization(ERROR_TEXT.to_owned())),
+        ),
+    ];
+
+    for probe in probes {
+        let RfcRead::Unavailable(reason) =
+            read_from_probe(probe, Kind::Doma, "YTEST_AR47_DOMA", "EN")
+        else {
+            panic!("the unavailable probe or read is not unavailable");
+        };
+
+        assert!(!reason.is_empty());
+        assert!(!reason.chars().any(char::is_control), "{reason}");
+        assert!(!reason.contains(ERROR_TEXT), "{reason} holds {ERROR_TEXT}");
+    }
 }
 
 #[test]

@@ -1,8 +1,11 @@
 //! Reads a table, structure or domain definition over RFC, without the temporary runner class.
 
+use crate::app::RfcProbe;
 use crate::hash::source_hash;
 use crate::operation::ddic_xml::{Part, doma_xml, tabl_xml};
 use crate::operation::language::sap_language;
+use crate::operation::payload::Kind;
+use crate::transport::TransportError;
 use crate::transport::rfc::{
     FunctionApi, SYSTEM_INFO_FUNCTION, SYSTEM_INFO_STRUCTURE, TypedCall, TypedFunction,
     TypedParameter, TypedResult, TypedValue,
@@ -85,6 +88,54 @@ const DOMA_OUTPUTS: [&str; 3] = [DD01V_WA, GOT_STATE, DD07V_TAB_A];
 pub struct DdicSource {
     pub rows: Vec<String>,
     pub hash: String,
+}
+
+/// The outcome of a DDIC read from an RFC probe: the read source, a refused logon, or the reason
+/// the read is unavailable.
+#[derive(Debug)]
+pub enum RfcRead {
+    Read(DdicSource),
+    Refused(TransportError),
+    Unavailable(String),
+}
+
+/// Turns one probe into a DDIC read, a refused logon, or an unavailable reason. `probe` is taken
+/// by value, so its handle is dropped when this returns. `name` goes to the reader as given and
+/// `lang` is the connection's ISO language code.
+pub fn read_from_probe(probe: RfcProbe, kind: Kind, name: &str, lang: &str) -> RfcRead {
+    let RfcProbe { ping, function } = probe;
+
+    if let Err(error) = ping {
+        return if matches!(error, TransportError::Authorization(_)) {
+            RfcRead::Refused(error)
+        } else {
+            RfcRead::Unavailable("the RFC logon failed".to_owned())
+        };
+    }
+
+    let Some(function) = function else {
+        return RfcRead::Unavailable("the RFC logon returned no function handle".to_owned());
+    };
+    let mut api = match function {
+        Ok(api) => api,
+        Err(error) => {
+            return if matches!(error, TransportError::Authorization(_)) {
+                RfcRead::Refused(error)
+            } else {
+                RfcRead::Unavailable("the RFC function handle could not be opened".to_owned())
+            };
+        }
+    };
+
+    let read = match kind {
+        Kind::Doma => read_doma(api.as_mut(), name, lang),
+        Kind::Tabl => read_tabl(api.as_mut(), name, lang),
+        _ => return RfcRead::Unavailable("this DDIC type has no RFC reader".to_owned()),
+    };
+    match read {
+        Ok(source) => RfcRead::Read(source),
+        Err(reason) => RfcRead::Unavailable(reason),
+    }
 }
 
 /// Reads the active definition of the table or structure `name` over one `FunctionApi` handle.
