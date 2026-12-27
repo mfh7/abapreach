@@ -473,15 +473,15 @@ fn pool_name(runner: &str) -> String {
     pool
 }
 
-/// The directory row of `name` under the object type `object` (`CLAS` or `PROG`), from one
-/// preview. [`runner_directory_row`] matches on `OBJ_NAME` alone, so a class and a program of the
-/// same name answer for each other; this read names the type. A row flagged `DELFLAG = X` counts as
-/// no row. `Err` is the reason it could not be read, starting with `TADIR`.
-pub fn directory_row(
+/// The directory entry of `name` under the object type `object` (`CLAS` or `PROG`), from one
+/// `TADIR` preview. `None` is no row, `Some(true)` a row flagged `DELFLAG = X`, and `Some(false)`
+/// any other row. Only `OBJ_NAME` in the reply is checked; a missing `DELFLAG` column is a live
+/// row. `Err` is the reason it could not be read, starting with `TADIR`.
+pub fn directory_entry(
     transport: &mut dyn SadtTransport,
     object: &str,
     name: &str,
-) -> Result<bool, String> {
+) -> Result<Option<bool>, String> {
     let object = literal(object)?;
     // SAP names are upper-case; a caller that sends another case still names the same object.
     let upper = name.to_ascii_uppercase();
@@ -496,19 +496,31 @@ pub fn directory_row(
         "PGMID, OBJECT, OBJ_NAME, DELFLAG",
         &condition,
     ) {
-        Ok(None) => Ok(false),
+        Ok(None) => Ok(None),
         Ok(Some(row))
             if row
                 .get("OBJ_NAME")
                 .is_some_and(|got| got.eq_ignore_ascii_case(name)) =>
         {
-            Ok(!key_is(&row, "DELFLAG", "X"))
+            Ok(Some(key_is(&row, "DELFLAG", "X")))
         }
         Ok(Some(_)) => Err("TADIR returned a different object".to_owned()),
         Err(ReadTableError::Rejected(message) | ReadTableError::Failed { message, .. }) => {
             Err(format!("TADIR {message}"))
         }
     }
+}
+
+/// The directory row of `name` under the object type `object` (`CLAS` or `PROG`), from one
+/// preview. [`runner_directory_row`] matches on `OBJ_NAME` alone, so a class and a program of the
+/// same name answer for each other; this read names the type. A row flagged `DELFLAG = X` counts as
+/// no row. `Err` is the reason it could not be read, starting with `TADIR`.
+pub fn directory_row(
+    transport: &mut dyn SadtTransport,
+    object: &str,
+    name: &str,
+) -> Result<bool, String> {
+    Ok(directory_entry(transport, object, name)? == Some(false))
 }
 
 /// Whether `TADIR` still holds an interface row for `name`, from one preview. Unlike
@@ -625,6 +637,78 @@ pub fn program_source_states(
         states.insert(value.trim().to_ascii_uppercase());
     }
     Ok(states.into_iter().collect())
+}
+
+/// One row of `table` whose `key` column must name `name`, with both `key` and `value` columns
+/// present in the reply. `None` is a reply without a row. Values are trimmed; `Err` starts with
+/// the table name.
+fn program_field(
+    transport: &mut dyn SadtTransport,
+    table: Table,
+    fields: &str,
+    key: &str,
+    value: &str,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let table_name = table.name();
+    let body = format!("SELECT {fields} FROM {table_name} WHERE {key} = '{name}'");
+    let data = fetch(transport, table_name, &body, 1).map_err(|error| describe(table, &error))?;
+    let column = |wanted: &str| data.columns.iter().position(|column| column == wanted);
+    let (Some(key_at), Some(value_at)) = (column(key), column(value)) else {
+        return Err(format!(
+            "{table_name} answered without the expected columns"
+        ));
+    };
+    let Some(row) = data.rows.first() else {
+        return Ok(None);
+    };
+    let found = row.get(key_at).map_or("", String::as_str).trim();
+    if found.is_empty() {
+        return Err(format!("{table_name} answered without the program name"));
+    }
+    if !found.eq_ignore_ascii_case(name) {
+        return Err(format!("{table_name} returned a different program"));
+    }
+    let found = row.get(value_at).map_or("", String::as_str).trim();
+
+    Ok(Some(found.to_owned()))
+}
+
+/// The type (`SUBC`) of the program `name`, from one `TRDIR` preview. `None` is a reply that
+/// names `NAME` and `SUBC` and has no row; a blank value stays `Some("")`. `Err` starts with
+/// `TRDIR`.
+pub fn program_type(
+    transport: &mut dyn SadtTransport,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let upper = name.to_ascii_uppercase();
+    let name = literal_within(&upper, 40).map_err(|reason| format!("TRDIR {reason}"))?;
+
+    program_field(transport, Table::Trdir, "NAME, SUBC", "NAME", "SUBC", name)
+}
+
+/// The transaction of the report `name`, from one `TSTC` preview. `None` is a reply that names
+/// `TCODE` and `PGMNA` and has no row; a blank `TCODE` is an `Err`, as is any `Err` here, starting
+/// with `TSTC`.
+pub fn program_transaction(
+    transport: &mut dyn SadtTransport,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let upper = name.to_ascii_uppercase();
+    let name = literal_within(&upper, 40).map_err(|reason| format!("TSTC {reason}"))?;
+    let code = program_field(
+        transport,
+        Table::Tstc,
+        "TCODE, PGMNA",
+        "PGMNA",
+        "TCODE",
+        name,
+    )?;
+
+    match code {
+        Some(code) if code.is_empty() => Err("TSTC answered without a transaction code".to_owned()),
+        other => Ok(other),
+    }
 }
 
 /// Whether `TRDIR` still holds a row for the program `name`, from one preview: an existing

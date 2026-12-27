@@ -7,7 +7,8 @@ use abapreach::domain::Status;
 use abapreach::operation::payload::Kind;
 use abapreach::operation::runner_evidence::{
     Evidence, Expect, FIXED_TABLES, OutTypeError, PREFLIGHT_PREVIEWS, PREVIEWS_MAX, Proof,
-    classrun_out_type, confirm, judge, preflight, read_evidence,
+    classrun_out_type, confirm, directory_entry, directory_row as directory_status, judge,
+    preflight, program_transaction, program_type, read_evidence,
 };
 use abapreach::operation::runner_template::OutType;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
@@ -771,4 +772,124 @@ fn an_unreadable_out_type_stops_and_a_lost_connection_is_passed_on() {
         result,
         Err(OutTypeError::Lost(TransportError::Authorization(_)))
     ));
+}
+
+// --- the reads of a program without a TADIR row (issue #46) --------------------------------------
+
+fn read_program<T>(
+    replies: Vec<Result<Response, TransportError>>,
+    call: impl Fn(&mut Fake) -> Result<T, String>,
+) -> (Result<T, String>, Shared) {
+    let log = scripted(replies);
+    let mut fake = Fake(log.clone());
+
+    (call(&mut fake), log)
+}
+
+#[test]
+fn a_directory_entry_tells_no_row_a_flagged_row_and_a_live_row() {
+    let live = reply(&[("OBJ_NAME", &[Some("YPROG")])]);
+    let (entry, log) = read_program(vec![live], |fake| directory_entry(fake, "PROG", "yprog"));
+
+    assert_eq!(entry, Ok(Some(false)));
+    assert_eq!(
+        String::from_utf8_lossy(&log.borrow().requests[0].body),
+        "SELECT PGMID, OBJECT, OBJ_NAME, DELFLAG FROM TADIR \
+         WHERE PGMID = 'R3TR' AND OBJECT = 'PROG' AND OBJ_NAME = 'YPROG'"
+    );
+
+    let (row, _) = read_program(vec![reply(&[("OBJ_NAME", &[Some("YPROG")])])], |fake| {
+        directory_status(fake, "PROG", "yprog")
+    });
+
+    assert_eq!(row, Ok(true));
+
+    let (none, _) = read_program(vec![empty(&["OBJ_NAME"])], |fake| {
+        directory_entry(fake, "PROG", "YPROG")
+    });
+
+    assert_eq!(none, Ok(None));
+
+    let flagged = reply(&[("OBJ_NAME", &[Some("YPROG")]), ("DELFLAG", &[Some("X")])]);
+    let (flagged, _) = read_program(vec![flagged], |fake| directory_entry(fake, "PROG", "YPROG"));
+
+    assert_eq!(flagged, Ok(Some(true)));
+}
+
+#[test]
+fn a_program_directory_read_returns_its_type_and_never_guesses() {
+    let (kind, log) = read_program(
+        vec![reply(&[("NAME", &[Some("YPROG")]), ("SUBC", &[Some("1")])])],
+        |fake| program_type(fake, "yprog"),
+    );
+
+    assert_eq!(kind, Ok(Some("1".to_owned())));
+    assert_eq!(
+        String::from_utf8_lossy(&log.borrow().requests[0].body),
+        "SELECT NAME, SUBC FROM TRDIR WHERE NAME = 'YPROG'"
+    );
+
+    let blank = reply(&[("NAME", &[Some("YPROG")]), ("SUBC", &[Some(" ")])]);
+    let (blank, _) = read_program(vec![blank], |fake| program_type(fake, "YPROG"));
+
+    assert_eq!(blank, Ok(Some(String::new())));
+
+    let (absent, _) = read_program(vec![empty(&["NAME", "SUBC"])], |fake| {
+        program_type(fake, "YPROG")
+    });
+
+    assert_eq!(absent, Ok(None));
+
+    let (short, _) = read_program(vec![empty(&["NAME"])], |fake| program_type(fake, "YPROG"));
+    let short = short.expect_err("a missing SUBC column is an error");
+
+    assert!(short.starts_with("TRDIR"), "{short}");
+
+    let (refused, log) = read_program(Vec::new(), |fake| program_type(fake, "Y=PROG"));
+
+    assert!(refused.is_err());
+    assert!(log.borrow().requests.is_empty());
+}
+
+#[test]
+fn the_transaction_of_a_report_is_read_by_its_program_name() {
+    let row = reply(&[("TCODE", &[Some("ZDO")]), ("PGMNA", &[Some("YPROG")])]);
+    let (code, log) = read_program(vec![row], |fake| program_transaction(fake, "yprog"));
+
+    assert_eq!(code, Ok(Some("ZDO".to_owned())));
+    assert_eq!(
+        String::from_utf8_lossy(&log.borrow().requests[0].body),
+        "SELECT TCODE, PGMNA FROM TSTC WHERE PGMNA = 'YPROG'"
+    );
+
+    let (absent, _) = read_program(vec![empty(&["TCODE", "PGMNA"])], |fake| {
+        program_transaction(fake, "YPROG")
+    });
+
+    assert_eq!(absent, Ok(None));
+
+    let other = reply(&[("TCODE", &[Some("ZDO")]), ("PGMNA", &[Some("YOTHER")])]);
+    let (other, _) = read_program(vec![other], |fake| program_transaction(fake, "YPROG"));
+
+    assert!(other.expect_err("another program").starts_with("TSTC"));
+
+    let (short, _) = read_program(vec![empty(&["PGMNA"])], |fake| {
+        program_transaction(fake, "YPROG")
+    });
+
+    assert!(
+        short
+            .expect_err("a missing TCODE column")
+            .starts_with("TSTC")
+    );
+
+    let blank = reply(&[("TCODE", &[Some(" ")]), ("PGMNA", &[Some("YPROG")])]);
+    let (blank, _) = read_program(vec![blank], |fake| program_transaction(fake, "YPROG"));
+
+    assert!(blank.expect_err("a blank TCODE").starts_with("TSTC"));
+
+    let (refused, log) = read_program(Vec::new(), |fake| program_transaction(fake, "Y=PROG"));
+
+    assert!(refused.is_err());
+    assert!(log.borrow().requests.is_empty());
 }
