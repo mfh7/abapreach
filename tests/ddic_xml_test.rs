@@ -1,18 +1,30 @@
 //! The DDIC XML writer's text pool and the shared value and shape rules.
 
 use abapreach::hash::source_hash;
-use abapreach::operation::ddic_xml::text_xml;
+use abapreach::operation::ddic_xml::{doma_xml, dtel_xml, text_xml};
 use abapreach::transport::rfc::{AbapType, Direction, FieldType, TypedParameter, TypedValue};
 use serde_json::Value;
 
 const TEXT_JSON: &str = include_str!("fixtures/ddic_xml/text.json");
 const TEXT_XML: &str = include_str!("fixtures/ddic_xml/text.xml");
 const TEXT_HASH: &str = "e9d0e40e728edf84c58c26eb7252e7bcc21e3224d3b3bd068f2915cffb130c2b";
+const DTEL_DTDOM_JSON: &str = include_str!("fixtures/ddic_xml/dtel_dtdom.json");
+const DTEL_DTDOM_XML: &str = include_str!("fixtures/ddic_xml/dtel_dtdom.xml");
+const DTEL_DTDOM_HASH: &str = "57587788b40288fe9e14ba5eaaa91f61937ad5ee9a3e1a9b3ab95f5ec080cd6d";
+const DTEL_DTBI_JSON: &str = include_str!("fixtures/ddic_xml/dtel_dtbi.json");
+const DTEL_DTBI_XML: &str = include_str!("fixtures/ddic_xml/dtel_dtbi.xml");
+const DTEL_DTBI_HASH: &str = "a5446ec4f52c1ecc0ad2d5774664d20cb24c8fe2f2aa9ce1078e8d045286e445";
+const DOMA_JSON: &str = include_str!("fixtures/ddic_xml/doma.json");
+const DOMA_XML: &str = include_str!("fixtures/ddic_xml/doma.xml");
+const DOMA_HASH: &str = "ae68f8bac3df49e013631ea772c566842226932a223f5ecc8c5c94b0f867dc71";
 
 fn abap_type(name: &str) -> AbapType {
     match name {
         "CHAR" => AbapType::Char,
+        "NUMC" => AbapType::Numc,
         "INT4" => AbapType::Int4,
+        "DATE" => AbapType::Date,
+        "TIME" => AbapType::Time,
         other => panic!("unknown fixture type {other}"),
     }
 }
@@ -35,13 +47,17 @@ fn parameter(
     )
 }
 
-/// Reads one fixture in the corpus layout: output name, kind, fields and text rows.
-fn fixture(json: &str) -> (TypedParameter, TypedValue) {
+/// Reads a fixture in the corpus layout: output names, kinds, fields and text rows.
+fn fixture(json: &str) -> Vec<(TypedParameter, TypedValue)> {
     let root: Value = serde_json::from_str(json).unwrap();
-    let entries = root.as_object().unwrap();
-    assert_eq!(entries.len(), 1);
-    let (output, body) = entries.iter().next().unwrap();
-    assert_eq!(body["kind"].as_str(), Some("table"));
+    root.as_object()
+        .unwrap()
+        .iter()
+        .map(|(output, body)| part(output, body))
+        .collect()
+}
+
+fn part(output: &str, body: &Value) -> (TypedParameter, TypedValue) {
     let fields: Vec<FieldType> = body["fields"]
         .as_str()
         .unwrap()
@@ -75,9 +91,28 @@ fn fixture(json: &str) -> (TypedParameter, TypedValue) {
                 .collect()
         })
         .collect();
-    let (mut parsed, value) = parameter(fields, rows);
-    parsed.name = output.clone();
-    (parsed, value)
+    let (abap_type, direction, value) = match body["kind"].as_str().unwrap() {
+        "table" => (AbapType::Table, Direction::Tables, TypedValue::Table(rows)),
+        "structure" => {
+            assert_eq!(rows.len(), 1);
+            (
+                AbapType::Structure,
+                Direction::Export,
+                TypedValue::Structure(rows.into_iter().next().unwrap()),
+            )
+        }
+        other => panic!("unknown fixture kind {other}"),
+    };
+    let parameter = TypedParameter {
+        name: output.to_owned(),
+        direction,
+        abap_type,
+        length: 0,
+        decimals: 0,
+        optional: false,
+        fields,
+    };
+    (parameter, value)
 }
 
 fn table(
@@ -122,7 +157,9 @@ fn entry_error(fields: &[(&str, AbapType)], name: &str, value: TypedValue) -> St
 
 #[test]
 fn the_text_pool_xml_and_hash_equal_todays_read() {
-    let (parameter, value) = fixture(TEXT_JSON);
+    let mut parts = fixture(TEXT_JSON);
+    assert_eq!(parts.len(), 1);
+    let (parameter, value) = parts.pop().unwrap();
     let TypedValue::Table(mut rows) = value else {
         panic!("the fixture value is not a table");
     };
@@ -131,6 +168,40 @@ fn the_text_pool_xml_and_hash_equal_todays_read() {
 
     assert_eq!(lines.join("\n") + "\n", TEXT_XML);
     assert_eq!(source_hash(&lines), TEXT_HASH);
+}
+
+#[test]
+fn the_data_element_xml_and_hash_equal_todays_read() {
+    let cases = [
+        (fixture(DTEL_DTDOM_JSON), DTEL_DTDOM_XML, DTEL_DTDOM_HASH),
+        (fixture(DTEL_DTBI_JSON), DTEL_DTBI_XML, DTEL_DTBI_HASH),
+    ];
+    for (mut parts, xml, hash) in cases {
+        assert_eq!(parts.len(), 1);
+        let (parameter, value) = parts.pop().unwrap();
+        let lines = dtel_xml((&parameter, &value)).unwrap();
+
+        assert_eq!(lines.join("\n") + "\n", xml);
+        assert_eq!(source_hash(&lines), hash);
+    }
+}
+
+#[test]
+fn the_domain_xml_and_hash_equal_todays_read() {
+    let mut structure = None;
+    let mut table = None;
+    for (parameter, value) in fixture(DOMA_JSON) {
+        match parameter.abap_type {
+            AbapType::Structure => structure = Some((parameter, value)),
+            AbapType::Table => table = Some((parameter, value)),
+            other => panic!("unexpected fixture type {other:?}"),
+        }
+    }
+    let (dd01v, dd07v) = (structure.unwrap(), table.unwrap());
+    let lines = doma_xml((&dd01v.0, &dd01v.1), (&dd07v.0, &dd07v.1)).unwrap();
+
+    assert_eq!(lines.join("\n") + "\n", DOMA_XML);
+    assert_eq!(source_hash(&lines), DOMA_HASH);
 }
 
 #[test]

@@ -7,6 +7,20 @@ pub type Part<'a> = (&'a TypedParameter, &'a TypedValue);
 
 const MAX_ROW: usize = 255;
 
+const STAMP_CLEARED: [&str; 3] = ["AS4USER", "AS4DATE", "AS4TIME"];
+
+const DTEL_DOMAIN_CLEARED: [&str; 9] = [
+    "DATATYPE",
+    "LENG",
+    "DECIMALS",
+    "OUTPUTLEN",
+    "LOWERCASE",
+    "SIGNFLAG",
+    "CONVEXIT",
+    "VALEXI",
+    "ENTITYTAB",
+];
+
 /// Builds the XML rows of a text pool: the envelope and one `TEXTPOOL` element per row, sorted
 /// by `ID` and `KEY`.
 pub fn text_xml(pool: Part<'_>) -> Result<Vec<String>, String> {
@@ -21,7 +35,7 @@ pub fn text_xml(pool: Part<'_>) -> Result<Vec<String>, String> {
 
     let mut sorted = Vec::with_capacity(rows.len());
     for row in rows {
-        let entries = row_entries(row, &parameter.fields)?;
+        let entries = row_entries("TEXTPOOL", row, &parameter.fields)?;
         let mut id = String::new();
         let mut key = String::new();
         let mut lines = Vec::new();
@@ -63,12 +77,61 @@ pub fn text_xml(pool: Part<'_>) -> Result<Vec<String>, String> {
     Ok(envelope("LCL_OBJECT_TEXT", values))
 }
 
-fn check_fields(fields: &[FieldType]) -> Result<(), String> {
-    for (index, field) in fields.iter().enumerate() {
-        if fields[..index].iter().any(|other| other.name == field.name) {
-            return Err(format!("TEXTPOOL {}: field repeats", field.name));
-        }
+/// Builds the XML rows of a data element.
+pub fn dtel_xml(dd04v: Part<'_>) -> Result<Vec<String>, String> {
+    let entries = structure_entries("DD04V", dd04v)?;
+    let domname = entries
+        .iter()
+        .find(|(field, _)| field.name == "DOMNAME")
+        .ok_or_else(|| "DD04V DOMNAME: field is missing".to_owned())?;
+    let has_domain = match domname.1 {
+        TypedValue::Text(text) => !text.trim_end_matches(' ').is_empty(),
+        _ => return Err("DD04V DOMNAME: expected a text value".to_owned()),
+    };
+    let mut cleared = STAMP_CLEARED.to_vec();
+    if has_domain {
+        cleared.extend(DTEL_DOMAIN_CLEARED);
     }
+    let lines = structure_rows("DD04V", &entries, &cleared, 4)?;
+    Ok(envelope("LCL_OBJECT_DTEL", wrap_structure("DD04V", lines)))
+}
+
+/// Builds the XML rows of a domain and its fixed values, in the order of the reply.
+pub fn doma_xml(dd01v: Part<'_>, dd07v: Part<'_>) -> Result<Vec<String>, String> {
+    let entries = structure_entries("DD01V", dd01v)?;
+    let lines = structure_rows("DD01V", &entries, &STAMP_CLEARED, 4)?;
+    let mut values = wrap_structure("DD01V", lines);
+
+    let (parameter, value) = dd07v;
+    if parameter.abap_type != AbapType::Table {
+        return Err("DD07V_TAB: the parameter is not a table".to_owned());
+    }
+    let TypedValue::Table(rows) = value else {
+        return Err("DD07V_TAB: expected a table value".to_owned());
+    };
+    check_unique("DD07V", &parameter.fields)?;
+
+    if rows.is_empty() {
+        values.push("   <DD07V_TAB/>".to_owned());
+    } else {
+        values.push("   <DD07V_TAB>".to_owned());
+        for row in rows {
+            let row = row_entries("DD07V", row, &parameter.fields)?;
+            let lines = structure_rows("DD07V", &row, &[], 5)?;
+            if lines.is_empty() {
+                return Err("DD07V: every field is left out".to_owned());
+            }
+            values.push("    <DD07V>".to_owned());
+            values.extend(lines);
+            values.push("    </DD07V>".to_owned());
+        }
+        values.push("   </DD07V_TAB>".to_owned());
+    }
+    Ok(envelope("LCL_OBJECT_DOMA", values))
+}
+
+fn check_fields(fields: &[FieldType]) -> Result<(), String> {
+    check_unique("TEXTPOOL", fields)?;
     for required in ["ID", "KEY"] {
         if !fields.iter().any(|field| field.name == required) {
             return Err(format!("TEXTPOOL {required}: field is missing"));
@@ -77,16 +140,76 @@ fn check_fields(fields: &[FieldType]) -> Result<(), String> {
     Ok(())
 }
 
+fn check_unique(element: &str, fields: &[FieldType]) -> Result<(), String> {
+    for (index, field) in fields.iter().enumerate() {
+        if fields[..index].iter().any(|other| other.name == field.name) {
+            return Err(format!("{element} {}: field repeats", field.name));
+        }
+    }
+    Ok(())
+}
+
+fn structure_entries<'a>(
+    element: &str,
+    part: Part<'a>,
+) -> Result<Vec<(&'a FieldType, &'a TypedValue)>, String> {
+    let (parameter, value) = part;
+    if parameter.abap_type != AbapType::Structure {
+        return Err(format!("{element}: the parameter is not a structure"));
+    }
+    let TypedValue::Structure(entries) = value else {
+        return Err(format!("{element}: expected a structure value"));
+    };
+    check_unique(element, &parameter.fields)?;
+    row_entries(element, entries, &parameter.fields)
+}
+
+fn structure_rows(
+    element: &str,
+    entries: &[(&FieldType, &TypedValue)],
+    cleared: &[&str],
+    indent: usize,
+) -> Result<Vec<String>, String> {
+    let pad = " ".repeat(indent);
+    let mut lines = Vec::new();
+    for (field, value) in entries {
+        if cleared.contains(&field.name.as_str()) {
+            continue;
+        }
+        let label = format!("{element} {}", field.name);
+        let Some(text) = leaf_text(&label, field.abap_type, value)? else {
+            continue;
+        };
+        let line = format!("{pad}<{}>{}</{}>", field.name, escape(&text), field.name);
+        if line.encode_utf16().count() > MAX_ROW {
+            return Err(format!("{label}: XML row over {MAX_ROW} UTF-16 units"));
+        }
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
+fn wrap_structure(name: &str, field_lines: Vec<String>) -> Vec<String> {
+    if field_lines.is_empty() {
+        return vec![format!("   <{name}/>")];
+    }
+    let mut lines = vec![format!("   <{name}>")];
+    lines.extend(field_lines);
+    lines.push(format!("   </{name}>"));
+    lines
+}
+
 fn row_entries<'a>(
+    element: &str,
     row: &'a [(String, TypedValue)],
     fields: &'a [FieldType],
 ) -> Result<Vec<(&'a FieldType, &'a TypedValue)>, String> {
     for (index, (name, _)) in row.iter().enumerate() {
         if !fields.iter().any(|field| &field.name == name) {
-            return Err(format!("TEXTPOOL {name}: no such field"));
+            return Err(format!("{element} {name}: no such field"));
         }
         if row[..index].iter().any(|(other, _)| other == name) {
-            return Err(format!("TEXTPOOL {name}: field repeats"));
+            return Err(format!("{element} {name}: field repeats"));
         }
     }
     fields
@@ -95,7 +218,7 @@ fn row_entries<'a>(
             row.iter()
                 .find(|(name, _)| name == &field.name)
                 .map(|(_, value)| (field, value))
-                .ok_or_else(|| format!("TEXTPOOL {}: no value", field.name))
+                .ok_or_else(|| format!("{element} {}: no value", field.name))
         })
         .collect()
 }
