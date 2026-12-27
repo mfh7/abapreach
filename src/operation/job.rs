@@ -144,7 +144,7 @@ pub fn open_job(api: &mut dyn FunctionApi, user: &str, jobname: &str) -> Result<
     };
     let reply = match api.call_function_typed(&open) {
         Ok(reply) => reply,
-        Err(error) if error.was_sent() => {
+        Err(error) if error.is_post_send_uncertain() => {
             return Err(Exit {
                 code: 1,
                 stdout: String::new(),
@@ -153,6 +153,17 @@ pub fn open_job(api: &mut dyn FunctionApi, user: &str, jobname: &str) -> Result<
                     printable(jobname)
                 ),
             });
+        }
+        Err(error) if error.was_sent() => {
+            let mut exit = error_exit(format!("{JOB_OPEN}: {error}"));
+            append_note(
+                &mut exit.stderr,
+                Some(format!(
+                    "W: job {} may have been opened",
+                    printable(jobname)
+                )),
+            );
+            return Err(exit);
         }
         Err(error) => return Err(error_exit(format!("{JOB_OPEN}: {error}"))),
     };

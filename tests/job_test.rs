@@ -203,6 +203,27 @@ fn an_open_without_a_clear_answer_may_have_opened_the_job() {
 }
 
 #[test]
+fn an_open_reply_that_cannot_be_read_is_not_a_lost_reply() {
+    let mut api = FakeApi::new(vec![
+        logon_ok(),
+        Err(TransportError::Protocol(
+            "RFC call: the module has run and the result cannot be read: boom".to_owned(),
+        )
+        .after_send()),
+    ]);
+
+    let error = open_job(&mut api, "sapuser", "ZJOB").expect_err("the open reply cannot be read");
+
+    assert_eq!(error.code, 1);
+    assert_eq!(error.stdout, "");
+    assert_eq!(
+        error.stderr,
+        "ERROR: job submit: BAPI_XBP_JOB_OPEN: protocol error: RFC call: the module has run and the result cannot be read: boom\nW: job ZJOB may have been opened"
+    );
+    assert_eq!(api.calls.len(), 2);
+}
+
+#[test]
 fn a_submit_sends_the_six_calls_once_with_the_step_arguments() {
     let mut api = FakeApi::new(vec![
         logon_ok(),
