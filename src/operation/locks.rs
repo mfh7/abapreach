@@ -8,6 +8,7 @@
 
 use crate::transport::TransportError;
 use crate::transport::rfc::{FunctionApi, TypedCall, TypedResult, TypedValue};
+use serde::{Deserialize, Serialize};
 
 /// The standard function module that lists enqueue entries.
 pub const ENQUEUE_READ: &str = "ENQUEUE_READ";
@@ -70,7 +71,7 @@ fn field(row: &[(String, TypedValue)], index: usize, name: &str) -> Result<Strin
     }
 }
 
-fn printable(value: &str) -> String {
+pub(crate) fn printable(value: &str) -> String {
     value
         .chars()
         .map(|character| {
@@ -83,7 +84,7 @@ fn printable(value: &str) -> String {
         .collect()
 }
 
-fn date_text(value: &str) -> String {
+pub(crate) fn date_text(value: &str) -> String {
     if value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_digit()) {
         format!("{}-{}-{}", &value[0..4], &value[4..6], &value[6..8])
     } else {
@@ -91,7 +92,7 @@ fn date_text(value: &str) -> String {
     }
 }
 
-fn time_text(value: &str) -> String {
+pub(crate) fn time_text(value: &str) -> String {
     if value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_digit()) {
         format!("{}:{}:{}", &value[0..2], &value[2..4], &value[4..6])
     } else {
@@ -184,4 +185,45 @@ fn table_rows(result: &TypedResult) -> Result<&Vec<Vec<(String, TypedValue)>>, T
         TypedValue::Table(rows) => Ok(rows),
         _ => Err(protocol("ENQ is not a table")),
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "UPPERCASE", deny_unknown_fields)]
+pub struct OwnLock {
+    pub gname: String,
+    pub garg: String,
+    pub gmode: String,
+    pub gusr: String,
+    pub gusrvb: String,
+    pub gobj: String,
+    pub gclient: String,
+    pub guname: String,
+    pub gtdate: String,
+    pub gttime: String,
+}
+pub fn list_own(api: &mut dyn FunctionApi) -> Result<Vec<OwnLock>, TransportError> {
+    let call = TypedCall {
+        function: ENQUEUE_READ.to_owned(),
+        inputs: Vec::new(),
+        outputs: vec![ENQ.to_owned()],
+    };
+    let result = api.call_function_typed(&call)?;
+    let rows = table_rows(&result)?;
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            Ok(OwnLock {
+                gname: field(row, index, "GNAME")?,
+                garg: field(row, index, "GARG")?,
+                gmode: field(row, index, "GMODE")?,
+                gusr: field(row, index, "GUSR")?,
+                gusrvb: field(row, index, "GUSRVB")?,
+                gobj: field(row, index, "GOBJ")?,
+                gclient: field(row, index, "GCLIENT")?,
+                guname: field(row, index, "GUNAME")?,
+                gtdate: field(row, index, "GTDATE")?,
+                gttime: field(row, index, "GTTIME")?,
+            })
+        })
+        .collect()
 }

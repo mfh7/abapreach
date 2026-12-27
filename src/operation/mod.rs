@@ -77,5 +77,6 @@ pub mod transport_inactive;
 pub mod transport_keys;
 pub mod transport_log;
 pub mod transport_request;
+pub mod unlock;
 pub mod versions;
 pub mod where_used;

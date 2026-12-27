@@ -5,7 +5,8 @@ use abapreach::config::{Config, ConfigPaths, Connection};
 use abapreach::mcp::{READ_TOOLS, ToolHandler, ToolResult};
 use abapreach::mcp_read::ReadTools;
 use abapreach::operation::deploy::CancelFlag;
-use abapreach::operation::locks::{ENQUEUE_READ, LockEntry, list, list_all};
+use abapreach::operation::locks::{ENQUEUE_READ, LockEntry, list, list_all, list_own};
+use abapreach::operation::unlock::{UnlockPlan, plan};
 use abapreach::transport::TransportError;
 use abapreach::transport::rfc::{
     FunctionApi, FunctionCall, FunctionInfo, FunctionResult, TypedCall, TypedResult, TypedValue,
@@ -878,4 +879,82 @@ fn abap_locks_refuses_a_name_that_is_not_a_string_before_any_logon() {
         (0, 0, 0, 0)
     );
     assert!(api.borrow().calls.is_empty());
+}
+
+#[rustfmt::skip]
+fn own_row(gname: &str, garg: &str, gttime: &str) -> Vec<(String, TypedValue)> {
+    let mut r = held(entry(gname, garg, "X", "", "20261225", gttime), "OWN1", "1");
+    r.extend([text("GUSR", "HOLD"), text("GUSRVB", "UPD"), text("GOBJ", "OBJ")]);
+    r
+}
+#[test]
+fn an_unlock_plan_holds_the_ten_fields_of_the_own_entries_that_match_the_name() {
+    let mut api = FakeApi::new(reply(vec![
+        own_row("TRDIR", "ZTEST'PROG", "000000"),
+        own_row("MARA", "ZOTHER", "010203"),
+    ]));
+    let locks = list_own(&mut api).unwrap();
+    assert_eq!(api.calls.len(), 1);
+    assert_eq!(api.calls[0].function, ENQUEUE_READ);
+    assert!(api.calls[0].inputs.is_empty());
+    let result = plan("DEV_100", "ztest", locks).unwrap();
+    assert_eq!(result.plan.rows.len(), 1);
+    let fields = json!({"GNAME": "TRDIR", "GARG": "ZTEST'PROG", "GMODE": "X", "GUSR": "HOLD", "GUSRVB": "UPD", "GOBJ": "OBJ", "GCLIENT": "1", "GUNAME": "OWN1", "GTDATE": "20261225", "GTTIME": "000000"});
+    assert_eq!(serde_json::to_value(&result.plan.rows[0]).unwrap(), fields);
+    assert!(result.text == "TRDIR ZTEST'PROG mode X since 2026-12-25 00:00:00");
+    assert!(!result.text.contains("HOLD") && !result.text.contains("OWN1"));
+    assert!(result.errors.is_empty() && result.exit_code == 0);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("unlock.json");
+    result.plan.save(&path).unwrap();
+    let loaded = UnlockPlan::load(&path, "DEV_100", "ztest").unwrap();
+    assert_eq!(loaded, result.plan);
+    assert!(result.warning.contains("may still be working") && result.warning.contains("editor"));
+}
+#[test]
+fn an_unlock_row_that_is_no_safe_literal_is_left_out_and_named() {
+    let rows = vec![
+        own_row("ZCTRL", "ZCTRL\u{7}", "000000"),
+        own_row("ZKEEP", &format!("Z{}", "a".repeat(237)), "000000"),
+        own_row("ZLONG", &format!("Z{}", "a".repeat(238)), "000000"),
+        own_row("ZQUOTE", &format!("Z{}'", "a".repeat(236)), "000000"),
+    ];
+    let locks = list_own(&mut FakeApi::new(reply(rows))).unwrap();
+    let result = plan("DEV_100", "z", locks).unwrap();
+    assert_eq!(result.plan.rows.len(), 1);
+    assert_eq!(result.plan.rows[0].gname, "ZKEEP");
+    assert_eq!(result.plan.rows[0].garg.chars().count(), 238);
+    assert_eq!(result.errors.len(), 3);
+    let errors = result.errors.join("\n");
+    for name in ["ZCTRL", "ZLONG", "ZQUOTE"] {
+        assert!(errors.contains(name), "{name}: {errors}");
+    }
+    assert!(!errors.contains("ZKEEP") && errors.contains("GARG"));
+    assert_eq!(result.exit_code, 1);
+}
+#[test]
+fn an_unlock_plan_file_is_refused_when_it_does_not_fit_the_arguments_or_is_unsafe() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("unlock.json");
+    let row = own_row("TRDIR", "ZTEST_PROG", "000000");
+    let locks = list_own(&mut FakeApi::new(reply(vec![row]))).unwrap();
+    let result = plan("DEV_100", "ztest", locks).unwrap();
+    result.plan.save(&path).unwrap();
+    assert!(UnlockPlan::load(&path, "DEV_100", "ztest").is_ok());
+    assert!(UnlockPlan::load(&path, "DEV_100", "zother").is_err());
+    assert!(UnlockPlan::load(&path, "OTHER_100", "ztest").is_err());
+    let missing = directory.path().join("missing.json");
+    assert!(UnlockPlan::load(&missing, "DEV_100", "ztest").is_err());
+    let saved = fs::read_to_string(&path).unwrap();
+    let old = "\"GTTIME\": \"000000\"";
+    let control = saved.replace(old, "\"GTTIME\": \"00\\u0007000\"");
+    fs::write(&path, control).unwrap();
+    let error = UnlockPlan::load(&path, "DEV_100", "ztest").unwrap_err();
+    assert!(error.contains("GTTIME"), "{error}");
+    fs::write(&path, saved.replace(old, "\"GTTIME\": \"120000\"")).unwrap();
+    let loaded = UnlockPlan::load(&path, "DEV_100", "ztest").unwrap();
+    assert_eq!(loaded.rows[0].gttime, "120000");
+    let empty = plan("DEV_100", "ztest", Vec::new()).unwrap().plan;
+    empty.save(&path).unwrap();
+    assert!(fs::read_to_string(&path).unwrap().contains("\"rows\": []"));
 }
