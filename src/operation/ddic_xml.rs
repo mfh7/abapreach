@@ -21,6 +21,38 @@ const DTEL_DOMAIN_CLEARED: [&str; 9] = [
     "ENTITYTAB",
 ];
 
+const DD09L_CLEARED: [&str; 5] = ["AS4USER", "AS4DATE", "AS4TIME", "AS4LOCAL", "AS4VERS"];
+
+const DD03P_CLEARED: [&str; 27] = [
+    "DATATYPE",
+    "LENG",
+    "DECIMALS",
+    "INTTYPE",
+    "INTLEN",
+    "DOMNAME",
+    "OUTPUTLEN",
+    "LOWERCASE",
+    "SIGNFLAG",
+    "CONVEXIT",
+    "ENTITYTAB",
+    "SHLPORIGIN",
+    "MEMORYID",
+    "DDTEXT",
+    "REPTEXT",
+    "SCRTEXT_S",
+    "SCRTEXT_M",
+    "SCRTEXT_L",
+    "DDLANGUAGE",
+    "DTELMASTER",
+    "LOGFLAG",
+    "HEADLEN",
+    "SCRLEN1",
+    "SCRLEN2",
+    "SCRLEN3",
+    "VALEXI",
+    "MASK",
+];
+
 /// Builds the XML rows of a text pool: the envelope and one `TEXTPOOL` element per row, sorted
 /// by `ID` and `KEY`.
 pub fn text_xml(pool: Part<'_>) -> Result<Vec<String>, String> {
@@ -128,6 +160,113 @@ pub fn doma_xml(dd01v: Part<'_>, dd07v: Part<'_>) -> Result<Vec<String>, String>
         values.push("   </DD07V_TAB>".to_owned());
     }
     Ok(envelope("LCL_OBJECT_DOMA", values))
+}
+
+/// Builds the XML rows of a table or structure and its index tables.
+pub fn tabl_xml(parts: [Part<'_>; 7]) -> Result<Vec<String>, String> {
+    let [dd02v, dd09l, dd03p, dd05m, dd08v, dd35v, dd36m] = parts;
+
+    let entries = structure_entries("DD02V", dd02v)?;
+    let lines = structure_rows("DD02V", &entries, &STAMP_CLEARED, 4)?;
+    let mut values = wrap_structure("DD02V", lines);
+
+    let entries = structure_entries("DD09L", dd09l)?;
+    let lines = structure_rows("DD09L", &entries, &DD09L_CLEARED, 4)?;
+    values.extend(wrap_structure("DD09L", lines));
+
+    values.extend(dd03p_table(dd03p)?);
+    values.extend(plain_table("DD05M_TABLE", "DD05M", dd05m)?);
+    values.extend(plain_table("DD08V_TABLE", "DD08V", dd08v)?);
+    values.extend(plain_table("DD35V_TALE", "DD35V", dd35v)?);
+    values.extend(plain_table("DD36M", "DD36M", dd36m)?);
+    Ok(envelope("LCL_OBJECT_TABL", values))
+}
+
+fn dd03p_table(part: Part<'_>) -> Result<Vec<String>, String> {
+    let required = ["ADMINFIELD", "ROLLNAME", "COMPTYPE"];
+    table_block("DD03P_TABLE", "DD03P", part, &required, |entries| {
+        if entry_text("DD03P", "ADMINFIELD", entries)? != "0" {
+            return Ok(None);
+        }
+        let rollname = entry_text("DD03P", "ROLLNAME", entries)?;
+        let comptype = entry_text("DD03P", "COMPTYPE", entries)?;
+        let mut cleared = Vec::new();
+        if !rollname.is_empty() && comptype != "R" {
+            cleared.extend(DD03P_CLEARED);
+        }
+        cleared.push("DOMNAME3L");
+        let lines = structure_rows("DD03P", entries, &cleared, 5)?;
+        Ok(Some(lines))
+    })
+}
+
+fn plain_table(element: &str, row_element: &str, part: Part<'_>) -> Result<Vec<String>, String> {
+    table_block(element, row_element, part, &[], |entries| {
+        structure_rows(row_element, entries, &[], 5).map(Some)
+    })
+}
+
+fn table_block<'a, F>(
+    element: &str,
+    row_element: &str,
+    part: Part<'a>,
+    required: &[&str],
+    mut row: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(&[(&'a FieldType, &'a TypedValue)]) -> Result<Option<Vec<String>>, String>,
+{
+    let (parameter, value) = part;
+    if parameter.abap_type != AbapType::Table {
+        return Err(format!("{element}: the parameter is not a table"));
+    }
+    let TypedValue::Table(rows) = value else {
+        return Err(format!("{element}: expected a table value"));
+    };
+    check_unique(element, &parameter.fields)?;
+    for name in required {
+        if !parameter.fields.iter().any(|field| field.name == *name) {
+            return Err(format!("{row_element} {name}: field is missing"));
+        }
+    }
+
+    let mut bodies = Vec::new();
+    for entries in rows {
+        let entries = row_entries(element, entries, &parameter.fields)?;
+        let Some(lines) = row(&entries)? else {
+            continue;
+        };
+        if lines.is_empty() {
+            return Err(format!("{row_element}: every field is left out"));
+        }
+        bodies.push(lines);
+    }
+    if bodies.is_empty() {
+        return Ok(vec![format!("   <{element}/>")]);
+    }
+    let mut values = vec![format!("   <{element}>")];
+    for lines in bodies {
+        values.push(format!("    <{row_element}>"));
+        values.extend(lines);
+        values.push(format!("    </{row_element}>"));
+    }
+    values.push(format!("   </{element}>"));
+    Ok(values)
+}
+
+fn entry_text(
+    element: &str,
+    field: &str,
+    entries: &[(&FieldType, &TypedValue)],
+) -> Result<String, String> {
+    let (_, value) = entries
+        .iter()
+        .find(|(candidate, _)| candidate.name == field)
+        .ok_or_else(|| format!("{element} {field}: field is missing"))?;
+    let TypedValue::Text(text) = value else {
+        return Err(format!("{element} {field}: expected a text value"));
+    };
+    Ok(text.trim_end_matches(' ').to_owned())
 }
 
 fn check_fields(fields: &[FieldType]) -> Result<(), String> {

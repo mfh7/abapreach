@@ -1,7 +1,7 @@
 //! The DDIC XML writer's text pool and the shared value and shape rules.
 
 use abapreach::hash::source_hash;
-use abapreach::operation::ddic_xml::{doma_xml, dtel_xml, text_xml};
+use abapreach::operation::ddic_xml::{doma_xml, dtel_xml, tabl_xml, text_xml};
 use abapreach::transport::rfc::{AbapType, Direction, FieldType, TypedParameter, TypedValue};
 use serde_json::Value;
 
@@ -17,6 +17,9 @@ const DTEL_DTBI_HASH: &str = "a5446ec4f52c1ecc0ad2d5774664d20cb24c8fe2f2aa9ce107
 const DOMA_JSON: &str = include_str!("fixtures/ddic_xml/doma.json");
 const DOMA_XML: &str = include_str!("fixtures/ddic_xml/doma.xml");
 const DOMA_HASH: &str = "ae68f8bac3df49e013631ea772c566842226932a223f5ecc8c5c94b0f867dc71";
+const TABL_ST_JSON: &str = include_str!("fixtures/ddic_xml/tabl_st.json");
+const TABL_ST_XML: &str = include_str!("fixtures/ddic_xml/tabl_st.xml");
+const TABL_ST_HASH: &str = "10357a2311b41fc4c3fa49bd4a8e7c7c60c20fda69462147f995ad5f7a063425";
 
 fn abap_type(name: &str) -> AbapType {
     match name {
@@ -139,6 +142,48 @@ fn table(
     parameter(fields, rows)
 }
 
+fn named<'a>(
+    parts: &'a [(TypedParameter, TypedValue)],
+    name: &str,
+) -> (&'a TypedParameter, &'a TypedValue) {
+    let (parameter, value) = parts
+        .iter()
+        .find(|(parameter, _)| parameter.name == name)
+        .unwrap();
+    (parameter, value)
+}
+
+fn structure(
+    fields: &[(&str, AbapType)],
+    row: Vec<(&str, TypedValue)>,
+) -> (TypedParameter, TypedValue) {
+    let fields = fields
+        .iter()
+        .map(|(name, abap_type)| FieldType {
+            name: (*name).to_owned(),
+            abap_type: *abap_type,
+            length: 0,
+            decimals: 0,
+        })
+        .collect();
+    let row = row
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
+    (
+        TypedParameter {
+            name: "STRUCTURE".to_owned(),
+            direction: Direction::Export,
+            abap_type: AbapType::Structure,
+            length: 0,
+            decimals: 0,
+            optional: false,
+            fields,
+        },
+        TypedValue::Structure(row),
+    )
+}
+
 fn text(value: &str) -> TypedValue {
     TypedValue::Text(value.to_owned())
 }
@@ -202,6 +247,110 @@ fn the_domain_xml_and_hash_equal_todays_read() {
 
     assert_eq!(lines.join("\n") + "\n", DOMA_XML);
     assert_eq!(source_hash(&lines), DOMA_HASH);
+}
+
+#[test]
+fn the_structure_xml_and_hash_equal_todays_read() {
+    let parts = fixture(TABL_ST_JSON);
+    let lines = tabl_xml([
+        named(&parts, "P_DD02V_WA"),
+        named(&parts, "P_DD09L_WA"),
+        named(&parts, "P_DD03P_TAB"),
+        named(&parts, "P_DD05M_TAB"),
+        named(&parts, "P_DD08V_TAB"),
+        named(&parts, "P_DD35V_TAB"),
+        named(&parts, "P_DD36M_TAB"),
+    ])
+    .unwrap();
+
+    assert_eq!(lines.join("\n") + "\n", TABL_ST_XML);
+    assert_eq!(source_hash(&lines), TABL_ST_HASH);
+}
+
+#[test]
+fn field_rows_are_dropped_and_cleared_as_the_class_does() {
+    let fields = [
+        ("FIELDNAME", AbapType::Char),
+        ("POSITION", AbapType::Numc),
+        ("ADMINFIELD", AbapType::Char),
+        ("ROLLNAME", AbapType::Char),
+        ("COMPTYPE", AbapType::Char),
+        ("LENG", AbapType::Numc),
+        ("DOMNAME3L", AbapType::Char),
+    ];
+    let dd03p = table(
+        &fields,
+        vec![
+            vec![
+                ("FIELDNAME", text("K1")),
+                ("POSITION", text("0001")),
+                ("ADMINFIELD", text("1")),
+                ("ROLLNAME", text("")),
+                ("COMPTYPE", text("E")),
+                ("LENG", text("000003")),
+                ("DOMNAME3L", text("DOM3")),
+            ],
+            vec![
+                ("FIELDNAME", text("K2")),
+                ("POSITION", text("0002")),
+                ("ADMINFIELD", text(" ")),
+                ("ROLLNAME", text("")),
+                ("COMPTYPE", text("E")),
+                ("LENG", text("000003")),
+                ("DOMNAME3L", text("DOM3")),
+            ],
+            vec![
+                ("FIELDNAME", text("K3")),
+                ("POSITION", text("0003")),
+                ("ADMINFIELD", text("0")),
+                ("ROLLNAME", text("XFELD")),
+                ("COMPTYPE", text("E")),
+                ("LENG", text("000003")),
+                ("DOMNAME3L", text("DOM3")),
+            ],
+            vec![
+                ("FIELDNAME", text("K4")),
+                ("POSITION", text("0004")),
+                ("ADMINFIELD", text("0")),
+                ("ROLLNAME", text("XFELD")),
+                ("COMPTYPE", text("R")),
+                ("LENG", text("000002")),
+                ("DOMNAME3L", text("DOM3")),
+            ],
+        ],
+    );
+    let dd02v = structure(&[], vec![]);
+    let dd09l = structure(&[], vec![]);
+    let empty = table(&[], vec![]);
+    let lines = tabl_xml([
+        (&dd02v.0, &dd02v.1),
+        (&dd09l.0, &dd09l.1),
+        (&dd03p.0, &dd03p.1),
+        (&empty.0, &empty.1),
+        (&empty.0, &empty.1),
+        (&empty.0, &empty.1),
+        (&empty.0, &empty.1),
+    ])
+    .unwrap();
+    let xml = lines.join("\n");
+
+    assert!(!xml.contains("<FIELDNAME>K1</FIELDNAME>"));
+    assert!(!xml.contains("<FIELDNAME>K2</FIELDNAME>"));
+    let rows: Vec<&str> = xml.split("<DD03P>").skip(1).collect();
+    assert_eq!(rows.len(), 2);
+    let e_row = rows
+        .iter()
+        .find(|row| row.contains("<FIELDNAME>K3</FIELDNAME>"))
+        .unwrap();
+    assert!(e_row.contains("<COMPTYPE>E</COMPTYPE>"));
+    assert!(!e_row.contains("<LENG>") && !e_row.contains("<DOMNAME3L>"));
+    let r_row = rows
+        .iter()
+        .find(|row| row.contains("<FIELDNAME>K4</FIELDNAME>"))
+        .unwrap();
+    assert!(r_row.contains("<COMPTYPE>R</COMPTYPE>"));
+    assert!(r_row.contains("<LENG>000002</LENG>"));
+    assert!(!r_row.contains("<DOMNAME3L>"));
 }
 
 #[test]
