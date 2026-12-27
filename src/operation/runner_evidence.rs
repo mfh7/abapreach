@@ -711,23 +711,6 @@ pub fn program_transaction(
     }
 }
 
-/// Whether `TRDIR` still holds a row for the program `name`, from one preview: an existing
-/// program, which `--remains` refuses. `Err` is the reason it could not be read, starting with
-/// `TRDIR`.
-pub fn program_trdir_row(transport: &mut dyn SadtTransport, name: &str) -> Result<bool, String> {
-    let upper = name.to_ascii_uppercase();
-    let name = literal_within(&upper, 40).map_err(|reason| format!("TRDIR {reason}"))?;
-    probe(
-        transport,
-        Table::Trdir,
-        "NAME",
-        &format!("NAME = '{name}'"),
-        "NAME",
-        name,
-    )
-    .map(|row| row.is_some())
-}
-
 /// Whether `rest` is the suffix of a class-pool include: two characters starting with `C` (`CP`,
 /// `CU`, `CO`, `CI`, `CT`, `CS`), `CCAU` (the local types of the class), or five starting with
 /// `CC` (`CCDEF`, `CCIMP`, `CCMAC`) or `CM` (`CM001`, ...).

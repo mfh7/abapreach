@@ -62,8 +62,18 @@ fn prog_gate(name: &str, tadir: bool, states: &[&str], trdir: bool) -> Vec<Reply
     let one = [Some(name)];
     let d = preview(&[("PGMID", p), ("OBJECT", o), ("OBJ_NAME", n), ("DELFLAG", d)]);
     let s = preview(&[("PROGNAME", &pg), ("R3STATE", &st)]);
-    let t = preview(&[("NAME", if trdir { &one[..] } else { z })]);
-    [d, s, t].map(|b| Ok(Response::text(200, b))).to_vec()
+    let sub = if trdir { &[Some("1")][..] } else { z };
+    let t = preview(&[("NAME", if trdir { &one[..] } else { z }), ("SUBC", sub)]);
+    let x = preview(&[("TCODE", z), ("PGMNA", z)]);
+    [d, s, t, x].map(|b| Ok(Response::text(200, b))).to_vec()
+}
+#[rustfmt::skip]
+fn special_gate(name: &str, tadir: Option<&str>, subc: Option<&str>, tcode: Option<&str>) -> Vec<Reply> {
+    let mut g = prog_gate(name, tadir.is_some(), &[], subc.is_some());
+    if let Some(f) = tadir { g[0] = Ok(Response::text(200, preview(&[("PGMID", &[Some("R3TR")]), ("OBJECT", &[Some("PROG")]), ("OBJ_NAME", &[Some(name)]), ("DELFLAG", &[Some(f)])]))); }
+    if let Some(s) = subc { g[2] = Ok(Response::text(200, preview(&[("NAME", &[Some(name)]), ("SUBC", &[Some(s)])]))); }
+    if let Some(c) = tcode { g[3] = Ok(Response::text(200, preview(&[("TCODE", &[Some(c)]), ("PGMNA", &[Some(name)])]))); }
+    g
 }
 fn batch_snippet(rows: &[(String, Vec<String>)]) -> String {
     let f = |(n, v): &(String, Vec<String>)| (Clas, n.clone(), v.clone(), true);
@@ -72,6 +82,9 @@ fn batch_snippet(rows: &[(String, Vec<String>)]) -> String {
 fn pr(n: &str, f: u8) -> PlannedRow {
     let l = if f != 2 { vec![n.into()] } else { vec![] };
     (Prog, n.into(), l, f != 1)
+}
+fn pn(n: &str) -> PlannedRow {
+    (Prog, n.into(), vec![], false)
 }
 fn sim() -> Vec<Reply> {
     let t000 = preview(&[
@@ -1469,9 +1482,95 @@ fn a_plan_made_before_a_partial_run_answers_plan_changed_and_a_new_simulate_plan
     assert_eq!(plan.objects[0].2, new_hash);
 }
 #[test]
+fn a_program_without_a_directory_entry_is_planned_with_the_lock_step() {
+    let mut r = prog_gate("ZP_NEW", false, &["A"], true);
+    r.extend(prog_gate("ZP_OLD", false, &["I"], false));
+    r.extend(sim());
+    let (tr, rep) = plan_run(r, &["PROG:ZP_NEW", "PROG:ZP_OLD"]);
+    let snip = prog_snippet(&[pn("ZP_NEW"), pr("ZP_OLD", 1)]);
+    assert_eq!(snippet_from(&rep.outcome.stdout), snip);
+    let checked = run_snippet::check(&snip).expect("snippet rules");
+    assert!(checked.join("\n") == snip.trim_end_matches('\n'));
+    assert!(snip.lines().all(|l| l.chars().count() <= MAX_LINE));
+    let row = row_output(&rep.outcome.stdout, "ZP_NEW");
+    assert!(row.contains("DELETE_SIM: SIMULATED_OK"));
+    assert!(row.contains("WILL REMOVE program ZP_NEW (no object directory entry; no transport request records this delete)"));
+    assert!(snip.contains("DATA lv_program TYPE trdir-name.\nDATA lv_repid TYPE sy-repid."));
+    let step = "lv_program = 'ZP_NEW'.\nlv_repid = lv_program.\nCALL FUNCTION 'ENQUEUE_ESRDIRE'\n  EXPORTING\n    name           = lv_program\n  EXCEPTIONS\n    foreign_lock   = 1\n    system_failure = 2\n    OTHERS         = 3.\nlv_rc = sy-subrc.\nIF lv_rc <> 0.\nprint( |NOT_REMOVED { lv_program }: ENQUEUE_ESRDIRE sy-subrc { lv_rc }| ).\nELSE.\nCALL FUNCTION 'RS_DELETE_PROGRAM'\n  EXPORTING\n    program                    = lv_repid\n    suppress_popup             = 'X'\n    force_delete_used_includes = 'X'\n  EXCEPTIONS\n    enqueue_lock               = 1\n    object_not_found           = 2\n    permission_failure         = 3\n    reject_deletion            = 4\n    OTHERS                     = 5.\nlv_rc = sy-subrc.\nprint( COND string( WHEN lv_rc = 0 THEN |REMOVED { lv_program }| ELSE |NOT_REMOVED { lv_program }: RS_DELETE_PROGRAM sy-subrc { lv_rc } message { sy-msgid } { sy-msgno }| ) ).\nCOMMIT WORK.\nCALL FUNCTION 'DEQUEUE_ESRDIRE'\n  EXPORTING\n    name = lv_program.\nENDIF.";
+    assert!(snip.contains(step), "{snip}");
+    assert_eq!(snip.matches("DATA lv_program TYPE trdir-name.").count(), 1);
+    assert!(!snip.contains("DELETE REPORT 'ZP_NEW'"), "{snip}");
+    let old = prog_snippet(&[pr("ZP_OLD", 1)]);
+    let block = old.split_once("CLEAR lv_left.").expect("old block").1;
+    assert!(snip.contains(&format!("CLEAR lv_left.{block}")), "{snip}");
+    assert_eq!(tr.calls.len(), 2 * PROG_GATE_PREVIEWS + SIMULATE_PREVIEWS);
+    let plan = rep.plan.expect("plan");
+    assert_eq!(plan.objects.len(), 2);
+    assert!(plan.objects.iter().all(|x| x.2 == sha256(&snip)));
+}
+#[test]
+fn a_program_without_a_directory_entry_is_rejected_for_type_transaction_or_flagged_row() {
+    let mut r = Vec::new();
+    r.extend(special_gate("ZP_TYPE", None, Some("M"), None));
+    r.extend(special_gate("ZP_TRAN", None, Some("1"), Some("ZT")));
+    r.extend(special_gate("ZP_FLAG", Some("X"), Some("1"), None));
+    let (tr, rep) = plan_run(r, &["PROG:ZP_TYPE", "PROG:ZP_TRAN", "PROG:ZP_FLAG"]);
+    let row = |n: &str| row_output(&rep.outcome.stdout, n);
+    for (n, why) in [
+        ("ZP_TYPE", "PROG ZP_TYPE has TRDIR type SUBC M"),
+        ("ZP_TRAN", "PROG ZP_TRAN has transaction ZT"),
+        ("ZP_FLAG", "PROG ZP_FLAG still exists"),
+    ] {
+        has(&row(n), &["DELETE_SIM: REJECTED", why]);
+    }
+    assert_eq!(tr.calls.len(), 3 * PROG_GATE_PREVIEWS);
+    assert_eq!(rep.plan.expect("plan").objects.len(), 0);
+}
+#[test]
+fn a_program_still_there_after_the_run_is_partial() {
+    let c = Connection::test_insecure();
+    let mut r = prog_gate("ZP_LOCK", false, &[], true);
+    r.extend(sim());
+    let (_, rep) = plan_run(r, &["PROG:ZP_LOCK"]);
+    let plan = rep.plan.expect("plan");
+    let line = "NOT_REMOVED ZP_LOCK: ENQUEUE_ESRDIRE sy-subrc 1";
+    let out = run_outcome(line, "", 0, Some(Verdict::Ran));
+    let gate = prog_gate("ZP_LOCK", false, &[], true);
+    let run = |t: Option<&str>, s: Option<&str>| {
+        run_batch(
+            &c,
+            &plan,
+            &["PROG:ZP_LOCK"],
+            gate.clone(),
+            vec![special_gate("ZP_LOCK", t, s, None)],
+            out.clone(),
+        )
+    };
+    let seen = run(None, Some("1"));
+    assert_eq!(seen.report.results[0].status, DeleteStatus::Partial);
+    let row = row_output(&seen.report.outcome.stdout, "ZP_LOCK");
+    has(
+        &row,
+        &[line, "DELETE: PARTIAL", "TRDIR", "ZP_LOCK is still there"],
+    );
+    assert!(
+        !row.contains("DELETE: DELETED") && !row.contains("HALF_DELETED"),
+        "{row}"
+    );
+    let seen = run(None, None);
+    assert_eq!(seen.report.results[0].status, DeleteStatus::Deleted);
+    let row = row_output(&seen.report.outcome.stdout, "ZP_LOCK");
+    assert!(row.contains(line) && row.contains("DELETE: DELETED"));
+    let seen = run(Some("X"), None);
+    assert_eq!(seen.report.results[0].status, DeleteStatus::HalfDeleted);
+    let row = row_output(&seen.report.outcome.stdout, "ZP_LOCK");
+    has(&row, &[line, "DELETE: HALF_DELETED", "TADIR"]);
+    assert!(!row.contains("DELETE: DELETED"), "{row}");
+}
+#[test]
 fn the_prog_gate_decides_each_shape_by_trdir_reposrc_state_and_tadir() {
     let sh = [
-        ("Z1", false, &[][..], true),
+        ("Z1", true, &[][..], true),
         ("Z2", true, &["A"][..], false),
         ("Z3", true, &["I"][..], false),
         ("Z4", false, &["I"][..], false),
@@ -1512,6 +1611,7 @@ fn a_prog_evidence_read_that_cannot_tell_rejects_the_row() {
     let (pc, rs) = ([Some("ZP_CAP"); 3], [Some("I"); 3]);
     let cap = preview(&[("PROGNAME", &pc), ("R3STATE", &rs)]);
     let diff = preview(&[("PROGNAME", &[Some("ZP_OTHER")]), ("R3STATE", &[Some("I")])]);
+    let tstc = preview(&[("TCODE", &[Some("ZT")])]);
     let cs = [
         ("ZP_COL", col, "ERROR: REPOSRC"),
         ("ZP_CAP", cap, "REPOSRC returned the row limit of 3"),
@@ -1523,12 +1623,19 @@ fn a_prog_evidence_read_that_cannot_tell_rejects_the_row() {
         g[1] = Ok(Response::text(200, b.clone()));
         r.extend(g);
     }
-    let (tr, rep) = plan_run(r, &["PROG:ZP_COL", "PROG:ZP_CAP", "PROG:ZP_DIFF"]);
-    for (n, _, why) in cs {
+    let mut g = prog_gate("ZP_TSTC", false, &[], false);
+    g[3] = Ok(Response::text(200, tstc));
+    r.extend(g);
+    let ts = ["PROG:ZP_COL", "PROG:ZP_CAP", "PROG:ZP_DIFF", "PROG:ZP_TSTC"];
+    let (tr, rep) = plan_run(r, &ts);
+    for (n, _, why) in &cs {
         let row = row_output(&rep.outcome.stdout, n);
         has(&row, &["DELETE_SIM: REJECTED", why]);
     }
-    assert_eq!(tr.calls.len(), 3 * PROG_GATE_PREVIEWS);
+    let row = row_output(&rep.outcome.stdout, "ZP_TSTC");
+    assert!(row.contains("DELETE_SIM: REJECTED"));
+    assert!(row.contains("TSTC answered without the expected columns"));
+    assert_eq!(tr.calls.len(), 4 * PROG_GATE_PREVIEWS);
     assert_eq!(rep.plan.expect("plan").objects.len(), 0);
 }
 #[test]
@@ -1562,26 +1669,26 @@ fn the_prog_snippet_runs_delete_report_state_i_and_the_guarded_prog_tadir_step()
     assert!(!prog_snippet(&[clas(false)]).contains("TR_TADIR_INTERFACE"));
 }
 #[test]
-fn a_simulate_of_one_prog_row_sends_six_previews() {
+fn a_simulate_of_one_prog_row_sends_seven_previews() {
     let mut r = prog_gate("ZP_ONE", false, &["I"], false);
     r.extend(sim());
     let (tr, rep) = plan_run(r, &["PROG:ZP_ONE"]);
     assert_eq!(tr.calls.len(), PROG_GATE_PREVIEWS + SIMULATE_PREVIEWS);
-    assert_eq!(tr.calls.len(), 6);
+    assert_eq!(tr.calls.len(), 7);
     assert!(rep.plan.unwrap().objects[0].2 == sha256(&snippet_from(&rep.outcome.stdout)));
 }
 #[test]
 fn a_prog_only_batch_runs_once_and_each_row_gets_its_own_lines() {
     let c = Connection::test_insecure();
-    let mut g = prog_gate("ZP_A", false, &["I"], false);
+    let mut g = prog_gate("ZP_A", false, &[], true);
     g.extend(prog_gate("ZP_B", true, &[], false));
     let mut r = g.clone();
     r.extend(sim());
     let (_, rep) = plan_run(r, &["PROG:ZP_A", "PROG:ZP_B"]);
-    let snip = prog_snippet(&[pr("ZP_A", 1), pr("ZP_B", 2)]);
-    let rp = |n: &str, t: bool| prog_gate(n, t, &[], false).into_iter().take(2);
+    let snip = prog_snippet(&[pn("ZP_A"), pr("ZP_B", 2)]);
+    let rp = |n: &str, t: bool| prog_gate(n, t, &[], false).into_iter().take(3);
     let read: Vec<Reply> = rp("ZP_A", false).chain(rp("ZP_B", true)).collect();
-    let la = "REMOVED ZP_A: inactive version";
+    let la = "REMOVED ZP_A";
     let lb = "NOT_REMOVED ZP_B: TR_TADIR_INTERFACE sy-subrc 1";
     let out = run_outcome(&format!("{la}\n{lb}"), "", 0, Some(Verdict::Ran));
     let plan = rep.plan.expect("plan");

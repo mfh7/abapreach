@@ -13,8 +13,9 @@ use crate::operation::run::{DEFAULT_TIMEOUT_SECS, RunResult, Verdict};
 use crate::operation::run_plan::{RawArgs, RunArgs};
 use crate::operation::run_runner::{DEFAULT_MAX_OUTPUT, RunCall, RunSettings, unix_now};
 use crate::operation::runner_evidence::{
-    Includes, class_row, directory_row, program_source_rows, program_source_states,
-    program_trdir_row, runner_class_includes, runner_class_trdir_includes,
+    Includes, class_row, directory_entry, directory_row, program_source_rows,
+    program_source_states, program_transaction, program_type, runner_class_includes,
+    runner_class_trdir_includes,
 };
 use crate::operation::runner_route::random_nonce;
 use crate::transport::SadtTransport;
@@ -28,8 +29,8 @@ pub const SESSION_PREVIEWS: usize = 35;
 pub const SIMULATE_PREVIEWS: usize = 3;
 /// The previews the gate sends per CLAS member: TADIR, SEOCLASS, REPOSRC and TRDIR.
 pub const GATE_PREVIEWS: usize = 4;
-/// The previews the gate sends per PROG member: TADIR, REPOSRC states and TRDIR.
-pub const PROG_GATE_PREVIEWS: usize = 3;
+/// The previews the gate sends per PROG member: TADIR, REPOSRC states, TRDIR and TSTC.
+pub const PROG_GATE_PREVIEWS: usize = 4;
 /// The most classes per batch: the batch session's one preview budget after one snippet simulate.
 pub const MAX_REMAINS_ROWS: usize = (SESSION_PREVIEWS - SIMULATE_PREVIEWS) / GATE_PREVIEWS;
 const HALF_DELETED_TADIR: &str = "object directory entry (TADIR)";
@@ -200,11 +201,12 @@ impl<'a> RemainsDelete<'a> {
         }
         GateRow::NotFound
     }
-    /// The PROG gate: three previews, always all three, then the decision table of D-927.
+    /// The PROG gate: four previews, always all four, then the decision table of D-927 and D-1146.
     fn gate_program(&mut self, name: &str) -> GateRow {
-        let directory = directory_row(&mut *self.transport, "PROG", name);
+        let directory = directory_entry(&mut *self.transport, "PROG", name);
         let states = program_source_states(&mut *self.transport, name);
-        let trdir = program_trdir_row(&mut *self.transport, name);
+        let trdir = program_type(&mut *self.transport, name);
+        let transaction = program_transaction(&mut *self.transport, name);
         let directory = match directory {
             Ok(found) => found,
             Err(reason) => return GateRow::Rejected(reason),
@@ -217,11 +219,29 @@ impl<'a> RemainsDelete<'a> {
             Ok(found) => found,
             Err(reason) => return GateRow::Rejected(reason),
         };
-        if trdir {
-            return GateRow::Rejected(format!(
-                "PROG {name} still exists; --remains removes only the remains of a half-deleted \
-                 program; delete it without --remains"
-            ));
+        let transaction = match transaction {
+            Ok(found) => found,
+            Err(reason) => return GateRow::Rejected(reason),
+        };
+        if let Some(subc) = trdir {
+            let bad = if directory.is_some() {
+                Some(format!(
+                    "PROG {name} still exists; --remains removes only the remains of a half-deleted program; delete it without --remains"
+                ))
+            } else if subc != "1" {
+                Some(format!(
+                    "PROG {name} has TRDIR type SUBC {subc}; --remains removes only a complete program of type SUBC 1 without a directory entry"
+                ))
+            } else {
+                transaction.map(|code| format!("PROG {name} has transaction {code}; --remains does not remove a program with a transaction"))
+            };
+            if let Some(reason) = bad {
+                return GateRow::Rejected(reason);
+            }
+            return GateRow::Planned {
+                includes: Vec::new(),
+                tadir: false,
+            };
         }
         if !states.is_empty() && states != ["I"] {
             return GateRow::Rejected(format!(
@@ -233,10 +253,10 @@ impl<'a> RemainsDelete<'a> {
         if !states.is_empty() {
             return GateRow::Planned {
                 includes: vec![name.to_owned()],
-                tadir: directory,
+                tadir: directory == Some(false),
             };
         }
-        if directory {
+        if directory == Some(false) {
             return GateRow::Planned {
                 includes: Vec::new(),
                 tadir: true,
@@ -317,11 +337,12 @@ pub type PlannedRow = (DeleteKind, String, Vec<String>, bool);
 /// each class or program is read at run time, so the gate needs no extra preview. A `Clas` row
 /// renders the class-pool includes and its TADIR step only when the gate saw a TADIR row of that
 /// class; a `Prog` row renders the inactive-version delete of its report step, when planned, and
-/// its TADIR step only when the gate saw a TADIR row of that program.
+/// its TADIR step only when the gate saw a TADIR row of that program; a `Prog` row with empty includes and no TADIR step takes `ENQUEUE_ESRDIRE` and calls `RS_DELETE_PROGRAM` under it.
 pub fn batch_snippet(planned: &[PlannedRow]) -> String {
     const CALL: &str = "CALL FUNCTION 'RS_DELETE_PROGRAM'\n  EXPORTING\n    program                    = '{include}'\n    suppress_popup             = 'X'\n    force_delete_used_includes = 'X'\n  EXCEPTIONS\n    enqueue_lock               = 1\n    object_not_found           = 2\n    permission_failure         = 3\n    reject_deletion            = 4\n    OTHERS                     = 5.\nlv_rc = sy-subrc.\nIF lv_rc = 2.\nlv_not_removed = |NOT_REMOVED {include}: RS_DELETE_PROGRAM sy-subrc { sy-subrc } message { sy-msgid } { sy-msgno }|.\nELSE.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {include}| ELSE |NOT_REMOVED {include}: RS_DELETE_PROGRAM sy-subrc { sy-subrc } message { sy-msgid } { sy-msgno }| ) ).\nENDIF.\nCOMMIT WORK.\nIF lv_rc = 2.\nDELETE REPORT '{include}' STATE 'I'.\nlv_rc = sy-subrc.\nIF lv_rc <> 0.\nprint( lv_not_removed ).\nENDIF.\nprint( COND string( WHEN lv_rc = 0 THEN |REMOVED {include}: inactive version| ELSE |NOT_REMOVED {include}: DELETE REPORT STATE I sy-subrc { lv_rc }| ) ).\nIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.\nCOMMIT WORK.\nELSEIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.";
     const TADIR: &str = "CLEAR lv_devclass.\nSELECT SINGLE devclass FROM tadir INTO lv_devclass WHERE pgmid = 'R3TR' AND object = '{object}' AND obj_name = '{name}' AND delflag <> 'X'.\nIF lv_left = abap_false AND sy-subrc = 0 AND lv_devclass = '$TMP'.\nCALL FUNCTION 'TR_TADIR_INTERFACE'\n  EXPORTING\n    wi_delete_tadir_entry = 'X'\n    wi_tadir_pgmid        = 'R3TR'\n    wi_tadir_object       = '{object}'\n    wi_tadir_obj_name     = '{name}'\n    wi_test_modus         = ' '\n  EXCEPTIONS\n    OTHERS                = 1.\nprint( COND string( WHEN sy-subrc = 0 THEN |REMOVED {name}: TADIR entry| ELSE |NOT_REMOVED {name}: TR_TADIR_INTERFACE sy-subrc { sy-subrc }| ) ).\nCOMMIT WORK.\nENDIF.";
     const REPORT: &str = "DELETE REPORT '{name}' STATE 'I'.\nlv_rc = sy-subrc.\nprint( COND string( WHEN lv_rc = 0 THEN |REMOVED {name}: inactive version| ELSE |NOT_REMOVED {name}: DELETE REPORT STATE I sy-subrc { lv_rc }| ) ).\nIF lv_rc <> 0.\nlv_left = abap_true.\nENDIF.\nCOMMIT WORK.";
+    const LOCKED: &str = "lv_program = '{name}'.\nlv_repid = lv_program.\nCALL FUNCTION 'ENQUEUE_ESRDIRE'\n  EXPORTING\n    name           = lv_program\n  EXCEPTIONS\n    foreign_lock   = 1\n    system_failure = 2\n    OTHERS         = 3.\nlv_rc = sy-subrc.\nIF lv_rc <> 0.\nprint( |NOT_REMOVED { lv_program }: ENQUEUE_ESRDIRE sy-subrc { lv_rc }| ).\nELSE.\nCALL FUNCTION 'RS_DELETE_PROGRAM'\n  EXPORTING\n    program                    = lv_repid\n    suppress_popup             = 'X'\n    force_delete_used_includes = 'X'\n  EXCEPTIONS\n    enqueue_lock               = 1\n    object_not_found           = 2\n    permission_failure         = 3\n    reject_deletion            = 4\n    OTHERS                     = 5.\nlv_rc = sy-subrc.\nprint( COND string( WHEN lv_rc = 0 THEN |REMOVED { lv_program }| ELSE |NOT_REMOVED { lv_program }: RS_DELETE_PROGRAM sy-subrc { lv_rc } message { sy-msgid } { sy-msgno }| ) ).\nCOMMIT WORK.\nCALL FUNCTION 'DEQUEUE_ESRDIRE'\n  EXPORTING\n    name = lv_program.\nENDIF.";
     let mut lines: Vec<String> = vec![
         "DATA lv_rc TYPE sy-subrc.".to_owned(),
         "DATA lv_devclass TYPE tadir-devclass.".to_owned(),
@@ -333,9 +354,19 @@ pub fn batch_snippet(planned: &[PlannedRow]) -> String {
     {
         lines.push("DATA lv_not_removed TYPE string.".to_owned());
     }
+    let locked = planned
+        .iter()
+        .any(|(k, _, v, t)| *k == DeleteKind::Prog && v.is_empty() && !t);
+    if locked {
+        lines.push("DATA lv_program TYPE trdir-name.".to_owned());
+        lines.push("DATA lv_repid TYPE sy-repid.".to_owned());
+    }
     for (kind, name, list, tadir) in planned {
         lines.push("CLEAR lv_left.".to_owned());
         match kind {
+            DeleteKind::Prog if list.is_empty() && !*tadir => {
+                lines.push(LOCKED.replace("{name}", name));
+            }
             DeleteKind::Prog => {
                 if !list.is_empty() {
                     lines.push(REPORT.replace("{name}", name));
@@ -447,6 +478,9 @@ impl DeleteBackend for RemainsDelete<'_> {
             GateRow::NotFound => RowPlan::NotFound,
             GateRow::Planned { includes, tadir } => {
                 let mut lines: Vec<String> = Vec::new();
+                if kind == DeleteKind::Prog && includes.is_empty() && !*tadir {
+                    lines.push(format!("WILL REMOVE program {name} (no object directory entry; no transport request records this delete)"));
+                }
                 for include in includes {
                     lines.push(format!("WILL REMOVE {include}"));
                 }
@@ -787,16 +821,24 @@ fn read_member(transport: &mut dyn SadtTransport, name: &str) -> Result<Answer, 
     })
 }
 
-/// The read after the run of a `PROG` row: its `TADIR` row and its `REPOSRC` rows, two previews.
+/// The read after the run of a `PROG` row: any `TADIR` row, `REPOSRC` and `TRDIR`, three previews.
 fn read_member_program(transport: &mut dyn SadtTransport, name: &str) -> Result<Answer, String> {
-    let tadir = directory_row(transport, "PROG", name)?;
+    let tadir = directory_entry(transport, "PROG", name)?.is_some();
     let sources = program_source_rows(transport, name)?;
+    let trdir = program_type(transport, name)?;
     let mut parts = Vec::new();
     if tadir {
         parts.push("object directory entry (TADIR)".to_owned());
     }
     if sources {
         parts.push("source rows (REPOSRC)".to_owned());
+    }
+    if let Some(subc) = trdir {
+        parts.push(format!("program row (TRDIR, SUBC {subc})"));
+        return Ok(Answer::CannotTell(format!(
+            "PROG {name} is still there after the run: {}",
+            parts.join(" and ")
+        )));
     }
     Ok(if parts.is_empty() {
         Answer::Clean
