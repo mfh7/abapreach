@@ -1,7 +1,7 @@
 //! The DDIC XML writer's text pool and the shared value and shape rules.
 
 use abapreach::hash::source_hash;
-use abapreach::operation::ddic_xml::{doma_xml, dtel_xml, tabl_xml, text_xml};
+use abapreach::operation::ddic_xml::{doma_xml, dtel_xml, tabl_xml, text_xml, ttyp_xml};
 use abapreach::transport::rfc::{AbapType, Direction, FieldType, TypedParameter, TypedValue};
 use serde_json::Value;
 
@@ -23,6 +23,13 @@ const TABL_ST_HASH: &str = "10357a2311b41fc4c3fa49bd4a8e7c7c60c20fda69462147f995
 const TABL_TB_JSON: &str = include_str!("fixtures/ddic_xml/tabl_tb.json");
 const TABL_TB_XML: &str = include_str!("fixtures/ddic_xml/tabl_tb.xml");
 const TABL_TB_HASH: &str = "74c02f8ecd06a038874f4bbbf0229e71a62f48e3572d42fcba8603c94d6c565c";
+
+const TTYP_AR47_JSON: &str = include_str!("fixtures/ddic_xml/ttyp_ar47.json");
+const TTYP_AR47_XML: &str = include_str!("fixtures/ddic_xml/ttyp_ar47.xml");
+const TTYP_AR47_HASH: &str = "f909e129e4dbd4a34cf57789ec395fbfe69b8f40d3e787ba1ac4b8ff975285c1";
+const TTYP_SDBP_JSON: &str = include_str!("fixtures/ddic_xml/ttyp_sdbp.json");
+const TTYP_SDBP_XML: &str = include_str!("fixtures/ddic_xml/ttyp_sdbp.xml");
+const TTYP_SDBP_HASH: &str = "dbaa9c42c7a5d9c5f1055ad14e2e16a9da69076201b3f1c43e6a4e9fc8a7cd59";
 
 fn abap_type(name: &str) -> AbapType {
     match name {
@@ -286,6 +293,54 @@ fn the_transparent_table_xml_and_hash_equal_todays_read() {
 
     assert_eq!(lines.join("\n") + "\n", TABL_TB_XML);
     assert_eq!(source_hash(&lines), TABL_TB_HASH);
+}
+
+#[test]
+fn the_table_type_xml_and_hash_equal_todays_read() {
+    let cases = [
+        (fixture(TTYP_AR47_JSON), TTYP_AR47_XML, TTYP_AR47_HASH),
+        (fixture(TTYP_SDBP_JSON), TTYP_SDBP_XML, TTYP_SDBP_HASH),
+    ];
+    for (parts, xml, hash) in cases {
+        let lines = ttyp_xml(
+            named(&parts, "DD40V_WA"),
+            named(&parts, "DD42V_TAB"),
+            named(&parts, "DD43V_TAB"),
+        )
+        .unwrap();
+
+        assert_eq!(lines.join("\n") + "\n", xml);
+        assert_eq!(source_hash(&lines), hash);
+    }
+}
+
+#[test]
+fn a_changed_typelen_and_stamp_do_not_change_the_table_type_xml() {
+    let mut parts = fixture(TTYP_AR47_JSON);
+    let (_, value) = parts
+        .iter_mut()
+        .find(|(parameter, _)| parameter.name == "DD40V_WA")
+        .unwrap();
+    let TypedValue::Structure(entries) = value else {
+        panic!("the DD40V fixture value is not a structure");
+    };
+    for (name, replacement) in [
+        ("AS4USER", "OTHERUSER"),
+        ("AS4DATE", "20250101"),
+        ("AS4TIME", "120000"),
+        ("TYPELEN", "000999"),
+    ] {
+        let (_, value) = entries.iter_mut().find(|(field, _)| field == name).unwrap();
+        *value = text(replacement);
+    }
+    let lines = ttyp_xml(
+        named(&parts, "DD40V_WA"),
+        named(&parts, "DD42V_TAB"),
+        named(&parts, "DD43V_TAB"),
+    )
+    .unwrap();
+
+    assert_eq!(lines.join("\n") + "\n", TTYP_AR47_XML);
 }
 
 #[test]

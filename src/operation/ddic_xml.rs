@@ -182,6 +182,19 @@ pub fn tabl_xml(parts: [Part<'_>; 7]) -> Result<Vec<String>, String> {
     Ok(envelope("LCL_OBJECT_TABL", values))
 }
 
+/// Builds the XML rows of a table type, its secondary keys and their descriptions.
+pub fn ttyp_xml(dd40v: Part<'_>, dd42v: Part<'_>, dd43v: Part<'_>) -> Result<Vec<String>, String> {
+    let entries = structure_entries("DD40V", dd40v)?;
+    let mut cleared = STAMP_CLEARED.to_vec();
+    cleared.push("TYPELEN");
+    let lines = structure_rows("DD40V", &entries, &cleared, 4)?;
+    let mut values = wrap_structure("DD40V", lines);
+
+    values.extend(plain_table("DD42V", "DD42V", dd42v)?);
+    values.extend(plain_table("DD43V", "DD43V", dd43v)?);
+    Ok(envelope("LCL_OBJECT_TTYP", values))
+}
+
 fn dd03p_table(part: Part<'_>) -> Result<Vec<String>, String> {
     let required = ["ADMINFIELD", "ROLLNAME", "COMPTYPE"];
     table_block("DD03P_TABLE", "DD03P", part, &required, |entries| {
