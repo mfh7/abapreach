@@ -13,8 +13,8 @@ use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{McpTools, TokenGate};
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::transport::rfc::{
-    AbapType, Direction, FunctionApi, FunctionCall, FunctionInfo, FunctionResult, TypedCall,
-    TypedFunction, TypedParameter, TypedResult, TypedValue,
+    AbapType, Direction, FieldType, FunctionApi, FunctionCall, FunctionInfo, FunctionResult,
+    MAX_CALL_ROWS, TypedCall, TypedFunction, TypedParameter, TypedResult, TypedValue,
 };
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Factories, Opened, RfcLibraryIdentity, RfcLibraryInfo};
@@ -46,6 +46,7 @@ struct ApiState {
     called: usize,
     sent: Vec<TypedCall>,
     call_reply: Result<TypedResult, TransportError>,
+    cancel: Option<CancelFlag>,
 }
 
 #[derive(Clone)]
@@ -71,7 +72,13 @@ impl FakeApi {
             called: 0,
             sent: Vec::new(),
             call_reply,
+            cancel: None,
         })))
+    }
+
+    fn setting_cancel_on_call(self, cancel: CancelFlag) -> Self {
+        self.0.borrow_mut().cancel = Some(cancel);
+        self
     }
 }
 
@@ -98,7 +105,11 @@ impl FunctionApi for FakeApi {
         let mut state = self.0.borrow_mut();
         state.called += 1;
         state.sent.push(call.clone());
-        state.call_reply.clone()
+        let reply = state.call_reply.clone();
+        if let Some(cancel) = &state.cancel {
+            cancel.set();
+        }
+        reply
     }
 }
 
@@ -227,12 +238,16 @@ fn rig_for(policies: &str, rfc: bool) -> Rig {
 }
 
 impl Rig {
-    fn call(&mut self, session: &mut dyn Session, arguments: Value) -> ToolResult {
+    fn tools(&mut self) -> McpTools<'_, TokenGate> {
         let config = Config::load(ConfigPaths::from_env(&self.env).unwrap(), &self.env).unwrap();
-        let mut tools = McpTools::new(
+        McpTools::new(
             ReadTools::new(config, self.env.clone(), &mut self.fake),
             TokenGate::new(),
-        );
+        )
+    }
+
+    fn call(&mut self, session: &mut dyn Session, arguments: Value) -> ToolResult {
+        let mut tools = self.tools();
 
         tools.call_in("abap_call", arguments.as_object().unwrap(), session)
     }
@@ -1050,4 +1065,285 @@ fn abap_call_with_a_changed_source_after_the_yes_calls_nothing() {
             "SELECT FMODE FROM TFDIR WHERE FUNCNAME = 'ZTEST'",
         ]
     );
+}
+
+fn table_function() -> TypedFunction {
+    TypedFunction {
+        name: "ZTEST".to_owned(),
+        parameters: vec![
+            parameter("EV_COUNT", Direction::Export, AbapType::Int4, 4, true),
+            TypedParameter {
+                name: "ET_ROWS".to_owned(),
+                direction: Direction::Tables,
+                abap_type: AbapType::Table,
+                length: 10,
+                decimals: 0,
+                optional: true,
+                fields: vec![FieldType {
+                    name: "LINE".to_owned(),
+                    abap_type: AbapType::Char,
+                    length: 10,
+                    decimals: 0,
+                }],
+            },
+        ],
+    }
+}
+
+fn table_rows(count: usize) -> TypedResult {
+    TypedResult {
+        outputs: vec![
+            ("EV_COUNT".to_owned(), TypedValue::Text("7".to_owned())),
+            (
+                "ET_ROWS".to_owned(),
+                TypedValue::Table(
+                    (0..count)
+                        .map(|index| {
+                            vec![("LINE".to_owned(), TypedValue::Text(format!("R{index}")))]
+                        })
+                        .collect(),
+                ),
+            ),
+        ],
+    }
+}
+
+/// Runs one call through the form with the given call reply, as the 4a2 tests do.
+fn call_with_reply(
+    rig: &mut Rig,
+    human: &mut dyn Session,
+    function: TypedFunction,
+    call_reply: Result<TypedResult, TransportError>,
+    arguments: Value,
+) -> (ToolResult, FakeApi) {
+    let pre = FakeApi::new(Ok(Some(function.clone())));
+    let post = FakeApi::with_call(Ok(Some(function)), call_reply);
+    rig.fake.rfc_replies.push_back(simulate_replies());
+    rig.fake.rfc_replies.push_back(simulate_replies());
+    rig.fake.logon.push_back(pre);
+    rig.fake.logon.push_back(post.clone());
+
+    (rig.call(human, arguments), post)
+}
+
+#[test]
+fn abap_call_reports_an_abap_exception_and_a_lost_reply() {
+    let policy =
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#;
+
+    // An ABAP exception: error, exit 1, its key named.
+    let mut rig = rig_for(policy, true);
+    let mut human = Human::typing("ZTEST");
+    let (result, post) = call_with_reply(
+        &mut rig,
+        &mut human,
+        output_only_function(),
+        Err(TransportError::Sent(Box::new(TransportError::Protocol(
+            "RfcInvoke [ZCX_BOOM]: abap exception (RFC code 10)".to_owned(),
+        )))),
+        json!({"conn": "DEV_100", "name": "ztest"}),
+    );
+
+    assert!(result.is_error, "{}", result.text);
+    assert!(result.text.starts_with("ERROR: "), "{}", result.text);
+    assert!(result.text.contains("ZCX_BOOM"), "{}", result.text);
+    assert!(!result.text.contains("RUN_UNKNOWN"), "{}", result.text);
+    assert_eq!(result.structured["exit"], 1);
+    assert_eq!(post.0.borrow().called, 1);
+
+    // A lost reply: RUN_UNKNOWN, never a retry.
+    let mut rig = rig_for(policy, true);
+    let mut human = Human::typing("ZTEST");
+    let (result, post) = call_with_reply(
+        &mut rig,
+        &mut human,
+        output_only_function(),
+        Err(TransportError::PostSendUncertain(
+            "RfcInvoke: connection closed (RFC code 5)".to_owned(),
+        )),
+        json!({"conn": "DEV_100", "name": "ztest"}),
+    );
+
+    assert!(result.is_error, "{}", result.text);
+    assert!(
+        result
+            .text
+            .starts_with("RUN_UNKNOWN: the reply was lost; the code may have run"),
+        "{}",
+        result.text
+    );
+    assert!(result.text.contains("connection closed"), "{}", result.text);
+    assert_eq!(result.structured["exit"], 1);
+    assert_eq!(post.0.borrow().called, 1);
+
+    // A result that cannot be read after a successful invoke: the module has run, not RUN_UNKNOWN.
+    let mut rig = rig_for(policy, true);
+    let mut human = Human::typing("ZTEST");
+    let (result, post) = call_with_reply(
+        &mut rig,
+        &mut human,
+        output_only_function(),
+        Ok(TypedResult {
+            outputs: Vec::new(),
+        }),
+        json!({"conn": "DEV_100", "name": "ztest"}),
+    );
+
+    assert!(result.is_error, "{}", result.text);
+    assert!(result.text.starts_with("ERROR: "), "{}", result.text);
+    assert!(
+        result.text.contains("the module has run"),
+        "{}",
+        result.text
+    );
+    assert!(!result.text.contains("RUN_UNKNOWN"), "{}", result.text);
+    assert_eq!(result.structured["exit"], 1);
+    assert_eq!(post.0.borrow().called, 1);
+}
+
+#[test]
+fn abap_call_bounds_rows_and_cuts_the_result_with_a_warning() {
+    let policy =
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#;
+
+    for (arguments, reason) in [
+        (
+            json!({"conn": "DEV_100", "name": "ztest", "rows": 0}),
+            "rows must be between 1 and 100000",
+        ),
+        (
+            json!({"conn": "DEV_100", "name": "ztest", "rows": MAX_CALL_ROWS + 1}),
+            "rows must be between 1 and 100000",
+        ),
+        (
+            json!({"conn": "DEV_100", "name": "ztest", "describe": true, "rows": 10}),
+            "abap_call takes rows with the call, not with describe or simulate",
+        ),
+        (
+            json!({"conn": "DEV_100", "name": "ztest", "simulate": true, "rows": 10}),
+            "abap_call takes rows with the call, not with describe or simulate",
+        ),
+    ] {
+        let mut rig = rig_for(policy, true);
+        let mut human = Human::typing("ZTEST");
+        let result = rig.call(&mut human, arguments);
+
+        assert!(result.is_error, "{reason}");
+        assert!(result.text.starts_with("STOP: "), "{}", result.text);
+        assert!(result.text.contains(reason), "{}", result.text);
+        assert_eq!(rig.fake.activity(), [0, 0, 0], "{reason}");
+        assert!(human.forms.is_empty(), "{reason}");
+    }
+
+    let listed = tool_list_running(&[], &["DEV_100".to_owned()], &[]);
+    let call = listed
+        .iter()
+        .find(|tool| tool["name"] == "abap_call")
+        .unwrap();
+    let rows = &call["inputSchema"]["properties"]["rows"];
+
+    assert_eq!(rows["type"], "integer");
+    assert_eq!(rows["minimum"], 1);
+    assert_eq!(rows["maximum"], MAX_CALL_ROWS);
+
+    let mut rig = rig_for(policy, true);
+    let mut human = Human::typing("ZTEST");
+    let (result, post) = call_with_reply(
+        &mut rig,
+        &mut human,
+        table_function(),
+        Ok(table_rows(3)),
+        json!({"conn": "DEV_100", "name": "ztest", "rows": 1}),
+    );
+    assert_eq!(post.0.borrow().called, 1);
+
+    assert!(!result.is_error, "{}", result.text);
+    let value: Value = serde_json::from_str(result.structured["output"].as_str().unwrap()).unwrap();
+    assert_eq!(value["TABLES"]["ET_ROWS"].as_array().unwrap().len(), 1);
+    assert!(
+        result
+            .text
+            .contains("W: table ET_ROWS: 2 rows left out by the row limit"),
+        "{}",
+        result.text
+    );
+}
+
+#[test]
+fn abap_call_with_a_secret_in_the_result_shows_nothing_of_it_and_says_it_ran() {
+    let policy =
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#;
+    let mut rig = rig_for(policy, true);
+    let mut human = Human::typing("ZTEST");
+    let (result, post) = call_with_reply(
+        &mut rig,
+        &mut human,
+        output_only_function(),
+        Ok(TypedResult {
+            outputs: vec![(
+                "EV_COUNT".to_owned(),
+                TypedValue::Text(format!("value {PASSWORD}")),
+            )],
+        }),
+        json!({"conn": "DEV_100", "name": "ztest"}),
+    );
+
+    assert!(result.is_error, "{}", result.text);
+    assert_eq!(
+        result.text,
+        "REJECTED: payload contains a configured secret; the module has run"
+    );
+    assert!(!result.text.contains(PASSWORD));
+    assert!(!result.structured.to_string().contains(PASSWORD));
+    assert_eq!(result.structured["exit"], 1);
+    assert_eq!(post.0.borrow().called, 1);
+}
+
+#[test]
+fn abap_call_cancelled_during_the_call_leaves_a_notice_for_the_next_result() {
+    let policy =
+        r#"{"write":"off","run":"direct","mcp_run":"confirm","mcp_run_allow":["FUNC:ZTEST"]}"#;
+    let mut rig = rig_for(policy, true);
+    let mut human = Human::typing("ZTEST");
+    let pre = FakeApi::new(Ok(Some(output_only_function())));
+    let post = FakeApi::with_call(
+        Ok(Some(output_only_function())),
+        Ok(TypedResult {
+            outputs: vec![("EV_COUNT".to_owned(), TypedValue::Text("7".to_owned()))],
+        }),
+    )
+    .setting_cancel_on_call(human.cancel.clone());
+    rig.fake.rfc_replies.push_back(simulate_replies());
+    rig.fake.rfc_replies.push_back(simulate_replies());
+    rig.fake.logon.push_back(pre);
+    rig.fake.logon.push_back(post);
+    let describe_api = FakeApi::new(Ok(Some(output_only_function())));
+    rig.fake.rfc_replies.push_back(ok_replies());
+    rig.fake.logon.push_back(describe_api);
+
+    let mut tools = rig.tools();
+    let first = tools.call_in(
+        "abap_call",
+        json!({"conn": "DEV_100", "name": "ztest"})
+            .as_object()
+            .unwrap(),
+        &mut human,
+    );
+
+    assert!(!first.is_error, "{}", first.text);
+    assert!(!first.text.contains("was cancelled"), "{}", first.text);
+
+    let second = tools.call_in(
+        "abap_call",
+        json!({"conn": "DEV_100", "name": "ztest", "describe": true})
+            .as_object()
+            .unwrap(),
+        &mut human,
+    );
+
+    assert!(!second.is_error, "{}", second.text);
+    let notice = "W: abap_call ZTEST was cancelled while it ran and ended with exit 0 status -; check the \
+         object before retrying";
+    assert!(second.text.ends_with(notice), "{}", second.text);
+    assert_eq!(second.structured["warnings"], json!([notice]));
 }

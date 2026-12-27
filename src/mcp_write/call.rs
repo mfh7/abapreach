@@ -7,13 +7,14 @@
 //! argument, and after the typed module name calls the module once against the same hash. The
 //! tool sits behind `mcp_run` and the exact `FUNC:NAME` entry on `mcp_run_allow`.
 
-use super::{MAX_SUMMARY, McpTools, WriteGate, ask_form, flag, sanitize};
+use super::{MAX_SUMMARY, McpTools, Settled, WriteGate, ask_form, flag, sanitize};
 use crate::app::{Exit, append_note};
 use crate::config::Connection;
 use crate::mcp::{Session, ToolHandler, ToolResult};
-use crate::mcp_read::{SECRET_REJECTED, required};
+use crate::mcp_read::{SECRET_REJECTED, count, required};
 use crate::operation::call::{describe, execute_call, function_name, typed_facts};
 use crate::operation::run_plan::mcp_object_gate;
+use crate::transport::rfc::MAX_CALL_ROWS;
 use serde_json::{Map, Value, json};
 
 impl<G: WriteGate> McpTools<'_, G> {
@@ -40,6 +41,15 @@ impl<G: WriteGate> McpTools<'_, G> {
         if wants_describe && !matches!(raw_args, None | Some(Value::Null)) {
             return Err("abap_call takes args with simulate, not with describe".to_owned());
         }
+        let rows = count(arguments, "rows", &(1..=MAX_CALL_ROWS as u32))?;
+
+        if rows.is_some() && (wants_describe || simulate) {
+            return Err(
+                "abap_call takes rows with the call, not with describe or simulate".to_owned(),
+            );
+        }
+
+        let rows = rows.map_or(DEFAULT_CALL_ROWS, |rows| rows as usize);
         let has_args = !matches!(raw_args, None | Some(Value::Null));
         let args = match raw_args {
             None | Some(Value::Null) => Map::new(),
@@ -123,16 +133,27 @@ impl<G: WriteGate> McpTools<'_, G> {
             bytes.as_bytes(),
             None,
             Some(&hash),
-            100,
+            rows,
             factories,
             note,
             |_, send| send(),
         );
         let data = json!({"type": "FUNC", "name": name});
 
-        Ok(self.finish(&connection, &exit, None, None, data, false, None))
+        Ok(self.finish(
+            &connection,
+            &exit,
+            None,
+            None,
+            data,
+            false,
+            Some(Settled::new("abap_call", &name, &cancel, session)),
+        ))
     }
 }
+
+/// The rows each table of the call result keeps when `rows` is absent.
+const DEFAULT_CALL_ROWS: usize = 100;
 
 /// The text a human confirms before a call, refused when it cannot be shown whole and safe.
 fn confirmation_text(

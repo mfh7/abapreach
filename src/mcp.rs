@@ -7,6 +7,7 @@ use crate::extension::{ExtensionKind, Verbs};
 use crate::operation::deploy::CancelFlag;
 use crate::operation::read_table::MCP_MAX_ROWS;
 use crate::operation::{dumps, search, where_used};
+use crate::transport::rfc::MAX_CALL_ROWS;
 use serde_json::{Map, Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufRead, Write};
@@ -1041,6 +1042,12 @@ pub fn call_tool(runnable: &[String]) -> Value {
                     "CHANGING": {"type": "object"},
                     "TABLES": {"type": "object"},
                 },
+            },
+            "rows": {
+                "type": "integer",
+                "description": "Maximum rows each table of the call result keeps (default 100); only with the call, not describe or simulate",
+                "minimum": 1,
+                "maximum": MAX_CALL_ROWS,
             },
         }),
         &["conn", "name"],
