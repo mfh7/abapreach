@@ -1,0 +1,214 @@
+//! The DDIC XML writer's text pool and the shared value and shape rules.
+
+use abapreach::hash::source_hash;
+use abapreach::operation::ddic_xml::text_xml;
+use abapreach::transport::rfc::{AbapType, Direction, FieldType, TypedParameter, TypedValue};
+use serde_json::Value;
+
+const TEXT_JSON: &str = include_str!("fixtures/ddic_xml/text.json");
+const TEXT_XML: &str = include_str!("fixtures/ddic_xml/text.xml");
+const TEXT_HASH: &str = "e9d0e40e728edf84c58c26eb7252e7bcc21e3224d3b3bd068f2915cffb130c2b";
+
+fn abap_type(name: &str) -> AbapType {
+    match name {
+        "CHAR" => AbapType::Char,
+        "INT4" => AbapType::Int4,
+        other => panic!("unknown fixture type {other}"),
+    }
+}
+
+fn parameter(
+    fields: Vec<FieldType>,
+    rows: Vec<Vec<(String, TypedValue)>>,
+) -> (TypedParameter, TypedValue) {
+    (
+        TypedParameter {
+            name: "TEXTELEMENTS".to_owned(),
+            direction: Direction::Tables,
+            abap_type: AbapType::Table,
+            length: 0,
+            decimals: 0,
+            optional: false,
+            fields,
+        },
+        TypedValue::Table(rows),
+    )
+}
+
+/// Reads one fixture in the corpus layout: output name, kind, fields and text rows.
+fn fixture(json: &str) -> (TypedParameter, TypedValue) {
+    let root: Value = serde_json::from_str(json).unwrap();
+    let entries = root.as_object().unwrap();
+    assert_eq!(entries.len(), 1);
+    let (output, body) = entries.iter().next().unwrap();
+    assert_eq!(body["kind"].as_str(), Some("table"));
+    let fields: Vec<FieldType> = body["fields"]
+        .as_str()
+        .unwrap()
+        .split_whitespace()
+        .map(|spec| {
+            let (name, kind) = spec.split_once(':').unwrap();
+            FieldType {
+                name: name.to_owned(),
+                abap_type: abap_type(kind),
+                length: 0,
+                decimals: 0,
+            }
+        })
+        .collect();
+    let rows = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let cells = row.as_array().unwrap();
+            assert_eq!(cells.len(), fields.len());
+            fields
+                .iter()
+                .zip(cells)
+                .map(|(field, cell)| {
+                    (
+                        field.name.clone(),
+                        TypedValue::Text(cell.as_str().unwrap().to_owned()),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let (mut parsed, value) = parameter(fields, rows);
+    parsed.name = output.clone();
+    (parsed, value)
+}
+
+fn table(
+    fields: &[(&str, AbapType)],
+    rows: Vec<Vec<(&str, TypedValue)>>,
+) -> (TypedParameter, TypedValue) {
+    let fields = fields
+        .iter()
+        .map(|(name, abap_type)| FieldType {
+            name: (*name).to_owned(),
+            abap_type: *abap_type,
+            length: 0,
+            decimals: 0,
+        })
+        .collect();
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect()
+        })
+        .collect();
+    parameter(fields, rows)
+}
+
+fn text(value: &str) -> TypedValue {
+    TypedValue::Text(value.to_owned())
+}
+
+fn error(fields: &[(&str, AbapType)], row: Vec<(&str, TypedValue)>) -> String {
+    let (parameter, value) = table(fields, vec![row]);
+    text_xml((&parameter, &value)).unwrap_err()
+}
+
+fn entry_error(fields: &[(&str, AbapType)], name: &str, value: TypedValue) -> String {
+    error(
+        fields,
+        vec![("ID", text("I")), ("KEY", text("001")), (name, value)],
+    )
+}
+
+#[test]
+fn the_text_pool_xml_and_hash_equal_todays_read() {
+    let (parameter, value) = fixture(TEXT_JSON);
+    let TypedValue::Table(mut rows) = value else {
+        panic!("the fixture value is not a table");
+    };
+    rows.reverse();
+    let lines = text_xml((&parameter, &TypedValue::Table(rows))).unwrap();
+
+    assert_eq!(lines.join("\n") + "\n", TEXT_XML);
+    assert_eq!(source_hash(&lines), TEXT_HASH);
+}
+
+#[test]
+fn a_value_is_left_out_by_its_abap_type() {
+    let fields = [
+        ("ID", AbapType::Char),
+        ("KEY", AbapType::Char),
+        ("ENTRY", AbapType::Char),
+        ("NUM", AbapType::Numc),
+        ("LEN", AbapType::Int4),
+    ];
+    let (parameter, value) = table(
+        &fields,
+        vec![vec![
+            ("ID", text("I")),
+            ("KEY", text("001")),
+            ("ENTRY", text("0")),
+            ("NUM", text("000")),
+            ("LEN", text("0")),
+        ]],
+    );
+    let body = text_xml((&parameter, &value)).unwrap().join("\n");
+
+    assert!(body.contains("<ENTRY>0</ENTRY>"));
+    assert!(!body.contains("<NUM>") && !body.contains("<LEN>"));
+}
+
+#[test]
+fn an_unproven_value_is_an_error() {
+    let fields = [
+        ("ID", AbapType::Char),
+        ("KEY", AbapType::Char),
+        ("ENTRY", AbapType::Char),
+    ];
+    let long = "a".repeat(256 - "     <ENTRY></ENTRY>".len());
+    let cases = [
+        ("a quote", "a\"b".to_owned()),
+        ("a tab", "a\tb".to_owned()),
+        ("a row of 256 units", long),
+    ];
+    for (label, entry) in cases {
+        let message = entry_error(&fields, "ENTRY", TypedValue::Text(entry.clone()));
+        assert!(message.contains("TEXTPOOL ENTRY"), "{label}: {message}");
+        assert!(!message.contains(&entry), "{label}: {message}");
+    }
+}
+
+#[test]
+fn an_unproven_shape_is_an_error() {
+    let date = entry_error(
+        &[
+            ("ID", AbapType::Char),
+            ("KEY", AbapType::Char),
+            ("ENTRY", AbapType::Date),
+        ],
+        "ENTRY",
+        text("20240101"),
+    );
+    assert!(date.contains("TEXTPOOL ENTRY"), "{date}");
+
+    let raw = entry_error(
+        &[
+            ("ID", AbapType::Char),
+            ("KEY", AbapType::Char),
+            ("RAW", AbapType::Raw),
+        ],
+        "RAW",
+        TypedValue::Bytes(vec![0xab]),
+    );
+    assert!(raw.contains("TEXTPOOL RAW"), "{raw}");
+
+    let missing = error(
+        &[
+            ("ID", AbapType::Char),
+            ("KEY", AbapType::Char),
+            ("ENTRY", AbapType::Char),
+        ],
+        vec![("ID", text("I")), ("KEY", text("001"))],
+    );
+    assert!(missing.contains("TEXTPOOL ENTRY"), "{missing}");
+}

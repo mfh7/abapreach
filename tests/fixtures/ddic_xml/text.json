@@ -1,0 +1,10 @@
+{
+"TEXTELEMENTS":{"kind":"table","fields":"ID:CHAR KEY:CHAR ENTRY:CHAR LENGTH:INT4",
+"rows":[
+["I","001","Corpus line one","15"],
+["I","002","Corpus <two> & more","30"],
+["R","","ABAPReach corpus 47","19"],
+["S","P_FLAG","        Corpus flag","19"],
+["S","P_NAME","        Corpus name","19"]
+]}
+}
