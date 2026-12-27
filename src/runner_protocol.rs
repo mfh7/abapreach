@@ -153,6 +153,8 @@ pub enum RunMode {
     RunProg,
     /// `run SNIPPET`: the user's own statements inside the runner.
     RunSnippet,
+    /// The MSAG runner template: message class messages written.
+    Msag,
 }
 
 impl RunMode {
@@ -167,6 +169,7 @@ impl RunMode {
             Self::Delete => "DELETE",
             Self::RunProg => "RUN_PROG",
             Self::RunSnippet => "RUN_SNIPPET",
+            Self::Msag => "MSAG",
         }
     }
 
@@ -181,6 +184,7 @@ impl RunMode {
             Self::Delete,
             Self::RunProg,
             Self::RunSnippet,
+            Self::Msag,
         ]
         .into_iter()
         .find(|mode| mode.token() == token)
@@ -213,6 +217,10 @@ impl RunMode {
             Self::RunProg | Self::RunSnippet => matches!(
                 status,
                 RunStatus::Ran | RunStatus::RunFailed | RunStatus::Rejected
+            ),
+            Self::Msag => matches!(
+                status,
+                RunStatus::Active | RunStatus::Partial | RunStatus::Rejected
             ),
         }
     }

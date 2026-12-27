@@ -146,6 +146,24 @@ fn mode_tokens_round_trip() {
 }
 
 #[test]
+fn the_msag_mode_ends_active_partial_or_rejected_only() {
+    for (status_token, status) in [
+        ("ACTIVE", RunStatus::Active),
+        ("PARTIAL", RunStatus::Partial),
+        ("REJECTED", RunStatus::Rejected),
+    ] {
+        let report = complete(parse(RunMode::Msag, &run("MSAG", &[], status_token)));
+
+        assert_eq!((report.mode, report.status), (RunMode::Msag, status));
+    }
+
+    assert_eq!(
+        reason(parse(RunMode::Msag, &run("MSAG", &[], "OK"))),
+        Reason::StatusNotForMode,
+    );
+}
+
+#[test]
 fn read_run_carries_messages_facts_and_untrusted_lines() {
     let body = [
         format!("MSG:I:{}", hex("object read")),
