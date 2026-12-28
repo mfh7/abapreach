@@ -4133,6 +4133,16 @@ impl Clock for NoWait {
     }
 }
 
+struct ReadyClock;
+impl Clock for ReadyClock {
+    fn wait(&mut self, _: Duration, _: &dyn Fn() -> bool) -> bool {
+        true
+    }
+    fn elapsed(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
 #[test]
 fn msag_runner_runs_from_the_message_class_test_rig() {
     let mut rig = make_rig("{}");
@@ -4228,8 +4238,13 @@ fn runner_deploy_rig(live: &str, lock_replies: Vec<Reply>) -> (Rig, Shared) {
 }
 
 fn runner_deploy(rig: &mut Rig, file: &ParsedFile) -> Exit {
-    let connection = connect(rig);
     let mut clock = NoWait;
+
+    runner_deploy_with_clock(rig, file, &mut clock)
+}
+
+fn runner_deploy_with_clock(rig: &mut Rig, file: &ParsedFile, clock: &mut dyn Clock) -> Exit {
+    let connection = connect(rig);
 
     deploy_with_runner(
         &connection,
@@ -4240,8 +4255,25 @@ fn runner_deploy(rig: &mut Rig, file: &ParsedFile) -> Exit {
         None,
         None,
         |_| {},
-        &mut clock,
+        clock,
     )
+}
+
+fn message_class_put_and_unlock_calls(rig: &Rig) -> (usize, usize) {
+    let calls = logged(rig);
+    let puts = calls
+        .iter()
+        .filter(|call| call.method == "PUT" && call.uri.starts_with("/sap/bc/adt/messageclass/"))
+        .count();
+    let unlocks = calls
+        .iter()
+        .filter(|call| {
+            call.uri
+                .contains("/sap/bc/adt/messageclass/zmsg?_action=UNLOCK")
+        })
+        .count();
+
+    (puts, unlocks)
 }
 
 #[test]
@@ -4714,4 +4746,134 @@ fn msag_deploy_keeps_130_when_a_cancelled_runner_leaves_its_class() {
         .count();
     assert_eq!(unlocks, 1, "{calls:?}");
     assert_eq!(sap.borrow().classes.len(), 1);
+}
+
+#[test]
+fn msag_deploy_sends_no_put_after_an_unfinished_runner() {
+    let live = class_with_package("Old");
+    let file_with_added = parsed("E", "Text", &[("001", "New"), ("002", "Added")]);
+    let file_one = parsed("E", "Text", &[("001", "New")]);
+
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(&live));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    sap.borrow_mut().post_replies.push_back(PostReply::Lost);
+    rig.runner_sessions(&sap, 4);
+    rig.adt_replies(long_texts(&[]));
+    let mut clock = ReadyClock;
+    let exit = runner_deploy_with_clock(&mut rig, &file_with_added, &mut clock);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    let want = "REJECTED: the message class is unchanged after the runner stopped (the runner reply was lost or cut); check with read before retrying\nW: the runner may still be running";
+    assert!(
+        exit.stdout.ends_with(want),
+        "{}\nwant tail {want}",
+        exit.stdout
+    );
+    assert!(
+        !exit.stdout.contains("nothing was written"),
+        "{}",
+        exit.stdout
+    );
+    assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1));
+    assert_eq!(sap.borrow().classes.len(), 1);
+
+    let updated = class_with_package("New");
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(&updated));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    sap.borrow_mut().reply_with = Some(msag_reply_with(&["001 failed"], "REJECTED"));
+    rig.runner_sessions(&sap, 2);
+    rig.adt_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
+    rig.runner_sessions(&sap, 3);
+    let exit = runner_deploy(&mut rig, &file_one);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    let want = format!(
+        "ACTIVE (reconciled): the message class equals the file; check with read before retrying\nhash {}",
+        rendered(&updated).hash
+    );
+    assert!(
+        exit.stdout.ends_with(&want),
+        "{}\nwant tail {want}",
+        exit.stdout
+    );
+    assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1));
+    assert!(sap.borrow().classes.is_empty());
+
+    let back = class_with_package("Other");
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(&back));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    sap.borrow_mut().reply_with = Some(msag_reply_with(&["001 failed"], "REJECTED"));
+    rig.runner_sessions(&sap, 2);
+    rig.adt_replies(long_texts(&[]));
+    rig.runner_sessions(&sap, 3);
+    let exit = runner_deploy(&mut rig, &file_with_added);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    let want = "PARTIAL: the message class still differs from the file after the runner stopped (001 failed); check with read before retrying\nrunner done: none; not done: 001\nadded 002: \"Added\"\nchanged 001: \"Other\" -> \"New\"";
+    assert!(
+        exit.stdout.ends_with(want),
+        "{}\nwant tail {want}",
+        exit.stdout
+    );
+    assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1));
+    assert!(sap.borrow().classes.is_empty());
+}
+
+#[test]
+fn msag_deploy_keeps_the_runner_lines_when_the_read_back_fails() {
+    let live = class_with_package("Old");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(Ok(Response::text(500, "<exc/>")));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    sap.borrow_mut().post_replies.push_back(PostReply::Lost);
+    rig.runner_sessions(&sap, 4);
+    let mut clock = ReadyClock;
+    let exit = runner_deploy_with_clock(&mut rig, &file, &mut clock);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    let want = "PARTIAL: outcome unknown, the message class cannot be read back (the message class read answered HTTP 500); check with read before retrying\nrunner done: none; not done: 001\nW: the runner may still be running";
+    assert!(
+        exit.stdout.ends_with(want),
+        "{}\nwant tail {want}",
+        exit.stdout
+    );
+    assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1));
+    assert_eq!(sap.borrow().classes.len(), 1);
+}
+
+#[test]
+fn msag_deploy_reports_a_missing_request_entry_after_an_unfinished_runner() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(&updated));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    sap.borrow_mut().reply_with = Some(msag_reply_with(&["001 failed"], "REJECTED"));
+    rig.runner_sessions(&sap, 2);
+    rig.adt_replies(proof_steps(e070_rows(&[(TR, "")]), e071_rows(&[])));
+    rig.runner_sessions(&sap, 3);
+    let exit = runner_deploy(&mut rig, &file);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    let lines: Vec<&str> = exit.stdout.lines().collect();
+    let want = format!(
+        "PARTIAL: not recorded in the request {TR} (neither R3TR MSAG ZMSG nor LIMU MESS for 001); check the request before releasing it"
+    );
+    assert_eq!(lines.last().copied(), Some(want.as_str()), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.starts_with("ACTIVE") && !line.starts_with("hash ")),
+        "{lines:?}"
+    );
+    assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1));
+    assert!(sap.borrow().classes.is_empty());
 }

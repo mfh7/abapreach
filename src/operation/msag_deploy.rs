@@ -13,7 +13,7 @@ use crate::operation::msag::{check_language, open_language_session, read_message
 use crate::operation::msag_lookup::{Findings, long_text_rows, lookup};
 use crate::operation::msag_plan::{ParsedFile, Plan, plan};
 use crate::operation::msag_put::put_body;
-use crate::operation::msag_route::Outcome;
+use crate::operation::msag_route::{ClassState, Outcome, retired_line, runner_line, stopped_lines};
 use crate::operation::msag_runner::{self, MsagWrite};
 use crate::operation::msag_simulate::{Pass, first_session};
 use crate::operation::read_table::CLI_MAX_ROWS;
@@ -294,7 +294,7 @@ fn run_deploy(
                         append_note(&mut end.stderr, close_note);
 
                         end
-                    } else if written.outcome.is_done() && !put_needed {
+                    } else if !(written.outcome.is_done() && put_needed) {
                         let transport_line = chosen.as_ref().map(|request| {
                             if lock.corrnr.is_empty() {
                                 format!("transport request {request} (object added)")
@@ -322,14 +322,32 @@ fn run_deploy(
                             )),
                             Err(_) => None,
                         };
-                        let code = result_lines(
+                        let stopped_info = match &written.outcome {
+                            Outcome::Unfinished {
+                                done,
+                                not_done,
+                                reason,
+                            } => Some((reason.clone(), done.clone(), not_done.clone())),
+                            _ => None,
+                        };
+                        let stopped =
+                            stopped_info
+                                .as_ref()
+                                .map(|(reason, done, not_done)| Stopped {
+                                    reason: reason.as_str(),
+                                    done,
+                                    not_done,
+                                    retired: written.retired,
+                                });
+                        let code = result_lines_for(
                             &mut report,
                             None,
                             &back,
                             &pass.live_hash,
                             proof.as_ref(),
-                            true,
-                            true,
+                            stopped.is_none(),
+                            stopped.is_none(),
+                            stopped.as_ref(),
                         );
                         let mut end = stop(String::new(), code);
                         append_note(&mut end.stderr, close_note);
@@ -438,10 +456,7 @@ fn run_deploy(
 
                         end
                     } else {
-                        let mut end = stop("STOP: not supported yet".to_owned(), 2);
-                        append_note(&mut end.stderr, close_note);
-
-                        end
+                        unreachable!("every outcome is handled above")
                     };
                     if let Err(reason) = unlock(&mut *b, &uri, &lock.handle) {
                         let note =
@@ -624,6 +639,13 @@ fn refused_put_line(sent: Option<&Response>) -> Option<String> {
     })
 }
 
+struct Stopped<'a> {
+    reason: &'a str,
+    done: &'a [String],
+    not_done: &'a [String],
+    retired: bool,
+}
+
 fn result_lines(
     report: &mut Vec<String>,
     sent: Option<&Response>,
@@ -633,12 +655,40 @@ fn result_lines(
     confirmed: bool,
     runner_header: bool,
 ) -> i32 {
+    result_lines_for(
+        report,
+        sent,
+        back,
+        live_hash,
+        proof,
+        confirmed,
+        runner_header,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn result_lines_for(
+    report: &mut Vec<String>,
+    sent: Option<&Response>,
+    back: &Result<Back, String>,
+    live_hash: &str,
+    proof: Option<&Proof>,
+    confirmed: bool,
+    runner_header: bool,
+    stopped: Option<&Stopped<'_>>,
+) -> i32 {
     match back {
         Err(reason) => {
             report.push(format!(
                 "PARTIAL: outcome unknown, the message class cannot be read back ({reason}); check with read before retrying"
             ));
-            if let Some(line) = refused_put_line(sent) {
+            if let Some(stopped) = stopped {
+                report.push(runner_line(stopped.done, stopped.not_done));
+                if let Some(line) = retired_line(stopped.retired) {
+                    report.push(line);
+                }
+            } else if let Some(line) = refused_put_line(sent) {
                 report.push(line);
             }
             1
@@ -646,6 +696,10 @@ fn result_lines(
         Ok(back) => {
             let proof = proof.expect("a readable read back has its proof");
             let differs = !proof.flags.is_empty() || !proof.long_texts.is_empty();
+            if let Some(stopped) = stopped {
+                stopped_result_lines(report, back, live_hash, proof, stopped);
+                return 1;
+            }
             let ok =
                 confirmed || sent.is_some_and(|response| (200..300).contains(&response.status));
             let recording = proof.recording.as_ref();
@@ -709,6 +763,60 @@ fn result_lines(
             code
         }
     }
+}
+
+fn stopped_result_lines(
+    report: &mut Vec<String>,
+    back: &Back,
+    live_hash: &str,
+    proof: &Proof,
+    stopped: &Stopped<'_>,
+) {
+    let differs = !proof.flags.is_empty() || !proof.long_texts.is_empty();
+    let state = if back.plan == Plan::default() && !differs {
+        ClassState::EqualsFile
+    } else if back.plan != Plan::default() && back.hash == live_hash && !differs {
+        ClassState::Unchanged
+    } else {
+        ClassState::Differs
+    };
+    let recording = proof.recording.as_ref();
+    let mut lines = stopped_lines(
+        stopped.reason,
+        stopped.done,
+        stopped.not_done,
+        stopped.retired,
+        state,
+    );
+    match state {
+        ClassState::EqualsFile => {
+            if let Some(Recording::Missing(line)) = recording {
+                lines[0] = line.clone();
+            } else {
+                lines.push(format!("hash {}", back.hash));
+            }
+        }
+        ClassState::Unchanged => {}
+        ClassState::Differs => {
+            if back.plan != Plan::default() {
+                lines.extend(
+                    crate::operation::msag_report::report(&back.plan, &Findings::default()).lines,
+                );
+            }
+            lines.extend(proof.flags.iter().cloned());
+            lines.extend(proof.long_texts.iter().cloned());
+            if back.plan == Plan::default()
+                && let Some(Recording::Missing(line)) = recording
+            {
+                lines.push(line.clone());
+            }
+        }
+    }
+    lines.extend(proof.warnings.iter().cloned());
+    if let Some(Recording::NotChecked(line)) = recording {
+        lines.push(line.clone());
+    }
+    report.extend(lines);
 }
 #[allow(clippy::too_many_arguments)]
 fn prove_after_put(
