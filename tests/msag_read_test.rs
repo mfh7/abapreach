@@ -6878,3 +6878,208 @@ fn msag_delete_simulate_refuses_when_the_long_texts_cannot_be_read() {
     assert!(!out.contains("SIMULATED_OK"), "{out}");
     no_lock_or_delete(&rig);
 }
+
+#[test]
+fn msag_delete_simulate_refuses_case_f_when_the_reply_name_is_lower_case() {
+    let mut rig = make_rig("{}");
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"))
+        .replace(r#"adtcore:name="ZMSG""#, r#"adtcore:name="zmsg""#);
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    let mut master = vec![ok(&live)];
+    master.extend(statement(
+        "DOKIL",
+        delete_dokil_rows(&[("ZMSG001", "Z1", "E", "A", "")]),
+    ));
+    rig.adt_replies(master);
+    let report = msag_delete_simulate(&mut rig, "ZMSG", None);
+    assert_eq!(report.results[0].status, DeleteStatus::Rejected);
+    let reason = report.results[0].reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("001"), "{reason}");
+    assert!(
+        reason.contains("case (f): the delete would remove another object's documentation"),
+        "{reason}"
+    );
+    assert!(
+        report
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.objects.is_empty())
+    );
+    let out = &report.outcome.stdout;
+    assert!(
+        out.contains(
+            "ERROR: 001: case (f): the delete would remove another object's documentation"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("SIMULATED_OK"), "{out}");
+    let dokil: Vec<String> = rig
+        .fake
+        .log
+        .calls
+        .borrow()
+        .iter()
+        .map(|call| String::from_utf8_lossy(&call.body).into_owned())
+        .filter(|body| body.contains("FROM DOKIL"))
+        .collect();
+    assert_eq!(dokil.len(), 1);
+    assert!(dokil[0].contains("'ZMSG001'"), "{}", dokil[0]);
+    no_lock_or_delete(&rig);
+}
+
+#[test]
+fn msag_delete_simulate_gives_one_error_line_when_both_backends_are_down() {
+    let mut rig = make_rig("{}");
+    rig.fake
+        .adt
+        .push_back(Err(TransportError::PreSendConnectivity(
+            "no adt route".into(),
+        )));
+    rig.fake
+        .rfc
+        .push_back(Err(TransportError::PreSendConnectivity(
+            "no rfc route".into(),
+        )));
+    let report = msag_delete_simulate(&mut rig, "ZMSG", None);
+    assert_eq!(report.results[0].status, DeleteStatus::Rejected);
+    let out = &report.outcome.stdout;
+    let errors: Vec<&str> = out
+        .lines()
+        .filter(|line| line.starts_with("ERROR:"))
+        .collect();
+    assert_eq!(
+        errors,
+        vec![
+            "ERROR: pre-send connectivity failure: no adt route; pre-send connectivity failure: no rfc route"
+        ]
+    );
+    assert!(!out.contains("ERROR: ERROR:"), "{out}");
+    assert!(!out.contains("ERROR: REJECTED:"), "{out}");
+    assert!(
+        out.contains("NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT"),
+        "{out}"
+    );
+    assert!(
+        report
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.objects.is_empty())
+    );
+}
+
+#[test]
+fn msag_delete_simulate_refuses_a_reply_without_a_package() {
+    let mut rig = make_rig("{}");
+    let live = reply_xml("ZMSG", "EN", "EN", &msg("001", "First"));
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    let report = msag_delete_simulate(&mut rig, "ZMSG", None);
+    assert_eq!(report.results[0].status, DeleteStatus::Rejected);
+    assert_eq!(
+        report.results[0].reason.as_deref(),
+        Some("package is unknown")
+    );
+    assert!(
+        report
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.objects.is_empty())
+    );
+    let out = &report.outcome.stdout;
+    assert!(out.contains("ERROR: package is unknown"), "{out}");
+    assert!(!out.contains("SIMULATED_OK"), "{out}");
+    no_lock_or_delete(&rig);
+}
+
+#[test]
+fn msag_delete_plan_hash_changes_with_a_text_and_with_a_long_text_row() {
+    let other_usage = ok(
+        r#"<usageReferences:usageReferenceResult xmlns:usageReferences="http://www.sap.com/adt/ris/usageReferences" xmlns:adtcore="http://www.sap.com/adt/core" numberOfResults="0"><usageReferences:referencedObjects/></usageReferences:usageReferenceResult>"#,
+    );
+    let run = |messages: &str, rows: &[(&str, &str, &str, &str, &str)], usage: Reply| -> String {
+        let mut rig = make_rig("{}");
+        let live = delete_class_reply("ZPKG", "DEVUSER", "EN", messages);
+        rig.adt(ok(&live));
+        rig.adt(ok(&live));
+        let mut master = vec![ok(&live)];
+        master.extend(statement("DOKIL", delete_dokil_rows(rows)));
+        rig.adt_replies(master);
+        rig.adt_replies(vec![ok(&live), usage]);
+        let report = msag_delete_simulate(&mut rig, "ZMSG", Some(TR));
+        assert_eq!(
+            report.results[0].status,
+            DeleteStatus::SimulatedOk,
+            "{}",
+            report.outcome.stdout
+        );
+        report.results[0].clone().hash.expect("plan hash")
+    };
+    let messages = [msg("001", "First"), msg("002", "Second")].join("");
+    let base_rows = [("ZMSG002", "NA", "E", "N", "")];
+    let base = run(&messages, &base_rows, delete_usage_reply());
+    assert_eq!(base, run(&messages, &base_rows, other_usage));
+    let changed_text = [msg("001", "Changed"), msg("002", "Second")].join("");
+    assert_ne!(base, run(&changed_text, &base_rows, delete_usage_reply()));
+    let long_rows = [
+        ("ZMSG001", "NA", "E", "A", ""),
+        ("ZMSG002", "NA", "E", "N", ""),
+    ];
+    assert_ne!(base, run(&messages, &long_rows, delete_usage_reply()));
+}
+
+#[test]
+fn msag_delete_simulate_sends_one_dokil_statement_per_100_messages() {
+    let mut rig = make_rig("{}");
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", "");
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    rig.adt_replies(vec![ok(&live)]);
+    rig.adt_replies(vec![ok(&live), delete_usage_reply()]);
+    let report = msag_delete_simulate(&mut rig, "ZMSG", Some(TR));
+    assert_eq!(report.results[0].status, DeleteStatus::SimulatedOk);
+    let out = &report.outcome.stdout;
+    assert!(out.contains("messages 0"), "{out}");
+    assert!(
+        rig.fake
+            .log
+            .calls
+            .borrow()
+            .iter()
+            .all(|call| !String::from_utf8_lossy(&call.body).contains("DOKIL"))
+    );
+
+    let mut rig = make_rig("{}");
+    let messages: String = (1..=101)
+        .map(|number| msg(&format!("{number:03}"), "Text"))
+        .collect();
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &messages);
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    let mut master = vec![ok(&live)];
+    master.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    master.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    rig.adt_replies(master);
+    rig.adt_replies(vec![ok(&live), delete_usage_reply()]);
+    let report = msag_delete_simulate(&mut rig, "ZMSG", Some(TR));
+    assert_eq!(report.results[0].status, DeleteStatus::SimulatedOk);
+    let out = &report.outcome.stdout;
+    assert!(out.contains("messages 101"), "{out}");
+    let dokil: Vec<String> = rig
+        .fake
+        .log
+        .calls
+        .borrow()
+        .iter()
+        .map(|call| String::from_utf8_lossy(&call.body).into_owned())
+        .filter(|body| body.contains("FROM DOKIL"))
+        .collect();
+    assert_eq!(dokil.len(), 2);
+    assert_eq!(dokil[0].matches("'ZMSG").count(), 100);
+    assert!(dokil[0].contains("'ZMSG001'"), "{}", dokil[0]);
+    assert!(dokil[0].contains("'ZMSG100'"), "{}", dokil[0]);
+    assert!(!dokil[0].contains("'ZMSG101'"), "{}", dokil[0]);
+    assert_eq!(dokil[1].matches("'ZMSG").count(), 1);
+    assert!(dokil[1].contains("'ZMSG101'"), "{}", dokil[1]);
+}

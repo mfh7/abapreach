@@ -6,13 +6,13 @@ use crate::backend::{BackendKind, OperationKind};
 use crate::cli::DeleteKind;
 use crate::config::Connection;
 use crate::operation::delete::{
-    DeleteBackend, DeleteReply, ObjectFacts, Reconcile, RowPlan, TrLock, sha256_hex,
+    DeleteBackend, DeleteReply, ObjectFacts, Reconcile, RowPlan, TrLock, resolve_tr, sha256_hex,
 };
 use crate::operation::dictionary::PreviewError;
 use crate::operation::msag::{
     cells, dokil_select, master_session, open_language_session, read_message_class, render,
 };
-use crate::operation::msag_lookup::run_select;
+use crate::operation::msag_lookup::{CHUNK_NUMBERS, run_select};
 use crate::operation::read_table::TableData;
 use crate::operation::where_used::{self, DEFAULT_MAX, Query};
 use crate::transport::SadtTransport;
@@ -20,8 +20,6 @@ use std::collections::BTreeSet;
 
 const NOT_AVAILABLE: &str = "delete of a message class is not available yet";
 const NO_PACKAGE: &str = "package is unknown";
-const TR_LOCK_UNKNOWN: &str =
-    "TR: decided by the lock at execute; simulation cannot see the owning request";
 const TRANSLATIONS_WARNING: &str = "W: translations of every message are deleted with the class";
 const WHERE_USED_CAVEAT: &str = "W: a class where-used may not list every message use";
 
@@ -246,8 +244,8 @@ fn assemble(
     let mut other_ids = BTreeSet::new();
     let mut long_numbers = BTreeSet::new();
     let mut long_rows = BTreeSet::new();
-    for chunk in numbers.chunks(100) {
-        let text = dokil_select(&class.name, chunk, true);
+    for chunk in numbers.chunks(CHUNK_NUMBERS) {
+        let text = dokil_select(name, chunk, true);
         let data = run_select(transport, "DOKIL", &text, &connection.policies)?;
         let objects = column(&data, "OBJECT")?;
         let ids = column(&data, "ID")?;
@@ -257,7 +255,7 @@ fn assemble(
         for (((object, id), language), state) in
             objects.into_iter().zip(ids).zip(languages).zip(states)
         {
-            let Some(number) = object.strip_prefix(&class.name) else {
+            let Some(number) = object.strip_prefix(name) else {
                 continue;
             };
             if !member.contains(number) {
@@ -284,21 +282,7 @@ fn assemble(
         TrLock::Unlocked
     };
     let mut lines = Vec::new();
-    let request = match lock {
-        TrLock::Local => {
-            if let Some(request) = tr {
-                lines.push(format!("W: local object; --tr {request} ignored"));
-            }
-            None
-        }
-        TrLock::Unlocked => {
-            if tr.is_none() {
-                lines.push(TR_LOCK_UNKNOWN.to_owned());
-            }
-            tr.map(str::to_owned)
-        }
-        TrLock::Locked { .. } | TrLock::Multiple(_) => unreachable!("the package decides the lock"),
-    };
+    let request = resolve_tr(&lock, tr, &mut lines)?;
     let object = format!(
         "DELETE MSAG {name} package {package} author {author} TR {}",
         request.as_deref().unwrap_or("-")

@@ -624,7 +624,7 @@ fn inactive_decision(context: &Context, name: &str, inactive: &InactiveFact) -> 
 }
 
 /// The transport request the delete uses, or why there is none.
-fn resolve_tr(
+pub(crate) fn resolve_tr(
     lock: &TrLock,
     tr: Option<&str>,
     lines: &mut Vec<String>,
