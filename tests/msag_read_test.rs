@@ -4315,32 +4315,194 @@ fn msag_deploy_writes_case_d_through_the_runner_and_sends_no_put_when_nothing_is
 }
 
 #[test]
-fn msag_deploy_with_other_changes_sends_no_put_after_the_runner() {
+fn msag_deploy_puts_the_other_messages_without_the_runner_texts() {
     let live = class_with_package("Old");
+    let updated = class_of(&[("001", "New", "false"), ("002", "Added", "false")]);
     let file = parsed("E", "Text", &[("001", "New"), ("002", "Added")]);
+
     let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(""));
+    lock_replies.push(ok(&updated));
     lock_replies.push(ok(""));
     let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
     rig.runner_sessions(&sap, 2);
+    rig.adt_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
     rig.runner_sessions(&sap, 3);
     let exit = runner_deploy(&mut rig, &file);
-    assert_eq!(exit.code, 2, "{exit:?}");
-    assert!(
-        exit.stderr.ends_with("STOP: not supported yet"),
-        "{}",
-        exit.stderr
-    );
+    assert_eq!(exit.code, 0, "{exit:?}");
+    let calls = logged(&rig);
+    let puts: Vec<&Request> = calls
+        .iter()
+        .filter(|call| call.method == "PUT" && call.uri.starts_with("/sap/bc/adt/messageclass/"))
+        .collect();
+    assert_eq!(puts.len(), 1, "{calls:?}");
+    let body = String::from_utf8_lossy(&puts[0].body);
+    assert!(body.contains("002"), "{body}");
+    assert!(!body.contains("001"), "{body}");
+    let posts: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| {
+            call.method == "POST" && call.uri.starts_with("/sap/bc/adt/oo/classrun/")
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(posts.len(), 1, "{calls:?}");
+    let put_at = calls
+        .iter()
+        .position(|call| call.method == "PUT" && call.uri.starts_with("/sap/bc/adt/messageclass/"))
+        .unwrap();
+    assert!(posts[0] < put_at, "{} {put_at}", posts[0]);
+    let unlock_at = calls
+        .iter()
+        .position(|call| {
+            call.uri
+                .contains("/sap/bc/adt/messageclass/zmsg?_action=UNLOCK")
+        })
+        .unwrap();
+    let delete_at = calls
+        .iter()
+        .position(|call| call.method == "DELETE" && call.uri.starts_with("/sap/bc/adt/oo/classes/"))
+        .unwrap();
+    assert!(unlock_at < delete_at, "{unlock_at} {delete_at}");
+    assert!(sap.borrow().classes.is_empty());
+
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(""));
+    lock_replies.push(ok(&updated));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    let cancel = rig.fake.cancel.clone();
+    sap.borrow_mut().on_post = Some(Box::new(move || cancel.set()));
+    rig.runner_sessions(&sap, 2);
+    rig.adt_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
+    rig.runner_sessions(&sap, 3);
+    let exit = runner_deploy(&mut rig, &file);
+    assert_eq!(exit.code, 0, "{exit:?}");
     let calls = logged(&rig);
     let puts = calls
         .iter()
         .filter(|call| call.method == "PUT" && call.uri.starts_with("/sap/bc/adt/messageclass/"))
         .count();
-    assert_eq!(puts, 0, "{calls:?}");
-    let posts = calls
+    assert_eq!(puts, 1, "{calls:?}");
+
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(""));
+    lock_replies.push(ok(&updated));
+    lock_replies.push(ok(""));
+    let (mut rig, _) = runner_deploy_rig(&live, lock_replies);
+    rig.adt_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::AdtHttp), None);
+    assert_eq!(exit.code, 0, "{exit:?}");
+    let calls = logged(&rig);
+    let puts: Vec<&Request> = calls
         .iter()
-        .filter(|call| call.method == "POST" && call.uri.starts_with("/sap/bc/adt/oo/classrun/"))
-        .count();
-    assert_eq!(posts, 1, "{calls:?}");
+        .filter(|call| call.method == "PUT" && call.uri.starts_with("/sap/bc/adt/messageclass/"))
+        .collect();
+    assert_eq!(puts.len(), 1, "{calls:?}");
+    let body = String::from_utf8_lossy(&puts[0].body);
+    assert!(body.contains("001"), "{body}");
+    assert!(body.contains("002"), "{body}");
+}
+
+#[test]
+fn msag_deploy_exits_1_when_the_put_after_the_runner_is_not_sent() {
+    let live = class_with_package("Old");
+    let updated = class_of(&[("001", "New", "false"), ("002", "Added", "false")]);
+    let back_without_added = class_of(&[("001", "New", "false")]);
+    let file = parsed("E", "Text", &[("001", "New"), ("002", "Added")]);
+    let cases = [
+        (
+            back_without_added.as_str(),
+            long_texts(&[]),
+            "PARTIAL: the message class still differs from the file after the runner as listed below (flag and long text lines: before -> after); check with read before retrying\nadded 002: \"Added\"".to_owned(),
+        ),
+        (
+            updated.as_str(),
+            proof_steps(
+                e070_rows(&[(TR, "")]),
+                e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+            ),
+            format!(
+                "ACTIVE (reconciled): the message class equals the file; check with read before retrying\nhash {}",
+                rendered(&updated).hash
+            ),
+        ),
+    ];
+    for (back, proof, want) in cases {
+        let mut lock_replies = flagged_lock_replies(&live);
+        lock_replies.push(Err(TransportError::PreSendConnectivity("down".into())));
+        lock_replies.push(ok(""));
+        let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+        rig.runner_sessions(&sap, 2);
+        rig.adt_replies(vec![ok(back)]);
+        rig.adt_replies(proof);
+        rig.runner_sessions(&sap, 3);
+        let exit = runner_deploy(&mut rig, &file);
+        assert_eq!(exit.code, 1, "{exit:?}");
+        assert!(
+            exit.stderr
+                .contains("ERROR: pre-send connectivity failure: down"),
+            "{}",
+            exit.stderr
+        );
+        assert!(
+            exit.stdout.ends_with(&want),
+            "{}\nwant tail {want}",
+            exit.stdout
+        );
+        let calls = logged(&rig);
+        let unlocks = calls
+            .iter()
+            .filter(|call| {
+                call.uri
+                    .contains("/sap/bc/adt/messageclass/zmsg?_action=UNLOCK")
+            })
+            .count();
+        assert_eq!(unlocks, 1, "{calls:?}");
+        assert!(sap.borrow().classes.is_empty());
+    }
+}
+
+#[test]
+fn msag_deploy_reports_a_refused_put_after_the_runner() {
+    let live = class_with_package("Old");
+    let back_class = class_of(&[("001", "New", "false")]);
+    let file = parsed("E", "Text", &[("001", "New"), ("002", "Added")]);
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(Ok(Response::text(
+        403,
+        "<err><localizedMessage>Locked by user</localizedMessage></err>",
+    )));
+    lock_replies.push(ok(&back_class));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    rig.runner_sessions(&sap, 2);
+    rig.adt_replies(long_texts(&[]));
+    rig.runner_sessions(&sap, 3);
+    let exit = runner_deploy(&mut rig, &file);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    let lines: Vec<&str> = exit.stdout.lines().collect();
+    let header = "PARTIAL: the message class still differs from the file after the PUT as listed below (flag and long text lines: before -> after); check with read before retrying";
+    let at = lines
+        .iter()
+        .position(|line| *line == header)
+        .expect("after the PUT header");
+    assert_eq!(
+        lines[at + 1],
+        "PUT failed: HTTP 403: Locked by user",
+        "{lines:?}"
+    );
+    let calls = logged(&rig);
     let unlocks = calls
         .iter()
         .filter(|call| {

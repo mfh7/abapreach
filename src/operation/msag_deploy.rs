@@ -231,7 +231,12 @@ fn run_deploy(
 
                     return Err(end);
                 }
-                let body = match put_body(&class, &pass.plan, &findings.changed_without_t100u) {
+                let put_plan = if announce.is_some() && !runner_numbers.is_empty() {
+                    &split.put
+                } else {
+                    &pass.plan
+                };
+                let body = match put_body(&class, put_plan, &findings.changed_without_t100u) {
                     Ok(body) => body,
                     Err(reason) => {
                         let mut end = stop(format!("STOP: {reason}"), 2);
@@ -324,9 +329,111 @@ fn run_deploy(
                             &pass.live_hash,
                             proof.as_ref(),
                             true,
+                            true,
                         );
                         let mut end = stop(String::new(), code);
                         append_note(&mut end.stderr, close_note);
+                        append_note(&mut end.stderr, proof.and_then(|p| p.note));
+
+                        end
+                    } else if written.outcome.is_done() {
+                        let transport_line = chosen.as_ref().map(|request| {
+                            if lock.corrnr.is_empty() {
+                                format!("transport request {request} (object added)")
+                            } else {
+                                format!("transport request {request}")
+                            }
+                        });
+                        let mut put_uri =
+                            format!("{uri}?lockHandle={}", encode_lock_handle(&lock.handle));
+                        if let Some(request) = chosen.as_deref() {
+                            put_uri.push_str(&format!("&corrNr={request}"));
+                        }
+                        let mut put = Request::put(put_uri, body.into_bytes());
+                        put.headers.insert(
+                            "Content-Type".to_owned(),
+                            "application/vnd.sap.adt.mc.messageclass+xml".to_owned(),
+                        );
+                        put.headers.insert("Accept".to_owned(), "*/*".to_owned());
+                        let (put_written, put_error) = match send_and_read_back(
+                            &mut *b,
+                            conn,
+                            written.factories(),
+                            name,
+                            file,
+                            &pass,
+                            put,
+                        ) {
+                            Ok(written) => (written, None),
+                            Err(error) => {
+                                let mut extra_note = None;
+                                let back = match open_language_session(
+                                    pass.backend,
+                                    &pass.master,
+                                    conn,
+                                    written.factories(),
+                                ) {
+                                    Ok(mut c) => {
+                                        let back = read_back(
+                                            &mut *c,
+                                            name,
+                                            file,
+                                            pass.backend,
+                                            &pass.master,
+                                        );
+                                        extra_note = end_session(&mut *c);
+
+                                        back
+                                    }
+                                    Err(error) => Err(error.to_string()),
+                                };
+
+                                (
+                                    Written {
+                                        sent: None,
+                                        back,
+                                        extra_note,
+                                    },
+                                    Some(error.to_string()),
+                                )
+                            }
+                        };
+                        if let Some(line) = transport_line {
+                            report.push(line);
+                        }
+                        let proof = match &put_written.back {
+                            Ok(back) => Some(prove_after_put(
+                                &class,
+                                &back.class,
+                                &back.plan,
+                                &pass.plan,
+                                name,
+                                chosen.as_deref(),
+                                pass.backend,
+                                &pass.master,
+                                conn,
+                                written.factories(),
+                                &findings.long_text_rows,
+                            )),
+                            Err(_) => None,
+                        };
+                        let code = result_lines(
+                            &mut report,
+                            put_written.sent.as_ref(),
+                            &put_written.back,
+                            &pass.live_hash,
+                            proof.as_ref(),
+                            false,
+                            put_error.is_some(),
+                        );
+                        let mut end = stop(
+                            put_error
+                                .map(|error| format!("ERROR: {error}"))
+                                .unwrap_or_default(),
+                            code,
+                        );
+                        append_note(&mut end.stderr, close_note);
+                        append_note(&mut end.stderr, put_written.extra_note);
                         append_note(&mut end.stderr, proof.and_then(|p| p.note));
 
                         end
@@ -408,6 +515,7 @@ fn run_deploy(
                     &written.back,
                     &pass.live_hash,
                     proof.as_ref(),
+                    false,
                     false,
                 );
                 let mut end = stop(String::new(), code);
@@ -522,7 +630,8 @@ fn result_lines(
     back: &Result<Back, String>,
     live_hash: &str,
     proof: Option<&Proof>,
-    runner_ok: bool,
+    confirmed: bool,
+    runner_header: bool,
 ) -> i32 {
     match back {
         Err(reason) => {
@@ -538,7 +647,7 @@ fn result_lines(
             let proof = proof.expect("a readable read back has its proof");
             let differs = !proof.flags.is_empty() || !proof.long_texts.is_empty();
             let ok =
-                runner_ok || sent.is_some_and(|response| (200..300).contains(&response.status));
+                confirmed || sent.is_some_and(|response| (200..300).contains(&response.status));
             let recording = proof.recording.as_ref();
             let mut lines = Vec::new();
             let code = if back.plan == Plan::default() && !differs {
@@ -560,12 +669,12 @@ fn result_lines(
             } else if back.plan != Plan::default() && back.hash == live_hash && !differs {
                 lines.push(match refused_put_line(sent) {
                     Some(line) => format!("REJECTED: {line}"),
-                    None if runner_ok => REJECTED_RUNNER.to_owned(),
+                    None if runner_header => REJECTED_RUNNER.to_owned(),
                     None => "REJECTED: the message class is unchanged after the PUT; check with read before retrying".to_owned(),
                 });
                 1
             } else {
-                lines.push(if runner_ok {
+                lines.push(if runner_header {
                     PARTIAL_RUNNER_HEADER.to_owned()
                 } else {
                     PARTIAL_HEADER.to_owned()
