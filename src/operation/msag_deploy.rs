@@ -13,6 +13,7 @@ use crate::operation::msag::{check_language, open_language_session, read_message
 use crate::operation::msag_lookup::{Findings, long_text_rows, lookup};
 use crate::operation::msag_plan::{ParsedFile, Plan, plan};
 use crate::operation::msag_put::put_body;
+use crate::operation::msag_route::Outcome;
 use crate::operation::msag_runner::{self, MsagWrite};
 use crate::operation::msag_simulate::{Pass, first_session};
 use crate::operation::read_table::CLI_MAX_ROWS;
@@ -283,7 +284,12 @@ fn run_deploy(
                     if let Some(line) = &written.runner_line {
                         report.push(line.clone());
                     }
-                    let mut end = if written.outcome.is_done() && !put_needed {
+                    let mut end = if let Outcome::NothingWritten { line, code } = &written.outcome {
+                        let mut end = stop(line.clone(), *code);
+                        append_note(&mut end.stderr, close_note);
+
+                        end
+                    } else if written.outcome.is_done() && !put_needed {
                         let transport_line = chosen.as_ref().map(|request| {
                             if lock.corrnr.is_empty() {
                                 format!("transport request {request} (object added)")
@@ -344,7 +350,7 @@ fn run_deploy(
                     for note in notes {
                         append_note(&mut end.stderr, Some(note));
                     }
-                    if retired || closed.left_a_class {
+                    if (retired || closed.left_a_class) && end.code != INTERRUPT_EXIT_CODE {
                         end.code = 1;
                     }
 

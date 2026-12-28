@@ -18,10 +18,11 @@ use abapreach::operation::msag_plan::{FileMessage, ParsedFile};
 use abapreach::operation::msag_route::Outcome;
 use abapreach::operation::msag_runner::{self, MsagWrite};
 use abapreach::operation::msag_simulate::simulate;
+use abapreach::operation::runner::STATELESS;
 use abapreach::operation::runner_reconcile::Clock;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
-use common::runner_fake::{Shared, World, http_session, msag_reply_with, new_sap};
+use common::runner_fake::{PostReply, Shared, World, http_session, msag_reply_with, new_sap};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -71,10 +72,17 @@ impl SadtTransport for Session {
 struct Recorded {
     inner: Box<dyn SadtTransport>,
     log: Log,
+    cancel_on_inactive: Option<CancelFlag>,
 }
 impl SadtTransport for Recorded {
     fn request(&mut self, request: Request) -> Reply {
         self.log.calls.borrow_mut().push(request.clone());
+        if let Some(cancel) = &self.cancel_on_inactive
+            && request.method == "GET"
+            && request.uri.ends_with("/source/main?version=inactive")
+        {
+            cancel.set();
+        }
         self.inner.request(request)
     }
     fn close(&mut self) -> Result<(), TransportError> {
@@ -181,6 +189,20 @@ impl Rig {
                 Box::new(Recorded {
                     inner,
                     log: self.fake.log.clone(),
+                    cancel_on_inactive: None,
+                }) as Box<dyn SadtTransport>
+            });
+            self.fake.adt.push_back(opened);
+        }
+    }
+    fn runner_sessions_cancelling_on_inactive_get(&mut self, sap: &Shared, sessions: usize) {
+        for _ in 0..sessions {
+            let cancel = self.fake.cancel.clone();
+            let opened = http_session(sap).map(|inner| {
+                Box::new(Recorded {
+                    inner,
+                    log: self.fake.log.clone(),
+                    cancel_on_inactive: Some(cancel),
                 }) as Box<dyn SadtTransport>
             });
             self.fake.adt.push_back(opened);
@@ -4415,5 +4437,119 @@ fn msag_deploy_without_a_package_opens_no_runner_session() {
         .filter(|call| call.method == "POST" && call.uri.starts_with("/sap/bc/adt/oo/classrun/"))
         .count();
     assert_eq!(posts, 0);
+    let unlocks = logged(&rig)
+        .iter()
+        .filter(|call| {
+            call.uri
+                .contains("/sap/bc/adt/messageclass/zmsg?_action=UNLOCK")
+        })
+        .count();
+    assert_eq!(unlocks, 1);
     assert!(sap.borrow().classes.is_empty());
+}
+
+#[test]
+fn msag_deploy_unlocks_and_writes_nothing_when_the_runner_does_not_start() {
+    for case in ["http 405", "stateless", "cancel on open"] {
+        let live = class_with_package("Old");
+        let rows: Vec<(&str, &str)> = if case == "http 405" {
+            vec![("001", "New")]
+        } else {
+            vec![("001", "New"), ("002", "Added")]
+        };
+        let file = parsed("E", "Text", &rows);
+        let mut lock_replies = flagged_lock_replies(&live);
+        lock_replies.push(ok(""));
+        let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+        let (line, code) = match case {
+            "http 405" => {
+                sap.borrow_mut()
+                    .post_replies
+                    .push_back(PostReply::Status(405, "method not allowed".to_owned()));
+                rig.runner_sessions(&sap, 5);
+                ("ERROR: the classrun reply was HTTP 405".to_owned(), 1)
+            }
+            "stateless" => {
+                sap.borrow_mut().stateful = false;
+                rig.runner_sessions(&sap, 1);
+                (format!("STOP: {STATELESS}"), 2)
+            }
+            _ => {
+                rig.cancel_on_open(5);
+                rig.runner_sessions(&sap, 1);
+                (
+                    "CANCELED: interrupted before the classrun POST; nothing ran".to_owned(),
+                    130,
+                )
+            }
+        };
+        let exit = runner_deploy(&mut rig, &file);
+        assert_eq!(exit.code, code, "{case}: {exit:?}");
+        assert!(exit.stderr.contains(&line), "{case}: {}", exit.stderr);
+        assert!(
+            !exit.stdout.contains("transport request"),
+            "{case}: {}",
+            exit.stdout
+        );
+        let calls = logged(&rig);
+        let puts = calls
+            .iter()
+            .filter(|call| {
+                call.method == "PUT" && call.uri.starts_with("/sap/bc/adt/messageclass/")
+            })
+            .count();
+        assert_eq!(puts, 0, "{case}: {calls:?}");
+        let unlocks = calls
+            .iter()
+            .filter(|call| {
+                call.uri
+                    .contains("/sap/bc/adt/messageclass/zmsg?_action=UNLOCK")
+            })
+            .count();
+        assert_eq!(unlocks, 1, "{case}: {calls:?}");
+        assert!(
+            sap.borrow().classes.is_empty(),
+            "{case}: {:?}",
+            sap.borrow().classes
+        );
+    }
+}
+
+#[test]
+fn msag_deploy_keeps_130_when_a_cancelled_runner_leaves_its_class() {
+    let live = class_with_package("Old");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    sap.borrow_mut().failing_deletes = 10;
+    rig.runner_sessions_cancelling_on_inactive_get(&sap, 4);
+    let exit = runner_deploy(&mut rig, &file);
+    assert_eq!(exit.code, 130, "{exit:?}");
+    assert!(
+        exit.stderr
+            .contains("CANCELED: interrupted before the classrun POST; nothing ran"),
+        "{}",
+        exit.stderr
+    );
+    assert!(
+        !exit.stdout.contains("transport request"),
+        "{}",
+        exit.stdout
+    );
+    let calls = logged(&rig);
+    let puts = calls
+        .iter()
+        .filter(|call| call.method == "PUT" && call.uri.starts_with("/sap/bc/adt/messageclass/"))
+        .count();
+    assert_eq!(puts, 0, "{calls:?}");
+    let unlocks = calls
+        .iter()
+        .filter(|call| {
+            call.uri
+                .contains("/sap/bc/adt/messageclass/zmsg?_action=UNLOCK")
+        })
+        .count();
+    assert_eq!(unlocks, 1, "{calls:?}");
+    assert_eq!(sap.borrow().classes.len(), 1);
 }
