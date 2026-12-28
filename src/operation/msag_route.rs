@@ -18,6 +18,11 @@ pub enum Outcome {
         not_done: Vec<String>,
         reason: String,
     },
+    /// The runner stopped before any message was written, with the line and code of the end.
+    NothingWritten {
+        line: String,
+        code: i32,
+    },
 }
 
 impl Outcome {
@@ -80,7 +85,9 @@ pub fn outcome(asked: &[String], status: Option<&str>, lines: &[String]) -> Outc
         if !asked_set.contains(number) {
             unasked.push(number.to_owned());
         } else if verdict == "done" {
-            done.insert(number.to_owned());
+            if !failed.iter().any(|failed_number| failed_number == number) {
+                done.insert(number.to_owned());
+            }
         } else {
             failed.push(number.to_owned());
             done.remove(number);

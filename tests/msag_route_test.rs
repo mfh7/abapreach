@@ -45,6 +45,13 @@ fn msag_route_is_done_only_with_a_done_line_for_every_number() {
         ),
         (
             Some("ACTIVE"),
+            strings(&["001 done", "002 failed", "002 done"]),
+            strings(&["001"]),
+            strings(&["002"]),
+            "002 failed",
+        ),
+        (
+            Some("ACTIVE"),
             strings(&["001 done"]),
             strings(&["001"]),
             strings(&["002"]),

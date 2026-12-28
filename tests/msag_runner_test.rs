@@ -233,32 +233,221 @@ fn msag_result_when_nothing_ran_names_the_cause() {
     let cases = [
         (
             RunnerEnd::Posted(Response::text(403, "")),
-            "the classrun reply was HTTP 403",
+            "ERROR: the classrun reply was HTTP 403",
+            1,
         ),
         (
             RunnerEnd::Rejected("runner activate failed: boom".to_owned()),
-            "runner activate failed: boom",
+            "ERROR: runner activate failed: boom",
+            1,
+        ),
+        (
+            RunnerEnd::Stop("deploy MSAG cannot use the classrun runner: boom".to_owned()),
+            "STOP: deploy MSAG cannot use the classrun runner: boom",
+            2,
         ),
         (
             RunnerEnd::Interrupted,
-            "interrupted before the classrun POST",
+            "CANCELED: interrupted before the classrun POST; nothing ran",
+            130,
+        ),
+        (
+            RunnerEnd::NotStarted(TransportError::PreSendConnectivity("no route".to_owned())),
+            "ERROR: pre-send connectivity failure: no route",
+            1,
         ),
     ];
 
-    for (end, cause) in cases {
+    for (end, line, code) in cases {
+        let (outcome, notes) = msag_result(&asked, &end, &nonce);
+
+        assert_eq!(
+            outcome,
+            Outcome::NothingWritten {
+                line: line.to_owned(),
+                code,
+            },
+            "{line}"
+        );
+        assert!(notes.is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn msag_result_rejected_before_any_message_line_wrote_nothing() {
+    let asked = strings(&["001", "002"]);
+    let nonce = Nonce::parse(NONCE).expect("nonce");
+    let body = framed(&[
+        "unbound text".to_owned(),
+        line("BEGIN:MSAG"),
+        line(&format!("MSG:W:{}", hex("message stored"))),
+        line(&format!("MSG:E:{}", hex("The payload has expired"))),
+        line("STATUS:REJECTED"),
+        line(&format!("END:{}", 4)),
+    ]);
+    let end = RunnerEnd::Posted(Response::text(200, body));
+
+    let (outcome, notes) = msag_result(&asked, &end, &nonce);
+
+    assert_eq!(
+        outcome,
+        Outcome::NothingWritten {
+            line: "ERROR: The payload has expired".to_owned(),
+            code: 1,
+        }
+    );
+    assert_eq!(
+        notes,
+        strings(&[
+            "W: ignored output line 1 (not bound to this run)",
+            "W: message stored",
+        ])
+    );
+}
+
+#[test]
+fn msag_result_stays_unfinished_when_a_write_may_have_happened() {
+    let asked = strings(&["001", "002"]);
+    let nonce = Nonce::parse(NONCE).expect("nonce");
+    let posted = |lines: &[String]| RunnerEnd::Posted(Response::text(200, framed(lines)));
+    let cases = [
+        (
+            RunnerEnd::Rejected("runner POST failed: no authorization for ZMSG".to_owned()),
+            strings(&[]),
+            strings(&["001", "002"]),
+            "runner POST failed: no authorization for ZMSG",
+            Vec::new(),
+        ),
+        (
+            posted(&[line("BEGIN:MSAG"), line("STATUS:ACTIVE"), line("END:2")]),
+            strings(&[]),
+            strings(&["001", "002"]),
+            "no line for 001, 002",
+            Vec::new(),
+        ),
+        (
+            posted(&[
+                line("BEGIN:MSAG"),
+                line(&format!("LINE:{}", hex("001 failed"))),
+                line(&format!("MSG:E:{}", hex("write failed"))),
+                line("STATUS:REJECTED"),
+                line("END:4"),
+            ]),
+            strings(&[]),
+            strings(&["001", "002"]),
+            "001 failed",
+            strings(&["W: write failed"]),
+        ),
+        (
+            posted(&[
+                line("BEGIN:MSAG"),
+                line(&format!("LINE:{}", hex("001 done"))),
+                line(&format!("MSG:E:{}", hex("write failed"))),
+                line("STATUS:REJECTED"),
+                line("END:4"),
+            ]),
+            strings(&["001"]),
+            strings(&["002"]),
+            "runner status REJECTED",
+            strings(&["W: write failed"]),
+        ),
+        (
+            posted(&[line("BEGIN:MSAG"), line("STATUS:REJECTED"), line("END:2")]),
+            strings(&[]),
+            strings(&["001", "002"]),
+            "runner status REJECTED",
+            Vec::new(),
+        ),
+    ];
+
+    for (end, done, not_done, reason, expected_notes) in cases {
         let (outcome, notes) = msag_result(&asked, &end, &nonce);
 
         assert_eq!(
             outcome,
             Outcome::Unfinished {
-                done: Vec::new(),
-                not_done: asked.clone(),
-                reason: cause.to_owned(),
+                done,
+                not_done,
+                reason: reason.to_owned(),
             },
-            "{cause}"
+            "{reason}"
         );
-        assert!(notes.is_empty(), "{cause}");
+        assert_eq!(notes, expected_notes, "{reason}");
     }
+}
+
+#[test]
+fn msag_runner_sends_at_most_one_post_when_nothing_was_written() {
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    let sap = new_sap(true, &now, Box::new(|_| World::default()));
+    sap.borrow_mut()
+        .post_replies
+        .push_back(PostReply::Status(405, "method not allowed".to_owned()));
+    let languages = Rc::new(RefCell::new(Vec::new()));
+    let mut factories = RecordingFactories {
+        sap: sap.clone(),
+        languages: languages.clone(),
+    };
+    let connection = connection();
+    let cancel = CancelFlag::new();
+    let messages = [("001", "First"), ("002", "Second")];
+
+    let result = msag_write(MsagWrite {
+        connection: &connection,
+        backend: BackendKind::AdtHttp,
+        master: "EN",
+        factories: &mut factories,
+        name: "ZMSG",
+        package: "ZPKG",
+        tr: Some("ZREQ"),
+        messages: &messages,
+        now: 1_800_000_000,
+        cancel: &cancel,
+    })
+    .expect("the call ran");
+
+    assert_eq!(
+        result.outcome,
+        Outcome::NothingWritten {
+            line: "ERROR: the classrun reply was HTTP 405".to_owned(),
+            code: 1,
+        }
+    );
+    assert_eq!(sap.borrow().posts, 1);
+
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    let sap = new_sap(true, &now, Box::new(|_| World::default()));
+    let languages = Rc::new(RefCell::new(Vec::new()));
+    let mut factories = RecordingFactories {
+        sap: sap.clone(),
+        languages: languages.clone(),
+    };
+    let cancel = CancelFlag::new();
+
+    cancel.set();
+    let result = msag_write(MsagWrite {
+        connection: &connection,
+        backend: BackendKind::AdtHttp,
+        master: "EN",
+        factories: &mut factories,
+        name: "ZMSG",
+        package: "ZPKG",
+        tr: Some("ZREQ"),
+        messages: &messages,
+        now: 1_800_000_000,
+        cancel: &cancel,
+    })
+    .expect("the call ran");
+
+    assert_eq!(
+        result.outcome,
+        Outcome::NothingWritten {
+            line: "CANCELED: interrupted before the classrun POST; nothing ran".to_owned(),
+            code: 130,
+        }
+    );
+    assert_eq!(sap.borrow().posts, 0);
+    assert_eq!(sap.borrow().sessions, 0);
 }
 
 #[test]

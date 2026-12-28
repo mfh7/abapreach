@@ -15,7 +15,7 @@ use crate::operation::runner::{
 use crate::operation::runner_reconcile::settle;
 use crate::operation::runner_route::random_nonce;
 use crate::operation::runner_template::{MSAG_TEMPLATE, OutType, generate_for};
-use crate::runner_protocol::{Nonce, Parsed, RunMode, parse_post_reply};
+use crate::runner_protocol::{Level, Nonce, Parsed, Report, RunMode, RunStatus, parse_post_reply};
 
 const OPERATION: &str = "deploy MSAG";
 
@@ -193,34 +193,92 @@ pub fn msag_result(asked: &[String], end: &RunnerEnd, nonce: &Nonce) -> (Outcome
                         .iter()
                         .map(|line| line.as_str().to_owned())
                         .collect();
+                    let rejected = rejected_before_write(&report, &lines);
+                    let skip = rejected.as_ref().map(|(index, _)| *index);
                     let mut notes = report.warnings.clone();
 
                     notes.extend(
                         report
                             .messages
                             .iter()
-                            .map(|message| format!("W: {}", message.text)),
+                            .enumerate()
+                            .filter(|(index, _)| Some(*index) != skip)
+                            .map(|(_, message)| format!("W: {}", message.text)),
                     );
 
-                    (outcome(asked, Some(report.status.token()), &lines), notes)
+                    match rejected {
+                        Some((_, line)) => (Outcome::NothingWritten { line, code: 1 }, notes),
+                        None => (outcome(asked, Some(report.status.token()), &lines), notes),
+                    }
                 }
                 Parsed::Uncertain { warnings, .. } => (outcome(asked, None, &[]), warnings),
                 Parsed::NotRun(status) => (
-                    unfinished(asked, format!("the classrun reply was HTTP {status}")),
+                    Outcome::NothingWritten {
+                        line: format!("ERROR: the classrun reply was HTTP {status}"),
+                        code: 1,
+                    },
                     Vec::new(),
                 ),
             }
         }
         RunnerEnd::PostUncertain(_) => (outcome(asked, None, &[]), Vec::new()),
-        RunnerEnd::Rejected(text) | RunnerEnd::Stop(text) => {
+        RunnerEnd::Rejected(text) if text.starts_with("runner POST failed") => {
             (unfinished(asked, text.clone()), Vec::new())
         }
-        RunnerEnd::NotStarted(error) => (unfinished(asked, error.to_string()), Vec::new()),
+        RunnerEnd::Rejected(text) => (
+            Outcome::NothingWritten {
+                line: format!("ERROR: {text}"),
+                code: 1,
+            },
+            Vec::new(),
+        ),
+        RunnerEnd::Stop(text) => (
+            Outcome::NothingWritten {
+                line: format!("STOP: {text}"),
+                code: 2,
+            },
+            Vec::new(),
+        ),
+        RunnerEnd::NotStarted(error) => (
+            Outcome::NothingWritten {
+                line: format!("ERROR: {error}"),
+                code: 1,
+            },
+            Vec::new(),
+        ),
         RunnerEnd::Interrupted => (
-            unfinished(asked, "interrupted before the classrun POST".to_owned()),
+            Outcome::NothingWritten {
+                line: "CANCELED: interrupted before the classrun POST; nothing ran".to_owned(),
+                code: 130,
+            },
             Vec::new(),
         ),
     }
+}
+
+fn has_runner_message(lines: &[String]) -> bool {
+    lines.iter().any(|line| {
+        let Some((number, verdict)) = line.split_once(' ') else {
+            return false;
+        };
+
+        number.len() == 3
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && matches!(verdict, "done" | "failed")
+    })
+}
+
+fn rejected_before_write(report: &Report, lines: &[String]) -> Option<(usize, String)> {
+    if report.status != RunStatus::Rejected || has_runner_message(lines) {
+        return None;
+    }
+
+    report
+        .messages
+        .iter()
+        .enumerate()
+        .find(|(_, message)| message.level == Level::Error)
+        .map(|(index, message)| (index, format!("ERROR: {}", message.text)))
 }
 
 fn unfinished(asked: &[String], reason: String) -> Outcome {
