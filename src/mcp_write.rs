@@ -71,6 +71,8 @@ pub const MAX_SUMMARY: usize = 6000;
 const SUMMARY_LINE: usize = 120;
 const SUMMARY_EXCERPT_LINES: usize = 30;
 const SUMMARY_OBJECT_LINES: usize = 60;
+const FOOTPRINT_LINE: &str =
+    "footprint: a temporary class is created in $TMP and removed after the run";
 
 /// The limits of a tool call. `call` is the deadline of the work itself; `elicit` is how long a
 /// human may take to answer, which the deadline does not count.
@@ -128,6 +130,8 @@ pub struct Ticket {
     pub change: Option<Change>,
     /// A delete's objects, with the contents of a group, one line each.
     pub listing: Vec<String>,
+    /// Whether the MSAG simulate's findings send messages through the temporary class.
+    pub runner_footprint: bool,
     /// What run 1 of a DDIC deploy found; set at execution, never stored by a simulation.
     pub ddic: Option<DdicPreview>,
 }
@@ -202,6 +206,7 @@ impl Ticket {
             warning: None,
             change: None,
             listing: Vec::new(),
+            runner_footprint: false,
             ddic: None,
         }
     }
@@ -906,12 +911,14 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
                 pass.plan.changed.len(),
                 pass.plan.deleted.len()
             )];
+            let runner_footprint = !msag_simulate::runner_numbers(&pass.findings).is_empty();
             listing.extend(pass.lines);
 
             Ticket {
                 backend: Some(pass.backend),
                 base: Some(pass.live_hash),
                 listing,
+                runner_footprint,
                 ..ticket
             }
         });
@@ -2286,6 +2293,10 @@ pub fn confirmation_summary_with(
             lines.push(format!("main: {}", sanitize(main, SUMMARY_LINE)));
         }
 
+        if ticket.runner_footprint {
+            lines.push(FOOTPRINT_LINE.to_owned());
+        }
+
         if !ticket.listing.is_empty() {
             lines.extend(
                 ticket
@@ -2305,9 +2316,7 @@ pub fn confirmation_summary_with(
     }
 
     if uses_runner(ticket) {
-        lines.push(
-            "footprint: a temporary class is created in $TMP and removed after the run".to_owned(),
-        );
+        lines.push(FOOTPRINT_LINE.to_owned());
     }
 
     if let Some(preview) = &ticket.ddic {

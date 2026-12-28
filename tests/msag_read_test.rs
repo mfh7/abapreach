@@ -2323,6 +2323,53 @@ fn a_msag_ticket_binds_the_call_and_its_confirmation_lists_the_change() {
         "{summary}"
     );
     assert!(summary.contains(r#"deleted 002: "Gone""#), "{summary}");
+    assert!(!summary.contains("footprint:"), "{summary}");
+}
+
+#[test]
+fn a_msag_confirmation_of_a_runner_deploy_names_the_temporary_class_footprint() {
+    let numbers: Vec<String> = (1..=61).map(|index| format!("{index:03}")).collect();
+    let old_texts: Vec<String> = numbers
+        .iter()
+        .map(|number| format!("old message text {number} {}", "a".repeat(40)))
+        .collect();
+    let new_texts: Vec<String> = numbers
+        .iter()
+        .map(|number| format!("new message text {number} {}", "b".repeat(40)))
+        .collect();
+    let live_messages: String = numbers
+        .iter()
+        .zip(&old_texts)
+        .map(|(number, text)| flagged(number, text, "false"))
+        .collect();
+    let live = reply_xml("ZMSG", "DE", "DE", &live_messages);
+    let rows: Vec<(&str, &str)> = numbers
+        .iter()
+        .map(String::as_str)
+        .zip(new_texts.iter().map(String::as_str))
+        .collect();
+    let source = msag_xml("ZMSG", "DE", &rows);
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.adt(ok(&live));
+    rig.adt_replies(flagged_lookup(&live));
+    let gate = RecordingGate::default();
+    let result = rig.write_with_gate(
+        gate.clone(),
+        "abap_simulate",
+        json!({
+            "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": source,
+            "tr": TR,
+        }),
+    );
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.structured["plan_token"], "tok-1");
+
+    let issued = gate.0.borrow();
+    assert_eq!(issued.len(), 1);
+    let summary = confirmation_summary(&connect(&rig), &issued[0]);
+    let footprint = "footprint: a temporary class is created in $TMP and removed after the run";
+    assert!(summary.contains("... summary truncated"), "{summary}");
+    assert_eq!(summary.matches(footprint).count(), 1, "{summary}");
 }
 
 #[test]
