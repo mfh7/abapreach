@@ -194,10 +194,11 @@ struct Fake {
     script: Script,
     seen: Rc<RefCell<Vec<String>>>,
     opens: (usize, usize),
+    languages: Vec<Option<String>>,
 }
 
 impl Fake {
-    fn session(&mut self, rfc: bool) -> Opened {
+    fn session(&mut self, rfc: bool, connection: &Connection) -> Opened {
         assert!(self.open, "this command opens no connection");
 
         let inner = if rfc {
@@ -205,6 +206,7 @@ impl Fake {
             rfc_session(&self.sap)
         } else {
             self.opens.0 += 1;
+            self.languages.push(connection.http_language.clone());
             http_session(&self.sap)
         };
 
@@ -218,12 +220,12 @@ impl Fake {
 }
 
 impl Factories for Fake {
-    fn adt(&mut self, _: &Connection) -> Opened {
-        self.session(false)
+    fn adt(&mut self, connection: &Connection) -> Opened {
+        self.session(false, connection)
     }
 
-    fn rfc(&mut self, _: &Connection) -> Opened {
-        self.session(true)
+    fn rfc(&mut self, connection: &Connection) -> Opened {
+        self.session(true, connection)
     }
 
     fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
@@ -272,11 +274,30 @@ fn command(args: &[&str], open: bool, script: Script) -> Done {
 
 /// [`command`] with `file` written to the path that `FILE` in `args` stands for.
 fn command_with(args: &[&str], open: bool, script: Script, file: &str) -> Done {
+    command_with_lang(args, open, script, file, None)
+}
+
+fn command_with_lang(
+    args: &[&str],
+    open: bool,
+    script: Script,
+    file: &str,
+    lang: Option<&str>,
+) -> Done {
     let directory = tempfile::tempdir().unwrap();
     let file_path = directory.path().join("pool.xml");
 
     fs::write(&file_path, file).unwrap();
-    let config = r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"}}]}"#;
+    let mut config = r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"}}]}"#.to_owned();
+
+    if let Some(lang) = lang {
+        config = config.replacen(
+            r#""systemId":"DEV""#,
+            &format!(r#""systemId":"DEV","lang":"{lang}""#),
+            1,
+        );
+    }
+
     let path = directory.path().join("connections.json");
 
     fs::write(&path, config).unwrap();
@@ -311,6 +332,7 @@ fn command_with(args: &[&str], open: bool, script: Script, file: &str) -> Done {
         script,
         seen: Rc::default(),
         opens: (0, 0),
+        languages: Vec::new(),
     };
     let exit = run(all, env, &mut fake);
 
@@ -408,6 +430,96 @@ fn a_text_read_writes_the_pool_on_adt_http_and_on_rfc() {
         );
         done.assert_clean();
     }
+}
+
+#[test]
+fn text_pool_runs_log_on_in_the_connection_language() {
+    let read = command_with_lang(
+        &["read", "TEXT", "zprog", "OUT", "--backend", "adt"],
+        true,
+        pool(),
+        POOL_XML,
+        Some("DE"),
+    );
+
+    assert_eq!(read.exit.code, 0, "{}", read.exit.stderr);
+    assert!(read.fake.opens.0 > 0, "no ADT read session opened");
+    assert!(
+        read.fake
+            .languages
+            .iter()
+            .all(|language| language.as_deref() == Some("DE")),
+        "{:?}",
+        read.fake.languages
+    );
+
+    let simulate = command_with_lang(
+        &[
+            "deploy",
+            "TEXT",
+            "zprog",
+            "FILE",
+            "--simulate",
+            "--owner",
+            "PROG",
+        ],
+        true,
+        simulate_reply("SIMULATED_OK", INFO),
+        CHANGED_XML,
+        Some("DE"),
+    );
+
+    assert_eq!(simulate.exit.code, 0, "{}", simulate.exit.stderr);
+    assert!(simulate.fake.opens.0 > 0, "no ADT simulate session opened");
+    assert!(
+        simulate
+            .fake
+            .languages
+            .iter()
+            .all(|language| language.as_deref() == Some("DE")),
+        "{:?}",
+        simulate.fake.languages
+    );
+
+    let create = command_with_lang(
+        &["create", "TEXT", "zprog", "FILE", "--owner", "PROG"],
+        true,
+        created(WRITTEN_HASH, WRITTEN_HASH),
+        CHANGED_XML,
+        Some("DE"),
+    );
+
+    assert_eq!(create.exit.code, 0, "{}", create.exit.stderr);
+    assert!(create.fake.opens.0 > 0, "no ADT create session opened");
+    assert!(
+        create
+            .fake
+            .languages
+            .iter()
+            .all(|language| language.as_deref() == Some("DE")),
+        "{:?}",
+        create.fake.languages
+    );
+
+    let deploy = command_with_lang(
+        &["deploy", "TEXT", "zprog", "FILE", "--owner", "PROG"],
+        true,
+        deploy_replies(written(WRITTEN_HASH, WRITTEN_HASH)),
+        CHANGED_XML,
+        Some("DE"),
+    );
+
+    assert_eq!(deploy.exit.code, 0, "{}", deploy.exit.stderr);
+    assert!(deploy.fake.opens.0 > 0, "no ADT deploy session opened");
+    assert!(
+        deploy
+            .fake
+            .languages
+            .iter()
+            .all(|language| language.as_deref() == Some("DE")),
+        "{:?}",
+        deploy.fake.languages
+    );
 }
 
 #[test]

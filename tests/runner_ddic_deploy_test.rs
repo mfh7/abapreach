@@ -377,6 +377,7 @@ struct Fake {
     adt_down_from: Option<usize>,
     adt_opens: usize,
     rfc_opens: usize,
+    languages: Vec<Option<String>>,
     package: &'static str,
     fail_deletes_at_post: Option<usize>,
 }
@@ -395,8 +396,9 @@ impl Fake {
 }
 
 impl Factories for Fake {
-    fn adt(&mut self, _: &Connection) -> Opened {
+    fn adt(&mut self, connection: &Connection) -> Opened {
         self.adt_opens += 1;
+        self.languages.push(connection.http_language.clone());
 
         if self
             .adt_down_from
@@ -543,6 +545,7 @@ struct Case {
     fail_deletes_at_post: Option<usize>,
     /// The text of the XML file.
     file: String,
+    lang: &'static str,
 }
 
 struct Done {
@@ -551,6 +554,7 @@ struct Done {
     seen: Seen,
     adt_opens: usize,
     rfc_opens: usize,
+    languages: Vec<Option<String>>,
 }
 
 impl Done {
@@ -594,6 +598,7 @@ impl Case {
             package: "$TMP",
             fail_deletes_at_post: None,
             file: xml.replace(text, changed),
+            lang: "EN",
         }
     }
 
@@ -619,6 +624,7 @@ impl Case {
             adt_down_from: self.adt_down_from,
             adt_opens: 0,
             rfc_opens: 0,
+            languages: Vec::new(),
             package: self.package,
             fail_deletes_at_post: self.fail_deletes_at_post,
         }
@@ -641,6 +647,7 @@ impl Case {
             seen,
             adt_opens: fake.adt_opens,
             rfc_opens: fake.rfc_opens,
+            languages: fake.languages,
         }
     }
 
@@ -652,9 +659,14 @@ impl Case {
 
     /// The same run for the given origin: an MCP call words its stops without flags and hashes.
     fn go_as(self, base: Option<&str>, tr: Option<&str>, origin: Origin) -> Done {
+        let lang = self.lang;
+        let mut connection = Connection::test_insecure();
+
+        connection.lang = lang.to_owned();
+
         self.go_via(base, tr, origin, |request, fake, clock| {
             deploy_with(
-                &Connection::test_insecure(),
+                &connection,
                 Some(BackendKind::AdtHttp),
                 request,
                 fake,
@@ -724,6 +736,7 @@ impl Case {
             seen,
             adt_opens: fake.adt_opens,
             rfc_opens: fake.rfc_opens,
+            languages: fake.languages,
         }
     }
 
@@ -1868,6 +1881,27 @@ fn uncertain(after: World, read: Option<String>, lose: Rc<dyn Fn(&str) -> PostRe
 
 fn lost() -> Rc<dyn Fn(&str) -> PostReply> {
     Rc::new(|_| PostReply::Lost)
+}
+
+#[test]
+fn ddic_deploy_logs_on_in_the_connection_language_after_a_lost_reply() {
+    let (_, xml, _, text, changed) = FIXTURES[0];
+    let file = xml.replace(text, changed);
+    let mut case = uncertain(PRESENT, Some(file_hash(&file)), lost());
+
+    case.lang = "DE";
+
+    let done = case.go_virtual(None, None);
+
+    assert_eq!(done.exit.code, 1, "{}", done.exit.stderr);
+    assert!(done.languages.len() > 1, "no fresh session opened");
+    assert!(
+        done.languages
+            .iter()
+            .all(|language| language.as_deref() == Some("DE")),
+        "{:?}",
+        done.languages
+    );
 }
 
 #[test]

@@ -80,9 +80,11 @@ pub fn read(
         return stop(message);
     }
 
+    let routed = connection.with_http_language();
+
     route(
         &format!("read {}", request.kind.token()),
-        connection,
+        &routed,
         explicit,
         factories,
         |selection, open, cancel| {

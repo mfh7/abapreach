@@ -120,9 +120,11 @@ pub fn simulate(
 
     let operation = format!("{} {}", request.simulation.verb(), request.kind.token());
 
+    let routed = connection.with_http_language();
+
     route(
         &operation,
-        connection,
+        &routed,
         explicit,
         factories,
         |selection, open, cancel| {

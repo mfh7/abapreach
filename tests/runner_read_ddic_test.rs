@@ -516,6 +516,7 @@ struct Fake {
     rfc_requests_failure: Option<TransportError>,
     adt_opens: usize,
     rfc_opens: usize,
+    languages: Vec<Option<String>>,
     /// The scripted answer of `rfc_ping`; without one `rfc_ping` panics.
     ping: Option<Result<(), TransportError>>,
     /// The release the stub answers; `758` when unset.
@@ -541,8 +542,9 @@ impl Fake {
 }
 
 impl Factories for Fake {
-    fn adt(&mut self, _: &Connection) -> Opened {
+    fn adt(&mut self, connection: &Connection) -> Opened {
         self.adt_opens += 1;
+        self.languages.push(connection.http_language.clone());
         self.trace.events.borrow_mut().push("adt");
 
         if let Some((path, content)) = &self.write_out_on_adt_open {
@@ -613,7 +615,11 @@ impl Factories for NoTransport {
 }
 
 fn env_in(directory: &Path) -> BTreeMap<String, String> {
-    let config = concat!(
+    env_in_with_lang(directory, None)
+}
+
+fn env_in_with_lang(directory: &Path, lang: Option<&str>) -> BTreeMap<String, String> {
+    let mut config = concat!(
         r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"#,
         r#""rfc":{"ashost":"example.com","sysnr":"00"}},"#,
         r#"{"systemId":"QAS","clients":["100"],"#,
@@ -625,7 +631,16 @@ fn env_in(directory: &Path) -> BTreeMap<String, String> {
         r#"{"systemId":"DEV","id":"DEV_OFF","host":"example.com","port":443,"#,
         r#""clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"},"#,
         r#""policies":{"write":"off"}}]}"#,
-    );
+    )
+    .to_owned();
+
+    if let Some(lang) = lang {
+        config = config.replacen(
+            r#""systemId":"DEV""#,
+            &format!(r#""systemId":"DEV","lang":"{lang}""#),
+            1,
+        );
+    }
 
     fs::write(directory.join("connections.json"), config).unwrap();
 
@@ -682,6 +697,7 @@ struct Case {
     stub_masterlang: Option<&'static str>,
     trace: Rc<Trace>,
     write_out_on_adt_open: Option<&'static str>,
+    lang: Option<&'static str>,
 }
 
 struct Done {
@@ -691,6 +707,7 @@ struct Done {
     out: PathBuf,
     adt_opens: usize,
     rfc_opens: usize,
+    languages: Vec<Option<String>>,
     trace: Rc<Trace>,
 }
 
@@ -736,6 +753,7 @@ impl Case {
             stub_masterlang: None,
             trace: Rc::default(),
             write_out_on_adt_open: None,
+            lang: None,
         }
     }
 
@@ -767,6 +785,7 @@ impl Case {
             rfc_requests_failure: self.rfc_requests_failure,
             adt_opens: 0,
             rfc_opens: 0,
+            languages: Vec::new(),
             ping: self.ping,
             stub_release: self.stub_release,
             stub_masterlang: self.stub_masterlang,
@@ -775,7 +794,11 @@ impl Case {
                 .write_out_on_adt_open
                 .map(|content| (out.clone(), content)),
         };
-        let exit = run(args, env_in(directory.path()), &mut fake);
+        let exit = run(
+            args,
+            env_in_with_lang(directory.path(), self.lang),
+            &mut fake,
+        );
 
         Done {
             exit,
@@ -784,6 +807,7 @@ impl Case {
             out,
             adt_opens: fake.adt_opens,
             rfc_opens: fake.rfc_opens,
+            languages: fake.languages,
             trace,
         }
     }
@@ -869,6 +893,26 @@ fn the_xml_is_written_and_printed_for_each_type_on_adt_http() {
         assert_clean(&done);
         assert_eq!((done.adt_opens > 0, done.rfc_opens), (true, 0), "{kind}");
     }
+}
+
+#[test]
+fn ddic_read_logs_on_in_the_connection_language() {
+    let (_, xml, name, hash) = FIXTURES[0];
+    let mut case = Case::new("DTEL", name, fixture_reply(xml, hash));
+
+    case.lang = Some("DE");
+
+    let done = case.go();
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert!(done.adt_opens > 0, "no ADT session opened");
+    assert!(
+        done.languages
+            .iter()
+            .all(|language| language.as_deref() == Some("DE")),
+        "{:?}",
+        done.languages
+    );
 }
 
 #[test]
@@ -2459,6 +2503,7 @@ fn mcp_read(
         rfc_requests_failure: None,
         adt_opens: 0,
         rfc_opens: 0,
+        languages: Vec::new(),
         ping,
         stub_release: None,
         stub_masterlang: None,

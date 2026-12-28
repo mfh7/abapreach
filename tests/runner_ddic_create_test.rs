@@ -276,6 +276,7 @@ struct Fake {
     adt_down: bool,
     adt_opens: usize,
     rfc_opens: usize,
+    languages: Vec<Option<String>>,
     package: &'static str,
     fail_deletes_at_post: Option<usize>,
 }
@@ -294,8 +295,9 @@ impl Fake {
 }
 
 impl Factories for Fake {
-    fn adt(&mut self, _: &Connection) -> Opened {
+    fn adt(&mut self, connection: &Connection) -> Opened {
         self.adt_opens += 1;
+        self.languages.push(connection.http_language.clone());
 
         if self.adt_down {
             return Err(TransportError::PreSendConnectivity("no route".to_owned()));
@@ -443,6 +445,7 @@ struct Case {
     fail_deletes_at_post: Option<usize>,
     /// The text of the XML file.
     file: String,
+    lang: &'static str,
 }
 
 struct Done {
@@ -451,6 +454,7 @@ struct Done {
     seen: Seen,
     adt_opens: usize,
     rfc_opens: usize,
+    languages: Vec<Option<String>>,
 }
 
 impl Done {
@@ -495,6 +499,7 @@ impl Case {
             package: "$TMP",
             fail_deletes_at_post: None,
             file: xml.to_owned(),
+            lang: "EN",
         }
     }
 
@@ -520,6 +525,7 @@ impl Case {
             adt_down: self.adt_down,
             adt_opens: 0,
             rfc_opens: 0,
+            languages: Vec::new(),
             package: self.package,
             fail_deletes_at_post: self.fail_deletes_at_post,
         }
@@ -542,6 +548,7 @@ impl Case {
             seen,
             adt_opens: fake.adt_opens,
             rfc_opens: fake.rfc_opens,
+            languages: fake.languages,
         }
     }
 
@@ -562,8 +569,12 @@ impl Case {
         let mut clock = FakeClock {
             now: Rc::new(Cell::new(Duration::ZERO)),
         };
+        let mut connection = Connection::test_insecure();
+
+        connection.lang = self.lang.to_owned();
+
         let exit = create_with(
-            &Connection::test_insecure(),
+            &connection,
             Some(BackendKind::AdtHttp),
             &request,
             &mut fake,
@@ -577,6 +588,7 @@ impl Case {
             seen,
             adt_opens: fake.adt_opens,
             rfc_opens: fake.rfc_opens,
+            languages: fake.languages,
         }
     }
 
@@ -1199,6 +1211,25 @@ fn a_lost_create_reply_is_settled_from_the_evidence_and_never_resent() {
         assert_eq!(done.modes(), ["CREATE"], "{line}");
         assert_clean(&done);
     }
+}
+
+#[test]
+fn ddic_create_logs_on_in_the_connection_language_after_a_lost_reply() {
+    let mut case = uncertain(PRESENT, false, lost());
+
+    case.lang = "DE";
+
+    let done = case.go_virtual();
+
+    assert_eq!(done.exit.code, 1, "{}", done.exit.stderr);
+    assert!(done.languages.len() > 1, "no fresh session opened");
+    assert!(
+        done.languages
+            .iter()
+            .all(|language| language.as_deref() == Some("DE")),
+        "{:?}",
+        done.languages
+    );
 }
 
 #[test]

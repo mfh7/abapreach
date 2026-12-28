@@ -140,6 +140,15 @@ impl Connection {
             .map_or(&self.id, |(prefix, _)| prefix)
     }
 
+    /// A copy whose ADT HTTP sessions log on in the connection language.
+    pub fn with_http_language(&self) -> Connection {
+        let mut connection = self.clone();
+
+        connection.http_language = Some(self.lang.clone());
+
+        connection
+    }
+
     /// Values that must never be printed: the password and the route, including its sensitive
     /// fragments when an RFC library reports only part of a route. A fragment that equals a
     /// configured server host (`adt.host`, `rfc.ashost`; ASCII case-insensitive) is left out:

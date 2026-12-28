@@ -192,9 +192,11 @@ pub fn deploy_gated_with(
 
     let operation = format!("deploy {}", request.kind.token());
 
+    let routed = connection.with_http_language();
+
     route(
         &operation,
-        connection,
+        &routed,
         explicit,
         factories,
         |selection, open, cancel| {

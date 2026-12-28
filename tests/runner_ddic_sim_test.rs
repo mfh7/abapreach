@@ -302,6 +302,7 @@ struct Fake {
     adt_down: bool,
     adt_opens: usize,
     rfc_opens: usize,
+    languages: Vec<Option<String>>,
 }
 
 impl Fake {
@@ -316,8 +317,9 @@ impl Fake {
 }
 
 impl Factories for Fake {
-    fn adt(&mut self, _: &Connection) -> Opened {
+    fn adt(&mut self, connection: &Connection) -> Opened {
         self.adt_opens += 1;
+        self.languages.push(connection.http_language.clone());
 
         if self.adt_down {
             return Err(TransportError::PreSendConnectivity("no route".to_owned()));
@@ -367,13 +369,26 @@ impl Factories for NoTransport {
 }
 
 fn env_in(directory: &Path) -> BTreeMap<String, String> {
-    let config = concat!(
+    env_in_with_lang(directory, None)
+}
+
+fn env_in_with_lang(directory: &Path, lang: Option<&str>) -> BTreeMap<String, String> {
+    let mut config = concat!(
         r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"#,
         r#""rfc":{"ashost":"example.com","sysnr":"00"}},"#,
         r#"{"systemId":"QAS","clients":["100"],"#,
         r#""rfc":{"ashost":"example.com","sysnr":"02"}},"#,
         r#"{"systemId":"ADO","host":"example.com","port":443,"clients":["100"]}]}"#,
-    );
+    )
+    .to_owned();
+
+    if let Some(lang) = lang {
+        config = config.replacen(
+            r#""systemId":"DEV""#,
+            &format!(r#""systemId":"DEV","lang":"{lang}""#),
+            1,
+        );
+    }
 
     fs::write(directory.join("connections.json"), config).unwrap();
 
@@ -428,6 +443,7 @@ struct Case {
     cancel: CancelFlag,
     /// The text of the XML file.
     file: String,
+    lang: Option<&'static str>,
 }
 
 struct Done {
@@ -436,6 +452,7 @@ struct Done {
     seen: Seen,
     adt_opens: usize,
     rfc_opens: usize,
+    languages: Vec<Option<String>>,
 }
 
 impl Done {
@@ -492,6 +509,7 @@ impl Case {
             adt_down: false,
             cancel: CancelFlag::new(),
             file,
+            lang: None,
         }
     }
 
@@ -524,8 +542,13 @@ impl Case {
             adt_down: self.adt_down,
             adt_opens: 0,
             rfc_opens: 0,
+            languages: Vec::new(),
         };
-        let exit = run(args, env_in(directory.path()), &mut fake);
+        let exit = run(
+            args,
+            env_in_with_lang(directory.path(), self.lang),
+            &mut fake,
+        );
 
         Done {
             exit,
@@ -533,6 +556,7 @@ impl Case {
             seen,
             adt_opens: fake.adt_opens,
             rfc_opens: fake.rfc_opens,
+            languages: fake.languages,
         }
     }
 
@@ -643,6 +667,26 @@ fn a_deploy_simulate_prints_the_diff_the_hash_the_verdict_the_guards_and_the_sta
         ]
     );
     assert_eq!(name, "ZDTEL");
+}
+
+#[test]
+fn ddic_simulate_logs_on_in_the_connection_language() {
+    let (_, xml, name, ..) = FIXTURES[0];
+    let mut case = Case::deploy(0, deploy_reply(xml, passing(name), "SIMULATED_OK"));
+
+    case.lang = Some("DE");
+
+    let done = case.go();
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert!(done.adt_opens > 0, "no ADT session opened");
+    assert!(
+        done.languages
+            .iter()
+            .all(|language| language.as_deref() == Some("DE")),
+        "{:?}",
+        done.languages
+    );
 }
 
 #[test]
