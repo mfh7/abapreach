@@ -144,6 +144,16 @@ fn every_post_in_src() -> Vec<(&'static str, Request, bool)> {
             post("/sap/bc/adt/abapunit/testruns"),
             true,
         ),
+        (
+            "atc worklists",
+            post("/sap/bc/adt/atc/worklists?checkVariant=DEFAULT"),
+            true,
+        ),
+        (
+            "atc runs",
+            post("/sap/bc/adt/atc/runs?worklistId=0123456789ABCDEF0123456789abcdef"),
+            true,
+        ),
         ("msag LOCK", lock("/sap/bc/adt/messageclass/zmsag"), false),
         (
             "msag UNLOCK",

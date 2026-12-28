@@ -36,6 +36,11 @@ const PROGRAMS: &str = "/sap/bc/adt/programs/programs";
 const PROGRAM_INCLUDES: &str = "/sap/bc/adt/programs/includes";
 const PROGRAM_VALIDATION: &str = "/sap/bc/adt/programs/validation";
 const MESSAGE_CLASS: &str = "/sap/bc/adt/messageclass";
+const ATC_CUSTOMIZING: &str = "/sap/bc/adt/atc/customizing";
+const ATC_WORKLISTS: &str = "/sap/bc/adt/atc/worklists";
+const ATC_RUNS: &str = "/sap/bc/adt/atc/runs";
+/// The most object references one ATC run may carry.
+const ATC_MAX_OBJECTS: usize = 100;
 /// The CTS transport request collection; only `DELETE <collection>/<request>` is admitted.
 const TRANSPORT_REQUESTS: &str = "/sap/bc/adt/cts/transportrequests";
 /// The `context` of an include request: the encoded URI prefix of a main program or a plain
@@ -133,6 +138,7 @@ impl Admission {
                 is_read(uri, path, query)
                     || is_system_information(request)
                     || is_message_class_read(request, path, query)
+                    || is_atc_read(request, path, query)
             }
             "DELETE" => request.body.is_empty() && is_delete(path, query),
             "PUT" => {
@@ -858,6 +864,31 @@ fn message_class_name(path: &str) -> Option<&str> {
         .filter(|name| is_name(name, false) && name.len() <= 20)
 }
 
+/// `GET /sap/bc/adt/atc/customizing` with no query and an empty body, or
+/// `GET /sap/bc/adt/atc/worklists/<id>?includeExemptedFindings=false` with an empty body.
+fn is_atc_read(request: &Request, path: &str, query: Option<&str>) -> bool {
+    if !request.body.is_empty() {
+        return false;
+    }
+
+    if path == ATC_CUSTOMIZING {
+        return query.is_none();
+    }
+
+    atc_worklist_id(path).is_some() && query == Some("includeExemptedFindings=false")
+}
+
+/// A worklist id is exactly 32 ASCII letters or digits.
+fn is_worklist_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn atc_worklist_id(path: &str) -> Option<&str> {
+    path.strip_prefix(ATC_WORKLISTS)?
+        .strip_prefix('/')
+        .filter(|id| is_worklist_id(id))
+}
+
 /// `POST /sap/bc/adt/messageclass/<name>` with the LOCK or UNLOCK query and an empty body.
 fn is_message_class_post(request: &Request, path: &str, query: Option<&str>) -> bool {
     let Some(query) = query else {
@@ -900,6 +931,61 @@ fn is_inactive_user(query: &str) -> bool {
     query.strip_prefix("USERNAME=").is_some_and(|user| {
         user == "*" || (!user.is_empty() && user.len() <= MAX_USER && is_encoded(user))
     })
+}
+
+/// `POST /sap/bc/adt/atc/worklists?checkVariant=<name>`: the variant is 1 to 30 ASCII letters,
+/// digits, `_` or `/`.
+fn is_check_variant(query: &str) -> bool {
+    query.strip_prefix("checkVariant=").is_some_and(|name| {
+        !name.is_empty()
+            && name.len() <= 30
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'/'))
+    })
+}
+
+/// The `POST /sap/bc/adt/atc/runs` body: the exact text `run_request` writes, with 1 to
+/// `ATC_MAX_OBJECTS` testable object references that carry no query marker. Every other byte is
+/// refused.
+fn is_atc_run_body(body: &[u8]) -> bool {
+    const START: &str = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<atc:run maximumVerdicts="10000" xmlns:atc="http://www.sap.com/adt/atc">"#,
+        r#"<objectSets xmlns:adtcore="http://www.sap.com/adt/core">"#,
+        r#"<objectSet kind="inclusive"><adtcore:objectReferences>"#,
+    );
+    const REFERENCE_PREFIX: &str = r#"<adtcore:objectReference adtcore:uri=""#;
+    const REFERENCE_SUFFIX: &str = r#""/>"#;
+    const END: &str = "</adtcore:objectReferences></objectSet></objectSets></atc:run>";
+
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let Some(mut rest) = text.strip_prefix(START) else {
+        return false;
+    };
+    let mut references = 0;
+
+    while let Some(after_prefix) = rest.strip_prefix(REFERENCE_PREFIX) {
+        let Some((uri, after_reference)) = after_prefix.split_once(REFERENCE_SUFFIX) else {
+            return false;
+        };
+
+        if has_query_marker(uri) || !is_testable_object(uri) {
+            return false;
+        }
+
+        references += 1;
+
+        if references > ATC_MAX_OBJECTS {
+            return false;
+        }
+
+        rest = after_reference;
+    }
+
+    references >= 1 && rest == END
 }
 
 /// The ABAP Unit run configuration the `aunit` command sends: no other element, no text, no
@@ -1107,6 +1193,18 @@ fn is_post(request: &Request, uri: &str, path: &str, query: Option<&str>) -> boo
 
     if uri == TESTRUNS {
         return has_content_type(request, "application/xml") && is_aunit_body(&request.body);
+    }
+
+    if path == ATC_WORKLISTS {
+        return request.body.is_empty() && query.is_some_and(is_check_variant);
+    }
+
+    if path == ATC_RUNS {
+        return has_content_type(request, "application/xml")
+            && query
+                .and_then(|query| query.strip_prefix("worklistId="))
+                .is_some_and(is_worklist_id)
+            && is_atc_run_body(&request.body);
     }
 
     if path == DATA_PREVIEW {
