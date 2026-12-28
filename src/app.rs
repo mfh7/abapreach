@@ -953,7 +953,9 @@ fn connection_id(command: &Command) -> Option<&str> {
         | Command::Doctor { conn }
         | Command::Ping { conn, .. } => Some(conn),
         Command::Job { action } => match action {
-            JobCommand::Submit { conn, .. } => Some(conn),
+            JobCommand::Submit { conn, .. }
+            | JobCommand::Status { conn, .. }
+            | JobCommand::Log { conn, .. } => Some(conn),
         },
         Command::Mcp => None,
     }
@@ -2390,6 +2392,24 @@ fn execute(
                 plan.as_deref(),
                 factories,
                 confirmer,
+            ),
+            JobCommand::Status {
+                jobname, jobcount, ..
+            } => job::read_job(
+                connection,
+                job::JobRead::Status,
+                &jobname,
+                &jobcount,
+                factories,
+            ),
+            JobCommand::Log {
+                jobname, jobcount, ..
+            } => job::read_job(
+                connection,
+                job::JobRead::Log,
+                &jobname,
+                &jobcount,
+                factories,
             ),
         },
         Command::Status {

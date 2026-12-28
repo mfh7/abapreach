@@ -1,0 +1,11 @@
+Prints the status of a background job of the logon user
+
+Usage: abapreach job status --conn <CONN> <JOBNAME> <JOBCOUNT>
+
+Arguments:
+  <JOBNAME>   
+  <JOBCOUNT>  
+
+Options:
+      --conn <CONN>  
+  -h, --help         Print help

@@ -711,6 +711,30 @@ fn a_job_of_another_user_is_refused_before_status_or_log_is_read() {
         "REJECTED: job ZJOB 12345678 was not scheduled by SAPUSER",
     );
     assert_eq!(function_names(&api), OWN_JOB_CALLS);
+    let refused = |is_status: bool, user: &str, head: Vec<(String, TypedValue)>, expected: &str| {
+        let mut api = FakeApi::new(vec![logon_ok(), head_ok(head), logoff_ok()]);
+        let exit = if is_status {
+            status(&mut api, user, &id)
+        } else {
+            log(&mut api, user, &id)
+        };
+        assert_failed(exit, expected);
+        assert_eq!(function_names(&api), OWN_JOB_CALLS);
+    };
+    for is_status in [true, false] {
+        refused(
+            is_status,
+            "",
+            vec![text("SDLUNAME", "")],
+            "REJECTED: job ZJOB 12345678 was not scheduled by ",
+        );
+        refused(
+            is_status,
+            "sapuser",
+            vec![text("SDLUNAME", "")],
+            "REJECTED: job ZJOB 12345678 was not scheduled by SAPUSER",
+        );
+    }
     let mut api = FakeApi::new(vec![
         logon_ok(),
         Err(TransportError::PostSendUncertain("timeout".to_owned())),
@@ -806,6 +830,18 @@ fn status_prints_the_code_and_only_the_times_that_are_set() {
     assert_failed(exit, "ERROR: BAPI_XBP_JOB_STATUS_GET: no STATUS");
     assert_eq!(api.calls.len(), 4);
     assert_eq!(api.calls[3].function, "BAPI_XMI_LOGOFF");
+    for code in ["", " "] {
+        let mut api = FakeApi::new(vec![
+            logon_ok(),
+            own_head(&[]),
+            status_ok(code),
+            logoff_ok(),
+        ]);
+        let exit = status(&mut api, "sapuser", &id);
+        assert_failed(exit, "ERROR: BAPI_XBP_JOB_STATUS_GET: no STATUS");
+        assert_eq!(api.calls.len(), 4, "{code:?}");
+        assert_eq!(api.calls[3].function, "BAPI_XMI_LOGOFF", "{code:?}");
+    }
 }
 
 #[test]

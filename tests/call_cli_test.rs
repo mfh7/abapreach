@@ -757,6 +757,210 @@ fn job_submit_is_refused_before_any_connection_without_rfc_or_with_run_off() {
     assert!(!plan.exists());
 }
 
+#[test]
+fn job_status_and_log_read_over_one_logon_without_plan_or_question() {
+    let api = FakeApi::with_call(
+        Ok(None),
+        sequence(vec![
+            pass_reply(),
+            typed_outputs(vec![
+                (
+                    "JOB_HEAD".to_owned(),
+                    TypedValue::Structure(vec![text("SDLUNAME", "USER")]),
+                ),
+                ok_return(),
+            ]),
+            typed_outputs(vec![text("STATUS", "F"), ok_return()]),
+            pass_reply(),
+        ]),
+    );
+    let mut fake = Fake::new(Some(vec![client("C")]), Some(api.clone()));
+    let confirmer = FakeConfirmer::new(false, false);
+    let exit = run_args_with_confirmer(
+        &["job", "status", "ZJOB", "12345678", "--conn", "DEV_100"],
+        &mut fake,
+        &confirmer,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "STATUS ZJOB 12345678 F finished");
+    assert_eq!(exit.stderr, "");
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    let state = api.0.borrow();
+    let functions: Vec<&str> = state
+        .sent
+        .iter()
+        .map(|call| call.function.as_str())
+        .collect();
+    assert_eq!(
+        functions,
+        [
+            "BAPI_XMI_LOGON",
+            "BAPI_XBP_JOB_DEFINITION_GET",
+            "BAPI_XBP_JOB_STATUS_GET",
+            "BAPI_XMI_LOGOFF",
+        ]
+    );
+    assert_eq!(
+        call_input(&state.sent[1], "EXTERNAL_USER_NAME"),
+        Some(&TypedValue::Text("USER".to_owned()))
+    );
+    drop(state);
+    assert!(confirmer.prompts().is_empty());
+
+    let api = FakeApi::with_call(
+        Ok(None),
+        sequence(vec![
+            pass_reply(),
+            typed_outputs(vec![
+                (
+                    "JOB_HEAD".to_owned(),
+                    TypedValue::Structure(vec![text("SDLUNAME", "USER")]),
+                ),
+                ok_return(),
+            ]),
+            typed_outputs(vec![
+                (
+                    "JOB_PROTOCOL".to_owned(),
+                    TypedValue::Table(vec![vec![
+                        text("ENTERDATE", "20261228"),
+                        text("ENTERTIME", "101501"),
+                        text("MSGID", "00"),
+                        text("MSGNO", "516"),
+                        text("TEXT", "Job started secret-pw"),
+                    ]]),
+                ),
+                ok_return(),
+            ]),
+            pass_reply(),
+        ]),
+    );
+    let mut fake = Fake::new(Some(vec![client("C")]), Some(api.clone()));
+    fake.close_failure = Some(TransportError::Protocol("gone".to_owned()));
+    let confirmer = FakeConfirmer::new(false, false);
+    let exit = run_args_with_confirmer(
+        &["job", "log", "ZJOB", "12345678", "--conn", "WRITEOFF_100"],
+        &mut fake,
+        &confirmer,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "20261228 101501 00 516 Job started ***");
+    assert_eq!(exit.stderr, CLOSE_NOTE);
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert!(confirmer.prompts().is_empty());
+}
+
+#[test]
+fn job_reads_are_refused_with_run_off_or_on_a_productive_client() {
+    for action in ["status", "log"] {
+        for (count, conn, library_error, stderr) in [
+            (
+                "1234567",
+                "OFF_100",
+                false,
+                "STOP: job count must be 8 digits",
+            ),
+            (
+                "12345678",
+                "OFFNORFC_100",
+                false,
+                "STOP: run is off for OFFNORFC_100 (policy run)",
+            ),
+            (
+                "12345678",
+                "NORFC_100",
+                false,
+                "STOP: job needs an RFC connection; connection NORFC_100 has none",
+            ),
+            (
+                "12345678",
+                "DEV_100",
+                true,
+                "STOP: job needs the SAP RFC library: libsapnwrfc.so not found",
+            ),
+        ] {
+            let mut fake = Fake::new(None, None);
+            if library_error {
+                fake.library = Err("libsapnwrfc.so not found".to_owned());
+            }
+            let exit = run_args(&["job", action, "ZJOB", count, "--conn", conn], &mut fake);
+
+            assert_eq!(
+                (exit.code, exit.stdout.as_str()),
+                (2, ""),
+                "{action} {conn}"
+            );
+            assert_eq!(exit.stderr, stderr, "{action} {conn}");
+            assert_eq!(fake.counts[1], 0, "{action} {conn}");
+            assert_eq!(fake.counts[3], 0, "{action} {conn}");
+        }
+
+        let mut fake = Fake::new(Some(vec![client("P")]), None);
+        fake.close_failure = Some(TransportError::Protocol("gone".to_owned()));
+        let exit = run_args(
+            &["job", action, "ZJOB", "12345678", "--conn", "DEV_100"],
+            &mut fake,
+        );
+
+        assert_eq!(exit.code, 1, "{action}: {}", exit.stderr);
+        assert_eq!(exit.stdout, "", "{action}");
+        assert_eq!(
+            exit.stderr,
+            format!(
+                "REJECTED: client 100 is productive (T000 CCCATEGORY P); nothing was sent\n{CLOSE_NOTE}"
+            ),
+            "{action}"
+        );
+        assert_eq!(fake.counts, [0, 1, 1, 0], "{action}");
+
+        let mut fake = Fake::new(None, None);
+        fake.open_failure = Some(TransportError::PreSendConnectivity("no route".to_owned()));
+        let exit = run_args(
+            &["job", action, "ZJOB", "12345678", "--conn", "DEV_100"],
+            &mut fake,
+        );
+
+        assert_eq!(exit.code, 1, "{action}: {}", exit.stderr);
+        assert_eq!(exit.stdout, "", "{action}");
+        assert_eq!(
+            exit.stderr, "ERROR: pre-send connectivity failure: no route",
+            "{action}"
+        );
+        assert_eq!(fake.counts, [0, 1, 1, 0], "{action}");
+
+        let mut fake = Fake::new(Some(vec![Ok(Response::text(500, ""))]), None);
+        let exit = run_args(
+            &["job", action, "ZJOB", "12345678", "--conn", "DEV_100"],
+            &mut fake,
+        );
+
+        assert_eq!(exit.code, 1, "{action}: {}", exit.stderr);
+        assert_eq!(exit.stdout, "", "{action}");
+        assert_eq!(
+            exit.stderr,
+            "REJECTED: cannot read the client role of 100 from T000 (HTTP 500); nothing was sent",
+            "{action}"
+        );
+        assert_eq!(fake.counts, [0, 1, 1, 0], "{action}");
+
+        let mut fake = Fake::new(Some(vec![client("C")]), None);
+        fake.function_failure = Some(TransportError::PreSendConnectivity("no route".to_owned()));
+        let exit = run_args(
+            &["job", action, "ZJOB", "12345678", "--conn", "DEV_100"],
+            &mut fake,
+        );
+
+        assert_eq!(exit.code, 1, "{action}: {}", exit.stderr);
+        assert_eq!(exit.stdout, "", "{action}");
+        assert_eq!(
+            exit.stderr, "ERROR: pre-send connectivity failure: no route",
+            "{action}"
+        );
+        assert_eq!(fake.counts, [0, 1, 1, 1], "{action}");
+    }
+}
+
 fn save_job_plan(directory: &tempfile::TempDir, file: &str, plan: &JobPlan) -> std::path::PathBuf {
     let path = directory.path().join(file);
     plan.save(&path).unwrap();

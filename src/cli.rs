@@ -743,6 +743,24 @@ pub enum JobCommand {
         #[arg(long)]
         conn: String,
     },
+
+    /// Prints the status of a background job of the logon user
+    Status {
+        jobname: String,
+        jobcount: String,
+
+        #[arg(long)]
+        conn: String,
+    },
+
+    /// Prints the job log of a background job of the logon user
+    Log {
+        jobname: String,
+        jobcount: String,
+
+        #[arg(long)]
+        conn: String,
+    },
 }
 
 /// What `run` executes.

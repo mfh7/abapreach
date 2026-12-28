@@ -1,8 +1,10 @@
-//! Opens and submits a background job through the XBP function modules. `open_job` returns the
-//! `JOBCOUNT` and leaves the XMI session open for the caller; a failed open sends
+//! Opens, submits and reads a background job through the XBP function modules. `open_job` returns
+//! the `JOBCOUNT` and leaves the XMI session open for the caller; a failed open sends
 //! `BAPI_XMI_LOGOFF` when the logon succeeded and no transport error happened. `submit` reads the
 //! selection screen when it has parameters, refuses an unknown name and takes each `KIND` from
-//! that read, then adds one ABAP step, closes the job and starts it as soon as possible.
+//! that read, then adds one ABAP step, closes the job and starts it as soon as possible. `status`
+//! and `log` check the owner by `BAPI_XBP_JOB_DEFINITION_GET`, then read the state by
+//! `BAPI_XBP_JOB_STATUS_GET` or the log by `BAPI_XBP_JOB_JOBLOG_READ`.
 
 use crate::app::{Exit, Factories, append_note, end_session, stop};
 use crate::backend::BackendKind;
@@ -637,8 +639,6 @@ fn maybe_opened_exit(api: &mut dyn FunctionApi, jobname: &str, why: String) -> E
     exit
 }
 
-/// Opens a background job for `user` and returns its `JOBCOUNT`. The XMI session stays open for
-/// the caller; on failure the finished `Exit` already sent the logoff where the rules ask for it.
 enum LogonReply {
     Pass,
     Refused(String),
@@ -806,8 +806,9 @@ fn check_owner(
         _ => Vec::new(),
     };
     let expected = user.to_uppercase();
-    let owner = field_text(&head, "SDLUNAME").map(|name| name.trim_end_matches(' '));
-    if owner != Some(expected.as_str()) {
+    let owner = field_text(&head, "SDLUNAME").map(|name| name.trim());
+    let blank = user.trim().is_empty() || owner.is_none() || owner == Some("");
+    if blank || owner != Some(expected.as_str()) {
         return Err(finished(api, owner_refused_exit(id, user), None, true));
     }
     Ok(head)
@@ -879,10 +880,12 @@ pub fn status(api: &mut dyn FunctionApi, user: &str, id: &JobId) -> Exit {
         Err(error) => return plain_error_exit(&error.to_string()),
     };
     let exit = match returned(JOB_STATUS_GET, &reply.outputs) {
-        Reply::Pass => match field_text(&reply.outputs, "STATUS") {
-            Some(code) => status_exit(id, code, &head),
-            None => plain_error_exit(&format!("{JOB_STATUS_GET}: no STATUS")),
-        },
+        Reply::Pass => {
+            match field_text(&reply.outputs, "STATUS").filter(|code| !code.trim().is_empty()) {
+                Some(code) => status_exit(id, code, &head),
+                None => plain_error_exit(&format!("{JOB_STATUS_GET}: no STATUS")),
+            }
+        }
         Reply::Refused(why) => job_refused_exit(id, JOB_STATUS_GET, &why),
         Reply::NoReturn => plain_error_exit(&format!("{JOB_STATUS_GET}: no RETURN")),
     };
@@ -943,6 +946,61 @@ pub fn log(api: &mut dyn FunctionApi, user: &str, id: &JobId) -> Exit {
         Reply::NoReturn => plain_error_exit(&format!("{JOB_JOBLOG_READ}: no RETURN")),
     };
     finished(api, exit, None, true)
+}
+
+/// What `job` reads: the status or the log of a background job.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobRead {
+    Status,
+    Log,
+}
+
+/// Runs the preconditions of `job status` and `job log`: the job identifier, the run policy, the
+/// RFC connection and the RFC library, then the client role on one RFC session and the read over
+/// one function layer as the logon user of the same authenticated connection.
+pub fn read_job(
+    connection: &Connection,
+    read: JobRead,
+    jobname: &str,
+    jobcount: &str,
+    factories: &mut dyn Factories,
+) -> Exit {
+    let id = match job_id(jobname, jobcount) {
+        Ok(id) => id,
+        Err(message) => return stop(printable(&message)),
+    };
+    if connection.policies.run == RunPolicy::Off {
+        return stop(format!("run is off for {} (policy run)", connection.id));
+    }
+    if connection.rfc.is_none() {
+        return stop(format!(
+            "job needs an RFC connection; connection {} has none",
+            connection.id
+        ));
+    }
+    if let Err(reason) = factories.rfc_library(connection) {
+        return stop(format!("job needs the SAP RFC library: {reason}"));
+    }
+
+    let mut transport = match factories.rfc(connection) {
+        Ok(transport) => transport,
+        Err(error) => return plain_error_exit(&error.to_string()),
+    };
+    let checked = check_client(&mut *transport, &connection.client);
+    let note = end_session(&mut *transport);
+    if let Err(reason) = checked {
+        return with_note(stop_exit(reason), note);
+    }
+
+    let mut api = match factories.function_api(connection) {
+        Ok(api) => api,
+        Err(error) => return with_note(plain_error_exit(&error.to_string()), note),
+    };
+    let exit = match read {
+        JobRead::Status => status(&mut *api, &connection.user, &id),
+        JobRead::Log => log(&mut *api, &connection.user, &id),
+    };
+    with_note(exit, note)
 }
 
 fn not_started(jobname: &str, count: &str, why: &str) -> String {

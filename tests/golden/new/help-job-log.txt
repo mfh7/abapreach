@@ -1,0 +1,11 @@
+Prints the job log of a background job of the logon user
+
+Usage: abapreach job log --conn <CONN> <JOBNAME> <JOBCOUNT>
+
+Arguments:
+  <JOBNAME>   
+  <JOBCOUNT>  
+
+Options:
+      --conn <CONN>  
+  -h, --help         Print help
