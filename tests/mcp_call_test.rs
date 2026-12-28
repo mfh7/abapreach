@@ -29,6 +29,9 @@ use std::time::Duration;
 type Reply = Result<Response, TransportError>;
 
 const PASSWORD: &str = "secret-pw";
+const CLOSE_FIRST: &str = "W: session close failed: protocol error: first";
+const CLOSE_SECOND: &str = "W: session close failed: protocol error: second";
+const CANCELED: &str = "CANCELED: the request was cancelled before anything was sent";
 const DESCRIPTION: &str =
     "IMPORTING IV_TEXT CHAR 5 characters required\nEXPORTING EV_COUNT INT4 4 bytes";
 const SOURCE: &str = "FUNCTION ztest.\n* comment\nENDFUNCTION.\n";
@@ -123,15 +126,22 @@ impl FunctionApi for FakeApi {
     }
 }
 
-struct Shared(Rc<RefCell<ScriptedTransport>>);
+struct Shared {
+    session: Rc<RefCell<ScriptedTransport>>,
+    close_failure: Option<TransportError>,
+}
 
 impl SadtTransport for Shared {
     fn request(&mut self, request: Request) -> Reply {
-        self.0.borrow_mut().request(request)
+        self.session.borrow_mut().request(request)
     }
 
     fn close(&mut self) -> Result<(), TransportError> {
-        self.0.borrow_mut().close()
+        let _ = self.session.borrow_mut().close();
+        match &self.close_failure {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -143,6 +153,7 @@ struct Fake {
     libraries: usize,
     apis: usize,
     rfc_sessions: Vec<Rc<RefCell<ScriptedTransport>>>,
+    close_failures: VecDeque<TransportError>,
 }
 
 impl Fake {
@@ -167,6 +178,7 @@ impl Fake {
             libraries: 0,
             apis: 0,
             rfc_sessions: Vec::new(),
+            close_failures: VecDeque::new(),
         }
     }
 
@@ -185,8 +197,12 @@ impl Factories for Fake {
         let replies = self.rfc_replies.pop_front().expect("unexpected RFC open");
         let script = Rc::new(RefCell::new(ScriptedTransport::replies(replies)));
         self.rfc_sessions.push(Rc::clone(&script));
+        let close_failure = self.close_failures.pop_front();
 
-        Ok(Box::new(Shared(script)))
+        Ok(Box::new(Shared {
+            session: script,
+            close_failure,
+        }))
     }
 
     fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
@@ -338,6 +354,7 @@ struct Human {
     forms: Vec<Form>,
     timeouts: Vec<Duration>,
     cancel: CancelFlag,
+    cancel_on_answer: bool,
 }
 
 impl Human {
@@ -348,6 +365,7 @@ impl Human {
             forms: Vec::new(),
             timeouts: Vec::new(),
             cancel: CancelFlag::new(),
+            cancel_on_answer: false,
         }
     }
 
@@ -363,6 +381,12 @@ impl Human {
             can_elicit: false,
             ..Self::typing("ZTEST")
         }
+    }
+
+    fn cancelling_on_answer(mut self) -> Self {
+        self.cancel_on_answer = true;
+
+        self
     }
 }
 
@@ -383,6 +407,9 @@ impl Session for Human {
     ) -> Answer {
         self.forms.push(form.clone());
         self.timeouts.push(timeout);
+        if self.cancel_on_answer {
+            self.cancel.set();
+        }
 
         self.answer.clone()
     }
@@ -463,6 +490,22 @@ fn job_ok(outputs: Vec<(String, TypedValue)>) -> Result<TypedResult, TransportEr
 
 fn job_return_ok() -> Result<TypedResult, TransportError> {
     job_ok(vec![("RETURN".to_owned(), job_return("S", "", "000", ""))])
+}
+
+fn job_open_ok() -> Result<TypedResult, TransportError> {
+    job_ok(vec![
+        job_text("JOBCOUNT", "12345678"),
+        ("RETURN".to_owned(), job_return("S", "", "000", "")),
+    ])
+}
+
+fn job_add_step_ok(params: bool) -> Result<TypedResult, TransportError> {
+    let mut outputs = vec![job_text("STEP_NUMBER", "1")];
+    if params {
+        outputs.push(job_text("TEMP_VARIANT", "TMPVAR1"));
+    }
+    outputs.push(("RETURN".to_owned(), job_return("S", "", "000", "")));
+    job_ok(outputs)
 }
 
 fn job_head_ok() -> Result<TypedResult, TransportError> {
@@ -1051,13 +1094,21 @@ fn abap_job_submit_reads_the_facts_again_after_the_yes() {
         reply("REPORT zreport.\n* changed\n".to_owned()),
         trdir(Some("1")),
     ]);
+    rig.fake
+        .close_failures
+        .push_back(TransportError::Protocol("first".to_owned()));
+    rig.fake
+        .close_failures
+        .push_back(TransportError::Protocol("second".to_owned()));
     let mut human = Human::typing("ZREPORT");
     let result = rig.call_job(&mut human, arguments.clone());
 
     assert!(result.is_error);
     assert_eq!(
         result.text,
-        "STOP: plan changed since simulate (source hash); simulate again"
+        format!(
+            "STOP: plan changed since simulate (source hash); simulate again\n{CLOSE_FIRST}\n{CLOSE_SECOND}"
+        )
     );
     assert_eq!(human.forms.len(), 1);
     assert_eq!(human.forms[0].message, expected_form);
@@ -1071,31 +1122,294 @@ fn abap_job_submit_reads_the_facts_again_after_the_yes() {
     rig.fake
         .rfc_replies
         .push_back(vec![Ok(Response::text(401, ""))]);
+    rig.fake
+        .close_failures
+        .push_back(TransportError::Protocol("first".to_owned()));
+    rig.fake
+        .close_failures
+        .push_back(TransportError::Protocol("second".to_owned()));
     let mut human = Human::typing("ZREPORT");
-    let result = rig.call_job(&mut human, arguments.clone());
+    let result = rig.call_job(&mut human, arguments);
 
     assert!(result.is_error);
     assert!(result.text.contains("HTTP 401"), "{}", result.text);
+    assert_eq!(
+        result.text.matches("W: session close failed:").count(),
+        2,
+        "{}",
+        result.text
+    );
     assert_eq!(human.forms.len(), 1);
     assert_eq!(rig.fake.rfc_sessions.len(), 2);
     assert_eq!(rig.fake.rfc_sessions[1].borrow().calls.len(), 1);
     assert_eq!(rig.fake.apis, 0);
+}
+
+#[test]
+fn abap_job_submit_sends_once_after_the_typed_name() {
+    let policy = r#"{"write":"off","mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#;
+    let facts = || vec![client("C"), reply(SOURCE.to_owned()), trdir(Some("1"))];
+    let screen = || {
+        FakeApi::with_calls(
+            Ok::<Option<TypedFunction>, TransportError>(None),
+            vec![screen_result(vec![("P_X".to_owned(), "P".to_owned())])],
+        )
+    };
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(facts());
+    rig.fake.rfc_replies.push_back(facts());
+    rig.fake
+        .close_failures
+        .push_back(TransportError::Protocol("first".to_owned()));
+    rig.fake
+        .close_failures
+        .push_back(TransportError::Protocol("second".to_owned()));
+    let check = screen();
+    rig.fake.logon.push_back(check.clone());
+    let send = job_api(vec![
+        screen_result(vec![("P_X".to_owned(), "P".to_owned())]),
+        job_return_ok(),
+        job_open_ok(),
+        job_add_step_ok(true),
+        job_return_ok(),
+        job_return_ok(),
+        job_return_ok(),
+    ]);
+    rig.fake.logon.push_back(send.clone());
+    let mut human = Human::typing("ZREPORT");
+    let result = rig.call_job(
+        &mut human,
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "params": {"P_X": "1"}
+        }),
+    );
+
+    assert!(!result.is_error, "{}", result.text);
+    assert!(
+        result.text.starts_with("SUBMITTED job ZREPORT 12345678"),
+        "{}",
+        result.text
+    );
+    assert_eq!(result.structured["type"], "JOB");
+    assert_eq!(result.structured["name"], "ZREPORT");
+    assert_eq!(human.forms.len(), 1);
+    assert_eq!(rig.fake.opened, 2);
+    assert_eq!(rig.fake.apis, 2);
+    assert_eq!(check.0.borrow().sent.len(), 1);
+    let sent = send.0.borrow().sent.clone();
+    assert_eq!(
+        sent.iter()
+            .filter(|call| call.function == "BAPI_XBP_JOB_START_ASAP")
+            .count(),
+        1
+    );
+    assert_eq!(sent.len(), 7);
+    assert_eq!(
+        result.text.matches("W: session close failed:").count(),
+        2,
+        "{}",
+        result.text
+    );
+    assert!(result.text.contains(CLOSE_FIRST), "{}", result.text);
+    assert!(result.text.contains(CLOSE_SECOND), "{}", result.text);
+}
+
+#[test]
+fn abap_job_submit_cancelled_before_the_logon_sends_nothing() {
+    let policy = r#"{"write":"off","mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#;
+    let facts = || vec![client("C"), reply(SOURCE.to_owned()), trdir(Some("1"))];
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(facts());
+    rig.fake.rfc_replies.push_back(facts());
+    let check = job_api(vec![screen_result(vec![(
+        "P_X".to_owned(),
+        "P".to_owned(),
+    )])]);
+    rig.fake.logon.push_back(check.clone());
+    let mut human = Human::typing("ZREPORT");
+    let send = job_api(vec![screen_result(vec![(
+        "P_X".to_owned(),
+        "P".to_owned(),
+    )])])
+    .setting_cancel_on_call(human.cancel.clone());
+    rig.fake.logon.push_back(send.clone());
+    let result = rig.call_job(
+        &mut human,
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "params": {"P_X": "1"}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(result.text, CANCELED);
+    assert_eq!(human.forms.len(), 1);
+    assert_eq!(rig.fake.opened, 2);
+    assert_eq!(rig.fake.apis, 2);
+    let sent = send.0.borrow().sent.clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].function, "RS_SELECTIONS_DESCRIPTION_RFC");
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(facts());
+    let mut human = Human::typing("ZREPORT").cancelling_on_answer();
+    let result = rig.call_job(
+        &mut human,
+        json!({"conn": "DEV_100", "action": "submit", "name": "zreport"}),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(result.text, CANCELED);
+    assert_eq!(human.forms.len(), 1);
+    assert_eq!(rig.fake.opened, 1);
+    assert_eq!(rig.fake.apis, 0);
+    assert_eq!(rig.fake.rfc_sessions.len(), 1);
+}
+
+#[test]
+fn abap_job_submit_refuses_a_parameter_off_the_screen_before_the_form() {
+    let policy = r#"{"write":"off","mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#;
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(vec![
+        client("C"),
+        reply(SOURCE.to_owned()),
+        trdir(Some("1")),
+    ]);
+    let check = job_api(vec![screen_result(vec![(
+        "P_X".to_owned(),
+        "P".to_owned(),
+    )])]);
+    rig.fake.logon.push_back(check.clone());
+    let mut human = Human::typing("ZREPORT");
+    let result = rig.call_job(
+        &mut human,
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "params": {"P_BAD": "1"}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert!(
+        result
+            .text
+            .contains("parameter P_BAD is not on the selection screen of report ZREPORT"),
+        "{}",
+        result.text
+    );
+    assert_eq!(human.forms.len(), 0);
+    assert_eq!(rig.fake.opened, 1);
+    assert_eq!(rig.fake.apis, 1);
+    let sent = check.0.borrow().sent.clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].function, "RS_SELECTIONS_DESCRIPTION_RFC");
+}
+
+#[test]
+fn abap_job_submit_never_repeats_a_job_call() {
+    let policy = r#"{"write":"off","mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#;
+    let facts = || vec![client("C"), reply(SOURCE.to_owned()), trdir(Some("1"))];
+    let arguments = json!({"conn": "DEV_100", "action": "submit", "name": "zreport"});
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(facts());
+    rig.fake.rfc_replies.push_back(facts());
+    let send = job_api(vec![
+        job_return_ok(),
+        job_open_ok(),
+        job_add_step_ok(false),
+        job_return_ok(),
+        Err(TransportError::PostSendUncertain("lost".to_owned())),
+    ]);
+    rig.fake.logon.push_back(send.clone());
+    let mut human = Human::typing("ZREPORT");
+    let result = rig.call_job(&mut human, arguments.clone());
+
+    assert!(result.is_error, "{}", result.text);
+    assert!(
+        result.text.contains("whether it started is unknown"),
+        "{}",
+        result.text
+    );
+    assert!(result.text.contains("RUN_UNKNOWN"), "{}", result.text);
+    let sent = send.0.borrow().sent.clone();
+    assert_eq!(
+        sent.iter()
+            .filter(|call| call.function == "BAPI_XBP_JOB_START_ASAP")
+            .count(),
+        1
+    );
+    assert_eq!(sent.len(), 5);
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(facts());
+    rig.fake.rfc_replies.push_back(facts());
+    let send = job_api(vec![job_ok(vec![(
+        "RETURN".to_owned(),
+        job_return("E", "X", "001", "logon refused"),
+    )])]);
+    rig.fake.logon.push_back(send.clone());
+    let mut human = Human::typing("ZREPORT");
+    let result = rig.call_job(&mut human, arguments);
+
+    assert!(result.is_error, "{}", result.text);
+    assert!(result.text.contains("BAPI_XMI_LOGON"), "{}", result.text);
+    let state = send.0.borrow();
+    assert_eq!(state.sent.len(), 1);
+    assert_eq!(state.called, 1);
+    drop(state);
 
     let mut rig = rig_for(policy, true);
     rig.fake.rfc_replies.push_back(facts());
     rig.fake.rfc_replies.push_back(facts());
     let mut human = Human::typing("ZREPORT");
-    let result = rig.call_job(&mut human, arguments);
+    let send = job_api(vec![
+        job_return_ok(),
+        job_open_ok(),
+        job_add_step_ok(false),
+        job_return_ok(),
+        job_return_ok(),
+        job_return_ok(),
+    ])
+    .setting_cancel_on_call(human.cancel.clone());
+    rig.fake.logon.push_back(send);
+    let mut tools = rig.tools();
+    let first = tools.call_in(
+        "abap_job",
+        json!({"conn": "DEV_100", "action": "submit", "name": "zreport"})
+            .as_object()
+            .unwrap(),
+        &mut human,
+    );
 
-    assert!(result.is_error);
-    assert_eq!(result.text, "STOP: abap_job submit is not available yet");
-    assert_eq!(human.forms.len(), 1);
-    assert_eq!(rig.fake.rfc_sessions.len(), 2);
-    for session in &rig.fake.rfc_sessions {
-        assert_eq!(session.borrow().calls.len(), 3);
-    }
-    assert_eq!(rig.fake.opened, 2);
-    assert_eq!(rig.fake.apis, 0);
+    assert!(!first.is_error, "{}", first.text);
+    assert!(
+        first.text.starts_with("SUBMITTED job ZREPORT 12345678"),
+        "{}",
+        first.text
+    );
+    assert!(!first.text.contains("was cancelled"), "{}", first.text);
+
+    let second = tools.call_in(
+        "abap_job",
+        json!({"conn": "DEV_100", "action": "delete"})
+            .as_object()
+            .unwrap(),
+        &mut NoSession::new(),
+    );
+    let notice = "W: abap_job ZREPORT was cancelled while it ran and ended with exit 0 status -; \
+         check the object before retrying";
+    assert!(second.text.ends_with(notice), "{}", second.text);
+    assert_eq!(second.structured["warnings"], json!([notice]));
 }
 
 #[test]
@@ -1226,7 +1540,9 @@ fn abap_job_is_listed_with_the_run_tools_and_refused_before_any_connection() {
     assert!(description.contains("logon user"), "{description}");
     assert!(description.contains("RFC connection"), "{description}");
     assert!(description.contains("DEV_100"), "{description}");
-    assert!(description.contains("not available yet"), "{description}");
+    assert!(!description.contains("not available yet"), "{description}");
+    assert!(description.contains("typed report name"), "{description}");
+    assert!(description.contains("sends the job once"), "{description}");
     assert!(description.contains("simulate"), "{description}");
     assert!(description.contains("PROG:NAME"), "{description}");
     assert!(description.contains("mcp_run_allow"), "{description}");

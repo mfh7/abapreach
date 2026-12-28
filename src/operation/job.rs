@@ -14,6 +14,7 @@ use crate::config::{Connection, scrub};
 use crate::hash::{local_source_lines, source_hash};
 use crate::mcp_read::SECRET_REJECTED;
 use crate::operation::call::{escape_prompt, finish_call, merge_note};
+use crate::operation::deploy::CancelFlag;
 use crate::operation::locks::printable;
 use crate::operation::read_table::MAX_OUTPUT_BYTES;
 use crate::operation::run::{RUN_UNKNOWN, Stop, WAIT_TEXT, check_client, column, get, preview};
@@ -472,23 +473,54 @@ fn send_submit(
             return with_note(stop(printable(&message)), note);
         }
 
-        return send_job(connection, step, factories, note);
+        return send_job(connection, step, factories, note, None).into_exit();
     }
 
-    send_job(connection, step, factories, note)
+    send_job(connection, step, factories, note, None).into_exit()
 }
 
-fn send_job(
+/// The result of one send: the exit of its job calls, or a stop after the screen read and before
+/// `open_job` because the request was cancelled, which sent nothing.
+pub(crate) enum SendOutcome {
+    Sent(Exit),
+    Cancelled,
+}
+
+impl SendOutcome {
+    fn into_exit(self) -> Exit {
+        match self {
+            Self::Sent(exit) => exit,
+            Self::Cancelled => canceled_before_send_exit(),
+        }
+    }
+}
+
+/// The result of a request cancelled before anything was sent.
+pub(crate) const CANCELED_BEFORE_SEND: &str =
+    "CANCELED: the request was cancelled before anything was sent";
+
+fn canceled_before_send_exit() -> Exit {
+    Exit {
+        code: 1,
+        stdout: String::new(),
+        stderr: CANCELED_BEFORE_SEND.to_owned(),
+    }
+}
+
+pub(crate) fn send_job(
     connection: &Connection,
     step: &JobStep,
     factories: &mut dyn Factories,
     note: Option<String>,
-) -> Exit {
+    cancel: Option<&CancelFlag>,
+) -> SendOutcome {
     let mut api = match factories.function_api(connection) {
         Ok(api) => api,
-        Err(error) => return with_note(plain_error_exit(&error.to_string()), note),
+        Err(error) => {
+            return SendOutcome::Sent(with_note(plain_error_exit(&error.to_string()), note));
+        }
     };
-    let cancel = factories.cancel();
+    let guard = factories.cancel();
     let leftover = scrub(
         format!(
             "W: job {} may have been opened or started; check SM37",
@@ -496,14 +528,19 @@ fn send_job(
         ),
         &connection.secrets(),
     );
-    let result = {
-        let _running = cancel.hold_run_leaving(WAIT_TEXT, leftover);
+    let outcome = {
+        let _running = guard.hold_run_leaving(WAIT_TEXT, leftover);
 
-        submit(&mut *api, &connection.user, step)
+        submit_with(&mut *api, &connection.user, step, cancel)
     };
-    let interrupted = cancel.run_interrupted();
+    match outcome {
+        SendOutcome::Cancelled => SendOutcome::Cancelled,
+        SendOutcome::Sent(exit) => {
+            let interrupted = guard.run_interrupted();
 
-    finish_call(result, interrupted, note)
+            SendOutcome::Sent(finish_call(exit, interrupted, note))
+        }
+    }
 }
 
 /// The plan file of a `job submit`: written by its simulate and read by the submit that follows.
@@ -1298,15 +1335,37 @@ fn cannot_read(step: &JobStep) -> Exit {
 /// Adds one ABAP step to the job `step.jobname`, closes the job and starts it as soon as possible,
 /// then logs off. A job already opened stays in SAP on any failure after `open_job`.
 pub fn submit(api: &mut dyn FunctionApi, user: &str, step: &JobStep) -> Exit {
+    submit_with(api, user, step, None).into_exit()
+}
+
+fn submit_with(
+    api: &mut dyn FunctionApi,
+    user: &str,
+    step: &JobStep,
+    cancel: Option<&CancelFlag>,
+) -> SendOutcome {
     let kinds = if step.params.is_empty() {
         Vec::new()
     } else {
         match selection_kinds(api, step) {
             Ok(kinds) => kinds,
-            Err(exit) => return exit,
+            Err(exit) => return SendOutcome::Sent(exit),
         }
     };
     let user = user.to_uppercase();
+    if cancel.is_some_and(CancelFlag::is_set) {
+        return SendOutcome::Cancelled;
+    }
+
+    SendOutcome::Sent(submit_after_screen(api, user, step, kinds))
+}
+
+fn submit_after_screen(
+    api: &mut dyn FunctionApi,
+    user: String,
+    step: &JobStep,
+    kinds: Vec<String>,
+) -> Exit {
     let count = match open_job(api, &user, &step.jobname) {
         Ok(count) => count,
         Err(exit) => return exit,

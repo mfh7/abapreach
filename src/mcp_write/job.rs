@@ -1,21 +1,24 @@
 //! The MCP tool `abap_job`: the status, log and spool of one own background job through the
-//! shared read operation, and `submit`, which refuses a form it cannot show and simulates a
-//! passed one.
+//! shared read operation, and `submit`, which refuses a form it cannot show, simulates a passed
+//! one, or sends it once after the typed report name.
 //!
 //! The read actions sit behind `mcp_run` (own jobs only, no allow list); `submit` also needs the
 //! exact `PROG:NAME` on `mcp_run_allow`. A submit with `simulate` reads the facts and the selection
-//! screen and sends nothing; the send waits for job i-3. The tool takes the single in-flight slot;
-//! status, log and spool never ask the human, a submit does. A read never writes a local file
-//! (`out` and `force` are ignored).
+//! screen and sends nothing; a real submit shows the job in a form and sends it once, and an MCP
+//! cancel or Ctrl-C is held from the first job call until the result is settled. The tool takes
+//! the single in-flight slot; status, log and spool never ask the human, a submit does. A read
+//! never writes a local file (`out` and `force` are ignored).
 
 use super::run::cut_output;
-use super::{MAX_SUMMARY, McpTools, WriteGate, ask_form, flag, sanitize};
-use crate::app::append_note;
+use super::{MAX_SUMMARY, McpTools, Settled, WriteGate, ask_form, flag, sanitize};
+use crate::app::{append_note, stop};
 use crate::config::Connection;
 use crate::mcp::{Session, ToolHandler, ToolResult};
 use crate::mcp_read::{SECRET_REJECTED, count, optional, required};
+use crate::operation::call::merge_note;
 use crate::operation::job::{
-    JobRead, JobStep, check_params, job_step, prompt_lines, read_job, simulated_exit, submit_facts,
+    CANCELED_BEFORE_SEND, JobRead, JobStep, SendOutcome, check_params, job_step, prompt_lines,
+    read_job, send_job, simulated_exit, submit_facts,
 };
 use crate::operation::run_plan::{mcp_object_gate, mcp_switches, plan_changed_text};
 use serde_json::{Map, Value, json};
@@ -141,26 +144,7 @@ impl<G: WriteGate> McpTools<'_, G> {
 
         let simulate = flag(arguments, "simulate")?;
         check_form(connection, arguments, &step)?;
-
-        let data = json!({"type": "JOB", "name": step.jobname});
-        if simulate {
-            let (hash, note) = match submit_facts(connection, &step, self.read.factories()) {
-                Ok(facts) => facts,
-                Err(exit) => {
-                    return Ok(self.finish(connection, &exit, None, None, data, false, None));
-                }
-            };
-            if let Err(mut exit) = check_params(connection, &step, self.read.factories()) {
-                append_note(&mut exit.stderr, note);
-                return Ok(self.finish(connection, &exit, None, None, data, false, None));
-            }
-            let mut exit = simulated_exit(connection, &step, &hash, "params");
-            append_note(&mut exit.stderr, note);
-
-            return Ok(self.finish(connection, &exit, None, None, data, false, None));
-        }
-
-        if !session.can_elicit() {
+        if !simulate && !session.can_elicit() {
             return Err(format!(
                 "abap_job submit always needs a human confirmation and this client cannot answer \
                  one (it did not advertise elicitation, or its protocol is older than \
@@ -169,7 +153,8 @@ impl<G: WriteGate> McpTools<'_, G> {
             ));
         }
 
-        let (hash, note) = match submit_facts(connection, &step, self.read.factories()) {
+        let data = json!({"type": "JOB", "name": step.jobname});
+        let (hash, mut note) = match submit_facts(connection, &step, self.read.factories()) {
             Ok(facts) => facts,
             Err(exit) => {
                 return Ok(self.finish(connection, &exit, None, None, data, false, None));
@@ -177,6 +162,13 @@ impl<G: WriteGate> McpTools<'_, G> {
         };
         if let Err(mut exit) = check_params(connection, &step, self.read.factories()) {
             append_note(&mut exit.stderr, note);
+            return Ok(self.finish(connection, &exit, None, None, data, false, None));
+        }
+
+        if simulate {
+            let mut exit = simulated_exit(connection, &step, &hash, "params");
+            append_note(&mut exit.stderr, note);
+
             return Ok(self.finish(connection, &exit, None, None, data, false, None));
         }
 
@@ -194,19 +186,45 @@ impl<G: WriteGate> McpTools<'_, G> {
         )
         .map_err(|message| message.replacen("write not confirmed", "submit not confirmed", 1))?;
 
+        if cancel.is_set() {
+            return Err(CANCELED_BEFORE_SEND.to_owned());
+        }
+
         let _write = cancel.hold_write();
-        let (live_hash, _) = match submit_facts(connection, &step, self.read.factories()) {
+        let (live_hash, second_note) = match submit_facts(connection, &step, self.read.factories())
+        {
             Ok(facts) => facts,
-            Err(exit) => {
+            Err(mut exit) => {
+                append_note(&mut exit.stderr, note);
                 return Ok(self.finish(connection, &exit, None, None, data, false, None));
             }
         };
+        merge_note(&mut note, second_note);
 
         if live_hash != hash {
-            return Err(plan_changed_text("source hash"));
+            let mut exit = stop(plan_changed_text("source hash"));
+            append_note(&mut exit.stderr, note);
+            return Ok(self.finish(connection, &exit, None, None, data, false, None));
         }
 
-        Err("abap_job submit is not available yet".to_owned())
+        match send_job(
+            connection,
+            &step,
+            self.read.factories(),
+            note,
+            Some(&cancel),
+        ) {
+            SendOutcome::Cancelled => Err(CANCELED_BEFORE_SEND.to_owned()),
+            SendOutcome::Sent(exit) => Ok(self.finish(
+                connection,
+                &exit,
+                None,
+                None,
+                data,
+                false,
+                Some(Settled::new("abap_job", &step.jobname, &cancel, session)),
+            )),
+        }
     }
 }
 

@@ -1070,11 +1070,11 @@ pub fn job_tool(runnable: &[String]) -> Value {
         "abap_job",
         &format!(
             "Read the status, log or spool of one background job of the logon user only (own \
-             jobs). A submit is not available yet: only a submit with simulate works, and it \
-             checks the facts and the selection screen without sending anything. A real submit \
-             needs PROG:NAME on mcp_run_allow. Needs an RFC connection. A read never writes a \
-             local file. The log is cut at 1 MiB; a spool over 1 MiB is an error. The call takes \
-             the single in-flight slot. Runnable connections: {}.",
+             jobs). A submit shows the job in a form, needs the typed report name and sends the \
+             job once. A submit with simulate checks the facts and the selection screen and sends \
+             nothing. A submit needs PROG:NAME on mcp_run_allow. Needs an RFC connection. A read \
+             never writes a local file. The log is cut at 1 MiB; a spool over 1 MiB is an error. \
+             The call takes the single in-flight slot. Runnable connections: {}.",
             runnable.join(", ")
         ),
         json!({
