@@ -19,6 +19,7 @@ const LOCK_BODY: &str = concat!(
     r#"</DATA></asx:values></asx:abap>"#,
 );
 const MESSAGES_OK: &str = r#"<chkl:messages xmlns:chkl="x"></chkl:messages>"#;
+const MESSAGE_CLASS_ZMSG: &str = r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:description="Text" adtcore:language="EN" adtcore:masterLanguage="EN"><mc:messages mc:msgno="001" mc:msgtext="Text"/></mc:messageClass>"#;
 
 /// What the data previews see of the object.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -88,6 +89,8 @@ pub struct Sap {
     pub inactive_fails: bool,
     /// Runs when a classrun POST arrives, before it executes.
     pub on_post: Option<Box<dyn FnMut()>>,
+    /// Reads of the message class `ZMSG` answer HTTP 500.
+    pub message_class_fails: bool,
     /// The source of the class each classrun POST ran, in order.
     pub posted: Vec<String>,
     /// Builds the output of a POST with no scripted reply from the class source it ran.
@@ -184,6 +187,7 @@ pub fn new_sap(stateful: bool, now: &Rc<Cell<Duration>>, evolution: Evolution) -
         previewed: Vec::new(),
         inactive_fails: false,
         on_post: None,
+        message_class_fails: false,
         posted: Vec::new(),
         reply_with: None,
         directory_flagged: false,
@@ -345,6 +349,13 @@ impl Sap {
                     self.reply(Response::text(200, "<class/>"))
                 } else {
                     self.reply(Response::text(404, ""))
+                }
+            }
+            ("GET", "/sap/bc/adt/messageclass/zmsg") => {
+                if self.message_class_fails {
+                    self.reply(Response::text(500, "read failed"))
+                } else {
+                    self.reply(Response::text(200, MESSAGE_CLASS_ZMSG))
                 }
             }
             _ => panic!("unexpected request {request:?}"),

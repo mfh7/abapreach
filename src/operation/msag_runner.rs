@@ -7,12 +7,13 @@ use crate::operation::deploy::CancelFlag;
 use crate::operation::language::sap_language;
 use crate::operation::msag::open_language_session;
 use crate::operation::msag_route::{Outcome, outcome};
+use crate::operation::msag_wait::wait;
 use crate::operation::payload::{MsagMessage, MsagRequest, encode_msag};
 use crate::operation::run_runner::expiry;
 use crate::operation::runner::{
     ClassScope, CycleExtras, CycleInput, PostRoute, RunnerEnd, ScopeClose, run_cycle_in,
 };
-use crate::operation::runner_reconcile::settle;
+use crate::operation::runner_reconcile::{Clock, Stable, settle};
 use crate::operation::runner_route::random_nonce;
 use crate::operation::runner_template::{MSAG_TEMPLATE, OutType, generate_for};
 use crate::runner_protocol::{Level, Nonce, Parsed, Report, RunMode, RunStatus, parse_post_reply};
@@ -34,6 +35,10 @@ pub struct MsagWrite<'a> {
     /// The start of the run, seconds since the epoch.
     pub now: u64,
     pub cancel: &'a CancelFlag,
+    /// Announces the runner class before its create and every leftover report on close.
+    pub announce: Option<fn(&str)>,
+    /// The wait of an uncertain reply for the message class to settle.
+    pub clock: &'a mut dyn Clock,
 }
 
 /// What one write returned and the class it left for the caller to close.
@@ -43,6 +48,9 @@ pub struct MsagWritten<'a> {
     pub notes: Vec<String>,
     /// The `RUNNER:` line of the class, after the uncertainty rule.
     pub runner_line: Option<String>,
+    /// The runner class was retired and stays in SAP.
+    pub retired: bool,
+    leftover: Option<String>,
     scope: ClassScope,
     connection: &'a Connection,
     backend: BackendKind,
@@ -68,6 +76,8 @@ pub fn write(input: MsagWrite<'_>) -> Result<MsagWritten<'_>, String> {
         messages,
         now,
         cancel,
+        announce,
+        clock,
     } = input;
     let Some(key) = sap_language(master) else {
         return Err(format!(
@@ -115,7 +125,10 @@ pub fn write(input: MsagWrite<'_>) -> Result<MsagWritten<'_>, String> {
             build: &build,
         };
         let mut open = || open_language_session(backend, master, connection, factories);
-        let mut scope = ClassScope::default();
+        let mut scope = match announce {
+            Some(announce) => ClassScope::announcing(announce),
+            None => ClassScope::default(),
+        };
         let run = run_cycle_in(
             &mut scope,
             &cycle_input,
@@ -130,8 +143,44 @@ pub fn write(input: MsagWrite<'_>) -> Result<MsagWritten<'_>, String> {
 
     settle(&mut run, &nonce, RunMode::Msag);
     scope.retire_if_uncertain(&mut run);
+    let retired = run.uncertain && !run.retained;
+    let wait_reason = if run.uncertain {
+        let reason = match wait(
+            backend,
+            master,
+            connection,
+            &mut *factories,
+            name,
+            clock,
+            cancel,
+        ) {
+            Stable::Settled(_) => "the runner reply was lost or cut".to_owned(),
+            Stable::GaveUp => {
+                "the runner reply was lost or cut, and two equal reads of the class were not seen in 120 s"
+                    .to_owned()
+            }
+            Stable::Skipped => {
+                "the runner reply was lost or cut, and the wait for the class was interrupted"
+                    .to_owned()
+            }
+        };
+
+        Some(reason)
+    } else {
+        None
+    };
     let runner_line = run.runner_line();
-    let (outcome, result_notes) = msag_result(&asked, &run.end, &nonce);
+    let leftover = run.leftover_text();
+    let (mut outcome, result_notes) = msag_result(&asked, &run.end, &nonce);
+
+    if let Some(reason) = wait_reason
+        && let Outcome::Unfinished {
+            reason: current, ..
+        } = &mut outcome
+    {
+        *current = reason;
+    }
+
     let mut notes = std::mem::take(&mut run.notes);
     notes.extend(result_notes);
 
@@ -139,6 +188,8 @@ pub fn write(input: MsagWrite<'_>) -> Result<MsagWritten<'_>, String> {
         outcome,
         notes,
         runner_line,
+        retired,
+        leftover,
         scope,
         connection,
         backend,
@@ -148,9 +199,16 @@ pub fn write(input: MsagWrite<'_>) -> Result<MsagWritten<'_>, String> {
     })
 }
 
+/// What one close returned: its notes, every leftover report, and whether a class stayed.
+pub struct MsagClosed {
+    pub notes: Vec<String>,
+    pub leftovers: Vec<String>,
+    pub left_a_class: bool,
+}
+
 impl MsagWritten<'_> {
-    /// Removes the class the run kept and returns the notes and leftover of that close as they are.
-    pub fn close(self) -> ScopeClose {
+    /// Removes the class the run kept and returns the notes and leftovers of the write and the close.
+    pub fn close(self) -> MsagClosed {
         let MsagWritten {
             mut scope,
             connection,
@@ -158,6 +216,7 @@ impl MsagWritten<'_> {
             master,
             factories,
             cancel,
+            leftover,
             ..
         } = self;
         // The close never builds a source, so this build is never called.
@@ -175,8 +234,21 @@ impl MsagWritten<'_> {
             build: &unused,
         };
         let mut open = || open_language_session(backend, master, connection, factories);
+        let ScopeClose {
+            notes,
+            leftover: close_leftover,
+        } = scope.close(&cycle_input, &mut open, cancel);
+        let mut leftovers = Vec::new();
 
-        scope.close(&cycle_input, &mut open, cancel)
+        leftovers.extend(leftover);
+        leftovers.extend(close_leftover);
+        scope.publish(&mut leftovers);
+
+        MsagClosed {
+            notes,
+            leftovers,
+            left_a_class: scope.left_a_class(),
+        }
     }
 }
 
