@@ -3,7 +3,7 @@ Deletes objects from a plan written by `--simulate`
 Usage: abapreach delete [OPTIONS] --plan <PLAN> --conn <CONN> <TYPE:NAME>...
 
 Arguments:
-  <TYPE:NAME>...  `MSAG` rows take a command of their own, with no other type; only a class in a `$` package can be deleted so far
+  <TYPE:NAME>...  `MSAG` rows take a command of their own, with no other type
 
 Options:
       --simulate       For DTEL, DOMA, TABL, TTYP, TRAN and TEXT a simulate still creates and deletes a temporary class in $TMP

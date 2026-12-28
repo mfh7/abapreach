@@ -477,8 +477,7 @@ pub enum Command {
     },
     /// Deletes objects from a plan written by `--simulate`.
     Delete {
-        /// `MSAG` rows take a command of their own, with no other type; only a class in a `$`
-        /// package can be deleted so far
+        /// `MSAG` rows take a command of their own, with no other type
         #[arg(required = true, value_name = "TYPE:NAME")]
         targets: Vec<DeleteTarget>,
 

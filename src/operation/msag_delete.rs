@@ -1,5 +1,5 @@
 //! The library side of deleting a message class: a read-only simulate and the delete of a local
-//! class; transportable classes later.
+//! or transportable class.
 
 use crate::adt::{MessageClass, responsible_of};
 use crate::app::{Exit, Factories, done, end_session, preview_error_attempt, route};
@@ -19,17 +19,21 @@ use crate::operation::msag::{
     read_message_class, render,
 };
 use crate::operation::msag_deploy::{BEFORE, HELD};
-use crate::operation::msag_deploy::{lock, unlock};
+use crate::operation::msag_deploy::{
+    Recording, RecordingTarget, check_recording, choose_request, lock, unlock,
+};
 use crate::operation::msag_lookup::{CHUNK_NUMBERS, run_select};
 use crate::operation::msag_simulate::NOTE_RFC_SWITCH;
 use crate::operation::read_table::TableData;
+use crate::operation::transport_request::check_open_request;
 use crate::operation::where_used::{self, DEFAULT_MAX, Query};
 use crate::transport::Request;
 use crate::transport::SadtTransport;
 use std::collections::BTreeSet;
 
-const NOT_AVAILABLE: &str = "delete of a message class is not available yet";
 const NO_PACKAGE: &str = "package is unknown";
+const REPORTED_LOCAL: &str =
+    "W: SAP reports the object as local; no transport request records the delete";
 const LOCK_MAY_REMAIN: &str = "; a lock may remain on the object";
 const READ_BACK: &str = "DELETE answered 2xx but the read back failed";
 pub(crate) const TRANSLATIONS_WARNING: &str =
@@ -134,6 +138,39 @@ impl<'a> MsagDelete<'a> {
         DeleteReply::Rejected(reason)
     }
 
+    fn recording_reply(
+        &mut self,
+        request: &str,
+        name: &str,
+        backend: BackendKind,
+        master: &str,
+    ) -> DeleteReply {
+        let mut session =
+            match open_language_session(backend, master, self.connection, self.factories) {
+                Ok(session) => session,
+                Err(error) => {
+                    return DeleteReply::DeletedUnproven(format!(
+                        "request {request} not checked ({error})"
+                    ));
+                }
+            };
+        let recording = check_recording(
+            &mut *session,
+            request,
+            &name.to_ascii_uppercase(),
+            RecordingTarget::Class,
+            &self.connection.policies,
+        );
+        self.close_session(&mut *session);
+        match recording {
+            Recording::Recorded => DeleteReply::Deleted,
+            Recording::Missing(line) => DeleteReply::NotRecorded(line),
+            Recording::NotChecked(line) => {
+                DeleteReply::DeletedUnproven(line.strip_prefix("W: ").unwrap_or(&line).to_owned())
+            }
+        }
+    }
+
     fn read_back(&mut self, name: &str, backend: BackendKind, master: &str) -> DeleteReply {
         let upper = name.to_ascii_uppercase();
         match self.probe(name, backend, master) {
@@ -200,7 +237,7 @@ impl DeleteBackend for MsagDelete<'_> {
     }
 
     fn delete(&mut self, _kind: DeleteKind, _name: &str, _tr: Option<&str>) -> DeleteReply {
-        DeleteReply::Rejected(NOT_AVAILABLE.to_owned())
+        DeleteReply::Rejected("a message class is deleted from its plan".to_owned())
     }
 
     fn reconcile(&mut self, _kind: DeleteKind, name: &str) -> Reconcile {
@@ -402,7 +439,7 @@ impl DeleteBackend for MsagDelete<'_> {
             }
         };
         let handle = &held.handle;
-        let checked = (|| -> Result<(Planned, bool), String> {
+        let checked = (|| -> Result<(Planned, String), String> {
             let class = fetch(&mut *session, name).map_err(|error| preview_reason(&error))?;
             check_language(&class, &facts.master, facts.backend)
                 .map_err(|error| preview_reason(&error))?;
@@ -420,26 +457,79 @@ impl DeleteBackend for MsagDelete<'_> {
             if session.stateful_supported() == Some(false) {
                 return Err(NO_STATEFUL_SESSION.to_owned());
             }
-            let package = class.package.as_deref().unwrap_or_default();
-            let local = package.starts_with('$') && held.is_local && held.corrnr.is_empty();
-            Ok((planned, local))
+            let package = class.package.as_deref().unwrap_or_default().to_owned();
+            Ok((planned, package))
         })();
-        let (planned, local) = match checked {
+        let (planned, package) = match checked {
             Ok(checked) => checked,
             Err(reason) => return self.refuse(&mut *session, &uri, handle, reason),
         };
         self.pending_lines.extend(planned.lines);
-        if !local {
-            return self.refuse(&mut *session, &uri, handle, NOT_AVAILABLE.to_owned());
-        }
+        let route = match (
+            package.starts_with('$'),
+            held.is_local,
+            held.corrnr.is_empty(),
+        ) {
+            (true, true, true) => Route::Local,
+            (false, true, true) if tr.is_none() => {
+                self.pending_lines.push(REPORTED_LOCAL.to_owned());
+                Route::Local
+            }
+            (true, ..) | (_, true, false) => {
+                let reason = format!(
+                    "package {package} and the lock reply disagree whether the object is local"
+                );
+                return self.refuse(&mut *session, &uri, handle, reason);
+            }
+            _ => {
+                let request = match choose_request(&held, tr) {
+                    Ok(Some(request)) => request,
+                    Ok(None) => {
+                        return self.refuse(
+                            &mut *session,
+                            &uri,
+                            handle,
+                            "the lock returned no transport request".to_owned(),
+                        );
+                    }
+                    Err(end) => {
+                        let exit = Exit {
+                            code: end.code,
+                            stdout: String::new(),
+                            stderr: end.stderr,
+                        };
+                        let reason = self
+                            .absorb_exit(&exit)
+                            .unwrap_or_else(|| "the message class operation failed".to_owned());
+                        return self.refuse(&mut *session, &uri, handle, reason);
+                    }
+                };
+                if let Err(reason) =
+                    check_open_request(&mut *session, &request, &self.connection.user)
+                {
+                    return self.refuse(&mut *session, &uri, handle, reason);
+                }
+                Route::Transportable(request)
+            }
+        };
         if cancel.is_set() {
             return self.refuse(&mut *session, &uri, handle, HELD.to_owned());
         }
-        let target = format!("{uri}?lockHandle={}", encode_lock_handle(handle));
+        let target = match &route {
+            Route::Local => format!("{uri}?lockHandle={}", encode_lock_handle(handle)),
+            Route::Transportable(request) => format!(
+                "{uri}?lockHandle={}&corrNr={request}",
+                encode_lock_handle(handle)
+            ),
+        };
         let reply = match session.request(Request::delete(target)) {
             Ok(response) if (200..300).contains(&response.status) => {
                 self.close_session(&mut *session);
-                return self.read_back(name, facts.backend, &facts.master);
+                let reply = self.read_back(name, facts.backend, &facts.master);
+                if let (Route::Transportable(request), DeleteReply::Deleted) = (&route, &reply) {
+                    return self.recording_reply(request, name, facts.backend, &facts.master);
+                }
+                return reply;
             }
             Ok(response) if response.status == 404 => DeleteReply::NotFound,
             Ok(response) if response.status >= 500 => {
@@ -470,6 +560,11 @@ struct Planned {
     lines: Vec<String>,
     hash: String,
     tr: Option<String>,
+}
+
+enum Route {
+    Local,
+    Transportable(String),
 }
 
 enum Probe {

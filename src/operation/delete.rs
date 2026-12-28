@@ -23,7 +23,8 @@ const LOCK_MAY_REMAIN: &str = "W: a lock may remain on the object";
 const GUARDS_ACTIVE: &str = "guards active: Z/Y scope, self-guard, lock request agreement at execute, \
 request owner when the lock names it, foreign_inactive (policy {policy}), plan hash";
 const GUARDS_MSAG: &str = "guards active: Z/Y scope, another object's documentation is never removed, \
-plan hash compared again under the lock";
+plan hash compared again under the lock, transportable class: request checked before the DELETE, \
+E071 read after it";
 const GUARDS_ABSENT: &str = "guards not applied on the ADT route: system change option, \
 client CCNOCLIIND, SE06/software component, server-side self-guard";
 
@@ -177,6 +178,10 @@ pub enum DeleteReply {
     Partial(String),
     /// The request was sent and no answer is known: timeout, dropped reply, disconnect.
     Uncertain(String),
+    /// The class is gone, but the request could not prove the delete in its E071 entries.
+    DeletedUnproven(String),
+    /// The class is gone, but the request does not record the delete.
+    NotRecorded(String),
 }
 
 /// What the read-only look from a new session found after an uncertain delete.
@@ -339,6 +344,8 @@ pub enum DeleteStatus {
     Deleted,
     /// The reply was lost, but a new session no longer finds the object. Still exit 1.
     DeletedReconciled,
+    /// The object is gone, but the request could not prove the delete recorded. Still exit 1.
+    DeletedUnproven,
     NotFound,
     /// The object is gone but SAP left something of it behind: a directory entry, source rows.
     HalfDeleted,
@@ -353,6 +360,7 @@ impl DeleteStatus {
             Self::SimulatedOk => "SIMULATED_OK",
             Self::Deleted => "DELETED",
             Self::DeletedReconciled => "DELETED (reconciled)",
+            Self::DeletedUnproven => "DELETED",
             Self::NotFound => "NOT_FOUND",
             Self::HalfDeleted => "HALF_DELETED",
             Self::Rejected => "REJECTED",
@@ -1257,6 +1265,15 @@ fn apply_reply(backend: &mut dyn DeleteBackend, batch: &mut Batch, row: &Row, re
         }
         DeleteReply::Uncertain(reason) => {
             settle_uncertain(backend, batch, row, &reason);
+            batch.stopped = true;
+        }
+        DeleteReply::DeletedUnproven(reason) => {
+            batch.out.push(format!("W: {reason}"));
+            batch.finish(row, DeleteStatus::DeletedUnproven, None, Some(reason));
+            batch.stopped = true;
+        }
+        DeleteReply::NotRecorded(reason) => {
+            batch.finish(row, DeleteStatus::Partial, None, Some(reason));
             batch.stopped = true;
         }
     }

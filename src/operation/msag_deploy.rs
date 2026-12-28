@@ -1247,7 +1247,7 @@ fn read_back(
         hash: hash.hash,
     })
 }
-fn choose_request(lock: &LockInfo, tr: Option<&str>) -> Result<Option<String>, End> {
+pub(crate) fn choose_request(lock: &LockInfo, tr: Option<&str>) -> Result<Option<String>, End> {
     let corrnr = lock.corrnr.as_str();
 
     match (lock.is_local, tr) {

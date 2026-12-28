@@ -621,6 +621,11 @@ fn proof_steps(e070: Reply, e071: Reply) -> Vec<Reply> {
     replies.extend(statement("E071", e071));
     replies
 }
+fn recording_steps(e070: Reply, e071: Reply) -> Vec<Reply> {
+    let mut replies = statement("E070", e070);
+    replies.extend(statement("E071", e071));
+    replies
+}
 fn a_replies(live: &str) -> Vec<Reply> {
     let mut r = vec![ok(live)];
     r.extend(lookup_ok_for_one());
@@ -6680,7 +6685,7 @@ impl Confirmer for NoConfirm {
 fn msag_delete_simulate_on(
     rig: &mut Rig,
     backend: Option<BackendKind>,
-    name: &str,
+    names: &[&str],
     tr: Option<&str>,
 ) -> abapreach::operation::delete::DeleteReport {
     let connection = connect(rig);
@@ -6691,10 +6696,7 @@ fn msag_delete_simulate_on(
         policies: &policies,
         confirmer: &NoConfirm,
     };
-    let targets = [DeleteTarget {
-        kind: DeleteKind::Msag,
-        name: name.to_owned(),
-    }];
+    let targets = msag_delete_targets(names);
     let mut delete = MsagDelete::new(&connection, backend, &mut rig.fake);
     delete_simulate(&mut delete, &context, &targets, tr).expect("simulate")
 }
@@ -6704,7 +6706,7 @@ fn msag_delete_simulate(
     name: &str,
     tr: Option<&str>,
 ) -> abapreach::operation::delete::DeleteReport {
-    msag_delete_simulate_on(rig, None, name, tr)
+    msag_delete_simulate_on(rig, None, &[name], tr)
 }
 
 fn delete_class_reply(package: &str, author: &str, master: &str, messages: &str) -> String {
@@ -7155,7 +7157,7 @@ fn msag_delete_locked(rig: &mut Rig, lock: Reply, live: &str, stateful: Option<b
 fn msag_delete_execute_on(
     rig: &mut Rig,
     backend: Option<BackendKind>,
-    name: &str,
+    names: &[&str],
     tr: Option<&str>,
     plan: &abapreach::operation::delete::Plan,
 ) -> abapreach::operation::delete::DeleteReport {
@@ -7167,10 +7169,7 @@ fn msag_delete_execute_on(
         policies: &policies,
         confirmer: &NoConfirm,
     };
-    let targets = [DeleteTarget {
-        kind: DeleteKind::Msag,
-        name: name.to_owned(),
-    }];
+    let targets = msag_delete_targets(names);
     let mut delete = MsagDelete::new(&connection, backend, &mut rig.fake);
     delete_execute(&mut delete, &context, &targets, tr, plan).expect("execute")
 }
@@ -7181,12 +7180,22 @@ fn msag_delete_execute(
     tr: Option<&str>,
     plan: &abapreach::operation::delete::Plan,
 ) -> abapreach::operation::delete::DeleteReport {
-    msag_delete_execute_on(rig, None, name, tr, plan)
+    msag_delete_execute_on(rig, None, &[name], tr, plan)
 }
 
 fn msag_delete_rejected(report: &abapreach::operation::delete::DeleteReport, reason: &str) {
     assert_eq!(report.results[0].status, DeleteStatus::Rejected);
     assert_eq!(report.results[0].reason.as_deref(), Some(reason));
+}
+
+fn msag_delete_targets(names: &[&str]) -> Vec<DeleteTarget> {
+    names
+        .iter()
+        .map(|name| DeleteTarget {
+            kind: DeleteKind::Msag,
+            name: (*name).to_owned(),
+        })
+        .collect()
 }
 
 #[test]
@@ -7197,9 +7206,16 @@ fn msag_delete_execute_locks_compares_and_unlocks() {
     let plan = msag_delete_plan(&mut rig, &live);
     rig.fake.log.calls.borrow_mut().clear();
     msag_delete_reads(&mut rig, &live, false);
-    msag_delete_locked(&mut rig, lock_reply("h1", false, TR), &live, None);
+    let mut replies = vec![lock_reply("h1", false, TR), ok(&live)];
+    replies.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    replies.push(open_request(TR, "R", "user"));
+    replies.push(ok(""));
+    rig.adt_replies(replies);
     let report = msag_delete_execute(&mut rig, "ZMSG", Some(TR), &plan);
-    msag_delete_rejected(&report, "delete of a message class is not available yet");
+    msag_delete_rejected(
+        &report,
+        &format!("request {TR} is not modifiable (TRSTATUS=R)"),
+    );
     let calls = logged(&rig);
     let lock = find_call(&calls, |c| c.uri.contains("_action=LOCK"));
     let tail = &calls[lock..];
@@ -7308,6 +7324,20 @@ fn local_back(rig: &mut Rig, reply: Reply, fail_close: bool, on_request: Option<
     })));
 }
 
+fn transport_locked(
+    rig: &mut Rig,
+    live: &str,
+    lock: Reply,
+    request: Option<Reply>,
+    tail: Vec<Reply>,
+) {
+    let mut replies = vec![lock, ok(live)];
+    replies.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    replies.extend(request);
+    replies.extend(tail);
+    rig.adt_replies(replies);
+}
+
 fn local_run(
     live: &str,
     lock: Reply,
@@ -7357,13 +7387,25 @@ fn msag_delete_execute_deletes_a_local_class_and_reads_it_back() {
 fn msag_delete_execute_refuses_a_class_that_is_not_local() {
     let local = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
     let other = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
-    for (live, lock) in [
-        (&other, lock_reply("hl", true, "")),
-        (&local, lock_reply("hn", false, "")),
-        (&local, lock_reply("h11", true, TR)),
+    for (live, lock, reason) in [
+        (
+            &other,
+            lock_reply("hl", true, ""),
+            "--tr is not allowed for a local ($TMP) object",
+        ),
+        (
+            &local,
+            lock_reply("hn", false, ""),
+            "package $TMP and the lock reply disagree whether the object is local",
+        ),
+        (
+            &local,
+            lock_reply("h11", true, TR),
+            "package $TMP and the lock reply disagree whether the object is local",
+        ),
     ] {
         let (report, calls) = local_run(live, lock, vec![ok("")], vec![], false);
-        msag_delete_rejected(&report, "delete of a message class is not available yet");
+        msag_delete_rejected(&report, reason);
         assert!(has(&calls, "_action=UNLOCK") && calls.iter().all(|c| c.method != "DELETE"));
     }
 }
@@ -7580,8 +7622,231 @@ fn msag_delete_execute_reports_a_lock_that_was_not_released() {
     let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
     let tail = vec![Ok(Response::text(500, ""))];
     let (report, _) = local_run(&live, lock_reply("h1", true, ""), tail, vec![], false);
-    let reason = "delete of a message class is not available yet; a lock may remain on the object";
+    let reason = "--tr is not allowed for a local ($TMP) object; a lock may remain on the object";
     msag_delete_rejected(&report, reason);
+}
+
+#[test]
+fn msag_delete_execute_deletes_a_transportable_class_recorded_in_the_request() {
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    for (corrnr, tr, marker) in [(TR, None, true), ("", Some(TR), false)] {
+        let mut rig = make_rig("{}");
+        msag_delete_reads(&mut rig, &live, true);
+        let simulated = msag_delete_simulate(&mut rig, "ZMSG", tr);
+        assert_eq!(simulated.results[0].status, DeleteStatus::SimulatedOk);
+        if marker {
+            assert!(
+                simulated
+                    .outcome
+                    .stdout
+                    .contains("TR: decided by the lock at execute"),
+                "{}",
+                simulated.outcome.stdout
+            );
+        }
+        let plan = simulated.plan.expect("plan");
+        rig.fake.log.calls.borrow_mut().clear();
+        msag_delete_reads(&mut rig, &live, false);
+        transport_locked(
+            &mut rig,
+            &live,
+            lock_reply("h21", false, corrnr),
+            Some(open_request(TR, "D", "user")),
+            vec![Ok(Response::empty(204))],
+        );
+        local_back(&mut rig, Ok(Response::text(404, "")), false, None);
+        rig.adt_replies(recording_steps(
+            e070_rows(&[(TR, "")]),
+            e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+        ));
+        let report = msag_delete_execute(&mut rig, "ZMSG", tr, &plan);
+        assert_eq!(
+            report.results[0].status,
+            DeleteStatus::Deleted,
+            "{}",
+            report.outcome.stdout
+        );
+        assert_eq!(report.outcome.exit, 0);
+        let calls = logged(&rig);
+        let body = |call: &Request| String::from_utf8_lossy(&call.body).into_owned();
+        let delete_at = find_call(&calls, |c| c.method == "DELETE");
+        let e070 = find_call(&calls, |c| {
+            body(c).contains(&format!("FROM E070 WHERE TRKORR IN ( '{TR}' )"))
+        });
+        assert!(e070 < delete_at);
+        assert!(
+            calls[delete_at].uri.contains(&format!("&corrNr={TR}")),
+            "{}",
+            calls[delete_at].uri
+        );
+        let back = delete_at + find_call(&calls[delete_at..], |c| c.method == "GET");
+        let e071 = find_call(&calls, |c| body(c).contains("FROM E071"));
+        assert!(back < e071, "{back} {e071}");
+    }
+}
+
+#[test]
+fn msag_delete_execute_refuses_a_transportable_delete_without_a_usable_request() {
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    let other = "DEVK900002";
+    let cases: Vec<(Option<&str>, Reply, Option<Reply>, &str)> = vec![
+        (
+            None,
+            lock_reply("h23", false, ""),
+            None,
+            "the object is not local but the lock returned no transport request; pass --tr <request> to add the object to a modifiable request of yours",
+        ),
+        (
+            Some(other),
+            lock_reply("h24", false, TR),
+            None,
+            "--tr DEVK900002 does not match the transport request DEVK900001 of the lock",
+        ),
+        (
+            None,
+            lock_reply("h25", false, TR),
+            Some(open_request(TR, "R", "user")),
+            "request DEVK900001 is not modifiable (TRSTATUS=R)",
+        ),
+    ];
+    for (tr, lock, request, reason) in cases {
+        let mut rig = make_rig("{}");
+        msag_delete_reads(&mut rig, &live, true);
+        let simulated = msag_delete_simulate(&mut rig, "ZMSG", tr);
+        assert_eq!(simulated.results[0].status, DeleteStatus::SimulatedOk);
+        let plan = simulated.plan.expect("plan");
+        rig.fake.log.calls.borrow_mut().clear();
+        msag_delete_reads(&mut rig, &live, false);
+        transport_locked(&mut rig, &live, lock, request, vec![ok("")]);
+        let report = msag_delete_execute(&mut rig, "ZMSG", tr, &plan);
+        msag_delete_rejected(&report, reason);
+        let calls = logged(&rig);
+        assert!(
+            has(&calls, "_action=UNLOCK") && calls.iter().all(|c| c.method != "DELETE"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn msag_delete_execute_deletes_a_class_sap_reports_local_without_a_request() {
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    let mut rig = make_rig("{}");
+    msag_delete_reads(&mut rig, &live, true);
+    let simulated = msag_delete_simulate(&mut rig, "ZMSG", None);
+    assert_eq!(simulated.results[0].status, DeleteStatus::SimulatedOk);
+    let plan = simulated.plan.expect("plan");
+    rig.fake.log.calls.borrow_mut().clear();
+    msag_delete_reads(&mut rig, &live, false);
+    transport_locked(
+        &mut rig,
+        &live,
+        lock_reply("h26", true, ""),
+        None,
+        vec![Ok(Response::empty(204))],
+    );
+    local_back(&mut rig, Ok(Response::text(404, "")), false, None);
+    let report = msag_delete_execute(&mut rig, "ZMSG", None, &plan);
+    assert_eq!(
+        report.results[0].status,
+        DeleteStatus::Deleted,
+        "{}",
+        report.outcome.stdout
+    );
+    assert_eq!(report.outcome.exit, 0);
+    let out = &report.outcome.stdout;
+    assert!(
+        out.contains("W: SAP reports the object as local; no transport request records the delete"),
+        "{out}"
+    );
+    let calls = logged(&rig);
+    let delete = &calls[find_call(&calls, |c| c.method == "DELETE")];
+    assert_eq!(delete.uri, "/sap/bc/adt/messageclass/zmsg?lockHandle=h26");
+    assert!(
+        calls
+            .iter()
+            .all(|call| !String::from_utf8_lossy(&call.body).contains("FROM E071"))
+    );
+}
+
+#[test]
+fn msag_delete_execute_reports_partial_when_the_request_does_not_record_the_delete() {
+    let live = |name: &str| {
+        delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First")).replace("ZMSG", name)
+    };
+    let mut rig = make_rig("{}");
+    msag_delete_reads(&mut rig, &live("ZMSA"), true);
+    msag_delete_reads(&mut rig, &live("ZMSB"), true);
+    let simulated = msag_delete_simulate_on(&mut rig, None, &["ZMSA", "ZMSB"], None);
+    assert_eq!(simulated.results.len(), 2);
+    assert!(
+        simulated
+            .results
+            .iter()
+            .all(|r| r.status == DeleteStatus::SimulatedOk)
+    );
+    let plan = simulated.plan.expect("plan");
+    rig.fake.log.calls.borrow_mut().clear();
+    msag_delete_reads(&mut rig, &live("ZMSA"), false);
+    transport_locked(
+        &mut rig,
+        &live("ZMSA"),
+        lock_reply("h27", false, TR),
+        Some(open_request(TR, "D", "user")),
+        vec![Ok(Response::empty(204))],
+    );
+    local_back(&mut rig, Ok(Response::text(404, "")), false, None);
+    rig.adt_replies(recording_steps(e070_rows(&[(TR, "")]), e071_rows(&[])));
+    let report = msag_delete_execute_on(&mut rig, None, &["ZMSA", "ZMSB"], None, &plan);
+    assert_eq!(report.results[0].status, DeleteStatus::Partial);
+    assert_eq!(report.results[1].status, DeleteStatus::Skipped);
+    assert_eq!(report.outcome.exit, 1);
+    let reason = report.results[0].reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.starts_with("not recorded in the request"),
+        "{reason}"
+    );
+    assert!(!report.outcome.stdout.contains("status unknown"));
+}
+
+#[test]
+fn msag_delete_execute_fails_a_delete_it_cannot_prove() {
+    let live = |name: &str| {
+        delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First")).replace("ZMSG", name)
+    };
+    let mut rig = make_rig("{}");
+    msag_delete_reads(&mut rig, &live("ZMSA"), true);
+    msag_delete_reads(&mut rig, &live("ZMSB"), true);
+    let simulated = msag_delete_simulate_on(&mut rig, None, &["ZMSA", "ZMSB"], None);
+    assert_eq!(simulated.results.len(), 2);
+    assert!(
+        simulated
+            .results
+            .iter()
+            .all(|r| r.status == DeleteStatus::SimulatedOk)
+    );
+    let plan = simulated.plan.expect("plan");
+    rig.fake.log.calls.borrow_mut().clear();
+    msag_delete_reads(&mut rig, &live("ZMSA"), false);
+    transport_locked(
+        &mut rig,
+        &live("ZMSA"),
+        lock_reply("h28", false, TR),
+        Some(open_request(TR, "D", "user")),
+        vec![Ok(Response::empty(204))],
+    );
+    local_back(&mut rig, Ok(Response::text(404, "")), false, None);
+    rig.adt_replies(recording_steps(
+        e070_rows(&[(TR, "")]),
+        Ok(Response::text(500, "<exc/>")),
+    ));
+    let report = msag_delete_execute_on(&mut rig, None, &["ZMSA", "ZMSB"], None, &plan);
+    assert_eq!(report.results[0].status, DeleteStatus::DeletedUnproven);
+    assert_eq!(report.results[0].status.token(), "DELETED");
+    assert_eq!(report.results[1].status, DeleteStatus::Skipped);
+    assert_eq!(report.outcome.exit, 1);
+    let out = &report.outcome.stdout;
+    assert_eq!(out.matches("W: request").count(), 1, "{out}");
 }
 
 #[test]
@@ -7696,7 +7961,7 @@ fn msag_delete_refuses_a_stateless_session_it_cannot_leave() {
     ] {
         let mut rig = make_rig_rfc("{}", with_rfc);
         stateless_adt_reads(&mut rig, &live, true);
-        let report = msag_delete_simulate_on(&mut rig, backend, "ZMSG", None);
+        let report = msag_delete_simulate_on(&mut rig, backend, &["ZMSG"], None);
         assert_eq!(
             report.results[0].status,
             DeleteStatus::SimulatedOk,
@@ -7714,7 +7979,7 @@ fn msag_delete_refuses_a_stateless_session_it_cannot_leave() {
 
         stateless_adt_reads(&mut rig, &live, false);
         rig.fake.log.calls.borrow_mut().clear();
-        let delete = msag_delete_execute_on(&mut rig, backend, "ZMSG", None, &plan);
+        let delete = msag_delete_execute_on(&mut rig, backend, &["ZMSG"], None, &plan);
         msag_delete_rejected(&delete, reason);
         assert!(
             delete.outcome.stdout.contains(note),
