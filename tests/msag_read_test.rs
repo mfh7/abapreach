@@ -7607,6 +7607,72 @@ fn msag_delete_execute_keeps_the_status_when_a_session_close_fails() {
 }
 
 #[test]
+fn msag_delete_execute_checks_the_request_after_a_lost_delete_reply() {
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    let cases: Vec<(&str, Reply)> = vec![
+        ("none", e071_rows(&[("R3TR", "MSAG", "ZMSG")])),
+        ("not recorded", e071_rows(&[])),
+        ("not checked", Ok(Response::text(500, "<exc/>"))),
+    ];
+    for (expected, e071) in cases {
+        let mut rig = make_rig("{}");
+        msag_delete_reads(&mut rig, &live, true);
+        let simulated = msag_delete_simulate(&mut rig, "ZMSG", None);
+        assert_eq!(simulated.results[0].status, DeleteStatus::SimulatedOk);
+        let plan = simulated.plan.expect("plan");
+        rig.fake.log.calls.borrow_mut().clear();
+        msag_delete_reads(&mut rig, &live, false);
+        transport_locked(
+            &mut rig,
+            &live,
+            lock_reply("h31", false, TR),
+            Some(open_request(TR, "D", "user")),
+            vec![Err(TransportError::PostSendUncertain("timeout".into()))],
+        );
+        local_back(&mut rig, Ok(Response::text(404, "")), false, None);
+        rig.adt_replies(recording_steps(e070_rows(&[(TR, "")]), e071));
+        let report = msag_delete_execute(&mut rig, "ZMSG", None, &plan);
+        assert_eq!(report.results[0].status, DeleteStatus::DeletedReconciled);
+        assert_eq!(report.outcome.exit, 1);
+        let out = &report.outcome.stdout;
+        assert!(out.contains("DELETED (reconciled)"), "{out}");
+        assert!(!out.contains("W: W:"), "{out}");
+        let reason = report.results[0].reason.as_deref().unwrap_or_default();
+        assert!(
+            !reason.contains("not recorded") && !reason.contains("not checked"),
+            "{reason}"
+        );
+        match expected {
+            "none" => {
+                assert!(!out.contains("not recorded"), "{out}");
+                assert!(!out.contains("not checked"), "{out}");
+            }
+            "not recorded" => {
+                assert_eq!(
+                    out.matches(&format!("W: not recorded in the request {TR} "))
+                        .count(),
+                    1,
+                    "{out}"
+                );
+                assert!(!out.contains("not checked"), "{out}");
+            }
+            "not checked" => {
+                assert_eq!(
+                    out.matches(&format!("W: request {TR} not checked ("))
+                        .count(),
+                    1,
+                    "{out}"
+                );
+                assert!(!out.contains("not recorded"), "{out}");
+            }
+            _ => unreachable!(),
+        }
+        let calls = logged(&rig);
+        assert_eq!(calls.iter().filter(|c| c.method == "DELETE").count(), 1);
+    }
+}
+
+#[test]
 fn msag_delete_execute_reports_a_vanished_class_as_not_found() {
     let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
     let mut rig = make_rig("{}");
@@ -7945,6 +8011,68 @@ fn msag_delete_switches_to_rfc_when_adt_http_keeps_no_session() {
     assert_eq!(baseline.results[0].status, DeleteStatus::SimulatedOk);
     let baseline_hash = baseline.plan.expect("plan").objects[0].2.clone();
     assert_eq!(plan.objects[0].2, baseline_hash);
+}
+
+#[test]
+fn msag_delete_execute_checks_the_request_over_rfc_after_the_switch() {
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    let mut master = vec![ok(&live)];
+    master.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    rig.rfc_replies(master);
+    rig.rfc_replies(vec![ok(&live), delete_usage_reply()]);
+    let simulated = msag_delete_simulate(&mut rig, "ZMSG", None);
+    assert_eq!(
+        simulated.results[0].status,
+        DeleteStatus::SimulatedOk,
+        "{}",
+        simulated.outcome.stdout
+    );
+    let plan = simulated.plan.expect("plan");
+    let calls = logged(&rig);
+    assert_eq!(calls[0].method, "GET");
+    assert_eq!(calls[0].uri, "/sap/bc/adt/messageclass/zmsg");
+    assert_eq!(rig.fake.log.adt.borrow().len(), 1);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 2);
+
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    let mut master = vec![ok(&live)];
+    master.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    rig.rfc_replies(master);
+    let mut locked = vec![lock_reply("h41", false, TR)];
+    locked.push(ok(&live));
+    locked.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    locked.push(open_request(TR, "D", "user"));
+    locked.push(Ok(Response::empty(204)));
+    rig.rfc_replies(locked);
+    rig.rfc_replies(vec![Ok(Response::text(404, ""))]);
+    rig.rfc_replies(recording_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
+
+    let before = logged(&rig).len();
+    let report = msag_delete_execute(&mut rig, "ZMSG", None, &plan);
+    assert_eq!(
+        report.results[0].status,
+        DeleteStatus::Deleted,
+        "{}",
+        report.outcome.stdout
+    );
+    assert_eq!(report.outcome.exit, 0, "{}", report.outcome.stdout);
+    let calls = logged(&rig);
+    let run = &calls[before..];
+    assert_eq!(run[0].method, "GET");
+    assert_eq!(run[0].uri, "/sap/bc/adt/messageclass/zmsg");
+    assert_eq!(rig.fake.log.adt.borrow().len(), 2);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 6);
+    let body = |call: &Request| String::from_utf8_lossy(&call.body).into_owned();
+    let delete_at = find_call(run, |c| c.method == "DELETE");
+    let e070 = find_call(run, |c| body(c).contains("FROM E070 WHERE TRKORR"));
+    let e071 = find_call(run, |c| body(c).contains("FROM E071"));
+    assert!(e070 > 0 && e070 < delete_at, "{e070} {delete_at}");
+    assert!(e071 > delete_at, "{delete_at} {e071}");
 }
 
 #[test]

@@ -51,7 +51,7 @@ pub struct MsagDelete<'a> {
     planned: Option<PlannedFacts>,
     token_backend: Option<BackendKind>,
     refused_stateless: bool,
-    reconcile_facts: Option<(BackendKind, String)>,
+    reconcile_facts: Option<(BackendKind, String, Option<String>)>,
     skip_where_used: bool,
 }
 
@@ -243,11 +243,21 @@ impl DeleteBackend for MsagDelete<'_> {
     fn reconcile(&mut self, _kind: DeleteKind, name: &str) -> Reconcile {
         let cancel = self.factories.cancel();
         let _scope = cancel.hold_write();
-        let Some((backend, master)) = self.reconcile_facts.take() else {
+        let Some((backend, master, request)) = self.reconcile_facts.take() else {
             return Reconcile::Failed("the message class delete kept no backend".to_owned());
         };
         match self.probe(name, backend, &master) {
-            Probe::Gone => Reconcile::Gone,
+            Probe::Gone => {
+                if let Some(request) = request {
+                    match self.recording_reply(&request, name, backend, &master) {
+                        DeleteReply::NotRecorded(text) | DeleteReply::DeletedUnproven(text) => {
+                            self.pending_lines.push(format!("W: {text}"));
+                        }
+                        _ => {}
+                    }
+                }
+                Reconcile::Gone
+            }
             Probe::StillExists => Reconcile::StillExists,
             Probe::Failed(reason) => Reconcile::Failed(reason),
         }
@@ -406,7 +416,7 @@ impl DeleteBackend for MsagDelete<'_> {
             };
             return DeleteReply::Rejected(reason.to_owned());
         }
-        self.reconcile_facts = Some((facts.backend, facts.master.clone()));
+        self.reconcile_facts = Some((facts.backend, facts.master.clone(), None));
         let mut session = match open_language_session(
             facts.backend,
             &facts.master,
@@ -509,6 +519,8 @@ impl DeleteBackend for MsagDelete<'_> {
                 {
                     return self.refuse(&mut *session, &uri, handle, reason);
                 }
+                self.reconcile_facts =
+                    Some((facts.backend, facts.master.clone(), Some(request.clone())));
                 Route::Transportable(request)
             }
         };
