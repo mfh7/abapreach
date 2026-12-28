@@ -1098,7 +1098,7 @@ fn unlock_is_refused_before_any_connection_without_rfc_or_with_run_off() {
     let path = directory.path().join("unlock.json");
     let plan_arg = path.to_str().unwrap();
     let api = Rc::new(RefCell::new(FakeApi::new(reply(Vec::new()))));
-    let cases: [(&[&str], &str); 4] = [
+    let cases: [(&[&str], &str); 3] = [
         (
             &["--name", "ztest", "--simulate", "--conn", "NORFC_100"],
             "STOP: unlock needs an RFC connection; connection NORFC_100 has none",
@@ -1106,10 +1106,6 @@ fn unlock_is_refused_before_any_connection_without_rfc_or_with_run_off() {
         (
             &["--name", "ztest", "--simulate", "--conn", "DEV_100"],
             "STOP: run is off for DEV_100 (policy run)",
-        ),
-        (
-            &["--name", "ztest", "--conn", "SIM_100"],
-            "STOP: unlock can only be simulated so far",
         ),
         (
             &["--name", " ", "--simulate", "--conn", "SIM_100"],

@@ -85,6 +85,8 @@ pub enum OperationKind {
     Status,
     Fields,
     Delete,
+    /// `unlock`: removes the planned SM12 locks with one snippet run.
+    Unlock,
     /// `run`: the class, report or snippet an operation executes.
     Run,
     Doctor,
@@ -119,6 +121,7 @@ impl fmt::Display for OperationKind {
             Self::Status => write!(formatter, "status"),
             Self::Fields => write!(formatter, "fields"),
             Self::Delete => write!(formatter, "delete"),
+            Self::Unlock => write!(formatter, "unlock"),
             Self::Run => write!(formatter, "run"),
             Self::Doctor => write!(formatter, "doctor"),
             Self::Ping => write!(formatter, "ping"),

@@ -58,6 +58,10 @@ use crate::operation::read_ddic::{self, DdicRead};
 use crate::operation::read_table::{
     CLI_MAX_ROWS, MAX_OUTPUT_BYTES, Query, ReadTable, ReadTableRequest, TableData, identifier,
 };
+use crate::operation::run::{DEFAULT_TIMEOUT_SECS, RunResult};
+use crate::operation::run_plan::{RawArgs, RunArgs};
+use crate::operation::run_runner::{DEFAULT_MAX_OUTPUT, RunCall, RunSettings, unix_now};
+use crate::operation::runner_route::random_nonce;
 use crate::operation::runner_tran::{self, TranCreate, TranRead};
 use crate::operation::search::{self, Query as SearchQuery};
 use crate::operation::session_renewal::RenewingSession;
@@ -514,8 +518,9 @@ pub(crate) fn run_locks(
     }
 }
 
-/// `unlock --simulate`: reads the logon user's own SM12 entries over RFC, plans the matching
-/// rows and writes the plan file. It opens no ADT or RFC-SADT session.
+/// `unlock`: `--simulate` reads the logon user's own SM12 entries over RFC, plans the matching
+/// rows and writes the plan file. Without it the plan file is the approval and the run removes
+/// the planned rows with one snippet run; no RFC function call is made.
 fn run_unlock(
     connection: &Connection,
     name: &str,
@@ -523,14 +528,56 @@ fn run_unlock(
     plan_path: &Path,
     factories: &mut dyn Factories,
 ) -> Exit {
-    if !simulate {
-        return stop("unlock can only be simulated so far");
-    }
-
     if let Err(message) = unlock::check_name(name) {
         return stop(message);
     }
 
+    if simulate {
+        return unlock_simulate(connection, name, plan_path, factories);
+    }
+
+    let plan = match unlock::UnlockPlan::load(plan_path, &connection.id, name) {
+        Ok(plan) => plan,
+        Err(message) => return stop(message),
+    };
+
+    if plan.rows.is_empty() {
+        return Exit {
+            code: 0,
+            stdout: "NO LOCKS".to_owned(),
+            stderr: String::new(),
+        };
+    }
+
+    let text = match unlock::snippet(&plan) {
+        Ok(text) => text,
+        Err(message) => return stop(message),
+    };
+
+    let exit = route(
+        OperationKind::Unlock,
+        None,
+        false,
+        connection,
+        factories,
+        |transport, selection, cancel, fresh| {
+            unlock_attempt(
+                transport, selection, cancel, fresh, connection, &plan, &text,
+            )
+        },
+    );
+
+    with_warning(exit, Some(unlock::WARNING))
+}
+
+/// `unlock --simulate`: needs RFC for the planning read; it opens no ADT or RFC-SADT session and
+/// removes nothing.
+fn unlock_simulate(
+    connection: &Connection,
+    name: &str,
+    plan_path: &Path,
+    factories: &mut dyn Factories,
+) -> Exit {
     if connection.rfc.is_none() {
         return stop(format!(
             "unlock needs an RFC connection; connection {} has none",
@@ -577,6 +624,93 @@ fn run_unlock(
         stdout,
         stderr,
     }
+}
+
+/// One attempt of the unlock run: the plan's snippet runs once, with no run plan. A session
+/// without state leaves before anything is written and may fall back; once the POST was sent
+/// there is no fallback and no second run.
+fn unlock_attempt(
+    transport: &mut dyn SadtTransport,
+    selection: &Selection,
+    cancel: &CancelFlag,
+    fresh: &mut dyn FnMut() -> Opened,
+    connection: &Connection,
+    plan: &unlock::UnlockPlan,
+    text: &str,
+) -> Attempt {
+    if transport.stateful_supported() == Some(false) {
+        let note = end_session(transport);
+
+        return Attempt {
+            fallback_allowed: true,
+            ..Attempt::failed(
+                NO_STATEFUL_SESSION.to_owned(),
+                Failure::CapabilityUnavailable,
+            )
+        }
+        .noted(note);
+    }
+
+    let raw = RawArgs {
+        kind: RunKind::Snippet,
+        target: "SNIPPET",
+        params: &[],
+        variant: None,
+        alv: None,
+        alv_columns: None,
+        max_output: None,
+    };
+    let result = match RunArgs::parse(&raw, Some(text)) {
+        Ok(args) => {
+            let nonce = random_nonce();
+            let settings = RunSettings {
+                connection,
+                args: &args,
+                backend: selection.backend,
+                timeout: DEFAULT_TIMEOUT_SECS,
+                cancel,
+                max_output: DEFAULT_MAX_OUTPUT,
+                nonce: &nonce,
+                now_unix: unix_now(),
+            };
+
+            RunCall::new(&settings).execute(&mut *transport, None, fresh)
+        }
+        Err(reason) => RunResult::stopped(reason),
+    };
+    let run = unlock::outcome(plan, &result);
+    let mut stderr = run.outcome.stderr;
+
+    for note in &run.notes {
+        if !stderr.is_empty() {
+            stderr.push('\n');
+        }
+
+        stderr.push_str(note);
+    }
+
+    // Only the session without state that the run itself found falls back; once the attempt
+    // started the run there is no fallback and no second run.
+    let (failure, fallback_allowed, detail) =
+        if result.failure == Some(Failure::CapabilityUnavailable) {
+            (result.failure, true, result.detail)
+        } else {
+            (None, false, None)
+        };
+    let note = end_session(transport);
+
+    Attempt {
+        outcome: Outcome {
+            status: run.outcome.status,
+            exit: run.outcome.exit,
+            stdout: run.outcome.stdout,
+            stderr,
+        },
+        failure,
+        fallback_allowed,
+        detail,
+    }
+    .noted(note)
 }
 
 /// `status`: the lock holders, the inactive entry and the last change of one object. The object

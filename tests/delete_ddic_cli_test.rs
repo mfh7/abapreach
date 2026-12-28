@@ -8,6 +8,8 @@ mod common;
 
 use abapreach::config::Connection;
 use abapreach::operation::deploy::CancelFlag;
+use abapreach::operation::locks::OwnLock;
+use abapreach::operation::unlock::{UnlockPlan, WARNING};
 use abapreach::transport::TransportError;
 use abapreach::transport::{Request, Response, SadtTransport};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
@@ -1468,4 +1470,199 @@ fn a_delete_without_remains_keeps_its_path_when_run_is_off() {
     assert_eq!(real.code, 0, "{} {}", real.stdout, real.stderr);
     assert!(real.stdout.contains("DELETE: DELETED"), "{}", real.stdout);
     assert_eq!(sap.borrow().posts, 2, "one classrun POST per command");
+}
+
+// The `unlock` run: the plan file is the approval, the snippet runs once through the runner of
+// `--remains`, and a plan that does not fit or has no rows opens no connection.
+
+fn unlock_row(gname: &str, garg: &str, gttime: &str) -> OwnLock {
+    OwnLock {
+        gname: gname.to_owned(),
+        garg: garg.to_owned(),
+        gmode: "X".to_owned(),
+        gusr: "HOLD".to_owned(),
+        gusrvb: "UPD".to_owned(),
+        gobj: "OBJ".to_owned(),
+        gclient: "1".to_owned(),
+        guname: "OWN1".to_owned(),
+        gtdate: "20261225".to_owned(),
+        gttime: gttime.to_owned(),
+    }
+}
+
+fn run_unlock(sessions: &mut Sessions, directory: &Path, rfc: bool, args: &[&str]) -> Exit {
+    let mut full = vec!["abapreach".to_owned(), "unlock".to_owned()];
+
+    full.extend(args.iter().map(|argument| (*argument).to_owned()));
+    full.extend(["--conn".to_owned(), "DEV_100".to_owned()]);
+    run(full, env(directory, rfc), sessions)
+}
+
+#[test]
+fn unlock_runs_the_planned_snippet_once_and_prints_each_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("unlock.json");
+    let plan_arg = plan.display().to_string();
+    let plan_file = UnlockPlan {
+        conn: "DEV_100".to_owned(),
+        name: "ztest".to_owned(),
+        rows: vec![
+            unlock_row("TRDIR", "ZTEST_PROG", "000000"),
+            unlock_row("MARA", "ZTEST_OTHER", "010203"),
+        ],
+    };
+
+    plan_file.save(&plan).unwrap();
+
+    let (sap, mut sessions) = remains_sap(&[], &[], &["UNLOCK 1 UNLOCKED".to_owned()]);
+    let exit = run_unlock(
+        &mut sessions,
+        directory.path(),
+        false,
+        &["--name", "ztest", "--plan", &plan_arg],
+    );
+
+    assert_eq!(exit.code, 1, "{} {}", exit.stdout, exit.stderr);
+    assert_eq!(sap.borrow().posts, 1, "one classrun POST");
+    assert_eq!(sessions.rfc_calls, 0, "no RFC session");
+    assert_eq!(
+        exit.stdout,
+        "UNLOCKED TRDIR ZTEST_PROG mode X since 2026-12-25 00:00:00\n\
+         UNKNOWN MARA ZTEST_OTHER mode X since 2026-12-25 01:02:03"
+    );
+    assert!(exit.stderr.starts_with(WARNING), "{}", exit.stderr);
+    let lines: Vec<&str> = exit.stderr.lines().collect();
+    let warning = lines.iter().position(|line| *line == WARNING).unwrap();
+    let note = "W: check with locks --name ztest";
+    let note_at = lines.iter().position(|line| *line == note).unwrap();
+
+    assert!(note_at > warning, "{}", exit.stderr);
+    assert_eq!(
+        lines.iter().filter(|line| **line == note).count(),
+        1,
+        "{}",
+        exit.stderr
+    );
+}
+
+#[test]
+fn an_unlock_plan_that_does_not_fit_or_is_empty_opens_no_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("unlock.json");
+    let plan_arg = plan.display().to_string();
+    let missing = directory.path().join("missing.json");
+    let missing_arg = missing.display().to_string();
+    let (sap, mut sessions) = remains_sap(&[], &[], &[]);
+
+    let other = UnlockPlan {
+        conn: "DEV_100".to_owned(),
+        name: "ztest".to_owned(),
+        rows: vec![unlock_row("TRDIR", "ZTEST_PROG", "000000")],
+    };
+
+    other.save(&plan).unwrap();
+
+    let exit = run_unlock(
+        &mut sessions,
+        directory.path(),
+        true,
+        &["--name", "zother", "--plan", &plan_arg],
+    );
+
+    assert_eq!(exit.code, 2, "{} {}", exit.stdout, exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(exit.stderr, "STOP: plan file is for other arguments");
+    assert_eq!(
+        (sessions.adt_calls, sessions.rfc_calls, sap.borrow().posts),
+        (0, 0, 0),
+        "a plan for other arguments opens no connection"
+    );
+
+    let exit = run_unlock(
+        &mut sessions,
+        directory.path(),
+        true,
+        &["--name", "ztest", "--plan", &missing_arg],
+    );
+
+    assert_eq!(exit.code, 2, "{} {}", exit.stdout, exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert!(
+        exit.stderr.starts_with("STOP: plan file cannot be read:"),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(
+        (sessions.adt_calls, sessions.rfc_calls, sap.borrow().posts),
+        (0, 0, 0),
+        "a missing plan file opens no connection"
+    );
+
+    let empty = UnlockPlan {
+        conn: "DEV_100".to_owned(),
+        name: "ztest".to_owned(),
+        rows: Vec::new(),
+    };
+
+    empty.save(&plan).unwrap();
+
+    let exit = run_unlock(
+        &mut sessions,
+        directory.path(),
+        true,
+        &["--name", "ztest", "--plan", &plan_arg],
+    );
+
+    assert_eq!(exit.code, 0, "{} {}", exit.stdout, exit.stderr);
+    assert_eq!(exit.stdout, "NO LOCKS");
+    assert_eq!(exit.stderr, "");
+    assert_eq!(
+        (sessions.adt_calls, sessions.rfc_calls, sap.borrow().posts),
+        (0, 0, 0),
+        "a plan without rows opens no connection"
+    );
+}
+
+#[test]
+fn a_stateless_adt_session_runs_the_unlock_over_rfc() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("unlock.json");
+    let plan_arg = plan.display().to_string();
+    let plan_file = UnlockPlan {
+        conn: "DEV_100".to_owned(),
+        name: "ztest".to_owned(),
+        rows: vec![unlock_row("TRDIR", "ZTEST_PROG", "000000")],
+    };
+
+    plan_file.save(&plan).unwrap();
+
+    let (sap, mut sessions) = remains_sap(&[], &[], &["UNLOCK 1 UNLOCKED".to_owned()]);
+
+    sap.borrow_mut().stateful = false;
+
+    let exit = run_unlock(
+        &mut sessions,
+        directory.path(),
+        true,
+        &["--name", "ztest", "--plan", &plan_arg],
+    );
+
+    assert_eq!(exit.code, 0, "{} {}", exit.stdout, exit.stderr);
+    assert_eq!(
+        exit.stdout,
+        "UNLOCKED TRDIR ZTEST_PROG mode X since 2026-12-25 00:00:00"
+    );
+    assert!(
+        exit.stderr.contains("falling back to RFC SADT"),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(
+        exit.stderr.lines().filter(|line| *line == WARNING).count(),
+        1,
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(sap.borrow().posts, 1, "one classrun POST");
+    assert!(sessions.rfc_calls > 0, "the run went over RFC");
 }
