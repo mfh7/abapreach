@@ -627,6 +627,11 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Runs a report as a background job through the XBP function modules; needs an RFC connection
+    Job {
+        #[command(subcommand)]
+        action: JobCommand,
+    },
     /// Serves the MCP tools on stdio.
     Mcp,
     /// Checks the configuration, the credentials and every path to one system
@@ -639,6 +644,43 @@ pub enum Command {
         /// `adt` reads /system/information over ADT HTTP, `rfc` calls RFC_SYSTEM_INFO
         #[arg(long)]
         backend: Option<Backend>,
+
+        #[arg(long)]
+        conn: String,
+    },
+}
+
+/// What `job` does.
+#[derive(Debug, Subcommand)]
+pub enum JobCommand {
+    /// Submits a report as a background job and starts it
+    Submit {
+        kind: crate::operation::job::Kind,
+        name: String,
+
+        /// PROG only: the selection variant of the report
+        #[arg(long)]
+        variant: Option<String>,
+
+        /// PROG only: a parameter or single-value select-option of the report (repeatable)
+        #[arg(long = "param", value_name = "NAME=VALUE")]
+        params: Vec<String>,
+
+        /// The job name (1-32 printable ASCII characters); defaults to the report name
+        #[arg(long)]
+        jobname: Option<String>,
+
+        /// Allow a standard report; without it only Z and Y names run
+        #[arg(long)]
+        allow_standard: bool,
+
+        /// Checks the report and its arguments and writes the plan file; submits no job
+        #[arg(long)]
+        simulate: bool,
+
+        /// The plan file: --simulate writes it, the submit reads it; needed when policy run is plan
+        #[arg(long)]
+        plan: Option<PathBuf>,
 
         #[arg(long)]
         conn: String,

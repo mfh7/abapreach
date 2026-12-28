@@ -1,7 +1,7 @@
 use crate::backend::{BackendKind, Failure, OperationKind, Router, Selection, SelectionReason};
 use crate::cli::{
-    Backend, Command, CreateKind, DeleteKind, DeleteTarget, LineRange, ObjectKind, Owner, RunKind,
-    Subc, TypeArg,
+    Backend, Command, CreateKind, DeleteKind, DeleteTarget, JobCommand, LineRange, ObjectKind,
+    Owner, RunKind, Subc, TypeArg,
 };
 use crate::config::{
     Config, ConfigPaths, Connection, LocalCredentialsPermission, local_credentials_permission,
@@ -42,6 +42,7 @@ use crate::operation::export::{self, CollectError, ExportError, MasterLogon};
 use crate::operation::fields::{self, FieldsError};
 use crate::operation::gate;
 use crate::operation::inactive;
+use crate::operation::job;
 use crate::operation::locks;
 use crate::operation::mirror;
 use crate::operation::msag;
@@ -381,7 +382,7 @@ fn run_registered_with_confirmer(
             describe: false,
             simulate: false,
             ..
-        }
+        } | Command::Job { .. }
     );
     let exit = with_warning(
         execute(
@@ -753,6 +754,9 @@ fn connection_id(command: &Command) -> Option<&str> {
         | Command::Run { conn, .. }
         | Command::Doctor { conn }
         | Command::Ping { conn, .. } => Some(conn),
+        Command::Job { action } => match action {
+            JobCommand::Submit { conn, .. } => Some(conn),
+        },
         Command::Mcp => None,
     }
 }
@@ -1412,7 +1416,7 @@ fn write_off_refusal(command: &Command) -> Option<String> {
             RunKind::Clas => None,
             RunKind::Prog | RunKind::Snippet => Some(format!("run {}", kind.token())),
         },
-        Command::Call { .. } => None,
+        Command::Call { .. } | Command::Job { .. } => None,
         Command::Export { runner, .. } => runner.then(|| "export --runner".to_owned()),
         Command::Drift { runner, .. } => runner.then(|| "drift --runner".to_owned()),
         Command::Check { .. }
@@ -2154,6 +2158,30 @@ fn execute(
                 )
             }
         }
+        Command::Job { action } => match action {
+            JobCommand::Submit {
+                kind,
+                name,
+                variant,
+                params,
+                jobname,
+                allow_standard,
+                simulate,
+                plan,
+                ..
+            } => job::submit_cli(
+                connection,
+                kind,
+                &name,
+                variant.as_deref(),
+                &params,
+                jobname.as_deref(),
+                allow_standard,
+                simulate,
+                plan.as_deref(),
+                factories,
+            ),
+        },
         Command::Status {
             kind,
             name,

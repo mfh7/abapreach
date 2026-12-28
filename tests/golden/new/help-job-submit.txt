@@ -1,0 +1,17 @@
+Submits a report as a background job and starts it
+
+Usage: abapreach job submit [OPTIONS] --conn <CONN> <KIND> <NAME>
+
+Arguments:
+  <KIND>  [possible values: PROG]
+  <NAME>  
+
+Options:
+      --variant <VARIANT>   PROG only: the selection variant of the report
+      --param <NAME=VALUE>  PROG only: a parameter or single-value select-option of the report (repeatable)
+      --jobname <JOBNAME>   The job name (1-32 printable ASCII characters); defaults to the report name
+      --allow-standard      Allow a standard report; without it only Z and Y names run
+      --simulate            Checks the report and its arguments and writes the plan file; submits no job
+      --plan <PLAN>         The plan file: --simulate writes it, the submit reads it; needed when policy run is plan
+      --conn <CONN>         
+  -h, --help                Print help

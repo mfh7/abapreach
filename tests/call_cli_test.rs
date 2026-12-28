@@ -31,6 +31,8 @@ const CONFIG: &str = concat!(
     r#"{"systemId":"NORFC","host":"example.com","port":443,"clients":["100"]},"#,
     r#"{"systemId":"OFF","host":"example.com","port":443,"clients":["100"],"#,
     r#""rfc":{"ashost":"example.com","sysnr":"00"},"policies":{"run":"off"}},"#,
+    r#"{"systemId":"OFFNORFC","host":"example.com","port":443,"clients":["100"],"#,
+    r#""policies":{"run":"off"}},"#,
     r#"{"systemId":"WRITEOFF","host":"example.com","port":443,"clients":["100"],"#,
     r#""rfc":{"ashost":"example.com","sysnr":"00"},"#,
     r#""policies":{"write":"off","run":"direct"}},"#,
@@ -357,6 +359,7 @@ fn run_args_with_confirmer_and_password(
         "DEV",
         "NORFC",
         "OFF",
+        "OFFNORFC",
         "WRITEOFF",
         "WRITEPLAN",
         "INSECURE",
@@ -478,6 +481,121 @@ fn call_needs_an_rfc_connection_and_the_library() {
         "STOP: call needs the SAP RFC library: libsapnwrfc.so not found"
     );
     assert_eq!(fake.counts, [0, 0, 1, 0]);
+}
+
+#[test]
+fn job_submit_is_refused_before_any_connection_without_rfc_or_with_run_off() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.to_str().unwrap();
+    let cases: Vec<(Vec<&str>, bool, String)> = vec![
+        (
+            vec![
+                "job",
+                "submit",
+                "PROG",
+                "ZTEST",
+                "--variant",
+                "V",
+                "--param",
+                "A=1",
+                "--conn",
+                "OFF_100",
+            ],
+            false,
+            "STOP: --variant and --param cannot be combined".to_owned(),
+        ),
+        (
+            vec!["job", "submit", "PROG", "ZTEST", "--conn", "OFFNORFC_100"],
+            true,
+            "STOP: run is off for OFFNORFC_100 (policy run)".to_owned(),
+        ),
+        (
+            vec!["job", "submit", "PROG", "ZTEST", "--conn", "NORFC_100"],
+            true,
+            "STOP: job needs an RFC connection; connection NORFC_100 has none".to_owned(),
+        ),
+        (
+            vec!["job", "submit", "PROG", "ZTEST", "--conn", "DEV_100"],
+            true,
+            "STOP: job needs the SAP RFC library: libsapnwrfc.so not found".to_owned(),
+        ),
+        (
+            vec!["job", "submit", "PROG", "ZTEST", "--conn", "DEV_100"],
+            false,
+            "STOP: job submit needs --plan <FILE> from job submit --simulate for DEV_100 \
+             (policy run is plan)"
+                .to_owned(),
+        ),
+        (
+            vec![
+                "job",
+                "submit",
+                "PROG",
+                "ZTEST",
+                "--simulate",
+                "--conn",
+                "DEV_100",
+            ],
+            false,
+            "STOP: --simulate needs --plan <FILE> to write the plan for DEV_100 \
+             (policy run is plan)"
+                .to_owned(),
+        ),
+        (
+            vec![
+                "job", "submit", "PROG", "ZTEST", "--plan", plan_arg, "--conn", "DEV_100",
+            ],
+            false,
+            "STOP: job submit can only be simulated so far".to_owned(),
+        ),
+        (
+            vec![
+                "job",
+                "submit",
+                "PROG",
+                "ZTEST",
+                "--simulate",
+                "--plan",
+                plan_arg,
+                "--conn",
+                "DEV_100",
+            ],
+            false,
+            "STOP: job submit cannot be simulated yet".to_owned(),
+        ),
+        (
+            vec![
+                "job",
+                "submit",
+                "PROG",
+                "ZTEST",
+                "--simulate",
+                "--plan",
+                plan_arg,
+                "--conn",
+                "INSECURE_100",
+            ],
+            false,
+            "WARNING: connection INSECURE_100 uses insecure TLS or HTTP.\n\
+             STOP: job submit cannot be simulated yet"
+                .to_owned(),
+        ),
+    ];
+
+    for (args, library_error, stderr) in cases {
+        let mut fake = Fake::new(None, None);
+        if library_error {
+            fake.library = Err("libsapnwrfc.so not found".to_owned());
+        }
+        let exit = run_args(&args, &mut fake);
+
+        assert_eq!((exit.code, exit.stdout.as_str()), (2, ""), "{args:?}");
+        assert_eq!(exit.stderr, stderr, "{args:?}");
+        assert_eq!(fake.counts[1], 0, "{args:?}");
+        assert_eq!(fake.counts[3], 0, "{args:?}");
+    }
+    assert!(!plan.exists());
 }
 
 #[test]

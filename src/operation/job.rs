@@ -3,12 +3,17 @@
 //! `BAPI_XMI_LOGOFF` when the logon succeeded and no transport error happened. `submit` adds one
 //! ABAP step, closes the job and starts it as soon as possible.
 
-use crate::app::{Exit, append_note};
+use crate::app::{Exit, Factories, append_note, stop};
 use crate::cli::RunKind;
+use crate::config::Connection;
 use crate::operation::locks::printable;
 use crate::operation::run::RUN_UNKNOWN;
-use crate::operation::run_plan::{RawArgs, RunArgs, plan_changed_text, plan_mismatch_text};
+use crate::operation::run_plan::{
+    RawArgs, RunArgs, cli_gate_for, plan_changed_text, plan_mismatch_text,
+};
+use crate::policy::RunPolicy;
 use crate::transport::rfc::{FunctionApi, TypedCall, TypedValue};
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -22,6 +27,13 @@ const RETURN: &str = "RETURN";
 const XBP: &str = "XBP";
 const JOB_NAME_MAX: usize = 32;
 const JOB_PLAN_VERSION: u32 = 1;
+
+/// The object kinds `job submit` accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum Kind {
+    #[value(name = "PROG")]
+    Prog,
+}
 
 /// One ABAP step of a background job: a report, an optional variant and selection screen
 /// parameters.
@@ -78,6 +90,53 @@ pub fn job_step(
         variant: args.variant,
         params: args.params,
     })
+}
+
+/// Runs the preconditions of a `job submit` before any connection and refuses until the facts
+/// and the plan of job c-ii exist.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_cli(
+    connection: &Connection,
+    kind: Kind,
+    name: &str,
+    variant: Option<&str>,
+    params: &[String],
+    jobname: Option<&str>,
+    allow_standard: bool,
+    simulate: bool,
+    plan: Option<&Path>,
+    factories: &mut dyn Factories,
+) -> Exit {
+    let Kind::Prog = kind;
+    if let Err(message) = job_step(name, variant, params, jobname, allow_standard) {
+        return stop(printable(&message));
+    }
+    if connection.policies.run == RunPolicy::Off {
+        return stop(format!("run is off for {} (policy run)", connection.id));
+    }
+    if connection.rfc.is_none() {
+        return stop(format!(
+            "job needs an RFC connection; connection {} has none",
+            connection.id
+        ));
+    }
+    if let Err(reason) = factories.rfc_library(connection) {
+        return stop(format!("job needs the SAP RFC library: {reason}"));
+    }
+    if let Err(message) = cli_gate_for(
+        "job submit",
+        &connection.policies,
+        &connection.id,
+        simulate,
+        plan,
+    ) {
+        return stop(printable(&message));
+    }
+    if !simulate {
+        return stop("job submit can only be simulated so far");
+    }
+
+    stop("job submit cannot be simulated yet")
 }
 
 /// The plan file of a `job submit`: written by its simulate and read by the submit that follows.
