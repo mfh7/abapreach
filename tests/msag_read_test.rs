@@ -11,9 +11,9 @@ use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{
     Limits, McpTools, Operation, Ticket, TokenGate, WriteGate, confirmation_summary,
 };
-use abapreach::operation::deploy::CancelFlag;
+use abapreach::operation::deploy::{CancelFlag, INTERRUPT_EXIT_CODE};
 use abapreach::operation::msag::{dokil_select, render};
-use abapreach::operation::msag_create::create_simulate;
+use abapreach::operation::msag_create::create as mc;
 use abapreach::operation::msag_deploy::{deploy, deploy_with_runner};
 use abapreach::operation::msag_plan::{FileMessage, ParsedFile};
 use abapreach::operation::msag_route::Outcome;
@@ -5613,9 +5613,9 @@ fn msag_deploy_warns_when_the_rows_after_the_write_cannot_be_read() {
     assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1));
 }
 macro_rules! create_call {
-    ($rig:expr, $backend:expr, $name:expr, $description:expr, $package:expr, $tr:expr) => {{
+    ($rig:expr, $backend:expr, $name:expr, $description:expr, $package:expr, $tr:expr, $simulate:expr) => {{
         let c = connect(&$rig);
-        create_simulate(
+        mc(
             &c,
             &mut $rig.fake,
             $backend,
@@ -5623,9 +5623,13 @@ macro_rules! create_call {
             $description,
             $package,
             $tr,
+            $simulate,
         )
     }};
 }
+const CANCELED_AFTER: &str = "CANCELED: interrupted during the create POST; result follows";
+const CANCELED_BEFORE: &str = "CANCELED: interrupted before the create POST: nothing was written";
+const HINT: &str = "; check whether message class ZMSG exists before repeating";
 fn message_class_posts(rig: &Rig) -> Vec<Request> {
     logged(rig)
         .into_iter()
@@ -5636,6 +5640,43 @@ fn created(package: &str) -> Reply {
     ok(reply_with_package(&format!(
         r#"<adtcore:packageRef adtcore:name="{package}"/>"#
     )))
+}
+fn absent_rig() -> Rig {
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), Ok(Response::text(201, ""))],
+        Some(true),
+    );
+    rig
+}
+#[test]
+fn msag_create_posts_once_and_reads_back_in_a_new_session() {
+    let mut rig = absent_rig();
+    let log = rig.fake.log.clone();
+    let opens = Rc::new(Cell::new(0));
+    let closed = Rc::new(Cell::new(usize::MAX));
+    let seen = closed.clone();
+    rig.fake.on_open = Some(Box::new(move |_| {
+        opens.set(opens.get() + 1);
+        if opens.get() == 2 {
+            seen.set(log.closes.get());
+        }
+    }));
+    rig.adt(created("$TMP"));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 0);
+    assert!(
+        exit.stdout
+            .starts_with("backend: adt\nreason: default ADT\n")
+    );
+    assert!(exit.stdout.lines().any(|line| line == "CREATE: ACTIVE"));
+    assert_eq!((exit.stderr.as_str(), closed.get()), ("", 1));
+    assert_eq!(rig.fake.log.closes.get(), 2);
+    assert_eq!(
+        rig.fake.log.adt.borrow().as_slice(),
+        &[Some("EN".to_owned()), Some("EN".to_owned())]
+    );
+    assert_eq!(message_class_posts(&rig).len(), 1);
 }
 #[test]
 fn msag_create_refuses_bad_input_before_any_session() {
@@ -5662,7 +5703,7 @@ fn msag_create_refuses_bad_input_before_any_session() {
     ];
     for (name, description, package, wanted) in cases {
         let mut rig = make_rig("{}");
-        let exit = create_call!(rig, None, name, description, package, None);
+        let exit = create_call!(rig, None, name, description, package, None, false);
         assert_eq!((exit.code, exit.stderr.as_str()), (2, wanted), "{name}");
         assert!(rig.none_opened(), "{name}");
     }
@@ -5671,7 +5712,7 @@ fn msag_create_refuses_bad_input_before_any_session() {
 fn msag_create_refuses_an_existing_class() {
     let mut rig = make_rig("{}");
     rig.adt(created("$TMP"));
-    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None);
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
     assert_eq!(exit.code, 1);
     assert!(
         exit.stdout.contains("CREATE: REJECTED")
@@ -5681,22 +5722,31 @@ fn msag_create_refuses_an_existing_class() {
     assert!(message_class_posts(&rig).is_empty());
 }
 #[test]
-fn msag_create_checks_the_request() {
+fn msag_create_checks_the_request_and_sends_it() {
     let mut rig = make_rig("{}");
     rig.adt_replies_stateful(
-        vec![Ok(Response::text(404, "")), open_request(TR, "D", "user")],
+        vec![
+            Ok(Response::text(404, "")),
+            open_request(TR, "D", "user"),
+            Ok(Response::text(201, "")),
+        ],
         Some(true),
     );
-    let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR));
+    rig.adt(created("ZPKG"));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR), false);
     assert_eq!(exit.code, 0);
-    assert!(exit.stdout.starts_with(&format!("backend: adt\nreason: default ADT\nWILL CREATE MSAG ZMSG in package ZPKG (request {TR})\nCREATE_SIM: SIMULATED_OK\nvalidated; nothing was written")));
-    assert!(message_class_posts(&rig).is_empty());
+    let posts = message_class_posts(&rig);
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0].uri,
+        format!("/sap/bc/adt/messageclass?corrNr={TR}")
+    );
     let mut rig = make_rig("{}");
     rig.adt_replies_stateful(
         vec![Ok(Response::text(404, "")), open_request(TR, "R", "user")],
         Some(true),
     );
-    let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR), false);
     assert_eq!(exit.code, 2);
     assert_eq!(
         exit.stderr,
@@ -5708,10 +5758,89 @@ fn msag_create_checks_the_request() {
 fn msag_create_simulate_sends_no_post() {
     let mut rig = make_rig("{}");
     rig.adt_replies_stateful(vec![Ok(Response::text(404, ""))], Some(true));
-    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None);
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, true);
     assert_eq!(exit.code, 0);
     assert!(exit.stdout.starts_with("backend: adt\nreason: default ADT\nWILL CREATE MSAG ZMSG in package $TMP\nCREATE_SIM: SIMULATED_OK\nvalidated; nothing was written"));
     assert!(message_class_posts(&rig).is_empty());
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), open_request(TR, "D", "user")],
+        Some(true),
+    );
+    let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR), true);
+    assert_eq!(exit.code, 0);
+    assert!(exit.stdout.starts_with(&format!("backend: adt\nreason: default ADT\nWILL CREATE MSAG ZMSG in package ZPKG (request {TR})\nCREATE_SIM: SIMULATED_OK")));
+    assert!(message_class_posts(&rig).is_empty());
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), open_request(TR, "D", "user")],
+        Some(true),
+    );
+    let exit = create_call!(rig, None, "ZMSG", "Text", "zpkg", Some("devk900001"), true);
+    assert_eq!(exit.code, 0);
+    assert!(
+        exit.stdout
+            .contains("WILL CREATE MSAG ZMSG in package ZPKG (request DEVK900001)")
+    );
+}
+#[test]
+fn msag_create_read_back_decides_the_result() {
+    let mut rig = absent_rig();
+    rig.adt(Ok(Response::text(404, "")));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 1);
+    assert!(
+        exit.stdout.contains("CREATE: REJECTED") && exit.stdout.contains("not found at read back")
+    );
+    assert!(exit.stdout.contains("verify before repeating"));
+    assert_eq!(message_class_posts(&rig).len(), 1);
+    let mut rig = absent_rig();
+    rig.adt(created("ZPKG"));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 1);
+    assert!(exit.stdout.contains("CREATE: PARTIAL"));
+    assert!(exit.stdout.contains("package") && exit.stdout.contains("ZPKG"));
+}
+#[test]
+fn msag_create_never_repeats_or_confirms_a_failed_post() {
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), Ok(Response::text(400, ""))],
+        Some(true),
+    );
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 1);
+    assert!(exit.stdout.contains("CREATE: REJECTED") && exit.stdout.contains("HTTP 400"));
+    assert_eq!(message_class_posts(&rig).len(), 1);
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), Ok(Response::text(500, ""))],
+        Some(true),
+    );
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 1);
+    assert!(exit.stderr.starts_with("ERROR: "));
+    assert!(exit.stderr.contains(HINT));
+    assert!(!exit.stdout.contains("CREATE: ACTIVE") && !exit.stdout.contains("CREATE_SIM"));
+    assert_eq!(message_class_posts(&rig).len(), 1);
+}
+#[test]
+fn msag_create_holds_ctrl_c_over_the_write() {
+    let mut rig = absent_rig();
+    rig.adt(created("$TMP"));
+    rig.cancel_on_open(2);
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, INTERRUPT_EXIT_CODE);
+    assert!(exit.stdout.contains("CREATE: ACTIVE"));
+    assert_eq!(exit.stderr, CANCELED_AFTER);
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(vec![Ok(Response::text(404, ""))], Some(true));
+    rig.cancel_on_open(1);
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, INTERRUPT_EXIT_CODE);
+    assert_eq!(exit.stderr, CANCELED_BEFORE);
+    assert!(message_class_posts(&rig).is_empty());
+    assert_eq!(rig.fake.log.closes.get(), 1);
 }
 fn stateless_http_adt(rig: &mut Rig) {
     let inner = Session {
@@ -5727,16 +5856,29 @@ fn stateless_http_adt(rig: &mut Rig) {
 fn msag_create_settles_stateless_http_before_the_post() {
     let mut rig = make_rig("{}");
     stateless_http_adt(&mut rig);
-    rig.rfc(Ok(Response::text(404, "")));
-    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None);
+    rig.rfc_replies(vec![
+        Ok(Response::text(404, "")),
+        Ok(Response::text(201, "")),
+    ]);
+    rig.rfc(created("$TMP"));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
     assert_eq!(exit.code, 0);
     assert!(exit.stdout.starts_with("backend: rfc\n"));
-    assert!(exit.stdout.contains("CREATE_SIM: SIMULATED_OK"));
-    assert!(message_class_posts(&rig).is_empty());
+    assert!(exit.stdout.contains("CREATE: ACTIVE"));
+    assert_eq!(
+        rig.fake.log.rfc.borrow().as_slice(),
+        &["EN".to_owned(), "EN".to_owned()]
+    );
+    assert_eq!(message_class_posts(&rig).len(), 1);
+    // One POST, sent after the ADT HTTP session had logged off: over RFC, none over ADT HTTP.
+    let calls = logged(&rig);
+    let logoff = calls.iter().position(|call| call.uri.contains("logoff"));
+    let post = calls.iter().position(|call| call.method == "POST");
+    assert!(logoff.unwrap() < post.unwrap());
     let mut rig = make_rig("{}");
     stateless_http_adt(&mut rig);
     let adt = Some(BackendKind::AdtHttp);
-    let exit = create_call!(rig, adt, "ZMSG", "Text", "$TMP", None);
+    let exit = create_call!(rig, adt, "ZMSG", "Text", "$TMP", None, false);
     assert_eq!(exit.code, 2);
     assert!(exit.stdout.starts_with("backend: adt\n"));
     assert!(
@@ -5744,6 +5886,17 @@ fn msag_create_settles_stateless_http_before_the_post() {
             .starts_with("STOP: ADT HTTP on this system keeps no stateful session")
     );
     assert!(message_class_posts(&rig).is_empty() && rig.fake.log.rfc.borrow().is_empty());
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), Ok(Response::text(401, ""))],
+        None,
+    );
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stderr, "ERROR: authorization failed: HTTP 401");
+    assert_eq!(rig.fake.log.adt.borrow().len(), 1);
+    assert!(rig.fake.log.rfc.borrow().is_empty());
+    assert!(message_class_posts(&rig).is_empty());
 }
 #[test]
 fn msag_create_unreachable_adt_read_falls_back_to_rfc() {
@@ -5752,10 +5905,15 @@ fn msag_create_unreachable_adt_read_falls_back_to_rfc() {
         vec![Err(TransportError::PreSendConnectivity("no route".into()))],
         Some(true),
     );
-    rig.rfc(Ok(Response::text(404, "")));
-    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None);
+    rig.rfc_replies(vec![
+        Ok(Response::text(404, "")),
+        Ok(Response::text(201, "")),
+    ]);
+    rig.rfc(created("$TMP"));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
     assert_eq!(exit.code, 0);
     assert!(exit.stdout.starts_with("backend: rfc\n"));
-    assert!(exit.stdout.contains("CREATE_SIM: SIMULATED_OK"));
-    assert!(message_class_posts(&rig).is_empty());
+    assert!(exit.stdout.contains("CREATE: ACTIVE"));
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 2);
+    assert_eq!(message_class_posts(&rig).len(), 1);
 }

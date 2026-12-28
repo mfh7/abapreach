@@ -1,25 +1,37 @@
-//! The checks before an empty message class is created, and the simulate of the create; nothing
-//! here writes.
-use crate::app::{Attempt, Exit, Factories, end_session, route, stop};
+//! Creating an empty message class: one POST of the create body, then a read back in a fresh
+//! session that decides the result.
+use crate::adt::{MessageClass, parse_message_class};
+use crate::app::{Attempt, Exit, Factories, Opened, end_session, route, stop};
 use crate::backend::{BackendKind, Failure, OperationKind, Selection, SelectionReason};
 use crate::config::Connection;
 use crate::domain::{Outcome, Status};
 use crate::object::check_package_scope;
 use crate::operation::create::End;
+use crate::operation::deploy::{CancelFlag, INTERRUPT_EXIT_CODE, leaf_texts};
 use crate::operation::dictionary::PreviewError;
 use crate::operation::msag::read_message_class;
 use crate::operation::msag_put::create_body;
+use crate::operation::text::squeeze;
 use crate::operation::transport_request::check_open_request;
-use crate::transport::{Request, SadtTransport, TransportError};
+use crate::transport::{Request, Response, SadtTransport, TransportError};
+const CONTENT_TYPE: &str = "application/vnd.sap.adt.mc.messageclass+xml";
+const CANCELED_BEFORE: &str = "CANCELED: interrupted before the create POST: nothing was written";
+const CANCELED_AFTER: &str = "CANCELED: interrupted during the create POST; result follows";
 const STATELESS_PINNED: &str = "ADT HTTP on this system keeps no stateful session (no sap-contextid), so a create there leaves objects that cannot be changed or deleted; use --backend rfc";
 struct Params<'a> {
     name: &'a str,
+    description: &'a str,
+    body: &'a str,
     package: &'a str,
     tr: Option<&'a str>,
+    simulate: bool,
+    language: &'a str,
     user: &'a str,
 }
-/// Runs every check of a create and says what the create would do. No POST is sent.
-pub fn create_simulate(
+/// Creates an empty message class in `package` and reads it back in a new session. The write is
+/// one POST that is never repeated.
+#[allow(clippy::too_many_arguments)]
+pub fn create(
     conn: &Connection,
     factories: &mut dyn Factories,
     backend: Option<BackendKind>,
@@ -27,16 +39,20 @@ pub fn create_simulate(
     description: &str,
     package: &str,
     tr: Option<&str>,
+    simulate: bool,
 ) -> Exit {
     let name = name.to_ascii_uppercase();
+    let package = package.to_ascii_uppercase();
+    let tr = tr.map(str::to_ascii_uppercase);
     let language = conn.lang.clone();
-    if let Err(reason) = create_body(&name, description, &language, package) {
-        return stop(reason);
-    }
+    let body = match create_body(&name, description, &language, &package) {
+        Ok(body) => body,
+        Err(reason) => return stop(reason),
+    };
     if description.ends_with(' ') {
         return stop("the description ends with a blank");
     }
-    if let Err(reason) = check_package_scope(Some(package), tr) {
+    if let Err(reason) = check_package_scope(Some(&package), tr.as_deref()) {
         return stop(reason);
     }
     let mut connection = conn.clone();
@@ -44,8 +60,12 @@ pub fn create_simulate(
     connection.http_language = Some(language.clone());
     let params = Params {
         name: &name,
-        package,
-        tr,
+        description,
+        body: &body,
+        package: &package,
+        tr: tr.as_deref(),
+        simulate,
+        language: &language,
         user: &conn.user,
     };
     route(
@@ -54,15 +74,17 @@ pub fn create_simulate(
         false,
         &connection,
         factories,
-        |transport, selection, _, _| attempt(transport, selection, &params),
+        |transport, selection, cancel, fresh| attempt(transport, selection, cancel, fresh, &params),
     )
 }
 fn attempt(
     transport: &mut dyn SadtTransport,
     selection: &Selection,
+    cancel: &CancelFlag,
+    fresh: &mut dyn FnMut() -> Opened,
     params: &Params<'_>,
 ) -> Attempt {
-    let end = flow(transport, selection, params);
+    let end = flow(transport, selection, cancel, fresh, params);
     let mut stdout = vec![
         format!("backend: {}", selection.backend.token()),
         format!("reason: {}", selection.reason),
@@ -80,7 +102,13 @@ fn attempt(
         detail: end.detail,
     }
 }
-fn flow(transport: &mut dyn SadtTransport, selection: &Selection, params: &Params<'_>) -> End {
+fn flow(
+    transport: &mut dyn SadtTransport,
+    selection: &Selection,
+    cancel: &CancelFlag,
+    fresh: &mut dyn FnMut() -> Opened,
+    params: &Params<'_>,
+) -> End {
     match read_message_class(transport, params.name) {
         Ok(_) => {
             let end = End::rejected(format!("MSAG {} already exists", params.name));
@@ -123,21 +151,150 @@ fn flow(transport: &mut dyn SadtTransport, selection: &Selection, params: &Param
     {
         return closed(transport, End::stop(reason));
     }
-    let mut end = End::with(
-        Status::SimulatedOk,
-        "CREATE_SIM: SIMULATED_OK",
-        "validated; nothing was written",
-    );
-    let request = params
-        .tr
-        .map(|tr| format!(" (request {tr})"))
-        .unwrap_or_default();
-    let line = format!(
-        "WILL CREATE MSAG {} in package {}{request}",
-        params.name, params.package
-    );
-    end.stdout.insert(0, line);
-    closed(transport, end)
+    if params.simulate {
+        let mut end = End::with(
+            Status::SimulatedOk,
+            "CREATE_SIM: SIMULATED_OK",
+            "validated; nothing was written",
+        );
+        let request = params
+            .tr
+            .map(|tr| format!(" (request {tr})"))
+            .unwrap_or_default();
+        let line = format!(
+            "WILL CREATE MSAG {} in package {}{request}",
+            params.name, params.package
+        );
+        end.stdout.insert(0, line);
+        return closed(transport, end);
+    }
+    let _write = cancel.hold_write();
+    if cancel.is_set() {
+        return closed(transport, cancel_before());
+    }
+    let uri = match params.tr {
+        Some(tr) => format!("/sap/bc/adt/messageclass?corrNr={tr}"),
+        None => "/sap/bc/adt/messageclass".to_owned(),
+    };
+    let mut request = Request::post(uri, params.body.as_bytes().to_vec());
+    request
+        .headers
+        .insert("Content-Type".to_owned(), CONTENT_TYPE.to_owned());
+    let response = match transport.request(request) {
+        Ok(response) => response,
+        Err(error) if error.was_sent() => {
+            let cause = format!("the create POST got no reply: {error}");
+            return finish_post(transport, cancel, uncertain(cause, params.name));
+        }
+        Err(error) => return finish_post(transport, cancel, End::error(&error, true)),
+    };
+    if let Some(end) = post_end(&response, params.name) {
+        return finish_post(transport, cancel, end);
+    }
+    let close_note = end_session(transport);
+    let (back, back_note) = read_back(fresh, params.name);
+    let mut end = match back {
+        Ok(Some(class)) => compare(&class, params),
+        Ok(None) => End::rejected(format!(
+            "MSAG {} was not found at read back; verify before repeating",
+            params.name
+        )),
+        Err(cause) => uncertain(cause, params.name),
+    };
+    for note in [close_note, back_note].into_iter().flatten() {
+        end.warn(note);
+    }
+    canceled_after_post(cancel, end)
+}
+fn read_back(
+    fresh: &mut dyn FnMut() -> Opened,
+    name: &str,
+) -> (Result<Option<MessageClass>, String>, Option<String>) {
+    let mut transport = match fresh() {
+        Ok(transport) => transport,
+        Err(error) => {
+            let cause = format!("the read back session could not open: {error}");
+            return (Err(cause), None);
+        }
+    };
+    let back = match read_message_class(&mut *transport, name) {
+        Ok(body) => parse_back(body),
+        Err(PreviewError::Rejected(_)) => Ok(None),
+        Err(PreviewError::Failed { message, .. }) => {
+            Err(format!("the read back failed: {message}"))
+        }
+        Err(PreviewError::Refused(message)) => Err(format!("the read back was refused: {message}")),
+    };
+    (back, end_session(&mut *transport))
+}
+fn parse_back(body: Vec<u8>) -> Result<Option<MessageClass>, String> {
+    let xml =
+        String::from_utf8(body).map_err(|e| format!("the read back reply is not UTF-8: {e}"))?;
+    let class = parse_message_class(&xml)
+        .map_err(|m| format!("the read back reply could not be read: {}", squeeze(&m)))?;
+    Ok(Some(class))
+}
+fn compare(class: &MessageClass, params: &Params<'_>) -> End {
+    let language = params.language.trim().to_ascii_uppercase();
+    let package = params.package.to_ascii_uppercase();
+    let mut differs = Vec::new();
+    if class.description != params.description {
+        let (d, g) = (params.description, class.description.as_str());
+        differs.push(format!("description: sent {d:?}, read back {g:?}"));
+    }
+    if !class.master_language.trim().eq_ignore_ascii_case(&language) {
+        let g = class.master_language.as_str();
+        differs.push(format!(
+            "master language: sent {language:?}, read back {g:?}"
+        ));
+    }
+    let got = class.package.as_deref().unwrap_or("");
+    if !got.eq_ignore_ascii_case(&package) {
+        differs.push(format!("package: sent {package:?}, read back {got:?}"));
+    }
+    if differs.is_empty() {
+        End::with(
+            Status::Active,
+            "CREATE: ACTIVE",
+            format!("MSAG {} created", params.name),
+        )
+    } else {
+        End::partial(format!(
+            "the read back differs from the create: {}",
+            differs.join("; ")
+        ))
+    }
+}
+fn post_end(response: &Response, name: &str) -> Option<End> {
+    if let Some(error) = response.authorization_failure() {
+        return Some(End::error(&error, false));
+    }
+    match response.status {
+        200..=299 => None,
+        status @ 500..=599 => Some(uncertain(
+            format!("the create POST answered HTTP {status}"),
+            name,
+        )),
+        status => {
+            let body = String::from_utf8_lossy(&response.body);
+            let reason = detail(&body).map_or_else(
+                || format!("HTTP {status}"),
+                |d| format!("HTTP {status}: {d}"),
+            );
+            Some(End::rejected(reason))
+        }
+    }
+}
+fn detail(body: &str) -> Option<String> {
+    let fields = leaf_texts(body).ok()?;
+    fields
+        .get("localizedMessage")
+        .or_else(|| fields.get("message"))
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+}
+fn finish_post(transport: &mut dyn SadtTransport, cancel: &CancelFlag, end: End) -> End {
+    canceled_after_post(cancel, closed(transport, end))
 }
 fn closed(transport: &mut dyn SadtTransport, mut end: End) -> End {
     if let Some(note) = end_session(transport) {
@@ -153,4 +310,21 @@ fn error_end(message: &str, failure: Failure, fallback_allowed: bool) -> End {
         detail: Some(message.to_owned()),
         ..End::new(None, 1)
     }
+}
+fn uncertain(cause: String, name: &str) -> End {
+    let message = format!("{cause}; check whether message class {name} exists before repeating");
+    error_end(&message, Failure::PostSendUncertain, false)
+}
+fn cancel_before() -> End {
+    End {
+        stderr: Some(CANCELED_BEFORE.to_owned()),
+        ..End::new(None, INTERRUPT_EXIT_CODE)
+    }
+}
+fn canceled_after_post(cancel: &CancelFlag, mut end: End) -> End {
+    if cancel.is_set() {
+        end.exit = INTERRUPT_EXIT_CODE;
+        end.warn_first(CANCELED_AFTER.to_owned());
+    }
+    end
 }

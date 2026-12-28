@@ -161,6 +161,11 @@ fn every_post_in_src() -> Vec<(&'static str, Request, bool)> {
             false,
         ),
         (
+            "message class create",
+            post("/sap/bc/adt/messageclass"),
+            false,
+        ),
+        (
             "program validation",
             post(
                 "/sap/bc/adt/programs/validation?objname=ZPROG&packagename=&description=&objtype=PROG/P",
