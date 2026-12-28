@@ -1977,7 +1977,7 @@ fn the_tool_list_offers_the_type_and_the_option_where_the_hook_says() {
             properties["type"]["enum"],
             json!([
                 "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN",
-                "TEXT", "XTEST"
+                "TEXT", "MSAG", "XTEST"
             ]),
             "{name}"
         );
@@ -2000,7 +2000,7 @@ fn the_tool_list_offers_the_type_and_the_option_where_the_hook_says() {
     }
 
     // A read, a simulate and a deploy never list the extension type; MSAG is built in for those
-    // three alone.
+    // three and for create.
     assert_eq!(
         find("abap_read_source")["inputSchema"]["properties"]["type"]["enum"],
         json!([
@@ -2028,6 +2028,20 @@ fn the_tool_list_offers_the_type_and_the_option_where_the_hook_says() {
 }
 
 #[test]
+fn abap_create_msag_refuses_an_extension_option_before_any_connection() {
+    let mut rig = rig();
+    let result = rig.call(
+        "abap_create_simulate",
+        json!({
+            "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "text": "probe",
+            "package": "$TMP", "note": "n1",
+        }),
+    );
+    assert!(result.is_error, "{}", result.text);
+    assert_eq!(result.text, "STOP: --note only applies to XTEST");
+    assert_eq!(rig.fake.opens(), (0, 0, 0, 0));
+}
+#[test]
 fn the_unknown_type_texts_of_the_tools_list_the_extension_type() {
     let mut rig = rig();
     let created = rig.call(
@@ -2049,7 +2063,7 @@ fn the_unknown_type_texts_of_the_tools_list_the_extension_type() {
 
     assert_eq!(
         created.text,
-        "STOP: type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, XTEST"
+        "STOP: type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG, XTEST"
     );
     assert!(
         deleted

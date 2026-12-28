@@ -335,7 +335,7 @@ fn the_tool_schemas_carry_the_m5_arguments() {
             kinds,
             [
                 "PROG", "FUGR", "FUNC", "CLAS", "INTF", "DTEL", "DOMA", "TABL", "TTYP", "TRAN",
-                "TEXT"
+                "TEXT", "MSAG"
             ],
             "{name}"
         );

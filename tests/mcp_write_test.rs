@@ -641,6 +641,11 @@ fn an_mcp_write_off_connection_refuses_every_writing_tool_before_any_connection(
     let cases = [
         ("abap_simulate", deploy_arguments(), "deploy"),
         (
+            "abap_create",
+            json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "text": "Text", "package": "$TMP"}),
+            "create",
+        ),
+        (
             "abap_activate",
             json!({"conn": "DEV_100", "objects": ["PROG/P:ZP"], "plan_token": "unknown"}),
             "activate",
@@ -682,6 +687,10 @@ fn an_mcp_write_off_connection_still_simulates_what_writes_nothing() {
         (
             "abap_simulate",
             json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": MSAG_XML}),
+        ),
+        (
+            "abap_create_simulate",
+            json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "text": "Text", "package": "$TMP"}),
         ),
     ];
 

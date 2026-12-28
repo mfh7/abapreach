@@ -1194,6 +1194,7 @@ fn build_tools(
     let create_kinds: Vec<&str> = ["PROG", "FUGR", "FUNC", "CLAS", "INTF"]
         .into_iter()
         .chain(CREATE_RUNNER_KINDS.iter().map(|kind| kind.token()))
+        .chain(["MSAG"])
         .chain(with_verb(Verbs::CREATE))
         .collect();
     let delete_kinds: Vec<&str> = ["PROG", "FUGR", "FUNC", "CLAS", "INTF"]
@@ -1384,7 +1385,7 @@ fn build_tools(
             ),
             write_tool(
                 "abap_deploy",
-                "Deploy source, XML or edits to SAP (WRITE). TRAN has no deploy. TEXT replaces the text pool of the logon language and takes tr on this call only (the simulate takes none and the token does not bind it). For MSAG it is one PUT, live at once and with no activation; pass the same tr to both calls. Needs a plan_token from abap_simulate with identical arguments; single use, 15 minutes.",
+                "Deploy source, XML or edits to SAP (WRITE). TRAN has no deploy. TEXT replaces the text pool of the logon language and takes tr on this call only (the simulate takes none and the token does not bind it). For MSAG the write is live at once, with no activation: one PUT for all changes except changed texts whose self-explanatory flag or long text the PUT would damage; a temporary class in $TMP writes those and is removed after the run. Pass the same tr to both calls. Needs a plan_token from abap_simulate with identical arguments; single use, 15 minutes.",
                 with_token(&deploy_properties, &deploy_token),
                 &["conn", "type", "name", "plan_token"],
             ),
@@ -1396,7 +1397,7 @@ fn build_tools(
             ),
             write_tool(
                 "abap_create",
-                "Create a new object in SAP (WRITE, without source except the XML of DTEL, DOMA, TABL, TTYP and TEXT). Needs a plan_token from abap_create_simulate with identical arguments.",
+                "Create a new object in SAP (WRITE, without source except the XML of DTEL, DOMA, TABL, TTYP and TEXT). For MSAG it creates an empty message class; its messages come by abap_deploy. Needs a plan_token from abap_create_simulate with identical arguments.",
                 with_token(&create_properties, &token),
                 &["conn", "type", "name", "plan_token"],
             ),

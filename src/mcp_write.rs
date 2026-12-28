@@ -38,6 +38,7 @@ use crate::operation::deploy::{
     known_lock_handles,
 };
 use crate::operation::msag;
+use crate::operation::msag_create;
 use crate::operation::msag_deploy;
 use crate::operation::msag_plan;
 use crate::operation::msag_simulate;
@@ -918,6 +919,105 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         Ok(self.finish(&connection, &exit, status, issue, json!({}), false, None))
     }
 
+    /// `abap_create_simulate` and `abap_create` of a message class: the library create with the
+    /// argument rules of the file and a plan_token of a passed simulate whose backend can create.
+    /// The create hands back the status and backend of its attempt, which the result carries.
+    fn msag_create(
+        &mut self,
+        connection: Connection,
+        arguments: &Map<String, Value>,
+        execute: bool,
+        session: &mut dyn Session,
+        mut deadline: Deadline,
+    ) -> Result<ToolResult, String> {
+        for key in ["source", "fugr", "subc", "prog", "owner"] {
+            if !matches!(
+                arguments.get(key),
+                None | Some(Value::Null) | Some(Value::Bool(false))
+            ) {
+                return Err(format!("{key} does not apply to MSAG"));
+            }
+        }
+
+        let registry = self.registry;
+        let empty = Registry::new();
+        let registry = registry.unwrap_or(&empty);
+        let extension_kinds = self.extension_kinds(Verbs::CREATE);
+        let mut options = ExtensionOptions::new();
+
+        for option in extension_kinds
+            .iter()
+            .flat_map(|kind| kind.spec().create_options)
+        {
+            if let Some(value) = optional(arguments, option.id)? {
+                options.insert(option.id, value.to_owned());
+            }
+        }
+
+        if let Some(message) = option_misuse(None, &options, registry) {
+            return Err(message.to_owned());
+        }
+
+        let name = required(arguments, "name")?;
+        let text = required(arguments, "text")?;
+        let package = optional(arguments, "package")?
+            .ok_or_else(|| "package is required for MSAG".to_owned())?;
+        let tr = optional(arguments, "tr")?;
+
+        msag_create::check(&connection, name, text, package, tr)?;
+
+        let fields = bind([
+            ("type", Some("MSAG".to_owned())),
+            ("name", Some(name.to_ascii_uppercase())),
+            ("text", Some(text.to_owned())),
+            ("package", Some(package.to_ascii_uppercase())),
+            ("tr", tr.map(str::to_ascii_uppercase)),
+        ]);
+        let ticket = Ticket::new(Operation::Create, connection.id.clone(), fields);
+        let stored = if execute {
+            Some(self.authorize(&connection, arguments, &ticket, session, &mut deadline)?)
+        } else {
+            None
+        };
+        let cancel = session.cancel();
+
+        Self::proceed(&deadline, &cancel, self.limits)?;
+
+        let explicit = stored.as_ref().and_then(|stored| stored.backend);
+        let _write = execute.then(|| cancel.hold_write());
+        let mut factories = WithCancel {
+            inner: self.read.factories(),
+            cancel: cancel.clone(),
+            opened: None,
+        };
+        let created = msag_create::create_with_status(
+            &connection,
+            &mut factories,
+            explicit,
+            name,
+            text,
+            package,
+            tr,
+            !execute,
+        );
+        drop(factories);
+
+        let issue = (!execute && created.status == Some(Status::SimulatedOk)).then_some(Ticket {
+            backend: created.backend,
+            ..ticket
+        });
+
+        Ok(self.finish(
+            &connection,
+            &created.exit,
+            created.status,
+            issue,
+            json!({}),
+            false,
+            execute.then(|| Settled::new("abap_create", name, &cancel, session)),
+        ))
+    }
+
     fn create(
         &mut self,
         arguments: &Map<String, Value>,
@@ -947,6 +1047,10 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             return self.runner_create(connection, kind, arguments, execute, session, deadline);
         }
 
+        if type_text == "MSAG" {
+            return self.msag_create(connection, arguments, execute, session, deadline);
+        }
+
         let registry = self.registry;
         let empty = Registry::new();
         let registry = registry.unwrap_or(&empty);
@@ -959,7 +1063,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             None => TypeArg::Standard(parse::<CreateKind>(
                 type_text,
                 &format!(
-                    "type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT{}",
+                    "type must be one of PROG, FUGR, FUNC, CLAS, INTF, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG{}",
                     extension_kinds
                         .iter()
                         .map(|kind| format!(", {}", kind.token()))

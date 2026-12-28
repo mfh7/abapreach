@@ -291,6 +291,26 @@ impl Rig {
         let second = tools.call("abap_deploy", deploy.as_object().unwrap());
         (first, second)
     }
+    fn simulate_then_create(
+        &mut self,
+        arguments: Value,
+        edit: impl FnOnce(&mut Value),
+    ) -> (ToolResult, ToolResult) {
+        let mut tools = McpTools::new(
+            ReadTools::new(self.config(), self.env.clone(), &mut self.fake),
+            TokenGate::new(),
+        );
+        let first = tools.call("abap_create_simulate", arguments.as_object().unwrap());
+        let token = first.structured["plan_token"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let mut create = arguments;
+        create["plan_token"] = json!(token);
+        edit(&mut create);
+        let second = tools.call("abap_create", create.as_object().unwrap());
+        (first, second)
+    }
     fn out(&self) -> PathBuf {
         self.dir.path().join("zmsg.msag.xml")
     }
@@ -1329,8 +1349,6 @@ fn msag_is_refused_by_every_other_command_and_write_tool() {
         rig.write(tool, a)
     };
     for (tool, extra) in [
-        ("abap_create_simulate", json!({"text": "t"})),
-        ("abap_create", json!({"text": "t", "plan_token": "t"})),
         ("abap_delete_simulate", json!({"objects": ["MSAG:ZMSG"]})),
         (
             "abap_delete",
@@ -5928,6 +5946,146 @@ fn msag_create_simulate_sends_no_post() {
         exit.stdout
             .contains("WILL CREATE MSAG ZMSG in package ZPKG (request DEVK900001)")
     );
+}
+#[test]
+fn abap_create_msag_creates_the_class_with_the_token_of_the_simulate() {
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.adt_replies_stateful(vec![Ok(Response::text(404, ""))], Some(true));
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), Ok(Response::text(201, ""))],
+        Some(true),
+    );
+    rig.adt(created("$TMP"));
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "zmsg", "text": "Text", "package": "$TMP",
+    });
+    let (simulated, executed) = rig.simulate_then_create(arguments, |_| {});
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert_eq!(simulated.structured["status"], "SIMULATED_OK");
+    assert!(simulated.structured["plan_token"].is_string());
+    assert!(!executed.is_error, "{}", executed.text);
+    assert_eq!(executed.structured["status"], "ACTIVE");
+    assert!(
+        executed.text.contains("CREATE: ACTIVE"),
+        "{}",
+        executed.text
+    );
+    assert_eq!(message_class_posts(&rig).len(), 1);
+}
+#[test]
+fn abap_create_msag_reports_a_create_that_is_not_active() {
+    // A different package read back is PARTIAL.
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.adt_replies_stateful(vec![Ok(Response::text(404, ""))], Some(true));
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), Ok(Response::text(201, ""))],
+        Some(true),
+    );
+    rig.adt(created("ZPKG"));
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "text": "Text", "package": "$TMP",
+    });
+    let (simulated, executed) = rig.simulate_then_create(arguments, |_| {});
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert!(executed.is_error, "{}", executed.text);
+    assert_eq!(executed.structured["status"], "PARTIAL");
+    assert!(
+        executed.text.contains("CREATE: PARTIAL"),
+        "{}",
+        executed.text
+    );
+
+    // An existing class at simulate is REJECTED, with no token and no POST.
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.adt(created("$TMP"));
+    let result = rig.write(
+        "abap_create_simulate",
+        json!({
+            "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "text": "Text", "package": "$TMP",
+        }),
+    );
+    assert!(result.is_error, "{}", result.text);
+    assert_eq!(result.structured["status"], "REJECTED");
+    assert!(result.structured.get("plan_token").is_none());
+    assert!(message_class_posts(&rig).is_empty());
+}
+#[test]
+fn abap_create_msag_refuses_a_token_for_other_arguments_before_connect() {
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "text": "Text",
+        "package": "ZPKG", "tr": TR,
+    });
+    for (key, value) in [
+        ("package", json!("ZPKG2")),
+        ("tr", json!("DEVK900002")),
+        ("text", json!("Other")),
+    ] {
+        let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+        rig.adt_replies_stateful(
+            vec![Ok(Response::text(404, "")), open_request(TR, "D", "user")],
+            Some(true),
+        );
+        let (simulated, executed) = rig.simulate_then_create(arguments.clone(), |create| {
+            create[key] = value.clone();
+        });
+        assert!(!simulated.is_error, "{key}: {}", simulated.text);
+        assert!(executed.is_error, "{key}: {}", executed.text);
+        assert!(
+            executed.text.contains("does not match this call"),
+            "{key}: {}",
+            executed.text
+        );
+        assert_eq!(rig.fake.log.adt.borrow().len(), 1, "{key}");
+        assert!(message_class_posts(&rig).is_empty(), "{key}");
+    }
+}
+#[test]
+fn abap_create_msag_under_confirm_refuses_a_client_that_cannot_ask() {
+    let mut rig = make_rig(r#"{"mcp_write":"confirm"}"#);
+    rig.adt_replies_stateful(vec![Ok(Response::text(404, ""))], Some(true));
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "text": "Text", "package": "$TMP",
+    });
+    let (simulated, executed) = rig.simulate_then_create(arguments, |_| {});
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert!(executed.is_error, "{}", executed.text);
+    assert!(
+        executed.text.contains("cannot answer a confirmation"),
+        "{}",
+        executed.text
+    );
+    assert_eq!(rig.fake.log.adt.borrow().len(), 1);
+    assert!(message_class_posts(&rig).is_empty());
+}
+#[test]
+fn abap_create_msag_refuses_bad_arguments_before_any_connection() {
+    let cases = [
+        (
+            json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "text": "Text"}),
+            "STOP: package is required for MSAG",
+        ),
+        (
+            json!({
+                "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "text": "Text",
+                "package": "$TMP", "source": "<x/>",
+            }),
+            "STOP: source does not apply to MSAG",
+        ),
+        (
+            json!({
+                "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "text": "Text",
+                "package": "$TMP", "fugr": "ZFG",
+            }),
+            "STOP: fugr does not apply to MSAG",
+        ),
+    ];
+    for (arguments, wanted) in cases {
+        let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+        let result = rig.write("abap_create_simulate", arguments.clone());
+        assert!(result.is_error, "{arguments}: {}", result.text);
+        assert_eq!(result.text, wanted, "{arguments}");
+        assert!(rig.none_opened(), "{arguments}");
+    }
 }
 #[test]
 fn msag_create_command_creates_the_class() {

@@ -31,6 +31,41 @@ struct Params<'a> {
     user: &'a str,
     policies: &'a Policies,
 }
+/// What a create leaves for a caller that needs more than the command line: the exit, the status
+/// of the attempt and the backend it ended on.
+pub struct Created {
+    pub exit: Exit,
+    pub status: Option<Status>,
+    pub backend: Option<BackendKind>,
+}
+/// Checks the arguments of a create before anything is sent: the body rules, the description's
+/// last character and the package and request rule.
+pub fn check(
+    conn: &Connection,
+    name: &str,
+    description: &str,
+    package: &str,
+    tr: Option<&str>,
+) -> Result<(), String> {
+    prepare(conn, name, description, package, tr).map(drop)
+}
+fn prepare(
+    conn: &Connection,
+    name: &str,
+    description: &str,
+    package: &str,
+    tr: Option<&str>,
+) -> Result<String, String> {
+    let name = name.to_ascii_uppercase();
+    let package = package.to_ascii_uppercase();
+    let tr = tr.map(str::to_ascii_uppercase);
+    let body = create_body(&name, description, &conn.lang, &package)?;
+    if description.ends_with(' ') {
+        return Err("the description ends with a blank".to_owned());
+    }
+    check_package_scope(Some(&package), tr.as_deref())?;
+    Ok(body)
+}
 /// Creates an empty message class in `package` and reads it back in a new session. The write is
 /// one POST that is never repeated.
 #[allow(clippy::too_many_arguments)]
@@ -44,20 +79,44 @@ pub fn create(
     tr: Option<&str>,
     simulate: bool,
 ) -> Exit {
+    create_with_status(
+        conn,
+        factories,
+        backend,
+        name,
+        description,
+        package,
+        tr,
+        simulate,
+    )
+    .exit
+}
+/// [`create`] with the status and backend of the attempt that ended it, for the MCP tool.
+#[allow(clippy::too_many_arguments)]
+pub fn create_with_status(
+    conn: &Connection,
+    factories: &mut dyn Factories,
+    backend: Option<BackendKind>,
+    name: &str,
+    description: &str,
+    package: &str,
+    tr: Option<&str>,
+    simulate: bool,
+) -> Created {
     let name = name.to_ascii_uppercase();
     let package = package.to_ascii_uppercase();
     let tr = tr.map(str::to_ascii_uppercase);
     let language = conn.lang.clone();
-    let body = match create_body(&name, description, &language, &package) {
+    let body = match prepare(conn, &name, description, &package, tr.as_deref()) {
         Ok(body) => body,
-        Err(reason) => return stop(reason),
+        Err(reason) => {
+            return Created {
+                exit: stop(reason),
+                status: None,
+                backend: None,
+            };
+        }
     };
-    if description.ends_with(' ') {
-        return stop("the description ends with a blank");
-    }
-    if let Err(reason) = check_package_scope(Some(&package), tr.as_deref()) {
-        return stop(reason);
-    }
     let mut connection = conn.clone();
     connection.lang = language.clone();
     connection.http_language = Some(language.clone());
@@ -72,14 +131,26 @@ pub fn create(
         user: &conn.user,
         policies: &connection.policies,
     };
-    route(
+    let mut status = None;
+    let mut selected = None;
+    let exit = route(
         OperationKind::CreateMsag,
         backend,
         false,
         &connection,
         factories,
-        |transport, selection, cancel, fresh| attempt(transport, selection, cancel, fresh, &params),
-    )
+        |transport, selection, cancel, fresh| {
+            let done = attempt(transport, selection, cancel, fresh, &params);
+            status = done.outcome.status;
+            selected = Some(selection.backend);
+            done
+        },
+    );
+    Created {
+        exit,
+        status,
+        backend: selected,
+    }
 }
 fn attempt(
     transport: &mut dyn SadtTransport,
