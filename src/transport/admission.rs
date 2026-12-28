@@ -889,6 +889,32 @@ fn atc_worklist_id(path: &str) -> Option<&str> {
         .filter(|id| is_worklist_id(id))
 }
 
+/// `POST /sap/bc/adt/messageclass` with no query or `corrNr=<request>`, the message class
+/// content type and a body naming a plain class in a package with no message.
+fn is_message_class_create(request: &Request, path: &str, query: Option<&str>) -> bool {
+    if path != MESSAGE_CLASS {
+        return false;
+    }
+    let query_ok = match query {
+        None => true,
+        Some(query) => query.strip_prefix("corrNr=").is_some_and(is_request),
+    };
+    if !query_ok || !has_content_type(request, "application/vnd.sap.adt.mc.messageclass+xml") {
+        return false;
+    }
+    let Ok(body) = std::str::from_utf8(&request.body) else {
+        return false;
+    };
+    let Ok(class) = parse_message_class(body) else {
+        return false;
+    };
+
+    is_name(&class.name, false)
+        && class.name.len() <= 20
+        && class.package.is_some()
+        && class.messages.is_empty()
+}
+
 /// `POST /sap/bc/adt/messageclass/<name>` with the LOCK or UNLOCK query and an empty body.
 fn is_message_class_post(request: &Request, path: &str, query: Option<&str>) -> bool {
     let Some(query) = query else {
@@ -1242,6 +1268,10 @@ fn is_post(request: &Request, uri: &str, path: &str, query: Option<&str>) -> boo
     }
 
     if is_message_class_post(request, path, query) {
+        return true;
+    }
+
+    if is_message_class_create(request, path, query) {
         return true;
     }
 

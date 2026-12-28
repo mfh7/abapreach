@@ -3,7 +3,7 @@
 
 use abapreach::adt::{MessageClass, MessageClassMessage, parse_message_class};
 use abapreach::operation::msag_plan::Plan;
-use abapreach::operation::msag_put::put_body;
+use abapreach::operation::msag_put::{create_body, put_body};
 use std::collections::BTreeSet;
 
 fn message(
@@ -33,6 +33,58 @@ fn live(
         package: package.map(str::to_owned),
         messages,
     }
+}
+
+#[test]
+fn the_create_body_is_an_empty_class_in_its_package() {
+    let body = create_body("zmsg", "A & B \"C\"", " de", "zpkg").unwrap();
+    let parsed = parse_message_class(&body).unwrap();
+
+    assert!(body.contains(r#"adtcore:type="MSAG/N""#), "{body}");
+    assert_eq!(parsed.name, "ZMSG");
+    assert_eq!(parsed.description, "A & B \"C\"");
+    assert_eq!(parsed.language, "DE");
+    assert_eq!(parsed.master_language, "DE");
+    assert_eq!(parsed.package.as_deref(), Some("ZPKG"));
+    assert!(parsed.messages.is_empty(), "{body}");
+    assert!(!body.contains("responsible"), "{body}");
+}
+
+#[test]
+fn the_create_body_refuses_a_bad_name_description_or_language() {
+    for (name, expected) in [
+        (
+            "/NS/ZMSG",
+            "a namespaced MSAG name is not supported yet: /NS/ZMSG",
+        ),
+        ("SMSG", "write and delete accept only Z and Y names: SMSG"),
+        (
+            "Z12345678901234567890",
+            "a MSAG name has 1 to 20 characters",
+        ),
+    ] {
+        let error = create_body(name, "A description", "EN", "ZPKG").unwrap_err();
+
+        assert_eq!(error, expected);
+    }
+
+    let blank = create_body("ZMSG", "   ", "EN", "ZPKG").unwrap_err();
+    assert_eq!(blank, "the description is empty");
+
+    let full = create_body("ZMSG", &"a".repeat(60), "EN", "ZPKG").unwrap();
+    assert!(parse_message_class(&full).is_ok());
+
+    let too_long = create_body("ZMSG", &format!("{}😀", "a".repeat(59)), "EN", "ZPKG").unwrap_err();
+    assert_eq!(too_long, "description over 60 UTF-16 units");
+
+    let line_break = create_body("ZMSG", "line\nbreak", "EN", "ZPKG").unwrap_err();
+    assert_eq!(
+        line_break,
+        "the description holds a line break or a character XML 1.0 does not allow: U+000A"
+    );
+
+    let language = create_body("ZMSG", "A description", "XX", "ZPKG").unwrap_err();
+    assert_eq!(language, "language \"XX\" is not a known SAP language code");
 }
 
 #[test]

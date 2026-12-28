@@ -2,8 +2,14 @@
 //! write.
 
 use crate::adt::MessageClass;
+use crate::operation::language::sap_language;
+use crate::operation::msag::check_text;
 use crate::operation::msag_plan::Plan;
+use crate::operation::where_used::{Kind as WhereUsedKind, check_plain_name};
 use std::collections::BTreeSet;
+
+/// The longest description a message class holds, in UTF-16 units.
+const STEXT_LIMIT: usize = 60;
 
 /// Escapes one XML attribute value. A tab is written as `&#9;`; a literal tab would be read back
 /// as a blank.
@@ -25,6 +31,55 @@ fn escape(value: &str) -> String {
     }
 
     escaped
+}
+
+fn root_line(name: &str, description: &str, language: &str, master_language: &str) -> String {
+    format!(
+        r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="{}" adtcore:type="MSAG/N" adtcore:description="{}" adtcore:language="{}" adtcore:masterLanguage="{}">"#,
+        escape(name),
+        escape(description),
+        escape(language),
+        escape(master_language),
+    )
+}
+
+/// Builds the POST body that creates an empty message class in a package.
+pub fn create_body(
+    name: &str,
+    description: &str,
+    language: &str,
+    package: &str,
+) -> Result<String, String> {
+    let name = name.to_ascii_uppercase();
+    check_plain_name(WhereUsedKind::Msag, &name)?;
+    if !name.starts_with(['Z', 'Y']) {
+        return Err(format!(
+            "write and delete accept only Z and Y names: {name}"
+        ));
+    }
+    if description.trim().is_empty() {
+        return Err("the description is empty".to_owned());
+    }
+    check_text("the description", description)?;
+    if description.encode_utf16().count() > STEXT_LIMIT {
+        return Err(format!("description over {STEXT_LIMIT} UTF-16 units"));
+    }
+    let language_code = language.trim();
+    sap_language(language_code)
+        .ok_or_else(|| format!("language {language_code:?} is not a known SAP language code"))?;
+    let language = language_code.to_ascii_uppercase();
+    let package = package.to_ascii_uppercase();
+    let lines = [
+        r#"<?xml version="1.0" encoding="utf-8"?>"#.to_owned(),
+        root_line(&name, description, &language, &language),
+        format!(
+            r#" <adtcore:packageRef adtcore:name="{}"/>"#,
+            escape(&package)
+        ),
+        "</mc:messageClass>".to_owned(),
+    ];
+
+    Ok(format!("{}\n", lines.join("\n")))
 }
 
 fn documented_attribute(documented: Option<&str>) -> String {
@@ -92,12 +147,11 @@ pub fn put_body(
 
     let mut lines = vec![
         r#"<?xml version="1.0" encoding="utf-8"?>"#.to_owned(),
-        format!(
-            r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="{}" adtcore:type="MSAG/N" adtcore:description="{}" adtcore:language="{}" adtcore:masterLanguage="{}">"#,
-            escape(&live.name),
-            escape(description),
-            escape(&live.master_language),
-            escape(&live.master_language),
+        root_line(
+            &live.name,
+            description,
+            &live.master_language,
+            &live.master_language,
         ),
         format!(
             r#" <adtcore:packageRef adtcore:name="{}"/>"#,

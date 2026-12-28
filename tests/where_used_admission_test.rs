@@ -6,6 +6,7 @@
 mod common;
 
 use abapreach::adt::{USAGE_REQUEST_XML, usage_references_uri};
+use abapreach::operation::msag_put::create_body;
 use abapreach::operation::runner::RunnerGated;
 use abapreach::operation::where_used::{DEFAULT_MAX, Query, run};
 use abapreach::policy::Policies;
@@ -61,6 +62,17 @@ fn message_class_body(name: &str) -> Vec<u8> {
         r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="{name}"/>"#
     )
     .into_bytes()
+}
+
+fn message_class_create(uri: &str, body: Vec<u8>, content_type: &str) -> Request {
+    let mut request = Request::post(uri, body);
+    request
+        .headers
+        .insert("Content-Type".to_owned(), content_type.to_owned());
+    request
+        .headers
+        .insert("Accept".to_owned(), "application/*".to_owned());
+    request
 }
 
 fn message_class_put(uri: &str, body: Vec<u8>, content_type: &str) -> Request {
@@ -478,6 +490,92 @@ fn the_message_class_read_and_usage_shapes_are_admitted() {
     ] {
         assert!(admits(&usage_post(object)), "{object}");
     }
+}
+
+#[test]
+fn the_message_class_create_post_is_admitted() {
+    let body = create_body("ZMSG", "Class text", "EN", "ZPKG")
+        .unwrap()
+        .into_bytes();
+
+    for uri in [
+        "/sap/bc/adt/messageclass",
+        "/sap/bc/adt/messageclass?corrNr=DEVK900001",
+    ] {
+        let request = message_class_create(uri, body.clone(), MESSAGE_CLASS_BODY_TYPE);
+
+        assert!(admits(&request), "{request:?}");
+    }
+}
+
+#[test]
+fn every_other_message_class_create_post_is_refused() {
+    let body = create_body("ZMSG", "Class text", "EN", "ZPKG")
+        .unwrap()
+        .into_bytes();
+    let text = String::from_utf8(body.clone()).unwrap();
+    let namespaced = text
+        .replace(r#"adtcore:name="ZMSG""#, r#"adtcore:name="/NS/ZMSG""#)
+        .into_bytes();
+    let without_package: String = text
+        .lines()
+        .filter(|line| !line.contains("packageRef"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let with_message = text
+        .replace(
+            "</mc:messageClass>",
+            r#" <mc:messages mc:msgno="001" mc:msgtext="Text" mc:selfexplainatory="false" mc:documented="false"/>"#,
+        )
+        .into_bytes();
+
+    assert_refused(&[
+        message_class_create(
+            "/sap/bc/adt/messageclass?x=1",
+            body.clone(),
+            MESSAGE_CLASS_BODY_TYPE,
+        ),
+        message_class_create(
+            "/sap/bc/adt/messageclass?corrNr=",
+            body.clone(),
+            MESSAGE_CLASS_BODY_TYPE,
+        ),
+        message_class_create(
+            "/sap/bc/adt/messageclass?corrNr=DEVK900001&x=1",
+            body.clone(),
+            MESSAGE_CLASS_BODY_TYPE,
+        ),
+        message_class_create(
+            "/sap/bc/adt/messageclass/",
+            body.clone(),
+            MESSAGE_CLASS_BODY_TYPE,
+        ),
+        message_class_create(
+            "/sap/bc/adt/messageclass",
+            body.clone(),
+            "text/plain; charset=utf-8",
+        ),
+        message_class_create(
+            "/sap/bc/adt/messageclass",
+            b"x".to_vec(),
+            MESSAGE_CLASS_BODY_TYPE,
+        ),
+        message_class_create(
+            "/sap/bc/adt/messageclass",
+            namespaced,
+            MESSAGE_CLASS_BODY_TYPE,
+        ),
+        message_class_create(
+            "/sap/bc/adt/messageclass",
+            without_package.into_bytes(),
+            MESSAGE_CLASS_BODY_TYPE,
+        ),
+        message_class_create(
+            "/sap/bc/adt/messageclass",
+            with_message,
+            MESSAGE_CLASS_BODY_TYPE,
+        ),
+    ]);
 }
 
 #[test]
