@@ -22,7 +22,8 @@ use std::fmt::Display;
 
 const ANY: &str = "application/*";
 const UNCONFIRMED: &str = "validation did not confirm the name";
-const NO_STATEFUL_SESSION: &str = "ADT HTTP stateful session unavailable (no sap-contextid)";
+pub(crate) const NO_STATEFUL_SESSION: &str =
+    "ADT HTTP stateful session unavailable (no sap-contextid)";
 
 #[derive(Clone, Debug)]
 pub struct CreateInput {
@@ -311,18 +312,18 @@ impl CreateProg {
 }
 
 /// How the run ends.
-struct End {
-    status: Option<Status>,
-    exit: i32,
-    stdout: Vec<String>,
-    stderr: Option<String>,
-    failure: Option<Failure>,
-    fallback_allowed: bool,
-    detail: Option<String>,
+pub(crate) struct End {
+    pub(crate) status: Option<Status>,
+    pub(crate) exit: i32,
+    pub(crate) stdout: Vec<String>,
+    pub(crate) stderr: Option<String>,
+    pub(crate) failure: Option<Failure>,
+    pub(crate) fallback_allowed: bool,
+    pub(crate) detail: Option<String>,
 }
 
 impl End {
-    fn new(status: Option<Status>, exit: i32) -> Self {
+    pub(crate) fn new(status: Option<Status>, exit: i32) -> Self {
         Self {
             status,
             exit,
@@ -335,29 +336,29 @@ impl End {
     }
 
     /// The token line first, then the reason; the exit follows the status.
-    fn with(status: Status, token: &str, reason: impl Into<String>) -> Self {
+    pub(crate) fn with(status: Status, token: &str, reason: impl Into<String>) -> Self {
         Self {
             stdout: vec![token.to_owned(), reason.into()],
             ..Self::new(Some(status), status.exit())
         }
     }
 
-    fn rejected(reason: impl Into<String>) -> Self {
+    pub(crate) fn rejected(reason: impl Into<String>) -> Self {
         Self::with(Status::Rejected, "CREATE: REJECTED", reason)
     }
 
-    fn partial(reason: impl Into<String>) -> Self {
+    pub(crate) fn partial(reason: impl Into<String>) -> Self {
         Self::with(Status::Partial, "CREATE: PARTIAL", reason)
     }
 
-    fn stop(message: impl Display) -> Self {
+    pub(crate) fn stop(message: impl Display) -> Self {
         Self {
             stderr: Some(format!("STOP: {message}")),
             ..Self::new(None, 2)
         }
     }
 
-    fn error(error: &TransportError, before_write: bool) -> Self {
+    pub(crate) fn error(error: &TransportError, before_write: bool) -> Self {
         let failure = Failure::from(error);
 
         Self {
@@ -370,7 +371,7 @@ impl End {
     }
 
     /// A status the create does not define: exit 1, no fallback, no reconciliation.
-    fn http(what: &str, code: u16) -> Self {
+    pub(crate) fn http(what: &str, code: u16) -> Self {
         let error = TransportError::Http {
             status: code,
             message: String::new(),
@@ -385,7 +386,7 @@ impl End {
     }
 
     /// Nothing was written, so another backend may still create the object.
-    fn stateful_unavailable() -> Self {
+    pub(crate) fn stateful_unavailable() -> Self {
         Self {
             stderr: Some(format!("ERROR: {NO_STATEFUL_SESSION}")),
             failure: Some(Failure::CapabilityUnavailable),
@@ -395,14 +396,14 @@ impl End {
         }
     }
 
-    fn warn(&mut self, note: String) {
+    pub(crate) fn warn(&mut self, note: String) {
         self.stderr = Some(match self.stderr.take() {
             Some(existing) => format!("{existing}\n{note}"),
             None => note,
         });
     }
 
-    fn warn_first(&mut self, note: String) {
+    pub(crate) fn warn_first(&mut self, note: String) {
         self.stderr = Some(match self.stderr.take() {
             Some(existing) => format!("{note}\n{existing}"),
             None => note,

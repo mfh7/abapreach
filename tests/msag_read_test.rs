@@ -13,6 +13,7 @@ use abapreach::mcp_write::{
 };
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::msag::{dokil_select, render};
+use abapreach::operation::msag_create::create_simulate;
 use abapreach::operation::msag_deploy::{deploy, deploy_with_runner};
 use abapreach::operation::msag_plan::{FileMessage, ParsedFile};
 use abapreach::operation::msag_route::Outcome;
@@ -20,6 +21,7 @@ use abapreach::operation::msag_runner::{self, MsagWrite};
 use abapreach::operation::msag_simulate::simulate;
 use abapreach::operation::runner::STATELESS;
 use abapreach::operation::runner_reconcile::Clock;
+use abapreach::transport::http::HttpTransport;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
 use common::runner_fake::{
@@ -5609,4 +5611,151 @@ fn msag_deploy_warns_when_the_rows_after_the_write_cannot_be_read() {
         "{last}"
     );
     assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1));
+}
+macro_rules! create_call {
+    ($rig:expr, $backend:expr, $name:expr, $description:expr, $package:expr, $tr:expr) => {{
+        let c = connect(&$rig);
+        create_simulate(
+            &c,
+            &mut $rig.fake,
+            $backend,
+            $name,
+            $description,
+            $package,
+            $tr,
+        )
+    }};
+}
+fn message_class_posts(rig: &Rig) -> Vec<Request> {
+    logged(rig)
+        .into_iter()
+        .filter(|call| call.method == "POST" && call.uri.starts_with("/sap/bc/adt/messageclass"))
+        .collect()
+}
+fn created(package: &str) -> Reply {
+    ok(reply_with_package(&format!(
+        r#"<adtcore:packageRef adtcore:name="{package}"/>"#
+    )))
+}
+#[test]
+fn msag_create_refuses_bad_input_before_any_session() {
+    let cases = [
+        ("ZMSG", "Text", "", "STOP: invalid --package: "),
+        (
+            "ZMSG",
+            "Text",
+            "ZPKG",
+            "STOP: package ZPKG is transportable: --tr is required",
+        ),
+        (
+            "SMSG",
+            "Text",
+            "$TMP",
+            "STOP: write and delete accept only Z and Y names: SMSG",
+        ),
+        (
+            "ZMSG",
+            "A text ",
+            "$TMP",
+            "STOP: the description ends with a blank",
+        ),
+    ];
+    for (name, description, package, wanted) in cases {
+        let mut rig = make_rig("{}");
+        let exit = create_call!(rig, None, name, description, package, None);
+        assert_eq!((exit.code, exit.stderr.as_str()), (2, wanted), "{name}");
+        assert!(rig.none_opened(), "{name}");
+    }
+}
+#[test]
+fn msag_create_refuses_an_existing_class() {
+    let mut rig = make_rig("{}");
+    rig.adt(created("$TMP"));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None);
+    assert_eq!(exit.code, 1);
+    assert!(
+        exit.stdout.contains("CREATE: REJECTED")
+            && exit.stdout.contains("MSAG ZMSG already exists")
+    );
+    assert!(exit.stdout.starts_with("backend: adt\n"));
+    assert!(message_class_posts(&rig).is_empty());
+}
+#[test]
+fn msag_create_checks_the_request() {
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), open_request(TR, "D", "user")],
+        Some(true),
+    );
+    let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR));
+    assert_eq!(exit.code, 0);
+    assert!(exit.stdout.starts_with(&format!("backend: adt\nreason: default ADT\nWILL CREATE MSAG ZMSG in package ZPKG (request {TR})\nCREATE_SIM: SIMULATED_OK\nvalidated; nothing was written")));
+    assert!(message_class_posts(&rig).is_empty());
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), open_request(TR, "R", "user")],
+        Some(true),
+    );
+    let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR));
+    assert_eq!(exit.code, 2);
+    assert_eq!(
+        exit.stderr,
+        format!("STOP: request {TR} is not modifiable (TRSTATUS=R)")
+    );
+    assert!(message_class_posts(&rig).is_empty());
+}
+#[test]
+fn msag_create_simulate_sends_no_post() {
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(vec![Ok(Response::text(404, ""))], Some(true));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None);
+    assert_eq!(exit.code, 0);
+    assert!(exit.stdout.starts_with("backend: adt\nreason: default ADT\nWILL CREATE MSAG ZMSG in package $TMP\nCREATE_SIM: SIMULATED_OK\nvalidated; nothing was written"));
+    assert!(message_class_posts(&rig).is_empty());
+}
+fn stateless_http_adt(rig: &mut Rig) {
+    let inner = Session {
+        replies: [404, 200, 200].map(|s| Ok(Response::empty(s))).into(),
+        log: rig.fake.log.clone(),
+        stateful: None,
+    };
+    rig.fake
+        .adt
+        .push_back(Ok(Box::new(HttpTransport::wrapping(inner))));
+}
+#[test]
+fn msag_create_settles_stateless_http_before_the_post() {
+    let mut rig = make_rig("{}");
+    stateless_http_adt(&mut rig);
+    rig.rfc(Ok(Response::text(404, "")));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None);
+    assert_eq!(exit.code, 0);
+    assert!(exit.stdout.starts_with("backend: rfc\n"));
+    assert!(exit.stdout.contains("CREATE_SIM: SIMULATED_OK"));
+    assert!(message_class_posts(&rig).is_empty());
+    let mut rig = make_rig("{}");
+    stateless_http_adt(&mut rig);
+    let adt = Some(BackendKind::AdtHttp);
+    let exit = create_call!(rig, adt, "ZMSG", "Text", "$TMP", None);
+    assert_eq!(exit.code, 2);
+    assert!(exit.stdout.starts_with("backend: adt\n"));
+    assert!(
+        exit.stderr
+            .starts_with("STOP: ADT HTTP on this system keeps no stateful session")
+    );
+    assert!(message_class_posts(&rig).is_empty() && rig.fake.log.rfc.borrow().is_empty());
+}
+#[test]
+fn msag_create_unreachable_adt_read_falls_back_to_rfc() {
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![Err(TransportError::PreSendConnectivity("no route".into()))],
+        Some(true),
+    );
+    rig.rfc(Ok(Response::text(404, "")));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None);
+    assert_eq!(exit.code, 0);
+    assert!(exit.stdout.starts_with("backend: rfc\n"));
+    assert!(exit.stdout.contains("CREATE_SIM: SIMULATED_OK"));
+    assert!(message_class_posts(&rig).is_empty());
 }
