@@ -1024,7 +1024,7 @@ fn transport_request(
 }
 
 /// `<what>: HTTP <status>`, with SAP's own message when the body has one. Callers scrub it.
-fn failure(what: &str, response: &Response) -> String {
+pub(crate) fn failure(what: &str, response: &Response) -> String {
     let message = leaf_texts(&String::from_utf8_lossy(&response.body))
         .ok()
         .and_then(|texts| texts.get("localizedMessage").cloned())
@@ -1059,7 +1059,7 @@ fn cut(message: &str) -> String {
 }
 
 /// Removes the lock handle, plain and percent-encoded, from a diagnostic.
-fn scrub(text: &str, handle: &str) -> String {
+pub(crate) fn scrub(text: &str, handle: &str) -> String {
     if handle.is_empty() {
         return text.to_owned();
     }

@@ -10,22 +10,26 @@ use crate::operation::delete::{
     sha256_hex,
 };
 use crate::operation::delete_adt::NO_STATEFUL_SESSION;
+use crate::operation::delete_adt::{failure, scrub};
+use crate::operation::deploy::encode_lock_handle;
 use crate::operation::dictionary::PreviewError;
 use crate::operation::msag::{
     cells, check_language, dokil_select, fetch, master_session, open_language_session,
     read_message_class, render,
 };
+use crate::operation::msag_deploy::{BEFORE, HELD};
 use crate::operation::msag_deploy::{lock, unlock};
 use crate::operation::msag_lookup::{CHUNK_NUMBERS, run_select};
 use crate::operation::read_table::TableData;
 use crate::operation::where_used::{self, DEFAULT_MAX, Query};
+use crate::transport::Request;
 use crate::transport::SadtTransport;
 use std::collections::BTreeSet;
 
 const NOT_AVAILABLE: &str = "delete of a message class is not available yet";
 const NO_PACKAGE: &str = "package is unknown";
-const BEFORE: &str = "CANCELED: interrupted before the lock was taken";
 const LOCK_MAY_REMAIN: &str = "; a lock may remain on the object";
+const READ_BACK: &str = "DELETE answered 2xx but the read back failed";
 const TRANSLATIONS_WARNING: &str = "W: translations of every message are deleted with the class";
 const WHERE_USED_CAVEAT: &str = "W: a class where-used may not list every message use";
 
@@ -90,6 +94,38 @@ impl<'a> MsagDelete<'a> {
     fn close_session(&mut self, session: &mut dyn SadtTransport) {
         if let Some(note) = end_session(session) {
             self.pending_lines.push(note);
+        }
+    }
+
+    fn refuse(
+        &mut self,
+        session: &mut dyn SadtTransport,
+        uri: &str,
+        handle: &str,
+        mut reason: String,
+    ) -> DeleteReply {
+        if unlock(session, uri, handle).is_err() {
+            reason.push_str(LOCK_MAY_REMAIN);
+        }
+        self.close_session(session);
+        DeleteReply::Rejected(reason)
+    }
+
+    fn read_back(&mut self, name: &str, backend: BackendKind, master: &str) -> DeleteReply {
+        let upper = name.to_ascii_uppercase();
+        let opened = open_language_session(backend, master, self.connection, self.factories);
+        let mut session = match opened {
+            Ok(session) => session,
+            Err(error) => return DeleteReply::Partial(format!("{READ_BACK}: {error}")),
+        };
+        let read = read_message_class(&mut *session, &upper);
+        self.close_session(&mut *session);
+        match read {
+            Err(PreviewError::Rejected(_)) => DeleteReply::Deleted,
+            Ok(_) => DeleteReply::Partial(format!(
+                "DELETE answered 2xx but {upper} still exists in a new session"
+            )),
+            Err(error) => DeleteReply::Partial(format!("{READ_BACK}: {}", preview_reason(&error))),
         }
     }
 
@@ -290,7 +326,8 @@ impl DeleteBackend for MsagDelete<'_> {
                 return DeleteReply::Rejected(reason);
             }
         };
-        let mut reason = (|| -> Result<String, String> {
+        let handle = &held.handle;
+        let checked = (|| -> Result<(Planned, bool), String> {
             let class = fetch(&mut *session, name).map_err(|error| preview_reason(&error))?;
             check_language(&class, &facts.master, facts.backend)
                 .map_err(|error| preview_reason(&error))?;
@@ -308,14 +345,49 @@ impl DeleteBackend for MsagDelete<'_> {
             if session.stateful_supported() == Some(false) {
                 return Err(NO_STATEFUL_SESSION.to_owned());
             }
-            Ok(NOT_AVAILABLE.to_owned())
-        })()
-        .unwrap_or_else(|reason| reason);
-        if unlock(&mut *session, &uri, &held.handle).is_err() {
-            reason.push_str(LOCK_MAY_REMAIN);
+            let package = class.package.as_deref().unwrap_or_default();
+            let local = package.starts_with('$') && held.is_local && held.corrnr.is_empty();
+            Ok((planned, local))
+        })();
+        let (planned, local) = match checked {
+            Ok(checked) => checked,
+            Err(reason) => return self.refuse(&mut *session, &uri, handle, reason),
+        };
+        self.pending_lines.extend(planned.lines);
+        if !local {
+            return self.refuse(&mut *session, &uri, handle, NOT_AVAILABLE.to_owned());
         }
+        if cancel.is_set() {
+            return self.refuse(&mut *session, &uri, handle, HELD.to_owned());
+        }
+        let target = format!("{uri}?lockHandle={}", encode_lock_handle(handle));
+        let reply = match session.request(Request::delete(target)) {
+            Ok(response) if (200..300).contains(&response.status) => {
+                self.close_session(&mut *session);
+                return self.read_back(name, facts.backend, &facts.master);
+            }
+            Ok(response) if response.status == 404 => DeleteReply::NotFound,
+            Ok(response) if response.status >= 500 => {
+                self.pending_lines
+                    .push(format!("W: {}", &LOCK_MAY_REMAIN[2..]));
+                DeleteReply::Partial(scrub(&failure("DELETE failed", &response), handle))
+            }
+            Ok(response) => {
+                let reason = scrub(&failure("DELETE failed", &response), handle);
+                return self.refuse(&mut *session, &uri, handle, reason);
+            }
+            Err(error) if error.was_sent() => {
+                self.pending_lines
+                    .push(format!("W: {}", &LOCK_MAY_REMAIN[2..]));
+                DeleteReply::Partial(scrub(&format!("DELETE got no reply: {error}"), handle))
+            }
+            Err(error) => {
+                let reason = scrub(&format!("DELETE not sent: {error}"), handle);
+                return self.refuse(&mut *session, &uri, handle, reason);
+            }
+        };
         self.close_session(&mut *session);
-        DeleteReply::Rejected(reason)
+        reply
     }
 
     fn take_lines(&mut self) -> Vec<String> {

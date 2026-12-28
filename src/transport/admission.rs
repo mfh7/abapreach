@@ -1300,8 +1300,9 @@ fn is_post(request: &Request, uri: &str, path: &str, query: Option<&str>) -> boo
 }
 
 /// `DELETE <object>?lockHandle=<handle>[&corrNr=<request>]`: one object of the delete kinds
-/// (a program include included), under its lock, never a part, a collection or another endpoint.
-/// Also exactly `DELETE <collection>/<request>` with a 10-character `A-Z0-9` number and no query.
+/// (a program include included, a message class at most 20 characters), under its lock, never a
+/// part, a collection or another endpoint. Also exactly `DELETE <collection>/<request>` with a
+/// 10-character `A-Z0-9` number and no query.
 fn is_delete(path: &str, query: Option<&str>) -> bool {
     if let Some(request) = path
         .strip_prefix(TRANSPORT_REQUESTS)
@@ -1312,6 +1313,10 @@ fn is_delete(path: &str, query: Option<&str>) -> bool {
             && request
                 .bytes()
                 .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit());
+    }
+
+    if message_class_name(path).is_some() {
+        return query.is_some_and(is_lock_and_request);
     }
 
     parse_path(path).is_some_and(|parsed| parsed.part == Part::Object)

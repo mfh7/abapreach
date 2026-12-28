@@ -65,9 +65,14 @@ struct Session {
     replies: VecDeque<Reply>,
     log: Log,
     stateful: Option<bool>,
+    cancel_on_dokil: Option<CancelFlag>,
 }
 impl SadtTransport for Session {
     fn request(&mut self, request: Request) -> Reply {
+        let dokil = String::from_utf8_lossy(&request.body).contains("FROM DOKIL");
+        if dokil && let Some(cancel) = &self.cancel_on_dokil {
+            cancel.set();
+        }
         self.log.calls.borrow_mut().push(request);
         self.replies.pop_front().expect("request without a reply")
     }
@@ -187,6 +192,7 @@ impl Rig {
             replies: replies.into(),
             log: self.fake.log.clone(),
             stateful,
+            cancel_on_dokil: None,
         }))
     }
     fn adt(&mut self, reply: Reply) {
@@ -6576,6 +6582,7 @@ fn stateless_http_adt(rig: &mut Rig) {
         replies: [404, 200, 200].map(|s| Ok(Response::empty(s))).into(),
         log: rig.fake.log.clone(),
         stateful: None,
+        cancel_on_dokil: None,
     };
     rig.fake
         .adt
@@ -7225,4 +7232,153 @@ fn msag_delete_execute_cancelled_before_the_lock_sends_none() {
     msag_delete_rejected(&report, "CANCELED: interrupted before the lock was taken");
     no_lock_or_delete(&rig);
     assert!(!has(&logged(&rig), "_action=UNLOCK"));
+}
+
+fn local_run(
+    live: &str,
+    lock: Reply,
+    tail: Vec<Reply>,
+    back: Vec<Reply>,
+    cancel: bool,
+) -> (abapreach::operation::delete::DeleteReport, Vec<Request>) {
+    let mut rig = make_rig("{}");
+    let plan = msag_delete_plan(&mut rig, live);
+    rig.fake.log.calls.borrow_mut().clear();
+    msag_delete_reads(&mut rig, live, false);
+    let mut replies = vec![lock, ok(live)];
+    replies.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    replies.extend(tail);
+    let session = Session {
+        replies: replies.into(),
+        log: rig.fake.log.clone(),
+        stateful: None,
+        cancel_on_dokil: cancel.then(|| rig.fake.cancel.clone()),
+    };
+    rig.fake.adt.push_back(Ok(Box::new(session)));
+    for reply in back {
+        rig.adt(reply);
+    }
+    let report = msag_delete_execute(&mut rig, "ZMSG", Some(TR), &plan);
+    (report, logged(&rig))
+}
+
+fn assert_partial(report: &abapreach::operation::delete::DeleteReport, calls: &[Request]) {
+    assert_eq!(report.results[0].status, DeleteStatus::Partial);
+    assert_eq!(calls.iter().filter(|c| c.method == "DELETE").count(), 1);
+    assert!(!has(calls, "_action=UNLOCK"));
+}
+
+#[test]
+fn msag_delete_execute_deletes_a_local_class_and_reads_it_back() {
+    let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
+    let tail = vec![Ok(Response::empty(204))];
+    let back = vec![Ok(Response::text(404, ""))];
+    let (report, calls) = local_run(&live, lock_reply("h1", true, ""), tail, back, false);
+    assert_eq!(report.results[0].status, DeleteStatus::Deleted);
+    assert_eq!(report.outcome.exit, 0);
+    let lock = find_call(&calls, |c| c.uri.contains("_action=LOCK"));
+    let delete = find_call(&calls, |c| c.method == "DELETE");
+    let body = |c: &Request| String::from_utf8_lossy(&c.body).into_owned();
+    let dokil = lock + find_call(&calls[lock..delete], |c| body(c).contains("DOKIL"));
+    assert!(lock < dokil && dokil < delete);
+    let uri = calls[delete].uri.as_str();
+    assert_eq!(uri, "/sap/bc/adt/messageclass/zmsg?lockHandle=h1");
+    assert_eq!(calls.last().unwrap().method, "GET");
+    assert!(!has(&calls, "_action=UNLOCK") && !has(&calls, "usageReferences"));
+    let out = &report.outcome.stdout;
+    let object = "DELETE MSAG ZMSG package $TMP author DEVUSER TR -";
+    let ignored = "W: local object; --tr DEVK900001 ignored";
+    assert!(out.contains(object) && out.contains(ignored), "{out}");
+}
+
+#[test]
+fn msag_delete_execute_refuses_a_class_that_is_not_local() {
+    let local = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
+    let other = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    for (live, lock) in [
+        (&other, lock_reply("hl", true, "")),
+        (&local, lock_reply("hn", false, "")),
+        (&local, lock_reply("hr", true, TR)),
+    ] {
+        let (report, calls) = local_run(live, lock, vec![ok("")], vec![], false);
+        msag_delete_rejected(&report, "delete of a message class is not available yet");
+        assert!(has(&calls, "_action=UNLOCK") && calls.iter().all(|c| c.method != "DELETE"));
+    }
+}
+
+#[test]
+fn msag_delete_execute_reports_a_delete_that_sap_did_not_accept() {
+    let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
+    let run = |lock: Reply, tail| local_run(&live, lock, tail, vec![], false);
+    let handle = "h/1+=";
+    let body = format!("<err><localizedMessage>Locked by {handle}</localizedMessage></err>");
+    let tail = vec![Ok(Response::text(423, body)), ok("")];
+    let (report, calls) = run(lock_reply(handle, true, ""), tail);
+    msag_delete_rejected(&report, "DELETE failed: HTTP 423: Locked by <lock handle>");
+    let out = &report.outcome.stdout;
+    assert!(!out.contains(handle) && !out.contains("h%2F1%2B%3D"));
+    assert!(has(&calls, "_action=UNLOCK"));
+    let tail = vec![Ok(Response::text(404, ""))];
+    let (report, calls) = run(lock_reply("h2", true, ""), tail);
+    assert_eq!(report.results[0].status, DeleteStatus::NotFound);
+    assert!(!has(&calls, "_action=UNLOCK"));
+    let tail = vec![
+        Err(TransportError::PreSendConnectivity("no route".into())),
+        ok(""),
+    ];
+    let (report, calls) = run(lock_reply("h3", true, ""), tail);
+    let reason = "DELETE not sent: pre-send connectivity failure: no route";
+    msag_delete_rejected(&report, reason);
+    assert!(has(&calls, "_action=UNLOCK"));
+}
+
+#[test]
+fn msag_delete_execute_reports_partial_when_the_delete_is_not_proven() {
+    let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
+    let run = |tail, back| local_run(&live, lock_reply("h1", true, ""), tail, back, false);
+    let (report, calls) = run(vec![Ok(Response::empty(204))], vec![ok(&live)]);
+    let reason = report.results[0].reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("DELETE answered 2xx but ZMSG still exists in a new session"));
+    assert_partial(&report, &calls);
+    let back = vec![Ok(Response::text(500, ""))];
+    let (report, calls) = run(vec![Ok(Response::empty(204))], back);
+    let reason = report.results[0].reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("the read back failed: the message class read answered HTTP 500"));
+    assert_partial(&report, &calls);
+    let tail = vec![Err(TransportError::PostSendUncertain("timeout".into()))];
+    let (report, calls) = run(tail, vec![]);
+    let reason = report.results[0].reason.as_deref().unwrap_or_default();
+    assert!(reason.starts_with("status unknown: DELETE got no reply"));
+    let out = &report.outcome.stdout;
+    assert!(out.contains("W: a lock may remain on the object"));
+    assert_partial(&report, &calls);
+}
+
+#[test]
+fn msag_delete_execute_reports_a_vanished_class_as_not_found() {
+    let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
+    let mut rig = make_rig("{}");
+    let plan = msag_delete_plan(&mut rig, &live);
+    rig.adt(Ok(Response::text(404, "")));
+    let report = msag_delete_execute(&mut rig, "ZMSG", Some(TR), &plan);
+    assert_eq!(report.results[0].status, DeleteStatus::NotFound);
+    assert!(!has(&logged(&rig), "_action=LOCK"));
+}
+
+#[test]
+fn msag_delete_execute_reports_a_lock_that_was_not_released() {
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    let tail = vec![Ok(Response::text(500, ""))];
+    let (report, _) = local_run(&live, lock_reply("h1", true, ""), tail, vec![], false);
+    let reason = "delete of a message class is not available yet; a lock may remain on the object";
+    msag_delete_rejected(&report, reason);
+}
+
+#[test]
+fn msag_delete_execute_cancelled_under_the_lock_sends_no_delete() {
+    let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
+    let tail = vec![ok("")];
+    let (report, calls) = local_run(&live, lock_reply("h1", true, ""), tail, vec![], true);
+    msag_delete_rejected(&report, "CANCELED: interrupted while the lock was held");
+    assert!(has(&calls, "_action=UNLOCK") && calls.iter().all(|c| c.method != "DELETE"));
 }

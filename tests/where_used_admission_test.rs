@@ -579,6 +579,19 @@ fn every_other_message_class_create_post_is_refused() {
 }
 
 #[test]
+fn the_message_class_delete_is_admitted_only_with_a_lock_handle() {
+    let (base, q) = ("/sap/bc/adt/messageclass", "?lockHandle=a%2Bb%3D");
+    assert!(admits(&Request::delete(format!("{base}/zmsg{q}"))));
+    let with_request = format!("{base}/ZMSG{q}&corrNr=DEVK900001");
+    assert!(admits(&Request::delete(with_request)));
+    assert_refused(&[
+        Request::delete(format!("{base}/zmsg")),
+        Request::new("DELETE", format!("{base}/zmsg{q}"), b"x".to_vec()),
+        Request::delete(format!("{base}/zmsg/messages/001{q}")),
+    ]);
+}
+
+#[test]
 fn the_message_class_lock_unlock_and_put_are_admitted() {
     let lock = post(
         "/sap/bc/adt/messageclass/zmsg?_action=LOCK&accessMode=MODIFY",
@@ -628,7 +641,6 @@ fn every_other_message_class_request_is_refused() {
         Request::get("/sap/bc/adt/messageclass/%2fns%2fzmsg"),
         Request::get("/sap/bc/adt/messageclass/zmsg/messages/001"),
         put,
-        Request::delete("/sap/bc/adt/messageclass/zmsg?lockHandle=A1B2"),
         post(
             "/sap/bc/adt/messageclass/zmsg?_action=LOCK&accessMode=READ",
             Vec::new(),
