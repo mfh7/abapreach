@@ -30,6 +30,9 @@ const JOB_OPEN: &str = "BAPI_XBP_JOB_OPEN";
 const JOB_ADD_STEP: &str = "BAPI_XBP_JOB_ADD_ABAP_STEP";
 const JOB_CLOSE: &str = "BAPI_XBP_JOB_CLOSE";
 const JOB_START_ASAP: &str = "BAPI_XBP_JOB_START_ASAP";
+const JOB_DEFINITION_GET: &str = "BAPI_XBP_JOB_DEFINITION_GET";
+const JOB_STATUS_GET: &str = "BAPI_XBP_JOB_STATUS_GET";
+const JOB_JOBLOG_READ: &str = "BAPI_XBP_JOB_JOBLOG_READ";
 const LOGOFF: &str = "BAPI_XMI_LOGOFF";
 const RETURN: &str = "RETURN";
 const XBP: &str = "XBP";
@@ -41,6 +44,13 @@ const JOB_PLAN_VERSION: u32 = 1;
 pub enum Kind {
     #[value(name = "PROG")]
     Prog,
+}
+
+/// The name and count of one background job.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobId {
+    pub jobname: String,
+    pub jobcount: String,
 }
 
 /// One ABAP step of a background job: a report, an optional variant and selection screen
@@ -78,18 +88,7 @@ pub fn job_step(
         return Err("--variant and --param cannot be combined".to_owned());
     }
     let jobname = match jobname {
-        Some(text) => {
-            let trimmed = text.trim();
-            let valid = !trimmed.is_empty()
-                && trimmed.len() <= JOB_NAME_MAX
-                && trimmed
-                    .bytes()
-                    .all(|byte| byte.is_ascii_graphic() || byte == b' ');
-            if !valid {
-                return Err("job name must be 1-32 printable ASCII characters".to_owned());
-            }
-            trimmed.to_owned()
-        }
+        Some(text) => job_name_rule(text)?,
         None => args.name.chars().take(JOB_NAME_MAX).collect(),
     };
     Ok(JobStep {
@@ -97,6 +96,31 @@ pub fn job_step(
         jobname,
         variant: args.variant,
         params: args.params,
+    })
+}
+
+fn job_name_rule(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= JOB_NAME_MAX
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() || byte == b' ');
+    if !valid {
+        return Err("job name must be 1-32 printable ASCII characters".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Builds a job identifier from a job name and an eight-digit job count.
+pub fn job_id(jobname: &str, jobcount: &str) -> Result<JobId, String> {
+    let jobname = job_name_rule(jobname)?;
+    if jobcount.len() != 8 || !jobcount.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("job count must be 8 digits".to_owned());
+    }
+    Ok(JobId {
+        jobname,
+        jobcount: jobcount.to_owned(),
     })
 }
 
@@ -615,7 +639,14 @@ fn maybe_opened_exit(api: &mut dyn FunctionApi, jobname: &str, why: String) -> E
 
 /// Opens a background job for `user` and returns its `JOBCOUNT`. The XMI session stays open for
 /// the caller; on failure the finished `Exit` already sent the logoff where the rules ask for it.
-pub fn open_job(api: &mut dyn FunctionApi, user: &str, jobname: &str) -> Result<String, Exit> {
+enum LogonReply {
+    Pass,
+    Refused(String),
+    NoReturn,
+    Failed(String),
+}
+
+fn xmi_logon(api: &mut dyn FunctionApi) -> LogonReply {
     let logon = TypedCall {
         function: LOGON.to_owned(),
         inputs: vec![
@@ -628,12 +659,23 @@ pub fn open_job(api: &mut dyn FunctionApi, user: &str, jobname: &str) -> Result<
     };
     let reply = match api.call_function_typed(&logon) {
         Ok(reply) => reply,
-        Err(error) => return Err(error_exit(format!("{LOGON}: {error}"))),
+        Err(error) => return LogonReply::Failed(error.to_string()),
     };
     match returned(LOGON, &reply.outputs) {
-        Reply::Pass => {}
-        Reply::Refused(why) => return Err(error_exit(why)),
-        Reply::NoReturn => return Err(error_exit(format!("{LOGON}: no RETURN"))),
+        Reply::Pass => LogonReply::Pass,
+        Reply::Refused(why) => LogonReply::Refused(why),
+        Reply::NoReturn => LogonReply::NoReturn,
+    }
+}
+
+/// Opens a background job for `user` and returns its `JOBCOUNT`. The XMI session stays open for
+/// the caller; on failure the finished `Exit` already sent the logoff where the rules ask for it.
+pub fn open_job(api: &mut dyn FunctionApi, user: &str, jobname: &str) -> Result<String, Exit> {
+    match xmi_logon(api) {
+        LogonReply::Pass => {}
+        LogonReply::Failed(error) => return Err(error_exit(format!("{LOGON}: {error}"))),
+        LogonReply::Refused(why) => return Err(error_exit(why)),
+        LogonReply::NoReturn => return Err(error_exit(format!("{LOGON}: no RETURN"))),
     }
 
     let open = TypedCall {
@@ -688,6 +730,219 @@ pub fn open_job(api: &mut dyn FunctionApi, user: &str, jobname: &str) -> Result<
             format!("{JOB_OPEN}: empty JOBCOUNT"),
         )),
     }
+}
+
+fn job_refused_exit(id: &JobId, fm: &str, why: &str) -> Exit {
+    let detail = why
+        .strip_prefix(fm)
+        .and_then(|rest| rest.strip_prefix(": "))
+        .unwrap_or(why);
+    rejected_exit(&format!("job {} {}: {}", id.jobname, id.jobcount, detail))
+}
+
+fn owner_refused_exit(id: &JobId, user: &str) -> Exit {
+    rejected_exit(&format!(
+        "job {} {} was not scheduled by {}",
+        id.jobname,
+        id.jobcount,
+        user.to_uppercase()
+    ))
+}
+
+fn job_inputs(user: &str, id: &JobId) -> Vec<(String, TypedValue)> {
+    vec![
+        input("JOBNAME", &id.jobname),
+        input("JOBCOUNT", &id.jobcount),
+        input("EXTERNAL_USER_NAME", &user.to_uppercase()),
+    ]
+}
+
+fn logon_or_exit(api: &mut dyn FunctionApi, id: &JobId) -> Result<(), Exit> {
+    match xmi_logon(api) {
+        LogonReply::Pass => Ok(()),
+        LogonReply::Failed(error) => Err(plain_error_exit(&error)),
+        LogonReply::Refused(why) => Err(job_refused_exit(id, LOGON, &why)),
+        LogonReply::NoReturn => Err(plain_error_exit(&format!("{LOGON}: no RETURN"))),
+    }
+}
+
+fn check_owner(
+    api: &mut dyn FunctionApi,
+    user: &str,
+    id: &JobId,
+) -> Result<Vec<(String, TypedValue)>, Exit> {
+    let mut inputs = job_inputs(user, id);
+    inputs.push(("STEP_TBL".to_owned(), TypedValue::Table(Vec::new())));
+    let call = TypedCall {
+        function: JOB_DEFINITION_GET.to_owned(),
+        inputs,
+        outputs: vec!["JOB_HEAD".to_owned(), RETURN.to_owned()],
+    };
+    let reply = match api.call_function_typed(&call) {
+        Ok(reply) => reply,
+        Err(error) => return Err(plain_error_exit(&error.to_string())),
+    };
+    match returned(JOB_DEFINITION_GET, &reply.outputs) {
+        Reply::Pass => {}
+        Reply::Refused(why) => {
+            return Err(finished(
+                api,
+                job_refused_exit(id, JOB_DEFINITION_GET, &why),
+                None,
+                true,
+            ));
+        }
+        Reply::NoReturn => {
+            return Err(finished(
+                api,
+                plain_error_exit(&format!("{JOB_DEFINITION_GET}: no RETURN")),
+                None,
+                true,
+            ));
+        }
+    }
+    let head = match field(&reply.outputs, "JOB_HEAD") {
+        Some(TypedValue::Structure(fields)) => fields.clone(),
+        _ => Vec::new(),
+    };
+    let expected = user.to_uppercase();
+    let owner = field_text(&head, "SDLUNAME").map(|name| name.trim_end_matches(' '));
+    if owner != Some(expected.as_str()) {
+        return Err(finished(api, owner_refused_exit(id, user), None, true));
+    }
+    Ok(head)
+}
+
+fn status_word(code: &str) -> Option<&'static str> {
+    match code {
+        "P" => Some("scheduled"),
+        "S" => Some("released"),
+        "Y" => Some("ready"),
+        "R" => Some("running"),
+        "F" => Some("finished"),
+        "A" => Some("aborted"),
+        _ => None,
+    }
+}
+
+fn status_exit(id: &JobId, code: &str, head: &[(String, TypedValue)]) -> Exit {
+    let mut stdout = format!(
+        "STATUS {} {} {}",
+        printable(&id.jobname),
+        printable(&id.jobcount),
+        printable(code)
+    );
+    if let Some(word) = status_word(code) {
+        stdout.push(' ');
+        stdout.push_str(word);
+    }
+    for (label, date_field, time_field) in [
+        ("scheduled", "SDLDATE", "SDLTIME"),
+        ("started", "STRTDATE", "STRTTIME"),
+        ("ended", "ENDDATE", "ENDTIME"),
+    ] {
+        let date = field_text(head, date_field).unwrap_or_default();
+        if !date.trim().is_empty() && date != "00000000" {
+            let time = field_text(head, time_field).unwrap_or_default();
+            stdout.push_str(&format!(
+                "\n{label} {} {}",
+                printable(date),
+                printable(time)
+            ));
+        }
+    }
+    Exit {
+        code: 0,
+        stdout,
+        stderr: String::new(),
+    }
+}
+
+/// Prints the status of the job `id` of `user`. `user` must be the logon user of the same
+/// authenticated connection that `api` comes from; the function cannot check this because
+/// `FunctionApi` exposes no logon user.
+pub fn status(api: &mut dyn FunctionApi, user: &str, id: &JobId) -> Exit {
+    if let Err(exit) = logon_or_exit(api, id) {
+        return exit;
+    }
+    let head = match check_owner(api, user, id) {
+        Ok(head) => head,
+        Err(exit) => return exit,
+    };
+    let call = TypedCall {
+        function: JOB_STATUS_GET.to_owned(),
+        inputs: job_inputs(user, id),
+        outputs: vec!["STATUS".to_owned(), RETURN.to_owned()],
+    };
+    let reply = match api.call_function_typed(&call) {
+        Ok(reply) => reply,
+        Err(error) => return plain_error_exit(&error.to_string()),
+    };
+    let exit = match returned(JOB_STATUS_GET, &reply.outputs) {
+        Reply::Pass => match field_text(&reply.outputs, "STATUS") {
+            Some(code) => status_exit(id, code, &head),
+            None => plain_error_exit(&format!("{JOB_STATUS_GET}: no STATUS")),
+        },
+        Reply::Refused(why) => job_refused_exit(id, JOB_STATUS_GET, &why),
+        Reply::NoReturn => plain_error_exit(&format!("{JOB_STATUS_GET}: no RETURN")),
+    };
+    finished(api, exit, None, true)
+}
+
+fn log_exit(rows: &[Vec<(String, TypedValue)>]) -> Exit {
+    let stdout = if rows.is_empty() {
+        "NO LOG".to_owned()
+    } else {
+        rows.iter()
+            .map(|row| {
+                let cell = |name: &str| printable(field_text(row, name).unwrap_or_default());
+                format!(
+                    "{} {} {} {} {}",
+                    cell("ENTERDATE"),
+                    cell("ENTERTIME"),
+                    cell("MSGID"),
+                    cell("MSGNO"),
+                    cell("TEXT")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Exit {
+        code: 0,
+        stdout,
+        stderr: String::new(),
+    }
+}
+
+/// Prints the job log of the job `id` of `user`. `user` must be the logon user of the same
+/// authenticated connection that `api` comes from; the function cannot check this because
+/// `FunctionApi` exposes no logon user.
+pub fn log(api: &mut dyn FunctionApi, user: &str, id: &JobId) -> Exit {
+    if let Err(exit) = logon_or_exit(api, id) {
+        return exit;
+    }
+    if let Err(exit) = check_owner(api, user, id) {
+        return exit;
+    }
+    let call = TypedCall {
+        function: JOB_JOBLOG_READ.to_owned(),
+        inputs: job_inputs(user, id),
+        outputs: vec!["JOB_PROTOCOL".to_owned(), RETURN.to_owned()],
+    };
+    let reply = match api.call_function_typed(&call) {
+        Ok(reply) => reply,
+        Err(error) => return plain_error_exit(&error.to_string()),
+    };
+    let exit = match returned(JOB_JOBLOG_READ, &reply.outputs) {
+        Reply::Pass => match field(&reply.outputs, "JOB_PROTOCOL") {
+            Some(TypedValue::Table(rows)) => log_exit(rows),
+            _ => plain_error_exit(&format!("{JOB_JOBLOG_READ}: no JOB_PROTOCOL")),
+        },
+        Reply::Refused(why) => job_refused_exit(id, JOB_JOBLOG_READ, &why),
+        Reply::NoReturn => plain_error_exit(&format!("{JOB_JOBLOG_READ}: no RETURN")),
+    };
+    finished(api, exit, None, true)
 }
 
 fn not_started(jobname: &str, count: &str, why: &str) -> String {

@@ -1,7 +1,8 @@
 //! The job opening on the typed function layer: the XMI logon, the XBP open, the logoff and their
 //! outcomes, against a fake that records each call.
 
-use abapreach::operation::job::{JobStep, open_job, submit};
+use abapreach::app::Exit;
+use abapreach::operation::job::{JobStep, job_id, log, open_job, status, submit};
 use abapreach::transport::TransportError;
 use abapreach::transport::rfc::{
     FunctionApi, FunctionCall, FunctionInfo, FunctionResult, TypedCall, TypedResult, TypedValue,
@@ -75,6 +76,76 @@ fn refusal() -> (String, TypedValue) {
         "RETURN".to_owned(),
         return_structure("E", "ZBAPI", "001", "job refused"),
     )
+}
+
+fn head_ok(fields: Vec<(String, TypedValue)>) -> Result<TypedResult, TransportError> {
+    ok(vec![
+        ("JOB_HEAD".to_owned(), TypedValue::Structure(fields)),
+        ("RETURN".to_owned(), return_structure("S", "", "000", "")),
+    ])
+}
+
+fn own_head(dates: &[(&str, &str)]) -> Result<TypedResult, TransportError> {
+    let mut fields = vec![text("SDLUNAME", "SAPUSER")];
+    for (name, value) in dates {
+        fields.push(text(name, value));
+    }
+    head_ok(fields)
+}
+
+fn status_ok(code: &str) -> Result<TypedResult, TransportError> {
+    ok(vec![
+        text("STATUS", code),
+        ("RETURN".to_owned(), return_structure("S", "", "000", "")),
+    ])
+}
+
+fn protocol_row(
+    enterdate: &str,
+    entertime: &str,
+    msgid: &str,
+    msgno: &str,
+    message: &str,
+) -> Vec<(String, TypedValue)> {
+    vec![
+        text("ENTERDATE", enterdate),
+        text("ENTERTIME", entertime),
+        text("MSGID", msgid),
+        text("MSGNO", msgno),
+        text("TEXT", message),
+    ]
+}
+
+fn log_ok(rows: Vec<Vec<(String, TypedValue)>>) -> Result<TypedResult, TransportError> {
+    ok(vec![
+        ("JOB_PROTOCOL".to_owned(), TypedValue::Table(rows)),
+        ("RETURN".to_owned(), return_structure("S", "", "000", "")),
+    ])
+}
+
+const OWN_JOB_CALLS: [&str; 3] = [
+    "BAPI_XMI_LOGON",
+    "BAPI_XBP_JOB_DEFINITION_GET",
+    "BAPI_XMI_LOGOFF",
+];
+
+fn assert_failed(exit: Exit, expected: &str) {
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(exit.stderr, expected);
+}
+
+fn assert_ok(exit: Exit, stdout: &str, stderr: &str) {
+    assert_eq!(exit.code, 0);
+    assert_eq!(exit.stdout, stdout);
+    assert_eq!(exit.stderr, stderr);
+}
+
+fn function_names(api: &FakeApi) -> Vec<&str> {
+    api.calls
+        .iter()
+        .map(|call| call.function.as_str())
+        .collect()
 }
 
 fn screen_row(name: &str, kind: &str) -> Vec<(String, TypedValue)> {
@@ -602,4 +673,220 @@ fn a_start_without_a_clear_answer_is_unknown() {
     assert_eq!(exit.stderr, "");
     assert_eq!(api.calls.len(), 6);
     assert_eq!(api.calls[5].function, "BAPI_XMI_LOGOFF");
+}
+
+#[test]
+fn a_job_of_another_user_is_refused_before_status_or_log_is_read() {
+    let id = job_id("ZJOB", "12345678").unwrap();
+
+    let mut api = FakeApi::new(vec![
+        logon_ok(),
+        head_ok(vec![text("SDLUNAME", "OTHER")]),
+        logoff_ok(),
+    ]);
+    let exit = status(&mut api, "sapuser", &id);
+    assert_failed(
+        exit,
+        "REJECTED: job ZJOB 12345678 was not scheduled by SAPUSER",
+    );
+    assert_eq!(function_names(&api), OWN_JOB_CALLS);
+    assert_eq!(
+        api.calls[1],
+        TypedCall {
+            function: "BAPI_XBP_JOB_DEFINITION_GET".to_owned(),
+            inputs: vec![
+                text("JOBNAME", "ZJOB"),
+                text("JOBCOUNT", "12345678"),
+                text("EXTERNAL_USER_NAME", "SAPUSER"),
+                ("STEP_TBL".to_owned(), TypedValue::Table(Vec::new())),
+            ],
+            outputs: vec!["JOB_HEAD".to_owned(), "RETURN".to_owned()],
+        }
+    );
+
+    let mut api = FakeApi::new(vec![logon_ok(), head_ok(Vec::new()), logoff_ok()]);
+    let exit = log(&mut api, "sapuser", &id);
+    assert_failed(
+        exit,
+        "REJECTED: job ZJOB 12345678 was not scheduled by SAPUSER",
+    );
+    assert_eq!(function_names(&api), OWN_JOB_CALLS);
+    let mut api = FakeApi::new(vec![
+        logon_ok(),
+        Err(TransportError::PostSendUncertain("timeout".to_owned())),
+    ]);
+    let exit = log(&mut api, "sapuser", &id);
+    assert_failed(exit, "ERROR: post-send outcome uncertain: timeout");
+    assert_eq!(
+        function_names(&api),
+        vec!["BAPI_XMI_LOGON", "BAPI_XBP_JOB_DEFINITION_GET"]
+    );
+    let mut api = FakeApi::new(vec![ok(vec![refusal()])]);
+    let exit = status(&mut api, "sapuser", &id);
+    assert_failed(exit, "REJECTED: job ZJOB 12345678: ZBAPI 001 job refused");
+    assert_eq!(function_names(&api), vec!["BAPI_XMI_LOGON"]);
+}
+
+#[test]
+fn status_prints_the_code_and_only_the_times_that_are_set() {
+    let id = job_id("ZJOB", "12345678").unwrap();
+    let mut api = FakeApi::new(vec![
+        logon_ok(),
+        own_head(&[
+            ("SDLDATE", "20261228"),
+            ("SDLTIME", "101500"),
+            ("STRTDATE", "20261228"),
+            ("STRTTIME", "101501"),
+            ("ENDDATE", "20261228"),
+            ("ENDTIME", "101530"),
+        ]),
+        status_ok("F"),
+        logoff_ok(),
+    ]);
+    let exit = status(&mut api, "sapuser", &id);
+    assert_ok(
+        exit,
+        "STATUS ZJOB 12345678 F finished\nscheduled 20261228 101500\nstarted 20261228 101501\nended 20261228 101530",
+        "",
+    );
+    assert_eq!(api.calls.len(), 4);
+    assert_eq!(
+        api.calls[2],
+        TypedCall {
+            function: "BAPI_XBP_JOB_STATUS_GET".to_owned(),
+            inputs: vec![
+                text("JOBNAME", "ZJOB"),
+                text("JOBCOUNT", "12345678"),
+                text("EXTERNAL_USER_NAME", "SAPUSER"),
+            ],
+            outputs: vec!["STATUS".to_owned(), "RETURN".to_owned()],
+        }
+    );
+    assert_eq!(api.calls[3].function, "BAPI_XMI_LOGOFF");
+    let mut api = FakeApi::new(vec![
+        logon_ok(),
+        own_head(&[
+            ("SDLDATE", "20261228"),
+            ("SDLTIME", "101500"),
+            ("STRTDATE", ""),
+            ("STRTTIME", ""),
+            ("ENDDATE", "00000000"),
+            ("ENDTIME", "000000"),
+        ]),
+        status_ok("Z"),
+        logoff_ok(),
+    ]);
+    let exit = status(&mut api, "sapuser", &id);
+    assert_ok(
+        exit,
+        "STATUS ZJOB 12345678 Z\nscheduled 20261228 101500",
+        "",
+    );
+    for count in ["1234567", "1234567A"] {
+        assert_eq!(
+            job_id("ZJOB", count).unwrap_err(),
+            "job count must be 8 digits"
+        );
+    }
+    let long = "J".repeat(33);
+    assert_eq!(
+        job_id(&long, "12345678").unwrap_err(),
+        "job name must be 1-32 printable ASCII characters"
+    );
+    let mut api = FakeApi::new(vec![
+        logon_ok(),
+        own_head(&[]),
+        ok(vec![(
+            "RETURN".to_owned(),
+            return_structure("S", "", "000", ""),
+        )]),
+        logoff_ok(),
+    ]);
+    let exit = status(&mut api, "sapuser", &id);
+    assert_failed(exit, "ERROR: BAPI_XBP_JOB_STATUS_GET: no STATUS");
+    assert_eq!(api.calls.len(), 4);
+    assert_eq!(api.calls[3].function, "BAPI_XMI_LOGOFF");
+}
+
+#[test]
+fn the_log_prints_one_line_per_entry_and_a_type_e_return_is_rejected() {
+    let id = job_id("ZJOB", "12345678").unwrap();
+    let logoff_fails = || {
+        Err(TransportError::PostSendUncertain(
+            "logoff timeout".to_owned(),
+        ))
+    };
+    let mut api = FakeApi::new(vec![
+        logon_ok(),
+        own_head(&[]),
+        log_ok(vec![
+            protocol_row("20261228", "101501", "00", "516", "Job started"),
+            protocol_row("20261228", "101502", "00", "550", "Step 001 started"),
+        ]),
+        logoff_fails(),
+    ]);
+    let exit = log(&mut api, "sapuser", &id);
+    assert_ok(
+        exit,
+        "20261228 101501 00 516 Job started\n20261228 101502 00 550 Step 001 started",
+        "W: XMI logoff failed",
+    );
+    assert_eq!(api.calls.len(), 4);
+    assert_eq!(
+        api.calls[2],
+        TypedCall {
+            function: "BAPI_XBP_JOB_JOBLOG_READ".to_owned(),
+            inputs: vec![
+                text("JOBNAME", "ZJOB"),
+                text("JOBCOUNT", "12345678"),
+                text("EXTERNAL_USER_NAME", "SAPUSER"),
+            ],
+            outputs: vec!["JOB_PROTOCOL".to_owned(), "RETURN".to_owned()],
+        }
+    );
+    assert_eq!(api.calls[3].function, "BAPI_XMI_LOGOFF");
+    let mut api = FakeApi::new(vec![
+        logon_ok(),
+        own_head(&[]),
+        log_ok(Vec::new()),
+        logoff_ok(),
+    ]);
+    let exit = log(&mut api, "sapuser", &id);
+    assert_ok(exit, "NO LOG", "");
+    let mut api = FakeApi::new(vec![
+        logon_ok(),
+        own_head(&[]),
+        ok(vec![refusal()]),
+        logoff_fails(),
+    ]);
+    let exit = log(&mut api, "sapuser", &id);
+    assert_failed(
+        exit,
+        "REJECTED: job ZJOB 12345678: ZBAPI 001 job refused\nW: XMI logoff failed",
+    );
+    assert_eq!(api.calls.len(), 4);
+    let mut api = FakeApi::new(vec![
+        logon_ok(),
+        own_head(&[]),
+        ok(vec![(
+            "JOB_PROTOCOL".to_owned(),
+            TypedValue::Table(Vec::new()),
+        )]),
+        logoff_ok(),
+    ]);
+    let exit = log(&mut api, "sapuser", &id);
+    assert_failed(exit, "ERROR: BAPI_XBP_JOB_JOBLOG_READ: no RETURN");
+    assert_eq!(api.calls.len(), 4);
+    assert_eq!(api.calls[3].function, "BAPI_XMI_LOGOFF");
+    let passing = ("RETURN".to_owned(), return_structure("S", "", "000", ""));
+    for reply in [
+        ok(vec![passing.clone()]),
+        ok(vec![text("JOB_PROTOCOL", "not a table"), passing.clone()]),
+    ] {
+        let mut api = FakeApi::new(vec![logon_ok(), own_head(&[]), reply, logoff_ok()]);
+        let exit = log(&mut api, "sapuser", &id);
+        assert_failed(exit, "ERROR: BAPI_XBP_JOB_JOBLOG_READ: no JOB_PROTOCOL");
+        assert_eq!(api.calls.len(), 4);
+        assert_eq!(api.calls[3].function, "BAPI_XMI_LOGOFF");
+    }
 }
