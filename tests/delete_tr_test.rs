@@ -264,7 +264,7 @@ fn delete_tr_is_the_only_target_takes_no_tr_owner_or_remains() {
     assert_eq!(
         error,
         "delete target must be TYPE:NAME \
-        (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN): \"TR:DEVK900001\""
+        (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|MSAG): \"TR:DEVK900001\""
     );
 }
 

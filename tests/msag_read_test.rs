@@ -7,7 +7,7 @@ use abapreach::adt::{MessageClass, MessageClassMessage, parse_message_class};
 use abapreach::backend::BackendKind;
 use abapreach::cli::{DeleteKind, DeleteTarget};
 use abapreach::config::{Config, ConfigPaths, Connection};
-use abapreach::mcp::{ToolHandler, ToolResult, holds_slot, tool_list};
+use abapreach::mcp::{Answer, Form, ToolHandler, ToolResult, holds_slot, tool_list};
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{
     Limits, McpTools, Operation, Ticket, TokenGate, WriteGate, confirmation_summary,
@@ -1375,11 +1375,6 @@ fn msag_is_refused_by_every_other_command_and_write_tool() {
         rig.write(tool, a)
     };
     for (tool, extra) in [
-        ("abap_delete_simulate", json!({"objects": ["MSAG:ZMSG"]})),
-        (
-            "abap_delete",
-            json!({"objects": ["MSAG:ZMSG"], "plan_token": "t"}),
-        ),
         (
             "abap_activate_simulate",
             json!({"objects": ["MSAG/N:ZMSG"]}),
@@ -7938,6 +7933,267 @@ fn msag_delete_cli_holds_a_ctrl_c_until_the_report() {
         exit.stdout.contains("SUMMARY: 0 OK, 1 FAILED"),
         "{}",
         exit.stdout
+    );
+    no_lock_or_delete(&rig);
+}
+
+/// An MCP client that can answer a form and records what each form said.
+struct AnswerForm {
+    cancel: CancelFlag,
+    answer: String,
+    forms: Rc<RefCell<Vec<String>>>,
+}
+
+impl AnswerForm {
+    fn new(answer: &str, cancel: CancelFlag, forms: Rc<RefCell<Vec<String>>>) -> Self {
+        Self {
+            cancel,
+            answer: answer.to_owned(),
+            forms,
+        }
+    }
+}
+
+impl abapreach::mcp::Session for AnswerForm {
+    fn can_elicit(&self) -> bool {
+        true
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        self.cancel.clone()
+    }
+
+    fn elicit(
+        &mut self,
+        form: &Form,
+        _: Duration,
+        _: &mut dyn FnMut(&str, &serde_json::Map<String, Value>) -> ToolResult,
+    ) -> Answer {
+        self.forms.borrow_mut().push(form.message.clone());
+        Answer::Accepted(self.answer.clone())
+    }
+
+    fn log(&mut self, _: &str) {}
+}
+
+impl Rig {
+    /// Simulates and then executes a delete with the same gate, so the token of the simulation
+    /// admits the second call.
+    fn simulate_then_delete(
+        &mut self,
+        arguments: Value,
+        session: &mut dyn abapreach::mcp::Session,
+    ) -> (ToolResult, ToolResult) {
+        let mut tools = McpTools::new(
+            ReadTools::new(self.config(), self.env.clone(), &mut self.fake),
+            TokenGate::new(),
+        );
+        let first = tools.call("abap_delete_simulate", arguments.as_object().unwrap());
+        let token = first.structured["plan_token"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let mut delete = arguments;
+        delete["plan_token"] = json!(token);
+        let second = tools.call_in("abap_delete", delete.as_object().unwrap(), session);
+        (first, second)
+    }
+}
+
+fn delete_named_class_reply(
+    name: &str,
+    package: &str,
+    author: &str,
+    master: &str,
+    messages: &str,
+) -> String {
+    delete_class_reply(package, author, master, messages).replace(
+        r#"adtcore:name="ZMSG""#,
+        &format!(r#"adtcore:name="{name}""#),
+    )
+}
+
+#[test]
+fn msag_mcp_delete_simulates_then_deletes_a_local_class() {
+    let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    msag_delete_reads(&mut rig, &live, true);
+    msag_delete_reads(&mut rig, &live, false);
+    let mut locked = vec![lock_reply("h1", true, "")];
+    locked.push(ok(&live));
+    locked.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    locked.push(Ok(Response::empty(204)));
+    rig.adt_replies(locked);
+    rig.adt(Ok(Response::text(404, "")));
+    let forms = Rc::new(RefCell::new(Vec::new()));
+    let mut session = AnswerForm::new("ZMSG", CancelFlag::new(), forms.clone());
+    let arguments = json!({"conn": "DEV_100", "objects": ["MSAG:zmsg"]});
+    let (simulated, deleted) = rig.simulate_then_delete(arguments, &mut session);
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert!(simulated.structured["plan_token"].is_string());
+    assert_eq!(simulated.structured["objects"][0]["status"], "SIMULATED_OK");
+    assert!(
+        simulated.text.contains("SIMULATED_OK"),
+        "{}",
+        simulated.text
+    );
+    assert!(
+        simulated.text.contains("guards active: Z/Y scope"),
+        "{}",
+        simulated.text
+    );
+    assert!(!deleted.is_error, "{}", deleted.text);
+    assert_eq!(deleted.structured["objects"][0]["status"], "DELETED");
+    assert!(deleted.text.contains("DELETED"), "{}", deleted.text);
+    let forms = forms.borrow();
+    assert_eq!(forms.len(), 1);
+    let form = &forms[0];
+    assert!(
+        form.contains("MSAG:ZMSG\n  W: translations of every message are deleted with the class"),
+        "{form}"
+    );
+    assert!(form.contains("objects (1):"), "{form}");
+    assert!(form.contains("Type ZMSG to confirm."), "{form}");
+    assert!(!form.contains("messages "), "{form}");
+    let calls = logged(&rig);
+    assert_eq!(
+        calls.iter().filter(|call| call.method == "DELETE").count(),
+        1
+    );
+}
+
+#[test]
+fn msag_mcp_delete_stops_a_mixed_batch_before_any_connection() {
+    let cases = [
+        (
+            "abap_delete_simulate",
+            json!(["MSAG:zmsg", "CLAS:zcl_test"]),
+            "CLAS:ZCL_TEST",
+        ),
+        (
+            "abap_delete",
+            json!(["MSAG:zmsg", "DTEL:zdtel"]),
+            "DTEL:ZDTEL",
+        ),
+    ];
+    for (tool, objects, other) in cases {
+        let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+        let mut arguments = json!({"conn": "DEV_100", "objects": objects});
+        if tool == "abap_delete" {
+            arguments["plan_token"] = json!("tok");
+        }
+        let result = rig.write(tool, arguments);
+        assert!(result.is_error, "{tool}: {}", result.text);
+        assert_eq!(
+            result.text,
+            format!(
+                "STOP: a delete batch with MSAG holds MSAG rows only; delete {other} with a \
+                 second delete command"
+            ),
+            "{tool}"
+        );
+        assert!(rig.none_opened(), "{tool}");
+        assert!(logged(&rig).is_empty(), "{tool}");
+    }
+}
+
+#[test]
+fn msag_mcp_delete_token_pins_the_rfc_backend_after_the_switch() {
+    let author = "DEVUSER";
+    let live_one = delete_named_class_reply("ZMSG", "$TMP", author, "EN", &msg("001", "First"));
+    let live_two = delete_named_class_reply("ZLOG", "$TMP", author, "EN", &msg("001", "First"));
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    for live in [&live_one, &live_two] {
+        rig.adt_replies_stateful(vec![ok(live)], Some(false));
+        let mut master = vec![ok(live)];
+        master.extend(statement("DOKIL", delete_dokil_rows(&[])));
+        rig.rfc_replies(master);
+        rig.rfc_replies(vec![ok(live), delete_usage_reply()]);
+    }
+    for live in [&live_one, &live_two] {
+        rig.rfc(ok(live));
+        let mut master = vec![ok(live)];
+        master.extend(statement("DOKIL", delete_dokil_rows(&[])));
+        rig.rfc_replies(master);
+        let mut locked = vec![lock_reply("h1", true, "")];
+        locked.push(ok(live));
+        locked.extend(statement("DOKIL", delete_dokil_rows(&[])));
+        locked.push(Ok(Response::empty(204)));
+        rig.rfc_replies(locked);
+        rig.rfc(Ok(Response::text(404, "")));
+    }
+    let forms = Rc::new(RefCell::new(Vec::new()));
+    let mut session = AnswerForm::new("DELETE 2", CancelFlag::new(), forms.clone());
+    let arguments = json!({"conn": "DEV_100", "objects": ["MSAG:zmsg", "MSAG:zlog"]});
+    let (simulated, deleted) = rig.simulate_then_delete(arguments, &mut session);
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert!(simulated.structured["plan_token"].is_string());
+    assert_eq!(simulated.structured["objects"][0]["status"], "SIMULATED_OK");
+    assert_eq!(simulated.structured["objects"][1]["status"], "SIMULATED_OK");
+    assert!(
+        simulated.text.contains(NOTE_RFC_SWITCH),
+        "{}",
+        simulated.text
+    );
+    assert!(!deleted.is_error, "{}", deleted.text);
+    assert_eq!(deleted.structured["objects"][0]["status"], "DELETED");
+    assert_eq!(deleted.structured["objects"][1]["status"], "DELETED");
+    let forms = forms.borrow();
+    assert_eq!(forms.len(), 1);
+    assert!(forms[0].contains(", backend rfc"), "{}", forms[0]);
+    assert!(forms[0].contains("MSAG:ZLOG"), "{}", forms[0]);
+    let adt = rig.fake.log.adt.borrow();
+    assert_eq!(adt.len(), 2);
+    assert!(adt.iter().all(|language| language.is_none()), "{adt:?}");
+    let calls = logged(&rig);
+    assert_eq!(
+        calls.iter().filter(|call| call.method == "DELETE").count(),
+        2
+    );
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 12);
+}
+
+#[test]
+fn msag_mcp_delete_gives_no_token_when_no_backend_can_delete() {
+    let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
+    let mut rig = make_rig_rfc(r#"{"mcp_write":"token"}"#, false);
+    stateless_adt_reads(&mut rig, &live, true);
+    let result = rig.write(
+        "abap_delete_simulate",
+        json!({"conn": "DEV_100", "objects": ["MSAG:ZMSG"]}),
+    );
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.structured["objects"][0]["status"], "SIMULATED_OK");
+    assert!(result.text.contains(NOTE_DELETE_NO_RFC), "{}", result.text);
+    assert!(
+        result.structured.get("plan_token").is_none(),
+        "{:?}",
+        result.structured
+    );
+    no_lock_or_delete(&rig);
+}
+
+#[test]
+fn msag_mcp_delete_cancelled_before_the_lock_sends_no_delete() {
+    let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    msag_delete_reads(&mut rig, &live, true);
+    msag_delete_reads(&mut rig, &live, false);
+    rig.adt_replies(vec![]);
+    rig.cancel_on_open(8);
+    let forms = Rc::new(RefCell::new(Vec::new()));
+    let mut session = AnswerForm::new("ZMSG", rig.fake.cancel.clone(), forms.clone());
+    let arguments = json!({"conn": "DEV_100", "objects": ["MSAG:zmsg"]});
+    let (simulated, deleted) = rig.simulate_then_delete(arguments, &mut session);
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert!(simulated.structured["plan_token"].is_string());
+    assert!(deleted.is_error, "{}", deleted.text);
+    assert!(
+        deleted
+            .text
+            .contains("CANCELED: interrupted before the lock was taken"),
+        "{}",
+        deleted.text
     );
     no_lock_or_delete(&rig);
 }

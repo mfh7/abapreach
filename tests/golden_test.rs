@@ -534,7 +534,7 @@ fn an_unknown_mcp_type_is_refused_with_the_list_that_names_the_ddic_and_transact
     assert!(is_error);
     assert!(
         message.contains(
-            "delete target must be TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN)"
+            "delete target must be TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|MSAG)"
         ),
         "{message}"
     );
@@ -546,7 +546,10 @@ fn an_unknown_mcp_type_is_refused_with_the_list_that_names_the_ddic_and_transact
     );
 
     assert!(is_error);
-    assert!(message.ends_with("TTYP|TRAN): \"TEXT:ZT\""), "{message}");
+    assert!(
+        message.ends_with("TTYP|TRAN|MSAG): \"TEXT:ZT\""),
+        "{message}"
+    );
 }
 
 // ---- the built-in owner of a TEXT create against the extension options --------------------------

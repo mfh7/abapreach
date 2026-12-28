@@ -1994,7 +1994,7 @@ fn the_tool_list_offers_the_type_and_the_option_where_the_hook_says() {
             .unwrap();
 
         assert!(
-            description.ends_with("PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|XTEST"),
+            description.ends_with("PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|MSAG|XTEST"),
             "{description}"
         );
     }
@@ -2068,7 +2068,7 @@ fn the_unknown_type_texts_of_the_tools_list_the_extension_type() {
     assert!(
         deleted
             .text
-            .contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|XTEST)"),
+            .contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|MSAG|XTEST)"),
         "{}",
         deleted.text
     );

@@ -382,7 +382,7 @@ fn the_tool_schemas_carry_the_m5_arguments() {
             .unwrap();
 
         assert!(
-            description.ends_with("PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN"),
+            description.ends_with("PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|MSAG"),
             "{name}: {description}"
         );
     }

@@ -32,7 +32,8 @@ const NOT_AVAILABLE: &str = "delete of a message class is not available yet";
 const NO_PACKAGE: &str = "package is unknown";
 const LOCK_MAY_REMAIN: &str = "; a lock may remain on the object";
 const READ_BACK: &str = "DELETE answered 2xx but the read back failed";
-const TRANSLATIONS_WARNING: &str = "W: translations of every message are deleted with the class";
+pub(crate) const TRANSLATIONS_WARNING: &str =
+    "W: translations of every message are deleted with the class";
 const WHERE_USED_CAVEAT: &str = "W: a class where-used may not list every message use";
 const NEEDS_RFC: &str = "ADT HTTP keeps no stateful session; delete needs --backend rfc";
 const NEEDS_NO_RFC: &str =
@@ -44,6 +45,8 @@ pub struct MsagDelete<'a> {
     factories: &'a mut dyn Factories,
     pending_lines: Vec<String>,
     planned: Option<PlannedFacts>,
+    token_backend: Option<BackendKind>,
+    refused_stateless: bool,
     reconcile_facts: Option<(BackendKind, String)>,
     skip_where_used: bool,
 }
@@ -67,8 +70,20 @@ impl<'a> MsagDelete<'a> {
             factories,
             pending_lines: Vec::new(),
             planned: None,
+            token_backend: None,
+            refused_stateless: false,
             reconcile_facts: None,
             skip_where_used: false,
+        }
+    }
+
+    /// The backend a plan token pins: RFC when any planned row used RFC, none when any row
+    /// carries the stateless refusal.
+    pub fn token_backend(&self) -> Option<BackendKind> {
+        if self.refused_stateless {
+            None
+        } else {
+            self.token_backend
         }
     }
 
@@ -304,6 +319,13 @@ impl DeleteBackend for MsagDelete<'_> {
             author,
             stateless: refuse_stateless,
         });
+        if refuse_stateless {
+            self.refused_stateless = true;
+        } else if live_backend == BackendKind::RfcSadt {
+            self.token_backend = Some(BackendKind::RfcSadt);
+        } else if self.token_backend.is_none() {
+            self.token_backend = Some(BackendKind::AdtHttp);
+        }
         let mut lines = planned.lines;
         if !self.skip_where_used {
             lines.extend(self.where_used(name, live_backend, &master));

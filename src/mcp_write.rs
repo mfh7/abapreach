@@ -39,6 +39,7 @@ use crate::operation::deploy::{
 };
 use crate::operation::msag;
 use crate::operation::msag_create;
+use crate::operation::msag_delete::MsagDelete;
 use crate::operation::msag_deploy;
 use crate::operation::msag_plan;
 use crate::operation::msag_simulate;
@@ -1322,6 +1323,9 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             refuse_write_off(&connection, Some("delete"))?;
         }
 
+        delete::check_msag_only(&targets)?;
+        let msag_only = targets.iter().all(|target| target.kind == DeleteKind::Msag);
+
         let tr = optional(arguments, "tr")?;
         let registry = self.registry;
         let empty = Registry::new();
@@ -1406,7 +1410,12 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             selected: None,
             report: None,
         };
-        let exit = if batch_kinds.is_empty() {
+        let exit = if batch_kinds.is_empty() && msag_only && !remains {
+            let mut backend = MsagDelete::new(&connection, explicit, &mut factories);
+            let exit = call.extension_only(&mut backend, &cancel);
+            call.selected = backend.token_backend();
+            exit
+        } else if batch_kinds.is_empty() {
             let routed = if runner_rows > 0 {
                 connection.with_http_language()
             } else {
@@ -1488,6 +1497,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         let issue = report
             .as_ref()
             .filter(|report| !execute && report.all_simulated_ok())
+            .filter(|_| !msag_only || selected.is_some())
             .map(|report| Ticket {
                 backend: selected,
                 plan: report.plan.clone(),
@@ -1753,9 +1763,10 @@ impl DeleteCall<'_> {
         }
     }
 
-    /// A batch of extension rows only: no ADT or SADT session is opened.
-    fn extension_only(&mut self, extension: &mut dyn ExtensionDelete, cancel: &CancelFlag) -> Exit {
-        match self.run(extension, cancel) {
+    /// A batch of extension rows only, or MSAG rows only: no ADT or SADT session is opened by
+    /// the router.
+    fn extension_only(&mut self, backend: &mut dyn DeleteBackend, cancel: &CancelFlag) -> Exit {
+        match self.run(backend, cancel) {
             Ok(done) => {
                 let exit = Exit {
                     code: done.outcome.exit,
@@ -1768,7 +1779,7 @@ impl DeleteCall<'_> {
                 exit
             }
             Err(message) => {
-                let (code, stderr) = extension.begin_failure(&message);
+                let (code, stderr) = backend.begin_failure(&message);
 
                 Exit {
                     code,
@@ -2014,12 +2025,18 @@ fn listing_of(report: &delete::DeleteReport) -> Vec<String> {
         .results
         .iter()
         .flat_map(|result| {
-            std::iter::once(format!("{}:{}", result.kind.token(), result.name)).chain(
-                result
-                    .contents
-                    .iter()
-                    .map(|content| format!("  CONTENT {content}")),
-            )
+            std::iter::once(format!("{}:{}", result.kind.token(), result.name))
+                .chain(
+                    (result.kind == DeleteKind::Msag).then(|| {
+                        format!("  {}", crate::operation::msag_delete::TRANSLATIONS_WARNING)
+                    }),
+                )
+                .chain(
+                    result
+                        .contents
+                        .iter()
+                        .map(|content| format!("  CONTENT {content}")),
+                )
         })
         .collect()
 }

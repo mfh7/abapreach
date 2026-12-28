@@ -592,7 +592,7 @@ fn the_schemas_name_the_new_types_the_arguments_and_the_footprint() {
             .unwrap();
 
         assert!(
-            description.ends_with("PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN"),
+            description.ends_with("PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|MSAG"),
             "{name}: {description}"
         );
     }

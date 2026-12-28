@@ -937,12 +937,13 @@ impl DeleteKind {
             })
     }
 
-    /// [`DeleteKind::parse`] that also knows the types of `runners` and, for the command line,
-    /// `MSAG` and the transport request `TR`.
+    /// [`DeleteKind::parse`] that also knows the types of `runners`, `MSAG` and the transport
+    /// request `TR`.
     fn parse_with(
         token: &str,
         extensions: &[ExtensionKind],
         runners: &[Kind],
+        msag: bool,
         tr: bool,
     ) -> Option<Self> {
         Self::parse(token, &[])
@@ -952,7 +953,7 @@ impl DeleteKind {
                     .find(|kind| kind.token() == token)
                     .map(|kind| Self::Runner(*kind))
             })
-            .or_else(|| (tr && token == "MSAG").then_some(Self::Msag))
+            .or_else(|| (msag && token == "MSAG").then_some(Self::Msag))
             .or_else(|| (tr && token == "TR").then_some(Self::Tr))
             .or_else(|| Self::parse(token, extensions))
     }
@@ -968,25 +969,26 @@ pub struct DeleteTarget {
 impl DeleteTarget {
     /// `TYPE:NAME` for a standard type or one of `extensions`.
     pub fn parse(text: &str, extensions: &[ExtensionKind]) -> Result<Self, String> {
-        Self::parse_with(text, extensions, &[], false)
+        Self::parse_with(text, extensions, &[], false, false)
     }
 
     /// [`DeleteTarget::parse`] for the command line, which also knows the DDIC and transaction
     /// types, `TEXT`, `MSAG` and the transport request `TR`.
     pub fn parse_cli(text: &str, extensions: &[ExtensionKind]) -> Result<Self, String> {
-        Self::parse_with(text, extensions, &DELETE_RUNNER_KINDS, true)
+        Self::parse_with(text, extensions, &DELETE_RUNNER_KINDS, true, true)
     }
 
     /// [`DeleteTarget::parse`] for the MCP write tool, which knows the DDIC and transaction types
-    /// but not `TEXT`, `MSAG` or `TR`.
+    /// and `MSAG`, but not `TEXT` or `TR`.
     pub fn parse_mcp(text: &str, extensions: &[ExtensionKind]) -> Result<Self, String> {
-        Self::parse_with(text, extensions, &RUNNER_KINDS, false)
+        Self::parse_with(text, extensions, &RUNNER_KINDS, true, false)
     }
 
     fn parse_with(
         text: &str,
         extensions: &[ExtensionKind],
         runners: &[Kind],
+        msag: bool,
         tr: bool,
     ) -> Result<Self, String> {
         let invalid = || {
@@ -994,7 +996,7 @@ impl DeleteTarget {
                 .iter()
                 .map(|(token, _)| *token)
                 .chain(runners.iter().map(|kind| kind.token()))
-                .chain(tr.then_some("MSAG"))
+                .chain(msag.then_some("MSAG"))
                 .chain(tr.then_some("TR"))
                 .chain(extensions.iter().map(|kind| kind.token()))
                 .collect::<Vec<_>>()
@@ -1003,7 +1005,8 @@ impl DeleteTarget {
             format!("delete target must be TYPE:NAME ({types}): {text:?}")
         };
         let (kind, name) = text.split_once(':').ok_or_else(invalid)?;
-        let kind = DeleteKind::parse_with(kind, extensions, runners, tr).ok_or_else(invalid)?;
+        let kind =
+            DeleteKind::parse_with(kind, extensions, runners, msag, tr).ok_or_else(invalid)?;
 
         if name.is_empty() {
             return Err(invalid());
