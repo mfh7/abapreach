@@ -1070,10 +1070,11 @@ pub fn job_tool(runnable: &[String]) -> Value {
         "abap_job",
         &format!(
             "Read the status, log or spool of one background job of the logon user only (own \
-             jobs). submit is not available yet; it needs PROG:NAME on mcp_run_allow. Needs an \
-             RFC connection. A read never writes a local file. The log is cut at 1 MiB; a spool \
-             over 1 MiB is an error. The call takes the single in-flight slot. Runnable \
-             connections: {}.",
+             jobs). A submit is not available yet: only a submit with simulate works, and it \
+             checks the facts and the selection screen without sending anything. A real submit \
+             needs PROG:NAME on mcp_run_allow. Needs an RFC connection. A read never writes a \
+             local file. The log is cut at 1 MiB; a spool over 1 MiB is an error. The call takes \
+             the single in-flight slot. Runnable connections: {}.",
             runnable.join(", ")
         ),
         json!({
@@ -1090,8 +1091,18 @@ pub fn job_tool(runnable: &[String]) -> Value {
                 "description": "Selection screen parameters as name to value (action submit only)",
                 "additionalProperties": {"type": "string"},
             },
-            "jobname": property("string", "Job name"),
-            "jobcount": property("string", "Eight-digit job count"),
+            "simulate": property(
+                "boolean",
+                "Check the submit against SAP and ask nobody (action submit only)"
+            ),
+            "jobname": property(
+                "string",
+                "Job name (required for status, log and spool; optional with submit)"
+            ),
+            "jobcount": property(
+                "string",
+                "Eight-digit job count (required for status, log and spool)"
+            ),
             "step": {
                 "type": "integer",
                 "description": "Step number of the spool to read (action spool only, default 1)",

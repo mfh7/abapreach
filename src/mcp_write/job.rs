@@ -1,19 +1,27 @@
 //! The MCP tool `abap_job`: the status, log and spool of one own background job through the
-//! shared read operation, and the local refusals of `submit`.
+//! shared read operation, and `submit`, which refuses a form it cannot show and simulates a
+//! passed one.
 //!
 //! The read actions sit behind `mcp_run` (own jobs only, no allow list); `submit` also needs the
-//! exact `PROG:NAME` on `mcp_run_allow`, and refuses after the local checks until job i-2. The
-//! tool takes the single in-flight slot and never asks the human; a read never writes a local
-//! file (`out` and `force` are ignored).
+//! exact `PROG:NAME` on `mcp_run_allow`. A submit with `simulate` reads the facts and the selection
+//! screen and sends nothing; the send waits for job i-3. The tool takes the single in-flight slot
+//! and never asks the human; a read never writes a local file (`out` and `force` are ignored).
 
 use super::run::cut_output;
-use super::{McpTools, WriteGate};
+use super::{MAX_SUMMARY, McpTools, WriteGate, flag, sanitize};
+use crate::app::append_note;
 use crate::config::Connection;
 use crate::mcp::{Session, ToolResult};
-use crate::mcp_read::{count, optional, required};
-use crate::operation::job::{JobRead, job_step, read_job};
+use crate::mcp_read::{SECRET_REJECTED, count, optional, required};
+use crate::operation::job::{
+    JobRead, JobStep, check_params, job_step, prompt_lines, read_job, simulated_exit, submit_facts,
+};
 use crate::operation::run_plan::{mcp_object_gate, mcp_switches};
 use serde_json::{Map, Value, json};
+
+/// The refusal of a value that would show control or invisible characters in the confirmation.
+const FORM_INVISIBLE: &str = "the confirmation text has control or invisible characters, which \
+                             the form cannot show; remove them";
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -129,8 +137,112 @@ impl<G: WriteGate> McpTools<'_, G> {
             return Err(format!("job needs the SAP RFC library: {reason}"));
         }
 
-        Err("abap_job submit is not available yet".to_owned())
+        let simulate = flag(arguments, "simulate")?;
+        check_form(connection, arguments, &step)?;
+
+        if !simulate {
+            return Err("abap_job submit is not available yet".to_owned());
+        }
+
+        let data = json!({"type": "JOB", "name": step.jobname});
+        let (hash, note) = match submit_facts(connection, &step, self.read.factories()) {
+            Ok(facts) => facts,
+            Err(exit) => {
+                return Ok(self.finish(connection, &exit, None, None, data, false, None));
+            }
+        };
+        if let Err(mut exit) = check_params(connection, &step, self.read.factories()) {
+            append_note(&mut exit.stderr, note);
+            return Ok(self.finish(connection, &exit, None, None, data, false, None));
+        }
+        let mut exit = simulated_exit(connection, &step, &hash, "params");
+        append_note(&mut exit.stderr, note);
+
+        Ok(self.finish(connection, &exit, None, None, data, false, None))
     }
+}
+
+/// The checks every submit passes before any session: no configured secret in the arguments or
+/// the step, no character the form cannot show, and a form that fits `MAX_SUMMARY`.
+fn check_form(
+    connection: &Connection,
+    arguments: &Map<String, Value>,
+    step: &JobStep,
+) -> Result<(), String> {
+    if submit_holds_secret(connection, arguments, step) {
+        return Err(SECRET_REJECTED.to_owned());
+    }
+
+    let shown = [
+        connection.id.as_str(),
+        connection.system_id.as_str(),
+        connection.client.as_str(),
+        connection.user.as_str(),
+        step.program.as_str(),
+        step.jobname.as_str(),
+    ]
+    .into_iter()
+    .chain(step.variant.iter().map(String::as_str))
+    .chain(
+        step.params
+            .iter()
+            .flat_map(|(name, value)| [name.as_str(), value.as_str()]),
+    );
+    for value in shown {
+        if sanitize(value, usize::MAX).as_str() != value {
+            return Err(FORM_INVISIBLE.to_owned());
+        }
+    }
+
+    let hash = "0".repeat(64);
+    let length = prompt_lines(connection, step, &hash)
+        .join("\n")
+        .chars()
+        .count();
+    if length > MAX_SUMMARY {
+        return Err(format!(
+            "the confirmation of this job has {length} characters; the form shows at most \
+             {MAX_SUMMARY} and a job is never confirmed from a cut summary"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Whether any argument as the client sent it, or any value the step holds, carries a configured
+/// secret.
+fn submit_holds_secret(
+    connection: &Connection,
+    arguments: &Map<String, Value>,
+    step: &JobStep,
+) -> bool {
+    let sent = ["name", "variant", "jobname"]
+        .into_iter()
+        .filter_map(|key| arguments.get(key).and_then(Value::as_str))
+        .any(|value| connection.holds_secret(value));
+    let params_sent = arguments
+        .get("params")
+        .and_then(Value::as_object)
+        .is_some_and(|entries| {
+            entries.iter().any(|(key, value)| {
+                connection.holds_secret(key)
+                    || value
+                        .as_str()
+                        .is_some_and(|text| connection.holds_secret(text))
+            })
+        });
+    let kept = connection.holds_secret(&step.program)
+        || connection.holds_secret(&step.jobname)
+        || step
+            .variant
+            .as_deref()
+            .is_some_and(|variant| connection.holds_secret(variant))
+        || step
+            .params
+            .iter()
+            .any(|(name, value)| connection.holds_secret(name) || connection.holds_secret(value));
+
+    sent || params_sent || kept
 }
 
 /// The `NAME=VALUE` parameters of a submit, refusing a key that holds `=` so it cannot split

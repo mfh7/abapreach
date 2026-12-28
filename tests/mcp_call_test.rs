@@ -286,6 +286,15 @@ fn tfdir(mode: Option<&str>) -> Reply {
     reply(preview(&[("FMODE", values)]))
 }
 
+fn trdir(subc: Option<&str>) -> Reply {
+    let values: &[Option<&str>] = match subc {
+        Some(subc) => &[Some(subc)],
+        None => &[],
+    };
+
+    reply(preview(&[("SUBC", values)]))
+}
+
 fn ok_replies() -> Vec<Reply> {
     vec![client("C"), tfdir(Some("R"))]
 }
@@ -513,6 +522,17 @@ fn job_spool_ok(lines: &[&str]) -> Result<TypedResult, TransportError> {
 
 fn job_api(replies: Vec<Result<TypedResult, TransportError>>) -> FakeApi {
     FakeApi::with_calls(Ok::<Option<TypedFunction>, TransportError>(None), replies)
+}
+
+fn screen_result(rows: Vec<(String, String)>) -> Result<TypedResult, TransportError> {
+    let table = rows
+        .iter()
+        .map(|(name, kind)| vec![job_text("NAME", name), job_text("KIND", kind)])
+        .collect();
+    job_ok(vec![
+        ("FIELD_INFO".to_owned(), TypedValue::Table(table)),
+        ("RETURN".to_owned(), job_return("S", "", "000", "")),
+    ])
 }
 
 fn names(tools: &[Value]) -> Vec<&str> {
@@ -816,6 +836,266 @@ fn abap_job_submit_refuses_bad_arguments() {
         "STOP: abap_job takes jobcount with action status, log or spool only"
     );
     assert_eq!(rig.fake.activity(), [0, 0, 0]);
+
+    let mut rig = rig_for(policy, true);
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "simulate": "yes"
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(result.text, "STOP: simulate must be a boolean");
+    assert_eq!(rig.fake.activity(), [0, 1, 0]);
+}
+
+fn boundary_params(extra: usize) -> Value {
+    let mut params = Map::new();
+    for index in 0..89 {
+        let name = format!("P_{index:06}");
+        let length = if index < 86 {
+            45
+        } else if index == 88 {
+            6 + extra
+        } else {
+            6
+        };
+        params.insert(name, Value::String("A".repeat(length)));
+    }
+    Value::Object(params)
+}
+
+#[test]
+fn abap_job_submit_simulate_reads_and_sends_nothing() {
+    let policy = r#"{"write":"off","mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#;
+    let facts = || vec![client("C"), reply(SOURCE.to_owned()), trdir(Some("1"))];
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(facts());
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "simulate": true
+        }),
+    );
+
+    let expected = format!(
+        "SIMULATED_OK job submit PROG ZREPORT\nJOBNAME ZREPORT\nHASH {SOURCE_HASH}\n\
+         CLIENT 100 (not productive)\n\
+         W: a submit leaves the job, its spool request and an XMI log entry in SAP"
+    );
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.text, expected);
+    assert_eq!(result.structured["type"], "JOB");
+    assert_eq!(result.structured["name"], "ZREPORT");
+    assert!(result.structured.get("plan_token").is_none());
+    assert_eq!(rig.fake.activity(), [1, 1, 0]);
+
+    let mut rig = rig_for(policy, true);
+    let api = FakeApi::with_calls(
+        Ok::<Option<TypedFunction>, TransportError>(None),
+        vec![screen_result(vec![("P_X".to_owned(), "P".to_owned())])],
+    );
+    rig.fake.rfc_replies.push_back(facts());
+    rig.fake.logon.push_back(api.clone());
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "simulate": true,
+            "params": {"P_X": "1"}
+        }),
+    );
+
+    let expected = format!(
+        "SIMULATED_OK job submit PROG ZREPORT\nJOBNAME ZREPORT\nHASH {SOURCE_HASH}\n\
+         CLIENT 100 (not productive)\n\
+         W: a submit leaves the job, its spool request and an XMI log entry in SAP\n\
+         W: params leaves a temporary variant in SAP"
+    );
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.text, expected);
+    assert_eq!(result.structured["type"], "JOB");
+    assert_eq!(result.structured["name"], "ZREPORT");
+    assert!(result.structured.get("plan_token").is_none());
+    assert_eq!(rig.fake.activity(), [1, 1, 1]);
+    let sent = api.0.borrow().sent.clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].function, "RS_SELECTIONS_DESCRIPTION_RFC");
+}
+
+#[test]
+fn abap_job_submit_simulate_refuses_what_the_reads_find() {
+    let policy = r#"{"write":"off","mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#;
+    let facts = || vec![client("C"), reply(SOURCE.to_owned()), trdir(Some("1"))];
+
+    let mut rig = rig_for(policy, true);
+    let api = FakeApi::with_calls(
+        Ok::<Option<TypedFunction>, TransportError>(None),
+        vec![screen_result(vec![("P_X".to_owned(), "P".to_owned())])],
+    );
+    rig.fake.rfc_replies.push_back(facts());
+    rig.fake.logon.push_back(api.clone());
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "simulate": true,
+            "params": {"P_BAD": "1"}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "REJECTED: parameter P_BAD is not on the selection screen of report ZREPORT"
+    );
+    assert!(result.structured.get("plan_token").is_none());
+    assert_eq!(rig.fake.activity(), [1, 1, 1]);
+    assert_eq!(api.0.borrow().sent.len(), 1);
+
+    let mut rig = rig_for(policy, true);
+    rig.fake
+        .rfc_replies
+        .push_back(vec![Ok(Response::text(401, ""))]);
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "simulate": true,
+            "params": {"P_X": "1"}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert!(result.text.contains("HTTP 401"), "{}", result.text);
+    assert_eq!(rig.fake.activity(), [1, 1, 0]);
+    assert_eq!(rig.fake.rfc_sessions.len(), 1);
+    assert_eq!(rig.fake.rfc_sessions[0].borrow().calls.len(), 1);
+}
+
+#[test]
+fn abap_job_submit_refuses_what_the_form_cannot_show() {
+    let policy = r#"{"write":"off","mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#;
+
+    let mut rig = rig_for(policy, true);
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "params": {"P_X": format!("value {PASSWORD}")}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "REJECTED: payload contains a configured secret"
+    );
+    assert!(!result.text.contains("not available yet"));
+    assert!(!result.text.contains(PASSWORD));
+    assert_eq!(rig.fake.activity(), [0, 1, 0]);
+
+    let hidden = "A\u{202e}B";
+    let mut rig = rig_for(policy, true);
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "simulate": true,
+            "params": {"P_X": hidden}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: the confirmation text has control or invisible characters, which the form cannot \
+         show; remove them"
+    );
+    assert!(!result.text.contains('\u{202e}'));
+    assert!(!result.structured.to_string().contains('\u{202e}'));
+    assert_eq!(rig.fake.activity(), [0, 1, 0]);
+
+    let mut rig = rig_for(policy, true);
+    let readable = boundary_params(0);
+    let api = FakeApi::with_calls(
+        Ok::<Option<TypedFunction>, TransportError>(None),
+        vec![screen_result(
+            readable
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(|name| (name.clone(), "P".to_owned()))
+                .collect(),
+        )],
+    );
+    rig.fake.rfc_replies.push_back(vec![
+        client("C"),
+        reply(SOURCE.to_owned()),
+        trdir(Some("1")),
+    ]);
+    rig.fake.logon.push_back(api);
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "simulate": true,
+            "params": readable
+        }),
+    );
+
+    assert!(!result.is_error, "{}", result.text);
+    assert!(
+        result
+            .text
+            .starts_with("SIMULATED_OK job submit PROG ZREPORT"),
+        "{}",
+        result.text
+    );
+    assert_eq!(
+        result.text.lines().last(),
+        Some("W: params leaves a temporary variant in SAP")
+    );
+
+    let mut rig = rig_for(policy, true);
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "simulate": true,
+            "params": boundary_params(1)
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: the confirmation of this job has 6001 characters; the form shows at most 6000 and \
+         a job is never confirmed from a cut summary"
+    );
+    assert_eq!(rig.fake.activity(), [0, 1, 0]);
 }
 
 #[test]
@@ -836,6 +1116,7 @@ fn abap_job_is_listed_with_the_run_tools_and_refused_before_any_connection() {
     assert!(description.contains("RFC connection"), "{description}");
     assert!(description.contains("DEV_100"), "{description}");
     assert!(description.contains("not available yet"), "{description}");
+    assert!(description.contains("simulate"), "{description}");
     assert!(description.contains("PROG:NAME"), "{description}");
     assert!(description.contains("mcp_run_allow"), "{description}");
     assert_eq!(job["annotations"]["readOnlyHint"], false);
@@ -850,8 +1131,33 @@ fn abap_job_is_listed_with_the_run_tools_and_refused_before_any_connection() {
     assert_eq!(
         properties,
         [
-            "action", "conn", "jobcount", "jobname", "name", "params", "step", "variant"
+            "action", "conn", "jobcount", "jobname", "name", "params", "simulate", "step",
+            "variant"
         ]
+    );
+    assert_eq!(
+        job["inputSchema"]["properties"]["simulate"]["type"],
+        "boolean"
+    );
+    assert!(
+        job["inputSchema"]["properties"]["jobname"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("required for status, log and spool"),
+        "{}",
+        description
+    );
+    assert!(
+        job["inputSchema"]["properties"]["jobname"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("optional with submit")
+    );
+    assert!(
+        job["inputSchema"]["properties"]["jobcount"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("required for status, log and spool")
     );
     assert_eq!(
         job["inputSchema"]["properties"]["action"]["enum"],

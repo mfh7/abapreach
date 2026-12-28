@@ -295,10 +295,7 @@ pub fn submit_cli(
     if let Err(exit) = check_params(connection, &step, factories) {
         return with_note(exit, note);
     }
-    let mut stdout = format!(
-        "SIMULATED_OK job submit PROG {}\nJOBNAME {}\nHASH {hash}\nCLIENT {} (not productive)",
-        step.program, step.jobname, connection.client
-    );
+    let mut exit = simulated_exit(connection, &step, &hash, "--param");
     let plan_file = JobPlan {
         version: JOB_PLAN_VERSION,
         conn: connection.id.clone(),
@@ -314,22 +311,39 @@ pub fn submit_cli(
         if let Err(message) = plan_file.save(path) {
             return with_note(plain_error_exit(&message), note);
         }
-        stdout.push_str(&format!("\nplan -> {}", path.display()));
+        exit.stdout
+            .push_str(&format!("\nplan -> {}", path.display()));
     }
+
+    with_note(exit, note)
+}
+
+/// The output and warnings of a passed `job submit` simulation: the four `SIMULATED_OK` lines on
+/// stdout and the leftover warnings on stderr. `param_flag` is the spelling of the parameter
+/// option in the warning (`--param` on the command line, `params` in the tool).
+pub(crate) fn simulated_exit(
+    connection: &Connection,
+    step: &JobStep,
+    hash: &str,
+    param_flag: &str,
+) -> Exit {
+    let stdout = format!(
+        "SIMULATED_OK job submit PROG {}\nJOBNAME {}\nHASH {hash}\nCLIENT {} (not productive)",
+        step.program, step.jobname, connection.client
+    );
     let mut stderr =
         "W: a submit leaves the job, its spool request and an XMI log entry in SAP".to_owned();
     if !step.params.is_empty() {
-        stderr.push_str("\nW: --param leaves a temporary variant in SAP");
+        stderr.push_str(&format!(
+            "\nW: {param_flag} leaves a temporary variant in SAP"
+        ));
     }
 
-    with_note(
-        Exit {
-            code: 0,
-            stdout,
-            stderr,
-        },
-        note,
-    )
+    Exit {
+        code: 0,
+        stdout,
+        stderr,
+    }
 }
 
 /// The lines of the `write: off` job question: the connection, the report, the job name, the
