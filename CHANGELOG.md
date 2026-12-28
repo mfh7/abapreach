@@ -29,6 +29,15 @@ internal repository where that implementation was developed. See the
   `conn` and `name`, applies the same checks, is always listed and returns `locks` and `count`. See
   [Locks and object status](docs/getting-started.md#locks-and-object-status) and
   [MCP server](docs/mcp.md#tools).
+- `abapreach unlock --name <NAME> --plan <FILE> [--simulate] --conn <ID>` removes your own SM12
+  locks on SAP_BASIS 758 only, where removal was verified for a program lock. CLI only. Both
+  forms require the name and plan, even with `run: direct`, and stop before connecting with exit 2
+  under `run: off` or `write: off`. Simulate to save a plan without removing any locks. When you
+  run it, ABAPReach asks SAP to remove only entries that still match the plan in all ten fields.
+  It reads the locks again to check what remains. Row results are `UNLOCKED`, `GONE_OR_CHANGED`,
+  `STILL_LOCKED` or `UNKNOWN`. For a plan with rows, `unlock` keeps any nonzero exit code from the
+  temporary class run. Otherwise it exits 0 if all rows are `UNLOCKED`, or 1 if not. See
+  [Remove your own locks](docs/getting-started.md#remove-your-own-locks).
 - `abapreach status <KIND> <NAME> [--backend adt|rfc]` shows the lock holders, the inactive entry
   and the last change of one object. `KIND` is `PROG`, `FUNC`, `CLAS`, `INTF`, `DOMA`, `DTEL`,
   `TABL` or `TTYP`. The command only reads and cannot prove that a run finished;

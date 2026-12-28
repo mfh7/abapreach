@@ -861,7 +861,9 @@ Safeguards, in the order they apply:
   stops when the arguments (name, parameters, variant, ALV options, snippet text), the source hash,
   `SUBC` or the package differ from it. The class also compares the active source hash of a report
   with the plan right before `SUBMIT`.
-- Policy: `run: off` refuses `run` and `call` on the CLI and in MCP; `direct` allows the CLI without a plan.
+- Policy: `run: off` refuses `run` and `call` on the CLI and in MCP. On the CLI it also refuses
+  `delete --remains` and [`unlock`](getting-started.md#remove-your-own-locks), including their
+  simulations. `direct` allows `run` and `call` on the CLI without a plan.
 - The run request is sent once. A lost reply is `RUN_UNKNOWN`, never a second request.
 - `run PROG` and `run SNIPPET` create a temporary runner class in `$TMP`, so a system or client that
   does not allow repository changes stops them with the reason before any request that changes
@@ -923,6 +925,70 @@ system also with `write: off`.
 - Upgrade: every connection with an RFC connection whose `run` is `plan` (the default) or `direct`
   gains `call`, `write: off` connections included (there with the question). `run: off` refuses it.
 
+## Remove own locks
+
+See [Remove your own locks](getting-started.md#remove-your-own-locks) for the CLI commands and
+row statuses. In SAP, the run reads the logon user's locks again. It asks SAP to remove only
+entries that match a plan row in all ten fields: `GNAME`, `GARG`, `GMODE`, `GUSR`, `GUSRVB`,
+`GOBJ`, `GCLIENT`, `GUNAME`, `GTDATE` and `GTTIME`. An entry outside the plan or a lock taken
+again with a later timestamp is left alone. The run then reads the entries once more.
+
+The removal uses a temporary class in `$TMP`, like [`run SNIPPET`](#run). You need [authorization
+for that class](#runner-authorization). The `RUNNER:` line on stderr names the class, the route for
+the run request and what happened to the class. `RUNNER_LEFTOVER` means the class stayed behind
+and normally means exit 1. Before changing anything, ABAPReach refuses a productive client or
+one whose role it cannot read (`REJECTED`, exit 1), or a system that forbids repository changes
+(`STOP`, exit 2). It prints the reason and, as with any run that did not start, no row lines.
+`--simulate` does not check the client role or whether the system allows repository changes.
+
+The run uses ADT HTTP when configured, or RFC SADT otherwise. If ABAPReach cannot reach ADT HTTP
+before sending the request or the ADT session cannot keep state, it can switch to RFC SADT once,
+provided RFC is configured and no temporary class is left behind:
+`NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT`.
+Once ABAPReach sends the run request, it does not switch backends or send a second run request.
+
+Every saved simulation, even one with `NO LOCKS`, and every run of a plan with rows, unless an
+interrupt ends the process at once, prints this warning on stderr:
+
+```text
+W: the session or run that holds the lock may still be working and may still write; SAP does not tell it. The lock may also come from an editor you still have open.
+```
+
+See [Cancellation and SIGKILL](#cancellation-and-sigkill) for what was observed in one live check.
+
+### Lost reply or missing confirmation
+
+- If the reply was lost (`RUN_UNKNOWN`) or the run failed (`RUN_FAILED`), all rows print `UNKNOWN`
+  and the exit is 1 without a Ctrl-C. The warning is
+  `W: a lock removal is not rolled back; check with locks --name <NAME>`.
+  The runner may also print `W: the work since the last COMMIT WORK was rolled back` for
+  `RUN_FAILED`. That rollback does not restore a removed lock.
+- If the first read in SAP fails, all rows print `UNKNOWN` and the warning is
+  `W: the first read failed; nothing was removed; check with locks --name <NAME>`.
+- If the run cannot confirm a row and neither of those cases applies, the warning is
+  `W: check with locks --name <NAME>`.
+
+To retry, run `abapreach locks --name <NAME> --conn <ID>` with the same name and connection, then
+run `unlock --simulate` again to write a fresh plan.
+
+### Ctrl-C during `unlock`
+
+An interrupted `--simulate` removes nothing. During the removal, what Ctrl-C does depends on how
+far the run has got:
+
+- Before the temporary class run has its session, the first Ctrl-C can end the process at once
+  with exit 130 and no `CANCELED:` line or lock-holder warning. Once the run has that session,
+  it can report `CANCELED: interrupted before the classrun POST; nothing ran` and exit 130,
+  even if it has not created the class yet. After a Ctrl-C, only that line confirms that
+  nothing was removed. If in doubt, check with `locks --name <NAME>`.
+- Once ABAPReach starts opening or logging on to the session for the run request, a Ctrl-C no
+  longer prevents the run. With the request in flight, the first Ctrl-C waits for the reply, then
+  ABAPReach prints the rows and cleans up. The exit is 130 unless SAP answered with a failure,
+  which keeps exit 1. A lost reply (`RUN_UNKNOWN`) or an RFC runtime error (`RUN_FAILED`) after
+  Ctrl-C exits 130, with all rows `UNKNOWN`.
+- A second Ctrl-C while waiting leaves at once with exit 130. It prints `RUNNER_LEFTOVER` and no
+  row lines. Check with `locks --name <NAME>` before making a new plan.
+
 ## Cancellation and SIGKILL
 
 - A write cancelled while it runs ends at its safe point with exit 130: unlock and nothing
@@ -936,8 +1002,11 @@ system also with `write: off`.
   the status and exit code stay as they were, and the logoff is not retried. A call that never opened
   a session sends no logoff. RFC SADT is unchanged.
 - SIGKILL cannot be caught. A write killed while it holds an ADT lock can leave that lock on the
-  object. Check the lock in transaction `SM12` before any retry. This release did not test
-  clearing it by hand.
+  object. Check `SM12` before retrying. On SAP_BASIS 758, you can [remove your own lock with
+  `unlock`](#remove-own-locks). In one live check on 758 involving a program lock, the ADT client
+  that held the lock got HTTP 423 on its next source write after the lock was removed. In the same
+  check, a killed ADT HTTP process left its lock behind for about 30 minutes. Other holders, such
+  as an open SAP GUI editor, were not checked. The lock holder may still be working or writing.
 
 ## Status and exit summary
 
@@ -960,6 +1029,11 @@ system also with `write: off`.
 | `run CLAS` reply; `run PROG` and `run SNIPPET`: CLI stderr ends in `RAN` | 0 | code ran and answered |
 | `RUN_FAILED`, `RUN_UNKNOWN`; `call` `ERROR` | 1 | runtime error, exception, or lost reply; `run` also reports `RUN_UNKNOWN` if a sent POST returns an [ABAP authorization error over RFC](#runner-authorization). See [Run](#run) and [Call a function module](#call-a-function-module). |
 | `SNIPPET_ERROR: line <n>: ...` | 2 | the snippet does not compile; nothing ran |
+| `unlock --simulate`: entries or `NO LOCKS` followed by `plan -> <file>` | 0 or 1 | the plan was saved; check stderr for skipped rows (exit 1) |
+| `unlock`: `NO LOCKS` or all rows `UNLOCKED` with a successful class run | 0 | empty plan or every planned removal confirmed |
+| `unlock --simulate`: `ERROR` without `plan -> <file>` | 1 | the logon, lock read or plan save failed |
+| `unlock`: `GONE_OR_CHANGED`, `STILL_LOCKED`, `UNKNOWN`, `REJECTED` or `RUNNER_LEFTOVER` | 1 without an interrupt | check the [row statuses](getting-started.md#remove-your-own-locks) and [recovery steps](#remove-own-locks) |
+| `unlock`: `STOP` or interrupt | 2 or 130, respectively | see [policy and plan checks](getting-started.md#remove-your-own-locks) and [Ctrl-C during `unlock`](#ctrl-c-during-unlock) for exceptions |
 
 Exit code 3 is not used by this release.
 

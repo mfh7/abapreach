@@ -129,7 +129,7 @@ opt-in, independent of `mcp_write`. A connection with `mcp_write: off` can still
 
 | Key | Values | Default | Meaning |
 | :--- | :--- | :--- | :--- |
-| `run` | `off`, `plan`, `direct` | `plan` | `off` refuses `run`, `aunit`, `atc` and `call` on the CLI and `abap_run`, `abap_aunit`, `abap_atc` and `abap_call` in MCP, whatever `mcp_run` says. MCP treats `direct` as `plan`. |
+| `run` | `off`, `plan`, `direct` | `plan` | `off` refuses `run`, `aunit`, `atc`, `call`, `unlock` and `delete --remains` on the CLI. It refuses `abap_run`, `abap_aunit`, `abap_atc` and `abap_call` in MCP, whatever `mcp_run` says. MCP treats `direct` as `plan`. |
 | `mcp_run` | `off`, `confirm` | `off` | `off` lists none of the four run tools and refuses their calls. `confirm` lists all four when `run` is not `off`. Every `abap_run` that executes code, every `abap_aunit`, every `abap_atc` and every `abap_call` that invokes the module asks for confirmation, whatever `mcp_write` says. `abap_run` with `simulate` and `abap_call` with `describe` or `simulate` do not ask. |
 | `mcp_run_allow` | list of `TYPE:NAME` | `[]` | The exact objects MCP may run, each as `CLAS:NAME`, `PROG:NAME`, `FUGR:NAME` or `FUNC:NAME` (case ignored, no patterns; a function module name has at most 30 characters). An entry covers one type: `CLAS:ZX` does not allow `PROG ZX`. A plain name without a type stops the configuration load with the form to write. `abap_run` and `abap_call` require the exact `TYPE:NAME` entry in `mcp_run_allow` for a named target. That entry allows a standard name just as it allows a custom name. `abap_aunit` and `abap_atc` need every object of the call on the list, including each object a `package` or `tr` resolves to, and accept only plain `Z` and `Y` names. A temporary runner class (the `runner_prefix` of the connection or `YCL_ABAPREACH_RUN_`) is never run, even when listed (a runner class is that prefix plus exactly eight characters of `0-9A-Z`; a class that only starts with the prefix is an ordinary class). A name is one exact object name: a blank, a pattern character (`*`, `%`, `?`, `+`) or a character outside `A-Z 0-9 _ /`, or a length over the type limit (class 30, report 40, function group 26, function module 30), stops the configuration load. A 0.19.1 or earlier binary stops at start on a configuration with a `FUNC:NAME` entry; 0.20.0 reads it. |
 | `mcp_run_snippet` | `off`, `on` | `off` | A snippet runs only with `on`; the allow-list does not replace it, because a snippet has no name. |
@@ -227,7 +227,7 @@ Read tools (always listed):
   single in-flight slot. It creates and removes a temporary class in `$TMP`, asks no question and
   needs no token. The result carries `output`, `exit`, `status` (null) and `notes`.
 
-`versions` (0.18.4), `status` and `fields` have no MCP tool; use the CLI commands.
+`versions` (0.18.4), `status`, `fields` and `unlock` have no MCP tool; use the CLI commands.
 
 Write tools (listed according to `mcp_write` and `write`; see [`write`](#write)):
 
@@ -734,8 +734,8 @@ Notes:
 
 SIGKILL cannot be caught. If the server is killed during a write, the ADT lock of that write can
 remain on the object. Check the lock in transaction `SM12` for the object before retrying. The
-lock is expected to end with the SAP session or the enqueue timeout; this release did not test
-clearing it by hand.
+lock is expected to end with the SAP session or the enqueue timeout. On SAP_BASIS 758, you can
+[remove your own lock with the CLI `unlock` command](deploy-safety.md#remove-own-locks).
 
 ## See also
 

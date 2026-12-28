@@ -382,6 +382,7 @@ a connection unless it first tries a read without a class:
 - `delete` without `--simulate` or with `--remains`.
 - `activate` without `--simulate`.
 - `transport-log`.
+- [`unlock`](#remove-your-own-locks), including `--simulate`.
 - `export --runner` and `drift --runner`.
 - `read` of extension types, and [reads of `DTEL`, `DOMA`, `TABL`, `TTYP` and `TEXT`](#ddic-objects-and-transaction-codes)
   when they need a temporary class.
@@ -1572,13 +1573,83 @@ whatever `--backend` says: without an RFC connection or when the RFC call fails,
 it is 0. A connection without RFC therefore never ends `status` with 0. There is no MCP tool for
 `status`.
 
-After a run that ends `RUN_UNKNOWN`, an unsettled `TRAN` create, or an unsettled `create` or
+After a `run` command that ends `RUN_UNKNOWN`, an unsettled `TRAN` create, or an unsettled `create` or
 `deploy` of a DDIC object or `TEXT`, an `I:` line on stderr names the checks to run:
 `I: check with abapreach status <KIND> <NAME> --conn <id>, abapreach locks --conn <id> and abapreach dumps --conn <id>`.
 When there is no object to name, the line names only `locks` and `dumps`:
 `I: check with abapreach locks --conn <id> and abapreach dumps --conn <id>`. That happens for a
 `TRAN` create or a `TEXT` create or deploy, and for a report or snippet run whose temporary class
-is not named. `TRAN` has no deploy.
+is not named. `TRAN` has no deploy. `unlock` uses [its own recovery warnings](deploy-safety.md#lost-reply-or-missing-confirmation)
+instead of this `I:` hint.
+
+### Remove your own locks
+
+`unlock` removes your own SM12 locks. It is supported only on SAP_BASIS 758, where a separate
+SAP check verified removal of a program lock. Removal has not been verified on 7.50 or 7.40.
+ABAPReach does not check the release.
+
+```text
+abapreach unlock --name <NAME> --plan <FILE> [--simulate] --conn <ID>
+```
+
+Use the CLI; there is no MCP tool. Both `--name` and `--plan` are required, even with `run: direct`.
+There is no `--backend`, `--base` or `--no-write` option. A blank name stops with exit 2:
+`STOP: unlock needs a non-blank name; it would plan every own lock`.
+
+Both forms stop before connecting to SAP and exit 2 if either policy is off. With `run: off`, the
+message is `STOP: run is off for <conn> (policy run)`. With `write: off`, it is
+`STOP: unlock is refused for <conn> (policy write: off)`. If both are off, the `run` message wins.
+
+First save a plan, replacing `<ID>` with your connection ID:
+
+```text
+abapreach unlock --name ZEXAMPLE --plan unlock.json --simulate --conn <ID>
+```
+
+Review the entries and the [warning about the lock holder](deploy-safety.md#remove-own-locks)
+before running the removal:
+
+```text
+abapreach unlock --name ZEXAMPLE --plan unlock.json --conn <ID>
+```
+
+`--simulate` removes nothing. It reads the logon user's entries in the logon client over RFC and
+keeps entries whose lock argument contains the name, ignoring ASCII case. A short name can match
+locks on several objects. Without an RFC connection or the SAP RFC library, it exits 2 with
+`STOP: unlock needs an RFC connection; connection <id> has none` or
+`STOP: unlock needs the SAP RFC library: <reason>`. A failed logon or call prints `ERROR: <reason>`
+and exits 1.
+
+When `--simulate` saves a plan, stdout lists one line per included entry:
+`<GNAME> <GARG> mode <GMODE> since <date> <time>` (lock object, argument, mode, date and time).
+If the plan has no entries, stdout says `NO LOCKS`. Either way, the last line is `plan -> <file>`
+and the exit is 0 unless an entry was skipped as unsafe.
+If a matching entry contains a control character, a trailing blank or a value too long to use in
+the removal code, ABAPReach leaves it out and prints `ERROR: row <GNAME> <GARG>: <FIELD> is not a safe literal`
+on stderr. It still writes the plan and exits 1, even if it skipped every match and stdout says
+`NO LOCKS`. Read the errors before trusting `NO LOCKS`. If ABAPReach cannot save the plan, it
+prints `ERROR: plan file cannot be written: ...` and exits 1.
+
+Without `--simulate`, ABAPReach uses the plan without asking. The plan does not expire. Before
+connecting, the command stops with exit 2 if it cannot read the plan (`STOP: plan file cannot be read: ...`),
+if a row contains an unsafe value or if the connection ID or name differs
+(`STOP: plan file is for other arguments`). An empty
+plan prints `NO LOCKS` and exits 0 without connecting or printing a warning.
+
+When the removal runs, stdout has one line per plan row:
+`<STATUS> <GNAME> <GARG> mode <GMODE> since <date> <time>`.
+
+| Status | Meaning |
+| :--- | :--- |
+| `UNLOCKED` | SAP was asked to remove the entry and the second read no longer found it. |
+| `GONE_OR_CHANGED` | The first read found no equal entry, so nothing was removed for this row. |
+| `STILL_LOCKED` | SAP was asked to remove the entry, but the second read still found it. |
+| `UNKNOWN` | No result could be confirmed for this row. |
+
+A nonzero return from SAP's lock removal also prints `UNLOCK_DELETE_SUBRC <n>`. If the temporary
+class run returns a nonzero exit code, `unlock` keeps it. Otherwise `unlock` exits 0 only when
+every row is `UNLOCKED`, and 1 if any row has another status. See [Remove own locks](deploy-safety.md#remove-own-locks)
+for how the run matches entries and what to do after an interrupt or a lost reply.
 
 ## Short dumps
 

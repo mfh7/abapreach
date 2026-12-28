@@ -90,7 +90,7 @@ What it covers today:
   objects, list where an object is used, show short dumps, and ping the system.
 - **AI assistants.** The MCP server offers tools with writes off by default and human
   confirmation for deletes and code runs. It has no tool for `versions`, `read --version`,
-  `check`, `create TR`, `delete TR:`, `delete TEXT`, `doctor`, `status`, `fields`, `export`,
+  `check`, `create TR`, `delete TR:`, `delete TEXT`, `doctor`, `unlock`, `status`, `fields`, `export`,
   `drift` or `gate`. The read, simulate, deploy and create tools take `TEXT`.
 
 The 0.19.0 command line adds [`create TR`](docs/getting-started.md#create-a-transport-request)
@@ -165,7 +165,7 @@ for Claude Code, OpenCode, pi and Codex, and the write policies, are in
 Both backends run the same ADT operations, so a command gives the same result on either
 one, except where a footnote below says otherwise. They differ in what they need and
 where they reach. Every feature has a path on both backends except `create TR`, which
-runs over ADT HTTP only, and `locks` and `call`, which run over RFC only.
+runs over ADT HTTP only, and `locks`, `call` and `unlock --simulate`, which run over RFC only.
 
 | Feature | ADT HTTP | RFC | Backend selection |
 | :--- | :---: | :---: | :--- |
@@ -183,16 +183,17 @@ runs over ADT HTTP only, and `locks` and `call`, which run over RFC only.
 | `read-table`, `sql`, `search`, `where-used` | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `fields` | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `locks` | no | ✓ | RFC only |
+| `unlock` ¹ | ✓ ² (run only) | ✓ (simulate and run) | automatic, no pin |
 | `call FUNC` | no | ✓ | RFC only |
 | `status` ⁷ | ✓ | ✓ | `--backend adt\|rfc` pins the object read |
 | `transport-log` ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
 | `export`, `drift` ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
 | `dumps`, `dump` ⁶, `ping` | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `doctor` | probes it | probes it | every configured path |
-| MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read --version`, `check`, `create TR`, `delete TEXT`, `doctor`, `status`, `fields`, `export`, `drift`, `gate`, `delete TR:` |
+| MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read --version`, `check`, `create TR`, `delete TEXT`, `doctor`, `unlock`, `status`, `fields`, `export`, `drift`, `gate`, `delete TR:` |
 
-¹ DDIC, `TRAN` and `TEXT` writes and their simulations, as well as `transport-log`, use a
-runner: a temporary helper class ABAPReach creates in SAP in `$TMP`, runs and removes.
+¹ DDIC, `TRAN` and `TEXT` writes and their simulations, `transport-log`, and `unlock` without
+`--simulate` use a runner: a temporary helper class ABAPReach creates in SAP in `$TMP`, runs and removes.
 `export --runner` and `drift --runner` use one class for the DDIC objects and text pools they
 read. Eligible DDIC and `TEXT` reads can use RFC without a class; `read TRAN` tries data preview
 first. See [DDIC read routes](docs/getting-started.md#ddic-objects-and-transaction-codes) and
@@ -421,7 +422,8 @@ The MCP delete tools take `remains` for the same cleanup. The read, simulate, de
 tools take `TEXT`; the delete tools do not. `abap_ping` returns an error if the system ID it
 receives differs from the configured one.
 
-In 0.20.0: own locks (`locks` and `abap_locks`), CLI `unlock`, `status`, `transport-log` and
+In 0.20.0: own locks (`locks` and `abap_locks`), [CLI `unlock`](docs/getting-started.md#remove-your-own-locks),
+`status`, `transport-log` and
 `abap_transport_log`, `fields`, `--backend` on `read-table`, `sql`, `search` and `where-used`,
 `read --no-write`, a data-preview read of `TRAN`, [RFC reads of DDIC and `TEXT` without a class](docs/getting-started.md#ddic-objects-and-transaction-codes),
 package export and drift (`export`, `drift`),
@@ -482,6 +484,7 @@ abapreach aunit PROG|CLAS|FUGR <NAME> | --package <PACKAGE> | --tr <request> [--
 abapreach atc (PROG|CLAS|FUGR <NAME> | --package <PACKAGE> | --tr <request>)
     [--variant <V>] [--backend adt|rfc] --conn <SID>_<client>
 abapreach locks [--name <NAME>] --conn <SID>_<client>
+abapreach unlock --name <NAME> --plan <FILE> [--simulate] --conn <ID>
 abapreach status PROG|FUNC|CLAS|INTF|DOMA|DTEL|TABL|TTYP <NAME> [--backend adt|rfc] --conn <SID>_<client>
 abapreach transport-log <TRKORR> [--backend adt|rfc] --conn <SID>_<client>
 abapreach fields <NAME> [--backend adt|rfc] --conn <SID>_<client>
@@ -520,7 +523,8 @@ unchecked files with no errors, and 0 otherwise.
 allows eligible RFC reads of DDIC and `TEXT` and data-preview reads of `TRAN`; see
 [DDIC objects and transaction codes](docs/getting-started.md#ddic-objects-and-transaction-codes).
 
-`locks` lists the logon user's own SM12 entries over RFC only; `status` shows the lock holders,
+`locks` lists the logon user's own SM12 entries over RFC only. On SAP_BASIS 758, [`unlock`](docs/getting-started.md#remove-your-own-locks)
+removes your own locks from a saved plan. `status` shows the lock holders,
 the inactive entry and the last change of one object; `transport-log` shows one transport request
 and its log steps; `fields` prints the active fields of a table or structure. See
 [Locks and object status](docs/getting-started.md#locks-and-object-status),
