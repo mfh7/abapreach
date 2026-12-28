@@ -95,6 +95,7 @@ pub enum Operation {
     Delete,
     Activate,
     Aunit,
+    Atc,
 }
 
 /// What a simulation settled and a later write must repeat. `fields` holds every argument the
@@ -1964,7 +1965,7 @@ fn ddic_lines(preview: &DdicPreview) -> Vec<String> {
 fn typed_text(ticket: &Ticket) -> String {
     if !matches!(
         ticket.operation,
-        Operation::Delete | Operation::Activate | Operation::Aunit
+        Operation::Delete | Operation::Activate | Operation::Aunit | Operation::Atc
     ) {
         return ticket.fields.get("name").cloned().unwrap_or_default();
     }
@@ -2082,10 +2083,13 @@ pub fn confirmation_summary_with(
         Operation::Delete => "DELETE (permanent)",
         Operation::Activate => "ACTIVATE",
         Operation::Aunit => "RUN ABAP UNIT (runs test code on the system)",
+        Operation::Atc => "RUN ATC (runs checks on the system)",
     };
-    // A run of tests names the backend it resolved before the form; with none resolved the
-    // phrase is left out rather than printing a guess.
-    let backend = if matches!(ticket.operation, Operation::Aunit) && ticket.backend.is_none() {
+    // A run names the backend it resolved before the form; with none resolved the phrase is left
+    // out rather than printing a guess.
+    let backend = if matches!(ticket.operation, Operation::Aunit | Operation::Atc)
+        && ticket.backend.is_none()
+    {
         String::new()
     } else {
         format!(", backend {}", backend_text(ticket, registry))
@@ -2099,7 +2103,7 @@ pub fn confirmation_summary_with(
 
     if matches!(
         ticket.operation,
-        Operation::Delete | Operation::Activate | Operation::Aunit
+        Operation::Delete | Operation::Activate | Operation::Aunit | Operation::Atc
     ) {
         let named: Vec<String> = if ticket.listing.is_empty() {
             ticket
@@ -2278,6 +2282,7 @@ impl<G: WriteGate> McpTools<'_, G> {
             "abap_activate_simulate" => self.activate(arguments, false, session),
             "abap_activate" => self.activate(arguments, true, session),
             "abap_aunit" => self.aunit(arguments, session),
+            "abap_atc" => self.atc(arguments, session),
             "abap_run" => self.run(arguments, session),
             "abap_call" => self.call_module(arguments, session),
             "abap_read_source" if runner::runner_read_type_of(arguments).is_some() => {

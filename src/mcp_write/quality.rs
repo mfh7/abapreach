@@ -1,9 +1,10 @@
-//! The MCP tools `abap_activate_simulate`, `abap_activate` and `abap_aunit`.
+//! The MCP tools `abap_activate_simulate`, `abap_activate`, `abap_aunit` and `abap_atc`.
 //!
 //! Activation is a write: it needs `mcp_write`, a connection with `write: on`, a plan token from
-//! a passed simulation and, under `confirm`, the human. `abap_aunit` runs test code on the server, so it sits behind `mcp_run`
-//! instead: it has no token, and the human always confirms, whatever `mcp_write` says. Both call
-//! the operations of the command line; this module adapts arguments and results.
+//! a passed simulation and, under `confirm`, the human. `abap_aunit` and `abap_atc` run code on
+//! the server, so they sit behind `mcp_run` instead: they have no token, and the human always
+//! confirms, whatever `mcp_write` says. All call the operations of the command line; this module
+//! adapts arguments and results.
 
 use super::{
     Deadline, McpTools, Operation, SUMMARY_OBJECT_LINES, Seen, Settled, Ticket, WithCancel,
@@ -16,30 +17,20 @@ use crate::domain::{Outcome, Status};
 use crate::mcp::{Session, ToolHandler, ToolResult};
 use crate::mcp_read::{optional, required};
 use crate::operation::activate::{self, ActivateInput, ActivateTarget};
+use crate::operation::atc;
 use crate::operation::aunit::{self, AunitKind, AunitTarget, Scope};
 use crate::operation::quality;
-use crate::operation::run_plan::mcp_object_gate;
+use crate::operation::run_plan::{mcp_object_gate, mcp_switches};
 use crate::policy::{McpRun, RunPolicy};
 use clap::ValueEnum;
 use serde_json::{Map, Value, json};
 
 impl<G: WriteGate> McpTools<'_, G> {
-    /// The connection of `abap_aunit`: it must allow MCP runs and the command-line policy `run`
-    /// must not be off either.
+    /// The connection of `abap_aunit` and `abap_atc`: `run: off` refuses first, then `mcp_run` off.
     fn run_connection(&self, arguments: &Map<String, Value>) -> Result<Connection, String> {
         let mut connection = self.read.connection(arguments)?;
 
-        if connection.policies.mcp_run == McpRun::Off {
-            return Err(format!(
-                "MCP runs are off for {} (policy mcp_run)",
-                connection.id
-            ));
-        }
-
-        if connection.policies.run == RunPolicy::Off {
-            return Err(format!("run is off for {} (policy run)", connection.id));
-        }
-
+        mcp_switches(&connection.policies, &connection.id)?;
         connection.policies = connection.policies.for_mcp();
 
         Ok(connection)
@@ -131,15 +122,48 @@ impl<G: WriteGate> McpTools<'_, G> {
         ))
     }
 
-    /// `abap_aunit`: runs test code, so the human confirms every call and the connection must
-    /// allow MCP runs.
+    /// `abap_aunit`: runs test code, so the human confirms every call.
     pub(super) fn aunit(
         &mut self,
         arguments: &Map<String, Value>,
         session: &mut dyn Session,
     ) -> Result<ToolResult, String> {
+        self.quality_run(arguments, session, QualityTool::Aunit)
+    }
+
+    /// `abap_atc`: creates and reads a check run on the system, so the human confirms every call.
+    pub(super) fn atc(
+        &mut self,
+        arguments: &Map<String, Value>,
+        session: &mut dyn Session,
+    ) -> Result<ToolResult, String> {
+        self.quality_run(arguments, session, QualityTool::Atc)
+    }
+
+    /// The path `abap_aunit` and `abap_atc` share: connection gates, scope, confirmation need,
+    /// allow list, probe, form, deadline, backend pin and result.
+    fn quality_run(
+        &mut self,
+        arguments: &Map<String, Value>,
+        session: &mut dyn Session,
+        tool: QualityTool,
+    ) -> Result<ToolResult, String> {
         let mut deadline = Deadline::start(self.limits.call);
         let connection = self.run_connection(arguments)?;
+
+        if tool == QualityTool::Atc {
+            if optional(arguments, "variant")?.is_some() {
+                return Err(
+                    "abap_atc takes no variant; it uses the system check variant of the system"
+                        .to_owned(),
+                );
+            }
+
+            if optional(arguments, "package")?.is_some() || optional(arguments, "tr")?.is_some() {
+                return Err("abap_atc takes type and name only".to_owned());
+            }
+        }
+
         let object = match optional(arguments, "type")? {
             Some(kind) => {
                 let kind = AunitKind::from_str(kind, false)
@@ -164,10 +188,12 @@ impl<G: WriteGate> McpTools<'_, G> {
         // The human must be asked, so a client that cannot answer is refused before any request.
         if !session.can_elicit() {
             return Err(format!(
-                "abap_aunit always needs a human confirmation and this client cannot answer one \
-                 (it did not advertise elicitation, or its protocol is older than 2025-06-18); \
-                 mcp_run is {} for {}",
-                connection.policies.mcp_run, connection.id
+                "{} always needs a human confirmation and this client cannot answer one (it did \
+                 not advertise elicitation, or its protocol is older than 2025-06-18); mcp_run is \
+                 {} for {}",
+                tool.name(),
+                connection.policies.mcp_run,
+                connection.id
             ));
         }
 
@@ -183,9 +209,11 @@ impl<G: WriteGate> McpTools<'_, G> {
         };
         let (targets, notes) = match &scope {
             Scope::Object(target) => {
+                run_allowed(&connection, std::slice::from_ref(target))?;
+
                 let router = Router::new(connection.adt.is_some(), connection.rfc.is_some());
                 let first = router
-                    .select(OperationKind::Aunit, None, false, Failure::Initial)
+                    .select(tool.kind(), None, false, Failure::Initial)
                     .ok();
 
                 // Only ADT HTTP with an RFC route can still change: its first reply shows
@@ -199,7 +227,7 @@ impl<G: WriteGate> McpTools<'_, G> {
                         opened: None,
                     };
                     let exit = crate::app::route(
-                        OperationKind::Aunit,
+                        tool.kind(),
                         None,
                         false,
                         &connection,
@@ -244,7 +272,7 @@ impl<G: WriteGate> McpTools<'_, G> {
                     opened: None,
                 };
                 let exit = crate::app::route(
-                    OperationKind::Aunit,
+                    tool.kind(),
                     None,
                     false,
                     &connection,
@@ -287,7 +315,7 @@ impl<G: WriteGate> McpTools<'_, G> {
             Scope::Request(request) => Some(format!("request {request}")),
         };
         let mut ticket = Ticket::new(
-            Operation::Aunit,
+            tool.operation(),
             connection.id.clone(),
             bind([("objects", Some(tokens.join("\n"))), ("scope", scope_text)]),
         );
@@ -296,7 +324,10 @@ impl<G: WriteGate> McpTools<'_, G> {
         ticket.backend = backend;
 
         batch_listed(&targets)?;
-        run_allowed(&connection, &targets)?;
+
+        if !matches!(scope, Scope::Object(_)) {
+            run_allowed(&connection, &targets)?;
+        }
 
         let registry = self.registry;
         let elicit = self.limits.elicit;
@@ -325,14 +356,18 @@ impl<G: WriteGate> McpTools<'_, G> {
         // configured; with one, the router has nothing to decide.
         let pinned = backend.filter(|_| connection.adt.is_some() && connection.rfc.is_some());
         let mut exit = crate::app::route(
-            OperationKind::Aunit,
+            tool.kind(),
             pinned,
             false,
             &connection,
             &mut factories,
             |transport, _, _, _| {
-                let result =
-                    aunit::run_resolved(transport, &targets, &connection.client, batch, &notes);
+                let result = match tool {
+                    QualityTool::Aunit => {
+                        aunit::run_resolved(transport, &targets, &connection.client, batch, &notes)
+                    }
+                    QualityTool::Atc => atc::run(transport, &scope, None, &connection.client),
+                };
                 let attempt = quality::attempt(result, end_session(transport));
 
                 seen.status = attempt.outcome.status;
@@ -358,8 +393,38 @@ impl<G: WriteGate> McpTools<'_, G> {
             None,
             json!({}),
             true,
-            Some(Settled::new("abap_aunit", &label, &cancel, session)),
+            Some(Settled::new(tool.name(), &label, &cancel, session)),
         ))
+    }
+}
+
+/// Which of the two quality run tools a call is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QualityTool {
+    Aunit,
+    Atc,
+}
+
+impl QualityTool {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Aunit => "abap_aunit",
+            Self::Atc => "abap_atc",
+        }
+    }
+
+    fn operation(self) -> Operation {
+        match self {
+            Self::Aunit => Operation::Aunit,
+            Self::Atc => Operation::Atc,
+        }
+    }
+
+    fn kind(self) -> OperationKind {
+        match self {
+            Self::Aunit => OperationKind::Aunit,
+            Self::Atc => OperationKind::Atc,
+        }
     }
 }
 
@@ -382,10 +447,10 @@ fn activate_targets(arguments: &Map<String, Value>) -> Result<Vec<ActivateTarget
         .collect()
 }
 
-/// The `mcp_run_allow` gate of `abap_aunit`: every object of the call (also each object a
-/// package or a request resolved to) must be on the list as `TYPE:NAME`, by the same exact rule
-/// and the same gate (`mcp_object_gate`) as `abap_run`. One object off the list refuses the whole
-/// call, naming every object that is missing; nothing runs.
+/// The `mcp_run_allow` gate of `abap_aunit` and `abap_atc`: every object of the call (also each
+/// object a package or a request resolved to) must be on the list as `TYPE:NAME`, by the same
+/// exact rule and the same gate (`mcp_object_gate`) as `abap_run`. One object off the list refuses
+/// the whole call, naming every object that is missing; nothing runs.
 fn run_allowed(connection: &Connection, targets: &[AunitTarget]) -> Result<(), String> {
     let policies = &connection.policies;
     let mut missing: Vec<String> = Vec::new();
@@ -418,9 +483,9 @@ fn run_allowed(connection: &Connection, targets: &[AunitTarget]) -> Result<(), S
     ))
 }
 
-/// The batch bound of `abap_aunit`: the confirmation form lists at most [`SUMMARY_OBJECT_LINES`]
-/// objects, and the human never confirms a run from a list that was cut. The command line keeps
-/// its own bound.
+/// The batch bound of the quality run tools: the confirmation form lists at most
+/// [`SUMMARY_OBJECT_LINES`] objects, and the human never confirms a run from a list that was cut.
+/// The command line keeps its own bound.
 fn batch_listed(targets: &[AunitTarget]) -> Result<(), String> {
     if targets.len() > SUMMARY_OBJECT_LINES {
         return Err(format!(

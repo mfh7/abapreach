@@ -1,5 +1,5 @@
 //! The MCP tools of the quality commands: `abap_inactive`, `abap_activate_simulate`,
-//! `abap_activate` and `abap_aunit`, with their policies, tokens and confirmations.
+//! `abap_activate`, `abap_aunit` and `abap_atc`, with their policies, tokens and confirmations.
 
 mod common;
 
@@ -24,6 +24,9 @@ use std::time::Duration;
 const INACTIVE: &str = include_str!("fixtures/m7/inactive-objects-assumed.xml");
 const CLEAN: &str = include_str!("fixtures/m7/aunit-result-clean-assumed.xml");
 const FAILED: &str = include_str!("fixtures/m7/aunit-result-failed-assumed.xml");
+const ATC_CUSTOMIZING: &str = include_str!("fixtures/m7/atc-customizing.xml");
+const ATC_RUN: &str = include_str!("fixtures/m7/atc-run.xml");
+const ATC_WORKLIST: &str = include_str!("fixtures/m7/atc-worklist.xml");
 
 type Opened = Result<Box<dyn SadtTransport>, TransportError>;
 type Reply = Result<Response, TransportError>;
@@ -278,13 +281,15 @@ fn abap_aunit_is_listed_only_for_a_server_that_allows_runs() {
     let running = tool_list_running(&writable, &["DEV_100".to_owned()], &[]);
 
     assert!(!names(&plain).contains(&"abap_aunit"));
+    assert!(!names(&plain).contains(&"abap_atc"));
     assert!(!names(&plain).contains(&"abap_run"));
     assert!(!names(&plain).contains(&"abap_call"));
     assert!(names(&running).contains(&"abap_run"));
     assert!(names(&running).contains(&"abap_aunit"));
+    assert!(names(&running).contains(&"abap_atc"));
     assert!(names(&running).contains(&"abap_call"));
 
-    // A server that allows runs but no writes lists the read tools and the two run tools only.
+    // A server that allows runs but no writes lists the read tools and the run tools only.
     let only_runs = tool_list_running(&[], &["DEV_100".to_owned()], &[]);
 
     assert_eq!(
@@ -303,6 +308,7 @@ fn abap_aunit_is_listed_only_for_a_server_that_allows_runs() {
             "abap_transport_log",
             "abap_run",
             "abap_aunit",
+            "abap_atc",
             "abap_call"
         ]
     );
@@ -316,6 +322,29 @@ fn abap_aunit_is_listed_only_for_a_server_that_allows_runs() {
     assert!(aunit["description"].as_str().unwrap().contains("RUNS CODE"));
     assert!(aunit["description"].as_str().unwrap().contains("DEV_100"));
     assert!(abapreach::mcp::RUN_TOOLS.contains(&"abap_aunit"));
+
+    let atc = running
+        .iter()
+        .find(|tool| tool["name"] == "abap_atc")
+        .unwrap();
+    let properties: Vec<&str> = atc["inputSchema"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let required: Vec<&str> = atc["inputSchema"]["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key.as_str().unwrap())
+        .collect();
+
+    assert_eq!(properties, ["conn", "name", "type"]);
+    assert_eq!(required, ["conn", "type", "name"]);
+    assert_eq!(atc["annotations"]["readOnlyHint"], false);
+    assert!(atc["description"].as_str().unwrap().contains("DEV_100"));
+    assert!(abapreach::mcp::RUN_TOOLS.contains(&"abap_atc"));
 }
 
 #[test]
@@ -1245,6 +1274,283 @@ fn a_form_whose_backend_cannot_be_known_leaves_the_phrase_out() {
     assert!(first.ends_with(')'), "{summary}");
     assert!(!first.contains("backend"), "{summary}");
     assert!(!summary.contains("unknown"), "{summary}");
+}
+
+// ---- abap_atc ------------------------------------------------------------------------------------
+
+fn atc_arguments() -> Value {
+    json!({"conn": "DEV_100", "type": "CLAS", "name": "ZCL_TEST"})
+}
+
+/// `atc-run.xml` with its infos replaced by an empty element, so the reply carries no finding
+/// counts.
+fn atc_run_reply() -> String {
+    let start = ATC_RUN.find("<atcworklist:infos>").unwrap();
+    let end = ATC_RUN.find("</atcworklist:infos>").unwrap() + "</atcworklist:infos>".len();
+
+    let mut reply = String::from(&ATC_RUN[..start]);
+    reply.push_str("<atcworklist:infos/>");
+    reply.push_str(&ATC_RUN[end..]);
+    reply
+}
+
+fn atc_default_variant() -> Reply {
+    ok(&preview(&[
+        ("CHECKVNAME", &[Some("DEFAULT")]),
+        ("CIUSER", &[None]),
+    ]))
+}
+
+#[test]
+fn abap_atc_runs_the_object_the_human_confirmed() {
+    let mut rig = rig_with_rfc(ALLOW_TEST);
+    let adt = rig.stateless_session(vec![ok("<class/>")]);
+    let rfc = rig.rfc_session(vec![]);
+    let run = rig.rfc_session(vec![
+        client("T"),
+        ok("<class/>"),
+        ok(ATC_CUSTOMIZING),
+        atc_default_variant(),
+        ok("00000000000000000000000000000001"),
+        ok(&atc_run_reply()),
+        ok(ATC_WORKLIST),
+    ]);
+    let mut typing = Typing::new("ZCL_TEST");
+    let result = rig.call(&mut typing, "abap_atc", atc_arguments());
+
+    assert!(!result.is_error, "{}", result.text);
+    assert!(
+        typing.2.starts_with("RUN ATC (runs checks on the system)"),
+        "{}",
+        typing.2
+    );
+    assert!(typing.2.contains("backend rfc"), "{}", typing.2);
+    assert!(typing.2.contains("CLAS ZCL_TEST"), "{}", typing.2);
+    assert_eq!(adt.borrow().len(), 1);
+    assert!(rfc.borrow().is_empty());
+    assert_eq!(result.structured["status"], "ACTIVE");
+    assert!(
+        result.text.contains("W: SAP sent no finding counts"),
+        "{}",
+        result.text
+    );
+    assert!(
+        result
+            .text
+            .contains("ATC: 1 findings (0 priority 1, 1 priority 2, 0 priority 3)"),
+        "{}",
+        result.text
+    );
+    assert!(
+        result
+            .text
+            .contains("backend: rfc\nreason: backend of the confirmation"),
+        "{}",
+        result.text
+    );
+
+    let run_calls = run.borrow();
+    let runs: Vec<&Request> = run_calls
+        .iter()
+        .filter(|call| {
+            call.uri == "/sap/bc/adt/atc/runs?worklistId=00000000000000000000000000000001"
+        })
+        .collect();
+
+    assert_eq!(runs.len(), 1, "{:?}", *run_calls);
+    assert_eq!(runs[0].method, "POST");
+
+    let body = String::from_utf8_lossy(&runs[0].body);
+
+    assert_eq!(body.matches("adtcore:uri=\"").count(), 1, "{body}");
+    assert!(
+        body.contains(r#"adtcore:uri="/sap/bc/adt/oo/classes/zcl_test""#),
+        "{body}"
+    );
+    assert!(
+        adt.borrow()
+            .iter()
+            .all(|call| !call.uri.contains("/atc/runs"))
+    );
+    assert!(
+        rfc.borrow()
+            .iter()
+            .all(|call| !call.uri.contains("/atc/runs"))
+    );
+
+    let mut rig = rig_with_rfc(ALLOW_TEST);
+    let adt = rig.stateless_session(vec![ok("<class/>")]);
+    let rfc = rig.rfc_session(vec![]);
+    let run = rig.rfc_session(vec![
+        client("T"),
+        ok("<class/>"),
+        ok(ATC_CUSTOMIZING),
+        atc_default_variant(),
+        ok("00000000000000000000000000000001"),
+        ok(&atc_run_reply()),
+        ok(ATC_WORKLIST),
+    ]);
+    let mut typing = Typing::new("ZOTHER");
+    let result = rig.call(&mut typing, "abap_atc", atc_arguments());
+
+    assert!(result.is_error);
+    assert!(result.text.contains("did not match"), "{}", result.text);
+    assert_eq!(adt.borrow().len(), 1);
+    assert!(rfc.borrow().is_empty());
+    assert!(run.borrow().is_empty());
+}
+
+#[test]
+fn abap_atc_reports_a_rejection_and_a_failed_request() {
+    {
+        let mut rig = rig(ALLOW_TEST);
+
+        rig.session(vec![client("T"), Ok(Response::empty(404))]);
+
+        let mut typing = Typing::new("ZCL_TEST");
+        let result = rig.call(&mut typing, "abap_atc", atc_arguments());
+
+        assert!(result.is_error);
+        assert!(
+            result
+                .text
+                .contains("REJECTED: CLAS ZCL_TEST does not exist"),
+            "{}",
+            result.text
+        );
+        assert_eq!(result.structured["status"], "REJECTED");
+        assert_eq!(result.structured["exit"], 1);
+    }
+
+    {
+        let mut rig = rig(ALLOW_TEST);
+
+        rig.session(vec![
+            client("T"),
+            Err(TransportError::PostSendUncertain("cut".to_owned())),
+        ]);
+
+        let mut typing = Typing::new("ZCL_TEST");
+        let result = rig.call(&mut typing, "abap_atc", atc_arguments());
+
+        assert!(result.is_error);
+        assert!(result.text.contains("ERROR: "), "{}", result.text);
+        assert!(result.text.contains("cut"), "{}", result.text);
+        assert_eq!(result.structured["exit"], 1);
+    }
+}
+
+#[test]
+fn abap_atc_is_refused_before_any_request() {
+    // `mcp_run` off refuses before the bad name.
+    {
+        let mut rig = rig(r#"{"mcp_run":"off"}"#);
+        let result = rig.call(
+            &mut Typing::new("ZCL_TEST"),
+            "abap_atc",
+            json!({"conn": "DEV_100", "type": "CLAS", "name": "SAPMSYST"}),
+        );
+
+        assert!(result.is_error);
+        assert!(result.text.contains("policy mcp_run"), "{}", result.text);
+        assert_eq!(rig.opened(), 0);
+    }
+
+    // A bad name refuses before the client that cannot confirm.
+    {
+        let mut rig = rig(ALLOW_TEST);
+        let result = rig.call(
+            &mut NoSession::new(),
+            "abap_atc",
+            json!({"conn": "DEV_100", "type": "CLAS", "name": "SAPMSYST"}),
+        );
+
+        assert!(result.is_error);
+        assert!(
+            result
+                .text
+                .contains("only plain Z and Y objects are tested: SAPMSYST"),
+            "{}",
+            result.text
+        );
+        assert_eq!(rig.opened(), 0);
+    }
+
+    // A client that cannot confirm refuses before the allow list.
+    {
+        let mut rig = rig(r#"{"mcp_run":"confirm","mcp_run_allow":["CLAS:ZCL_OTHER"]}"#);
+        let result = rig.call(&mut NoSession::new(), "abap_atc", atc_arguments());
+
+        assert!(result.is_error);
+        assert!(
+            result
+                .text
+                .contains("abap_atc always needs a human confirmation"),
+            "{}",
+            result.text
+        );
+        assert_eq!(rig.opened(), 0);
+    }
+
+    // With both switches off, `run` refuses first, for both tools.
+    for tool in ["abap_atc", "abap_aunit"] {
+        let mut rig = rig(r#"{"mcp_run":"off","run":"off","mcp_run_allow":["CLAS:ZCL_TEST"]}"#);
+        let result = rig.call(&mut Typing::new("ZCL_TEST"), tool, atc_arguments());
+
+        assert!(result.is_error);
+        assert!(
+            result.text.contains("run is off for DEV_100 (policy run)"),
+            "{}",
+            result.text
+        );
+        assert!(!result.text.contains("policy mcp_run"), "{}", result.text);
+        assert_eq!(rig.opened(), 0);
+    }
+
+    // No `variant`, `package` or `tr` in this ticket.
+    for (arguments, expected) in [
+        (
+            json!({"conn": "DEV_100", "type": "CLAS", "name": "ZCL_TEST", "variant": "ZVAR"}),
+            "abap_atc takes no variant; it uses the system check variant of the system",
+        ),
+        (
+            json!({"conn": "DEV_100", "type": "CLAS", "name": "ZCL_TEST", "package": "ZPKG"}),
+            "abap_atc takes type and name only",
+        ),
+        (
+            json!({"conn": "DEV_100", "type": "CLAS", "name": "ZCL_TEST", "tr": "DEVK900001"}),
+            "abap_atc takes type and name only",
+        ),
+    ] {
+        let mut rig = rig(ALLOW_TEST);
+        let mut typing = Typing::new("ZCL_TEST");
+        let result = rig.call(&mut typing, "abap_atc", arguments);
+
+        assert!(result.is_error);
+        assert!(result.text.contains(expected), "{}", result.text);
+        assert_eq!(typing.1, 0);
+        assert_eq!(rig.opened(), 0);
+    }
+}
+
+#[test]
+fn an_object_off_the_list_is_refused_before_the_backend_probe() {
+    for tool in ["abap_aunit", "abap_atc"] {
+        let mut rig = rig_with_rfc(r#"{"mcp_run":"confirm","mcp_run_allow":["CLAS:ZCL_OTHER"]}"#);
+        let mut typing = Typing::new("ZCL_TEST");
+        let result = rig.call(&mut typing, tool, aunit_arguments());
+
+        assert!(result.is_error);
+        assert!(
+            result
+                .text
+                .contains("not on mcp_run_allow of DEV_100: CLAS:ZCL_TEST; nothing was run"),
+            "{}",
+            result.text
+        );
+        assert_eq!(typing.1, 0);
+        assert_eq!(rig.opened(), 0);
+    }
 }
 
 // ---- the policy keys -----------------------------------------------------------------------------

@@ -63,7 +63,7 @@ pub const WRITE_TOOLS: [&str; 8] = [
 
 /// The tools that run code: each takes the single in-flight slot like a write tool, and is
 /// offered on its own opt-in (`mcp_run`), not on `mcp_write`.
-pub const RUN_TOOLS: [&str; 3] = ["abap_run", "abap_aunit", "abap_call"];
+pub const RUN_TOOLS: [&str; 4] = ["abap_run", "abap_aunit", "abap_atc", "abap_call"];
 
 /// Whether `token` names a DDIC or transaction type or `TEXT`: the types that run through a
 /// temporary class.
@@ -1392,6 +1392,19 @@ fn build_tools(
                 "tr": property("string", "Run every program, class and function group of this request and its tasks (instead of type and name)"),
             }),
             &["conn"],
+        ));
+        tools.push(tool(
+            "abap_atc",
+            &format!(
+                "Check one PROG, CLAS or FUGR object with the system ATC check variant and report its findings. Creates an ATC check run on the SAP system; the user always confirms, and the single in-flight slot is held until the run ends. Only objects on the connection's mcp_run_allow list are checked. Runnable connections: {}.",
+                runnable.join(", ")
+            ),
+            json!({
+                "conn": conn,
+                "type": object_type(&["PROG", "CLAS", "FUGR"]),
+                "name": name,
+            }),
+            &["conn", "type", "name"],
         ));
         tools.push(call_tool(runnable));
     }
