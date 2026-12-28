@@ -3,14 +3,17 @@
 //! `BAPI_XMI_LOGOFF` when the logon succeeded and no transport error happened. `submit` adds one
 //! ABAP step, closes the job and starts it as soon as possible.
 
-use crate::app::{Exit, Factories, append_note, stop};
-use crate::cli::RunKind;
+use crate::app::{Exit, Factories, append_note, end_session, stop};
+use crate::backend::BackendKind;
+use crate::cli::{ObjectKind, RunKind};
 use crate::config::Connection;
+use crate::hash::{local_source_lines, source_hash};
 use crate::operation::locks::printable;
-use crate::operation::run::RUN_UNKNOWN;
+use crate::operation::run::{RUN_UNKNOWN, Stop, check_client, column, get, preview};
 use crate::operation::run_plan::{
     RawArgs, RunArgs, cli_gate_for, plan_changed_text, plan_mismatch_text,
 };
+use crate::operation::run_runner::subc_query;
 use crate::policy::RunPolicy;
 use crate::transport::rfc::{FunctionApi, TypedCall, TypedValue};
 use clap::ValueEnum;
@@ -92,8 +95,98 @@ pub fn job_step(
     })
 }
 
-/// Runs the preconditions of a `job submit` before any connection and refuses until the facts
-/// and the plan of job c-ii exist.
+fn rejected_exit(message: &str) -> Exit {
+    Exit {
+        code: 1,
+        stdout: String::new(),
+        stderr: format!("REJECTED: {}", printable(message)),
+    }
+}
+
+fn plain_error_exit(message: &str) -> Exit {
+    Exit {
+        code: 1,
+        stdout: String::new(),
+        stderr: format!("ERROR: {}", printable(message)),
+    }
+}
+
+fn stop_exit(reason: Stop) -> Exit {
+    match reason {
+        Stop::Rejected(message) => rejected_exit(&message),
+        Stop::Failed { message, .. } => plain_error_exit(&message),
+    }
+}
+
+fn with_note(mut exit: Exit, note: Option<String>) -> Exit {
+    append_note(&mut exit.stderr, note);
+
+    exit
+}
+
+/// Reads the client role, the active source hash and the program type of one report on one RFC
+/// session, then ends it. A failed close keeps the result and returns its warning as the note.
+pub(crate) fn submit_facts(
+    connection: &Connection,
+    step: &JobStep,
+    factories: &mut dyn Factories,
+) -> Result<(String, Option<String>), Exit> {
+    let mut transport = match factories.rfc(connection) {
+        Ok(transport) => transport,
+        Err(error) => return Err(plain_error_exit(&error.to_string())),
+    };
+    let inspected = report_facts(&mut *transport, connection, &step.program);
+    let note = end_session(&mut *transport);
+    match inspected {
+        Ok(hash) => Ok((hash, note)),
+        Err(reason) => Err(with_note(stop_exit(reason), note)),
+    }
+}
+
+fn report_facts(
+    transport: &mut dyn crate::transport::SadtTransport,
+    connection: &Connection,
+    name: &str,
+) -> Result<String, Stop> {
+    check_client(transport, &connection.client)?;
+    let uri = ObjectKind::Prog
+        .object_uri(name, None)
+        .map_err(Stop::Rejected)?;
+    let source = get(
+        transport,
+        &format!("{uri}/source/main?version=active"),
+        "text/plain",
+    )?;
+    match source.status {
+        200 => {}
+        404 => {
+            return Err(Stop::Rejected(format!(
+                "report {name} has no active version; activate it first"
+            )));
+        }
+        status => {
+            return Err(Stop::Rejected(format!(
+                "the active source of report {name} cannot be read: HTTP {status}"
+            )));
+        }
+    }
+    let hash = source_hash(&local_source_lines(&String::from_utf8_lossy(&source.body)));
+    let data = preview(transport, "TRDIR", &subc_query(name))?;
+    let subc = column(&data, "SUBC")
+        .and_then(|index| data.rows.first().and_then(|row| row.get(index)))
+        .map(|value| value.trim().to_owned())
+        .ok_or_else(|| Stop::Rejected(format!("report {name} has no row in TRDIR")))?;
+    if subc != "1" {
+        return Err(Stop::Rejected(format!(
+            "report {name} is not an executable program (SUBC={subc}); only type 1 runs"
+        )));
+    }
+
+    Ok(hash)
+}
+
+/// Runs the preconditions of a `job submit`, reads the report facts over RFC and writes the plan
+/// file of the simulate.
 #[allow(clippy::too_many_arguments)]
 pub fn submit_cli(
     connection: &Connection,
@@ -108,9 +201,10 @@ pub fn submit_cli(
     factories: &mut dyn Factories,
 ) -> Exit {
     let Kind::Prog = kind;
-    if let Err(message) = job_step(name, variant, params, jobname, allow_standard) {
-        return stop(printable(&message));
-    }
+    let step = match job_step(name, variant, params, jobname, allow_standard) {
+        Ok(step) => step,
+        Err(message) => return stop(printable(&message)),
+    };
     if connection.policies.run == RunPolicy::Off {
         return stop(format!("run is off for {} (policy run)", connection.id));
     }
@@ -136,7 +230,45 @@ pub fn submit_cli(
         return stop("job submit can only be simulated so far");
     }
 
-    stop("job submit cannot be simulated yet")
+    let (hash, note) = match submit_facts(connection, &step, factories) {
+        Ok(facts) => facts,
+        Err(exit) => return exit,
+    };
+    let mut stdout = format!(
+        "SIMULATED_OK job submit PROG {}\nJOBNAME {}\nHASH {hash}\nCLIENT {} (not productive)",
+        step.program, step.jobname, connection.client
+    );
+    let plan_file = JobPlan {
+        version: JOB_PLAN_VERSION,
+        conn: connection.id.clone(),
+        client: connection.client.clone(),
+        backend: BackendKind::RfcSadt.token().to_owned(),
+        name: step.program.clone(),
+        hash,
+        jobname: step.jobname.clone(),
+        variant: step.variant.clone(),
+        params: step.params.clone(),
+    };
+    if let Some(path) = plan {
+        if let Err(message) = plan_file.save(path) {
+            return with_note(plain_error_exit(&message), note);
+        }
+        stdout.push_str(&format!("\nplan -> {}", path.display()));
+    }
+    let mut stderr =
+        "W: a submit leaves the job, its spool request and an XMI log entry in SAP".to_owned();
+    if !step.params.is_empty() {
+        stderr.push_str("\nW: --param leaves a temporary variant in SAP");
+    }
+
+    with_note(
+        Exit {
+            code: 0,
+            stdout,
+            stderr,
+        },
+        note,
+    )
 }
 
 /// The plan file of a `job submit`: written by its simulate and read by the submit that follows.

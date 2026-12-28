@@ -7,6 +7,7 @@ use abapreach::config::Connection;
 use abapreach::operation::call::CallPlan;
 use abapreach::operation::call_result::call_result;
 use abapreach::operation::deploy::{CancelFlag, InterruptAction};
+use abapreach::operation::job::JobPlan;
 use abapreach::operation::read_table::MAX_OUTPUT_BYTES;
 use abapreach::operation::run::WAIT_TEXT;
 use abapreach::policy::Confirmer;
@@ -66,6 +67,14 @@ fn reply(xml: String) -> Reply {
 
 fn client(category: &str) -> Reply {
     reply(preview(&[("CCCATEGORY", &[Some(category)])]))
+}
+
+fn trdir(subc: Option<&str>) -> Reply {
+    let values: &[Option<&str>] = match subc {
+        Some(subc) => &[Some(subc)],
+        None => &[],
+    };
+    reply(preview(&[("SUBC", values)]))
 }
 
 fn tfdir(mode: Option<&str>) -> Reply {
@@ -201,15 +210,22 @@ impl FunctionApi for FakeApi {
     }
 }
 
-struct Shared(Rc<RefCell<ScriptedTransport>>);
+struct Shared {
+    session: Rc<RefCell<ScriptedTransport>>,
+    close_failure: Option<TransportError>,
+}
 
 impl SadtTransport for Shared {
     fn request(&mut self, request: Request) -> Reply {
-        self.0.borrow_mut().request(request)
+        self.session.borrow_mut().request(request)
     }
 
     fn close(&mut self) -> Result<(), TransportError> {
-        self.0.borrow_mut().close()
+        let _ = self.session.borrow_mut().close();
+        match &self.close_failure {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -219,6 +235,8 @@ struct Fake {
     logon: VecDeque<FakeApi>,
     counts: [usize; 4],
     rfc_sessions: Vec<Rc<RefCell<ScriptedTransport>>>,
+    open_failure: Option<TransportError>,
+    close_failure: Option<TransportError>,
     cancel: CancelFlag,
 }
 
@@ -254,6 +272,8 @@ impl Fake {
             logon: logon.into(),
             counts: [0; 4],
             rfc_sessions: Vec::new(),
+            open_failure: None,
+            close_failure: None,
             cancel,
         }
     }
@@ -266,11 +286,17 @@ impl Factories for Fake {
 
     fn rfc(&mut self, _: &Connection) -> Opened {
         self.counts[1] += 1;
+        if let Some(error) = self.open_failure.clone() {
+            return Err(error);
+        }
         let replies = self.rfc_replies.pop_front().expect("unexpected RFC open");
         let script = Rc::new(RefCell::new(ScriptedTransport::replies(replies)));
         self.rfc_sessions.push(Rc::clone(&script));
 
-        Ok(Box::new(Shared(script)))
+        Ok(Box::new(Shared {
+            session: script,
+            close_failure: self.close_failure.clone(),
+        }))
     }
 
     fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
@@ -555,22 +581,6 @@ fn job_submit_is_refused_before_any_connection_without_rfc_or_with_run_off() {
                 "submit",
                 "PROG",
                 "ZTEST",
-                "--simulate",
-                "--plan",
-                plan_arg,
-                "--conn",
-                "DEV_100",
-            ],
-            false,
-            "STOP: job submit cannot be simulated yet".to_owned(),
-        ),
-        (
-            vec![
-                "job",
-                "submit",
-                "PROG",
-                "ZTEST",
-                "--simulate",
                 "--plan",
                 plan_arg,
                 "--conn",
@@ -578,7 +588,7 @@ fn job_submit_is_refused_before_any_connection_without_rfc_or_with_run_off() {
             ],
             false,
             "WARNING: connection INSECURE_100 uses insecure TLS or HTTP.\n\
-             STOP: job submit cannot be simulated yet"
+             STOP: job submit can only be simulated so far"
                 .to_owned(),
         ),
     ];
@@ -596,6 +606,263 @@ fn job_submit_is_refused_before_any_connection_without_rfc_or_with_run_off() {
         assert_eq!(fake.counts[3], 0, "{args:?}");
     }
     assert!(!plan.exists());
+}
+
+#[test]
+fn job_submit_simulate_writes_the_plan_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.to_str().unwrap();
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        None,
+    );
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--param",
+            "p_a=1",
+            "--plan",
+            plan_arg,
+            "--simulate",
+            "--conn",
+            "WRITEPLAN_100",
+        ],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(
+        exit.stdout,
+        format!(
+            "SIMULATED_OK job submit PROG ZTEST\nJOBNAME ZTEST\nHASH {SOURCE_HASH}\n\
+             CLIENT 100 (not productive)\nplan -> {}",
+            plan.display()
+        )
+    );
+    assert_eq!(
+        exit.stderr,
+        "W: a submit leaves the job, its spool request and an XMI log entry in SAP\n\
+         W: --param leaves a temporary variant in SAP"
+    );
+    assert_eq!(
+        JobPlan::load(&plan).unwrap(),
+        JobPlan {
+            version: 1,
+            conn: "WRITEPLAN_100".to_owned(),
+            client: "100".to_owned(),
+            backend: "rfc".to_owned(),
+            name: "ZTEST".to_owned(),
+            hash: SOURCE_HASH.to_owned(),
+            jobname: "ZTEST".to_owned(),
+            variant: None,
+            params: vec![("P_A".to_owned(), "1".to_owned())],
+        }
+    );
+    assert_eq!(fake.counts[3], 0);
+    let session = fake.rfc_sessions[0].borrow();
+    assert_eq!(session.closes, 1);
+    assert_eq!(session.calls.len(), 3);
+    assert_eq!(
+        String::from_utf8(session.calls[0].body.clone()).unwrap(),
+        "SELECT CCCATEGORY FROM T000 WHERE MANDT = '100'"
+    );
+    assert_eq!(session.calls[1].method, "GET");
+    assert_eq!(
+        session.calls[1].uri,
+        "/sap/bc/adt/programs/programs/ztest/source/main?version=active"
+    );
+    assert_eq!(
+        String::from_utf8(session.calls[2].body.clone()).unwrap(),
+        "SELECT SUBC FROM TRDIR WHERE NAME = 'ZTEST'"
+    );
+
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        None,
+    );
+    fake.close_failure = Some(TransportError::Protocol("gone".to_owned()));
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--simulate",
+            "--conn",
+            "DIRECT_100",
+        ],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(
+        exit.stdout,
+        format!(
+            "SIMULATED_OK job submit PROG ZTEST\nJOBNAME ZTEST\nHASH {SOURCE_HASH}\n\
+             CLIENT 100 (not productive)"
+        )
+    );
+    assert!(!exit.stdout.contains("plan ->"));
+    assert_eq!(
+        exit.stderr,
+        "W: a submit leaves the job, its spool request and an XMI log entry in SAP\n\
+         W: session close failed: protocol error: gone"
+    );
+    assert_eq!(fake.counts[3], 0);
+    assert_eq!(fake.rfc_sessions[0].borrow().closes, 1);
+
+    let missing = directory.path().join("missing");
+    let plan_path = missing.join("plan.json");
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        None,
+    );
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--simulate",
+            "--conn",
+            "DEV_100",
+        ],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert!(
+        exit.stderr
+            .starts_with("ERROR: plan file cannot be written"),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(fake.counts[3], 0);
+    assert_eq!(fake.rfc_sessions[0].borrow().closes, 1);
+}
+
+#[test]
+fn a_productive_client_or_a_report_that_cannot_run_writes_no_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan_arg = plan.to_str().unwrap();
+    let args = [
+        "job",
+        "submit",
+        "PROG",
+        "ZTEST",
+        "--simulate",
+        "--plan",
+        plan_arg,
+        "--conn",
+        "DEV_100",
+    ];
+    let close_note = "W: session close failed: protocol error: gone";
+    type Case = (
+        Vec<Reply>,
+        Option<TransportError>,
+        Option<TransportError>,
+        String,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            vec![client("P")],
+            None,
+            Some(TransportError::Protocol("gone".to_owned())),
+            format!(
+                "REJECTED: client 100 is productive (T000 CCCATEGORY P); nothing was sent\n\
+                 {close_note}"
+            ),
+        ),
+        (
+            vec![],
+            Some(TransportError::PreSendConnectivity("no route".to_owned())),
+            None,
+            "ERROR: pre-send connectivity failure: no route".to_owned(),
+        ),
+        (
+            vec![Ok(Response::text(500, ""))],
+            None,
+            None,
+            "REJECTED: cannot read the client role of 100 from T000 (HTTP 500); nothing was sent"
+                .to_owned(),
+        ),
+        (
+            vec![client("C"), Ok(Response::text(404, ""))],
+            None,
+            None,
+            "REJECTED: report ZTEST has no active version; activate it first".to_owned(),
+        ),
+        (
+            vec![client("C"), Ok(Response::text(500, ""))],
+            None,
+            None,
+            "REJECTED: the active source of report ZTEST cannot be read: HTTP 500".to_owned(),
+        ),
+        (
+            vec![client("C"), reply(SOURCE.to_owned()), trdir(None)],
+            None,
+            None,
+            "REJECTED: report ZTEST has no row in TRDIR".to_owned(),
+        ),
+        (
+            vec![client("C"), reply(SOURCE.to_owned()), trdir(Some("I"))],
+            None,
+            None,
+            "REJECTED: report ZTEST is not an executable program (SUBC=I); only type 1 runs"
+                .to_owned(),
+        ),
+        (
+            vec![
+                client("C"),
+                Err(TransportError::Protocol("bad reply".to_owned())),
+            ],
+            None,
+            None,
+            "ERROR: protocol error: bad reply".to_owned(),
+        ),
+    ];
+
+    for (replies, open_failure, close_failure, stderr) in cases {
+        let expects_session = open_failure.is_none();
+        let mut fake = Fake::new(Some(replies), None);
+        fake.open_failure = open_failure;
+        fake.close_failure = close_failure;
+        let exit = run_args(&args, &mut fake);
+
+        assert_eq!(exit.code, 1, "{stderr}");
+        assert_eq!(exit.stdout, "", "{stderr}");
+        assert_eq!(exit.stderr, stderr, "{stderr}");
+        assert!(!plan.exists(), "{stderr}");
+        assert_eq!(fake.counts[3], 0, "{stderr}");
+        assert_eq!(
+            fake.rfc_sessions.len(),
+            usize::from(expects_session),
+            "{stderr}"
+        );
+        for session in &fake.rfc_sessions {
+            assert_eq!(session.borrow().closes, 1, "{stderr}");
+        }
+    }
 }
 
 #[test]
