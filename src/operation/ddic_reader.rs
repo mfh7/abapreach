@@ -146,7 +146,7 @@ const TEXT_INPUTS: [&str; 4] = [
 const TEXT_OUTPUTS: [&str; 1] = [TEXTELEMENTS];
 
 /// The outcome of the text pool lookup: the program that holds the pool, a name or owner without
-/// one program, or a failed preview.
+/// one program, an inactive text pool, or a failed preview.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TextProgram {
     Program(String),
@@ -402,7 +402,8 @@ pub fn read_doma(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<Dd
 }
 
 /// The program that carries the text pool of `name`, found by the owner rule of the class read.
-/// The caller passes `name` upper case.
+/// A program whose text pool has an inactive version is unavailable. The caller passes `name`
+/// upper case.
 pub fn text_program(
     transport: &mut dyn SadtTransport,
     name: &str,
@@ -444,7 +445,7 @@ pub fn text_program(
         [] => {
             TextProgram::Unavailable("no program, class or function group of that name".to_owned())
         }
-        [Owner::Prog] => TextProgram::Program(name.to_owned()),
+        [Owner::Prog] => program_result(transport, name.to_owned()),
         [owner] => {
             let program = match owner {
                 Owner::Clas => format!("{name:=<30}CP"),
@@ -452,7 +453,7 @@ pub fn text_program(
                 Owner::Prog => unreachable!("the program owner returned above"),
             };
             match owner_row(transport, "TRDIR", "NAME", &program) {
-                Ok(true) => TextProgram::Program(program),
+                Ok(true) => program_result(transport, program),
                 Ok(false) => {
                     TextProgram::Unavailable("the program of the owner does not exist".to_owned())
                 }
@@ -482,6 +483,17 @@ fn push_owner(
     }
 }
 
+/// Answers `Program` unless the text pool of `program` has an inactive version.
+fn program_result(transport: &mut dyn SadtTransport, program: String) -> TextProgram {
+    let body =
+        format!("SELECT PROGNAME FROM REPOTEXT WHERE PROGNAME = '{program}' AND R3STATE = 'I'");
+    match preview_rows(transport, "REPOTEXT", &body) {
+        Ok(true) => TextProgram::Unavailable("the text pool has an inactive version".to_owned()),
+        Ok(false) => TextProgram::Program(program),
+        Err(result) => result,
+    }
+}
+
 /// Whether `entity` has a row for `name` in `column`. A rejection or validation failure is
 /// unavailable; every other failure is a failed read.
 fn owner_row(
@@ -491,7 +503,17 @@ fn owner_row(
     name: &str,
 ) -> Result<bool, TextProgram> {
     let body = format!("SELECT {column} FROM {entity} WHERE {column} = '{name}'");
-    let data = match fetch(transport, entity, &body, 1) {
+    preview_rows(transport, entity, &body)
+}
+
+/// Whether the preview of `entity` for `body` returns a row. A rejection or validation failure is
+/// unavailable; every other failure is a failed read.
+fn preview_rows(
+    transport: &mut dyn SadtTransport,
+    entity: &str,
+    body: &str,
+) -> Result<bool, TextProgram> {
+    let data = match fetch(transport, entity, body, 1) {
         Ok(data) => data,
         Err(ReadTableError::Rejected(message)) => return Err(TextProgram::Unavailable(message)),
         Err(ReadTableError::Failed {

@@ -991,6 +991,7 @@ fn the_program_of_a_text_pool_is_found_by_its_one_owner() {
         row_reply("NAME", Some("ZPROG")),
         row_reply("CLSNAME", None),
         row_reply("AREA", None),
+        row_reply("PROGNAME", None),
     ]);
     assert_eq!(
         text_program(&mut transport, "ZPROG", None),
@@ -1002,12 +1003,14 @@ fn the_program_of_a_text_pool_is_found_by_its_one_owner() {
             "SELECT NAME FROM TRDIR WHERE NAME = 'ZPROG'",
             "SELECT CLSNAME FROM SEOCLASS WHERE CLSNAME = 'ZPROG'",
             "SELECT AREA FROM TLIBG WHERE AREA = 'ZPROG'",
+            "SELECT PROGNAME FROM REPOTEXT WHERE PROGNAME = 'ZPROG' AND R3STATE = 'I'",
         ]
     );
 
     let mut transport = PreviewTransport::new(vec![
         row_reply("CLSNAME", Some("ZCL_DEMO")),
         row_reply("NAME", Some("ZCL_DEMO======================CP")),
+        row_reply("PROGNAME", None),
     ]);
     assert_eq!(
         text_program(&mut transport, "ZCL_DEMO", Some(Owner::Clas)),
@@ -1018,12 +1021,14 @@ fn the_program_of_a_text_pool_is_found_by_its_one_owner() {
         vec![
             "SELECT CLSNAME FROM SEOCLASS WHERE CLSNAME = 'ZCL_DEMO'",
             "SELECT NAME FROM TRDIR WHERE NAME = 'ZCL_DEMO======================CP'",
+            "SELECT PROGNAME FROM REPOTEXT WHERE PROGNAME = 'ZCL_DEMO======================CP' AND R3STATE = 'I'",
         ]
     );
 
     let mut transport = PreviewTransport::new(vec![
         row_reply("AREA", Some("/NS/GRP")),
         row_reply("NAME", Some("/NS/SAPLGRP")),
+        row_reply("PROGNAME", None),
     ]);
     assert_eq!(
         text_program(&mut transport, "/NS/GRP", Some(Owner::Fugr)),
@@ -1034,8 +1039,77 @@ fn the_program_of_a_text_pool_is_found_by_its_one_owner() {
         vec![
             "SELECT AREA FROM TLIBG WHERE AREA = '/NS/GRP'",
             "SELECT NAME FROM TRDIR WHERE NAME = '/NS/SAPLGRP'",
+            "SELECT PROGNAME FROM REPOTEXT WHERE PROGNAME = '/NS/SAPLGRP' AND R3STATE = 'I'",
         ]
     );
+}
+
+#[test]
+fn a_program_with_an_inactive_text_pool_has_no_text_program() {
+    let mut transport = PreviewTransport::new(vec![
+        row_reply("NAME", Some("ZPROG")),
+        row_reply("PROGNAME", Some("ZPROG")),
+    ]);
+    assert_eq!(
+        text_program(&mut transport, "ZPROG", Some(Owner::Prog)),
+        TextProgram::Unavailable("the text pool has an inactive version".to_owned())
+    );
+    assert_eq!(
+        transport.statements,
+        vec![
+            "SELECT NAME FROM TRDIR WHERE NAME = 'ZPROG'",
+            "SELECT PROGNAME FROM REPOTEXT WHERE PROGNAME = 'ZPROG' AND R3STATE = 'I'",
+        ]
+    );
+
+    let mut transport = PreviewTransport::new(vec![
+        row_reply("CLSNAME", Some("ZCL_DEMO")),
+        row_reply("NAME", Some("ZCL_DEMO======================CP")),
+        row_reply("PROGNAME", Some("ZCL_DEMO======================CP")),
+    ]);
+    assert_eq!(
+        text_program(&mut transport, "ZCL_DEMO", Some(Owner::Clas)),
+        TextProgram::Unavailable("the text pool has an inactive version".to_owned())
+    );
+    assert_eq!(
+        transport.statements,
+        vec![
+            "SELECT CLSNAME FROM SEOCLASS WHERE CLSNAME = 'ZCL_DEMO'",
+            "SELECT NAME FROM TRDIR WHERE NAME = 'ZCL_DEMO======================CP'",
+            "SELECT PROGNAME FROM REPOTEXT WHERE PROGNAME = 'ZCL_DEMO======================CP' AND R3STATE = 'I'",
+        ]
+    );
+}
+
+#[test]
+fn a_failed_inactive_pool_preview_says_whether_the_class_may_still_read() {
+    let mut transport = PreviewTransport::new(vec![
+        row_reply("NAME", Some("ZPROG")),
+        Ok(Response::text(403, "")),
+    ]);
+    let result = text_program(&mut transport, "ZPROG", Some(Owner::Prog));
+    let TextProgram::Unavailable(message) = result else {
+        panic!("the HTTP 403 preview is not unavailable");
+    };
+    assert!(message.contains("HTTP 403"), "{message}");
+    assert_eq!(transport.statements.len(), 2);
+
+    let mut transport = PreviewTransport::new(vec![
+        row_reply("NAME", Some("ZPROG")),
+        Ok(Response::text(401, "")),
+    ]);
+    let result = text_program(&mut transport, "ZPROG", Some(Owner::Prog));
+    assert!(
+        matches!(
+            result,
+            TextProgram::Failed {
+                failure: Failure::Authorization,
+                ..
+            }
+        ),
+        "the HTTP 401 preview is not an authorization failure: {result:?}"
+    );
+    assert_eq!(transport.statements.len(), 2);
 }
 
 #[test]
