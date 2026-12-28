@@ -471,7 +471,7 @@ pub enum Command {
         owner: Option<Owner>,
 
         /// `CLAS` and `PROG` rows only, one kind per command: removes the remains of a
-        /// half-deleted class or program
+        /// half-deleted class or program, including a program that has no object directory entry
         #[arg(long)]
         remains: bool,
 

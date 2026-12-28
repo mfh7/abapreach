@@ -22,9 +22,10 @@ use crate::operation::deploy::{
 };
 use crate::operation::include::{ProgTarget, ResolveError, locate_properties};
 use crate::operation::read::resolve_group;
+use crate::operation::read_table::{ReadTableError, fetch};
 use crate::operation::runner_evidence::{
     Includes, class_row, directory_row, interface_directory_row, interface_pool_includes,
-    program_source_rows, runner_class_includes,
+    program_source_rows, program_transaction, program_type, runner_class_includes,
 };
 use crate::operation::transport_request::check_open_request;
 use crate::transport::{Request, Response, SadtTransport, TransportError};
@@ -610,6 +611,36 @@ impl<'a> AdtDelete<'a> {
     }
 }
 
+/// Whether `TADIR` holds any row of the program `name`, from the local one-column read. `false`
+/// is a reply that names `OBJ_NAME` and has no row; `Err` starts with `TADIR`.
+fn program_directory_entry(transport: &mut dyn SadtTransport, name: &str) -> Result<bool, String> {
+    let name = name.to_ascii_uppercase();
+    let body = format!(
+        "SELECT OBJ_NAME FROM TADIR WHERE PGMID = 'R3TR' AND OBJECT = 'PROG' AND OBJ_NAME = '{name}'"
+    );
+    let data = fetch(transport, "TADIR", &body, 1).map_err(|error| match error {
+        ReadTableError::Rejected(message) | ReadTableError::Failed { message, .. } => {
+            format!("TADIR {message}")
+        }
+    })?;
+    let Some(column) = data.columns.iter().position(|column| column == "OBJ_NAME") else {
+        return Err("TADIR answered without the expected columns".to_owned());
+    };
+    for row in &data.rows {
+        let found = row.get(column).map_or("", String::as_str).trim();
+
+        if found.is_empty() {
+            return Err("TADIR answered without the object name".to_owned());
+        }
+
+        if !found.eq_ignore_ascii_case(&name) {
+            return Err("TADIR returned a different object".to_owned());
+        }
+    }
+
+    Ok(!data.rows.is_empty())
+}
+
 impl DeleteBackend for AdtDelete<'_> {
     /// What is left of a half-deleted class, program or interface: the reads that the object `GET`
     /// can no longer answer for. Best effort, one after the other on the session of the batch;
@@ -700,6 +731,24 @@ impl DeleteBackend for AdtDelete<'_> {
 
                 if !directory {
                     return Ok(None);
+                }
+
+                return Err(NO_PACKAGE.to_owned());
+            }
+            Err(reason) if kind == DeleteKind::Prog && reason == NO_PACKAGE => {
+                let program_type = program_type(self.active(), name)
+                    .map_err(|reason| format!("{NO_PACKAGE}; {reason}"))?;
+                let transaction = program_transaction(self.active(), name)
+                    .map_err(|reason| format!("{NO_PACKAGE}; {reason}"))?;
+                let directory = program_directory_entry(self.active(), name)
+                    .map_err(|reason| format!("{NO_PACKAGE}; {reason}"))?;
+
+                if !directory && program_type.as_deref() == Some("1") && transaction.is_none() {
+                    let name = name.to_ascii_uppercase();
+
+                    return Err(format!(
+                        "{NO_PACKAGE}; the program has no object directory entry; next step: delete PROG:{name} --remains"
+                    ));
                 }
 
                 return Err(NO_PACKAGE.to_owned());

@@ -358,6 +358,106 @@ fn an_absent_object_is_none_and_an_unreadable_one_is_an_error() {
 }
 
 #[test]
+fn a_program_without_a_directory_entry_points_to_delete_remains() {
+    let main = Fake::default()
+        .get(PROG, 200, &metadata("", "OWNER"))
+        .post(TRDIR_ONE, 200, &trdir_row("ZPROG", "1"))
+        .post(TSTC_ONE, 200, &tstc_empty())
+        .post(TADIR_ONE, 200, &empty_preview("OBJ_NAME"));
+    let (result, calls, _) = with_backend(main, vec![], |backend| {
+        backend.inspect(DeleteKind::Prog, "ZPROG")
+    });
+    let error = result.expect_err("no directory entry is rejected with the hint");
+
+    assert!(error.starts_with("package is unknown;"), "{error}");
+    assert!(
+        error.contains("the program has no object directory entry"),
+        "{error}"
+    );
+    assert!(error.contains("delete PROG:ZPROG --remains"), "{error}");
+    assert_eq!(
+        uris(&calls),
+        [
+            format!("GET {PROG}"),
+            format!("POST {TRDIR_ONE}"),
+            format!("POST {TSTC_ONE}"),
+            format!("POST {TADIR_ONE}")
+        ]
+    );
+    assert_eq!(
+        preview_body(&calls, "TADIR"),
+        "SELECT OBJ_NAME FROM TADIR WHERE PGMID = 'R3TR' AND OBJECT = 'PROG' AND OBJ_NAME = 'ZPROG'"
+    );
+}
+
+#[test]
+fn a_packageless_program_of_another_shape_keeps_the_bare_answer() {
+    let package_less = || Fake::default().get(PROG, 200, &metadata("", "OWNER"));
+    let subtype = package_less()
+        .post(TRDIR_ONE, 200, &trdir_row("ZPROG", "M"))
+        .post(TSTC_ONE, 200, &tstc_empty())
+        .post(TADIR_ONE, 200, &empty_preview("OBJ_NAME"));
+    let transaction = package_less()
+        .post(TRDIR_ONE, 200, &trdir_row("ZPROG", "1"))
+        .post(TSTC_ONE, 200, &tstc_row("ZTRAN", "ZPROG"))
+        .post(TADIR_ONE, 200, &empty_preview("OBJ_NAME"));
+    let flagged = package_less()
+        .post(TRDIR_ONE, 200, &trdir_row("ZPROG", "1"))
+        .post(TSTC_ONE, 200, &tstc_empty())
+        .post(
+            TADIR_ONE,
+            200,
+            &common::preview(&[("OBJ_NAME", &[Some("ZPROG")]), ("DELFLAG", &[Some("X")])]),
+        );
+
+    for (label, main) in [
+        ("SUBC M", subtype),
+        ("a transaction", transaction),
+        ("a DELFLAG = X row", flagged),
+    ] {
+        let (result, _, _) = with_backend(main, vec![], |backend| {
+            backend.inspect(DeleteKind::Prog, "ZPROG")
+        });
+
+        assert_eq!(result, Err("package is unknown".to_owned()), "{label}");
+    }
+}
+
+#[test]
+fn a_packageless_program_whose_read_fails_gets_no_hint() {
+    let package_less = || {
+        Fake::default()
+            .get(PROG, 200, &metadata("", "OWNER"))
+            .post(TRDIR_ONE, 200, &trdir_row("ZPROG", "1"))
+            .post(TSTC_ONE, 200, &tstc_empty())
+    };
+    let no_column = package_less().post(TADIR_ONE, 200, &empty_preview("DELFLAG"));
+    let mixed = package_less().post(
+        TADIR_ONE,
+        200,
+        &common::preview(&[("OBJ_NAME", &[Some("ZPROG"), Some("ZOTHER")])]),
+    );
+    let error = package_less().post(TADIR_ONE, 500, "<exc/>");
+
+    for (label, main) in [
+        ("a reply without OBJ_NAME", no_column),
+        ("a row of another object beside ZPROG", mixed),
+        ("a SAP error", error),
+    ] {
+        let (result, _, _) = with_backend(main, vec![], |backend| {
+            backend.inspect(DeleteKind::Prog, "ZPROG")
+        });
+        let error = result.expect_err("a failed read is not a missing directory entry");
+
+        assert!(
+            error.starts_with("package is unknown; TADIR"),
+            "{label}: {error}"
+        );
+        assert!(!error.contains("--remains"), "{label}: {error}");
+    }
+}
+
+#[test]
 fn an_object_without_an_active_source_is_no_active() {
     let main = Fake::default()
         .get(PROG, 200, &metadata("$TMP", "OWNER"))
@@ -2184,8 +2284,22 @@ fn a_new_session_that_cannot_be_opened_stops_the_batch_after_the_row() {
 }
 
 const TADIR_ONE: &str = "/sap/bc/adt/datapreview/ddic?rowNumber=1&ddicEntityName=TADIR";
+const TRDIR_ONE: &str = "/sap/bc/adt/datapreview/ddic?rowNumber=1&ddicEntityName=TRDIR";
+const TSTC_ONE: &str = "/sap/bc/adt/datapreview/ddic?rowNumber=1&ddicEntityName=TSTC";
 const REPOSRC_ONE: &str = "/sap/bc/adt/datapreview/ddic?rowNumber=1&ddicEntityName=REPOSRC";
 const REPOSRC_LIMIT: &str = "/sap/bc/adt/datapreview/ddic?rowNumber=100&ddicEntityName=REPOSRC";
+
+fn trdir_row(name: &str, subc: &str) -> String {
+    common::preview(&[("NAME", &[Some(name)]), ("SUBC", &[Some(subc)])])
+}
+
+fn tstc_row(code: &str, program: &str) -> String {
+    common::preview(&[("TCODE", &[Some(code)]), ("PGMNA", &[Some(program)])])
+}
+
+fn tstc_empty() -> String {
+    common::preview(&[("TCODE", &[]), ("PGMNA", &[])])
+}
 
 fn tadir_row(object: &str, name: &str) -> String {
     common::preview(&[
