@@ -7360,7 +7360,7 @@ fn msag_delete_execute_refuses_a_class_that_is_not_local() {
     for (live, lock) in [
         (&other, lock_reply("hl", true, "")),
         (&local, lock_reply("hn", false, "")),
-        (&local, lock_reply("hr", true, TR)),
+        (&local, lock_reply("h11", true, TR)),
     ] {
         let (report, calls) = local_run(live, lock, vec![ok("")], vec![], false);
         msag_delete_rejected(&report, "delete of a message class is not available yet");
@@ -8103,13 +8103,12 @@ fn msag_mcp_delete_token_pins_the_rfc_backend_after_the_switch() {
     let live_one = delete_named_class_reply("ZMSG", "$TMP", author, "EN", &msg("001", "First"));
     let live_two = delete_named_class_reply("ZLOG", "$TMP", author, "EN", &msg("001", "First"));
     let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
-    for live in [&live_one, &live_two] {
-        rig.adt_replies_stateful(vec![ok(live)], Some(false));
-        let mut master = vec![ok(live)];
-        master.extend(statement("DOKIL", delete_dokil_rows(&[])));
-        rig.rfc_replies(master);
-        rig.rfc_replies(vec![ok(live), delete_usage_reply()]);
-    }
+    rig.adt_replies_stateful(vec![ok(&live_one)], Some(false));
+    let mut master = vec![ok(&live_one)];
+    master.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    rig.rfc_replies(master);
+    rig.rfc_replies(vec![ok(&live_one), delete_usage_reply()]);
+    msag_delete_reads(&mut rig, &live_two, true);
     for live in [&live_one, &live_two] {
         rig.rfc(ok(live));
         let mut master = vec![ok(live)];
@@ -8143,27 +8142,42 @@ fn msag_mcp_delete_token_pins_the_rfc_backend_after_the_switch() {
     assert!(forms[0].contains(", backend rfc"), "{}", forms[0]);
     assert!(forms[0].contains("MSAG:ZLOG"), "{}", forms[0]);
     let adt = rig.fake.log.adt.borrow();
-    assert_eq!(adt.len(), 2);
-    assert!(adt.iter().all(|language| language.is_none()), "{adt:?}");
+    assert_eq!(adt.len(), 5);
+    assert_eq!(
+        adt.iter().filter(|language| language.is_none()).count(),
+        3,
+        "{adt:?}"
+    );
+    assert_eq!(
+        adt.iter()
+            .filter(|language| language.as_deref() == Some("EN"))
+            .count(),
+        2,
+        "{adt:?}"
+    );
     let calls = logged(&rig);
     assert_eq!(
         calls.iter().filter(|call| call.method == "DELETE").count(),
         2
     );
-    assert_eq!(rig.fake.log.rfc.borrow().len(), 12);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 10);
 }
 
 #[test]
 fn msag_mcp_delete_gives_no_token_when_no_backend_can_delete() {
-    let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
+    let author = "DEVUSER";
+    let live_one = delete_named_class_reply("ZMSG", "$TMP", author, "EN", &msg("001", "First"));
+    let live_two = delete_named_class_reply("ZLOG", "$TMP", author, "EN", &msg("001", "First"));
     let mut rig = make_rig_rfc(r#"{"mcp_write":"token"}"#, false);
-    stateless_adt_reads(&mut rig, &live, true);
+    stateless_adt_reads(&mut rig, &live_one, true);
+    msag_delete_reads(&mut rig, &live_two, true);
     let result = rig.write(
         "abap_delete_simulate",
-        json!({"conn": "DEV_100", "objects": ["MSAG:ZMSG"]}),
+        json!({"conn": "DEV_100", "objects": ["MSAG:zmsg", "MSAG:zlog"]}),
     );
     assert!(!result.is_error, "{}", result.text);
     assert_eq!(result.structured["objects"][0]["status"], "SIMULATED_OK");
+    assert_eq!(result.structured["objects"][1]["status"], "SIMULATED_OK");
     assert!(result.text.contains(NOTE_DELETE_NO_RFC), "{}", result.text);
     assert!(
         result.structured.get("plan_token").is_none(),
