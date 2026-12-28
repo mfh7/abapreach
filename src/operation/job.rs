@@ -1,7 +1,8 @@
 //! Opens and submits a background job through the XBP function modules. `open_job` returns the
 //! `JOBCOUNT` and leaves the XMI session open for the caller; a failed open sends
-//! `BAPI_XMI_LOGOFF` when the logon succeeded and no transport error happened. `submit` adds one
-//! ABAP step, closes the job and starts it as soon as possible.
+//! `BAPI_XMI_LOGOFF` when the logon succeeded and no transport error happened. `submit` reads the
+//! selection screen when it has parameters, refuses an unknown name and takes each `KIND` from
+//! that read, then adds one ABAP step, closes the job and starts it as soon as possible.
 
 use crate::app::{Exit, Factories, append_note, end_session, stop};
 use crate::backend::BackendKind;
@@ -15,11 +16,14 @@ use crate::operation::run_plan::{
 };
 use crate::operation::run_runner::subc_query;
 use crate::policy::RunPolicy;
+use crate::transport::TransportError;
 use crate::transport::rfc::{FunctionApi, TypedCall, TypedValue};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+const SELECTIONS: &str = "RS_SELECTIONS_DESCRIPTION_RFC";
+const FIELD_INFO: &str = "FIELD_INFO";
 const LOGON: &str = "BAPI_XMI_LOGON";
 const JOB_OPEN: &str = "BAPI_XBP_JOB_OPEN";
 const JOB_ADD_STEP: &str = "BAPI_XBP_JOB_ADD_ABAP_STEP";
@@ -546,9 +550,94 @@ fn partial_not_started(
     finished(api, exit, variant_note, logoff_needed)
 }
 
+/// Reads the selection screen of the report for the parameters of `step` and returns one `KIND`
+/// per parameter, in order; a blank `KIND` is `P`. A name the screen does not list, a screen that
+/// has no selections and a screen that cannot be read return an exit before any XMI or XBP call.
+pub(crate) fn selection_kinds(
+    api: &mut dyn FunctionApi,
+    step: &JobStep,
+) -> Result<Vec<String>, Exit> {
+    let call = TypedCall {
+        function: SELECTIONS.to_owned(),
+        inputs: vec![input("REPORT", &step.program), input("DEFAULT_VALUES", " ")],
+        outputs: vec![FIELD_INFO.to_owned(), RETURN.to_owned()],
+    };
+    let reply = match api.call_function_typed(&call) {
+        Ok(reply) => reply,
+        Err(error) if is_no_selections(&error) => {
+            let name = step
+                .params
+                .first()
+                .map(|(name, _)| name.as_str())
+                .unwrap_or_default();
+            return Err(not_on_screen(step, name));
+        }
+        Err(_) => return Err(cannot_read(step)),
+    };
+    if !matches!(returned(SELECTIONS, &reply.outputs), Reply::Pass) {
+        return Err(cannot_read(step));
+    }
+    let Some(TypedValue::Table(rows)) = field(&reply.outputs, FIELD_INFO) else {
+        return Err(cannot_read(step));
+    };
+    let mut kinds = Vec::with_capacity(step.params.len());
+    for (name, _) in &step.params {
+        let wanted = name.trim_end_matches(' ').to_uppercase();
+        let row = rows.iter().find(|row| {
+            field_text(row, "NAME")
+                .map(|known| known.trim_end_matches(' ').to_uppercase() == wanted)
+                .unwrap_or(false)
+        });
+        let Some(row) = row else {
+            return Err(not_on_screen(step, name));
+        };
+        let kind = field_text(row, "KIND")
+            .map(|kind| kind.trim_end_matches(' '))
+            .filter(|kind| !kind.is_empty())
+            .unwrap_or("P");
+        kinds.push(kind.to_owned());
+    }
+    Ok(kinds)
+}
+
+/// Matches the variant, not the rendered text: a message that holds `authori` turns the ABAP
+/// exception into `Authorization`, and both variants carry the key first.
+fn is_no_selections(error: &TransportError) -> bool {
+    match error {
+        TransportError::Sent(inner) => is_no_selections(inner),
+        TransportError::Protocol(text) | TransportError::Authorization(text) => text
+            .strip_prefix("RfcInvoke [")
+            .and_then(|rest| rest.split_once("]:"))
+            .is_some_and(|(key, _)| key == "NO_SELECTIONS"),
+        _ => false,
+    }
+}
+
+fn not_on_screen(step: &JobStep, name: &str) -> Exit {
+    rejected_exit(&format!(
+        "parameter {} is not on the selection screen of report {}",
+        name, step.program
+    ))
+}
+
+fn cannot_read(step: &JobStep) -> Exit {
+    rejected_exit(&format!(
+        "the selection screen of report {} cannot be read",
+        step.program
+    ))
+}
+
 /// Adds one ABAP step to the job `step.jobname`, closes the job and starts it as soon as possible,
 /// then logs off. A job already opened stays in SAP on any failure after `open_job`.
 pub fn submit(api: &mut dyn FunctionApi, user: &str, step: &JobStep) -> Exit {
+    let kinds = if step.params.is_empty() {
+        Vec::new()
+    } else {
+        match selection_kinds(api, step) {
+            Ok(kinds) => kinds,
+            Err(exit) => return exit,
+        }
+    };
     let user = user.to_uppercase();
     let count = match open_job(api, &user, &step.jobname) {
         Ok(count) => count,
@@ -567,10 +656,11 @@ pub fn submit(api: &mut dyn FunctionApi, user: &str, step: &JobStep) -> Exit {
         let rows = step
             .params
             .iter()
-            .map(|(name, value)| {
+            .zip(kinds)
+            .map(|((name, value), kind)| {
                 vec![
                     input("SELNAME", name),
-                    input("KIND", "P"),
+                    input("KIND", &kind),
                     input("SIGN", "I"),
                     input("OPTION", "EQ"),
                     input("LOW", value),

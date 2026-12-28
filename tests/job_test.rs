@@ -77,6 +77,29 @@ fn refusal() -> (String, TypedValue) {
     )
 }
 
+fn screen_row(name: &str, kind: &str) -> Vec<(String, TypedValue)> {
+    vec![text("NAME", name), text("KIND", kind)]
+}
+
+fn screen_ok(rows: Vec<Vec<(String, TypedValue)>>) -> Result<TypedResult, TransportError> {
+    ok(vec![
+        ("FIELD_INFO".to_owned(), TypedValue::Table(rows)),
+        ("RETURN".to_owned(), return_structure("S", "", "000", "")),
+    ])
+}
+
+fn step_with(params: &[(&str, &str)]) -> JobStep {
+    JobStep {
+        program: "ZREPORT".to_owned(),
+        jobname: "ZJOB".to_owned(),
+        variant: None,
+        params: params
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+    }
+}
+
 #[test]
 fn open_job_sends_the_logon_and_the_open_once() {
     let mut api = FakeApi::new(vec![
@@ -224,8 +247,125 @@ fn an_open_reply_that_cannot_be_read_is_not_a_lost_reply() {
 }
 
 #[test]
+fn a_param_takes_its_kind_from_the_selection_screen() {
+    let mut api = FakeApi::new(vec![
+        screen_ok(vec![
+            screen_row("p_date      ", " "),
+            screen_row("S_BUKRS", "S"),
+        ]),
+        logon_ok(),
+        ok(vec![
+            text("JOBCOUNT", "12345678"),
+            ("RETURN".to_owned(), return_structure("S", "", "000", "")),
+        ]),
+        ok(vec![
+            text("STEP_NUMBER", "1"),
+            text("TEMP_VARIANT", "TMPVAR1"),
+            ("RETURN".to_owned(), return_structure("S", "", "000", "")),
+        ]),
+        logon_ok(),
+        logon_ok(),
+        logoff_ok(),
+    ]);
+    let step = step_with(&[("P_DATE", "20260101"), ("S_BUKRS", "1000")]);
+
+    let exit = submit(&mut api, "sapuser", &step);
+
+    assert_eq!(exit.code, 0);
+    assert_eq!(api.calls.len(), 7);
+    assert_eq!(api.calls[0].function, "RS_SELECTIONS_DESCRIPTION_RFC");
+    assert_eq!(
+        api.calls[3].inputs[4],
+        (
+            "SELINFO".to_owned(),
+            TypedValue::Table(vec![
+                vec![
+                    text("SELNAME", "P_DATE"),
+                    text("KIND", "P"),
+                    text("SIGN", "I"),
+                    text("OPTION", "EQ"),
+                    text("LOW", "20260101"),
+                ],
+                vec![
+                    text("SELNAME", "S_BUKRS"),
+                    text("KIND", "S"),
+                    text("SIGN", "I"),
+                    text("OPTION", "EQ"),
+                    text("LOW", "1000"),
+                ],
+            ]),
+        )
+    );
+}
+
+#[test]
+fn an_unknown_name_or_a_screen_that_cannot_be_read_opens_nothing() {
+    let not_on_screen = |name: &str| {
+        format!("REJECTED: parameter {name} is not on the selection screen of report ZREPORT")
+    };
+    let cannot_read = "REJECTED: the selection screen of report ZREPORT cannot be read";
+    let cases = vec![
+        (
+            screen_ok(vec![screen_row("P_DATE", "P")]),
+            step_with(&[("P_TYPO", "1")]),
+            not_on_screen("P_TYPO"),
+        ),
+        (
+            Err(TransportError::Protocol(
+                "RfcInvoke [NO_SELECTIONS]: abap exception (RFC code 5)".to_owned(),
+            )
+            .after_send()),
+            step_with(&[("P_DATE", "1"), ("P_USER", "2")]),
+            not_on_screen("P_DATE"),
+        ),
+        (
+            Err(TransportError::Authorization(
+                "RfcInvoke [NO_SELECTIONS]: no authorization (RFC code 5)".to_owned(),
+            )
+            .after_send()),
+            step_with(&[("P_DATE", "1")]),
+            not_on_screen("P_DATE"),
+        ),
+        (
+            Err(TransportError::Protocol(
+                "RfcInvoke [REPORT_NOT_EXISTENT]: report not found; [NO_SELECTIONS] in the message (RFC code 5)"
+                    .to_owned(),
+            )
+            .after_send()),
+            step_with(&[("P_DATE", "1")]),
+            cannot_read.to_owned(),
+        ),
+        (
+            ok(vec![
+                (
+                    "FIELD_INFO".to_owned(),
+                    TypedValue::Table(vec![screen_row("P_DATE", "P")]),
+                ),
+                (
+                    "RETURN".to_owned(),
+                    return_structure("E", "ZBAPI", "001", "screen refused"),
+                ),
+            ]),
+            step_with(&[("P_DATE", "1")]),
+            cannot_read.to_owned(),
+        ),
+    ];
+
+    for (reply, step, expected) in cases {
+        let mut api = FakeApi::new(vec![reply]);
+        let exit = submit(&mut api, "sapuser", &step);
+        assert_eq!(exit.code, 1);
+        assert_eq!(exit.stdout, "");
+        assert_eq!(exit.stderr, expected);
+        assert_eq!(api.calls.len(), 1);
+        assert_eq!(api.calls[0].function, "RS_SELECTIONS_DESCRIPTION_RFC");
+    }
+}
+
+#[test]
 fn a_submit_sends_the_six_calls_once_with_the_step_arguments() {
     let mut api = FakeApi::new(vec![
+        screen_ok(vec![screen_row("P_DATE", "P"), screen_row("P_USER", "P")]),
         logon_ok(),
         ok(vec![
             text("JOBCOUNT", "12345678"),
@@ -266,6 +406,7 @@ fn a_submit_sends_the_six_calls_once_with_the_step_arguments() {
     assert_eq!(
         functions,
         vec![
+            "RS_SELECTIONS_DESCRIPTION_RFC",
             "BAPI_XMI_LOGON",
             "BAPI_XBP_JOB_OPEN",
             "BAPI_XBP_JOB_ADD_ABAP_STEP",
@@ -275,14 +416,22 @@ fn a_submit_sends_the_six_calls_once_with_the_step_arguments() {
         ]
     );
     assert_eq!(
-        api.calls[1].inputs,
+        api.calls[0],
+        TypedCall {
+            function: "RS_SELECTIONS_DESCRIPTION_RFC".to_owned(),
+            inputs: vec![text("REPORT", "ZREPORT"), text("DEFAULT_VALUES", " ")],
+            outputs: vec!["FIELD_INFO".to_owned(), "RETURN".to_owned()],
+        }
+    );
+    assert_eq!(
+        api.calls[2].inputs,
         vec![
             text("JOBNAME", "ZJOB"),
             text("EXTERNAL_USER_NAME", "SAPUSER")
         ]
     );
     assert_eq!(
-        api.calls[2].inputs,
+        api.calls[3].inputs,
         vec![
             text("JOBNAME", "ZJOB"),
             text("JOBCOUNT", "12345678"),
@@ -311,7 +460,7 @@ fn a_submit_sends_the_six_calls_once_with_the_step_arguments() {
         ]
     );
     assert_eq!(
-        api.calls[2].outputs,
+        api.calls[3].outputs,
         vec![
             "STEP_NUMBER".to_owned(),
             "TEMP_VARIANT".to_owned(),
@@ -319,16 +468,16 @@ fn a_submit_sends_the_six_calls_once_with_the_step_arguments() {
         ]
     );
     assert_eq!(
-        api.calls[3].inputs,
+        api.calls[4].inputs,
         vec![
             text("JOBNAME", "ZJOB"),
             text("JOBCOUNT", "12345678"),
             text("EXTERNAL_USER_NAME", "SAPUSER"),
         ]
     );
-    assert_eq!(api.calls[3].outputs, vec!["RETURN".to_owned()]);
+    assert_eq!(api.calls[4].outputs, vec!["RETURN".to_owned()]);
     assert_eq!(
-        api.calls[4].inputs,
+        api.calls[5].inputs,
         vec![
             text("JOBNAME", "ZJOB"),
             text("JOBCOUNT", "12345678"),
@@ -336,14 +485,15 @@ fn a_submit_sends_the_six_calls_once_with_the_step_arguments() {
             text("TARGET_SERVER", ""),
         ]
     );
-    assert_eq!(api.calls[4].outputs, vec!["RETURN".to_owned()]);
-    assert_eq!(api.calls[5].function, "BAPI_XMI_LOGOFF");
-    assert_eq!(api.calls[5].inputs, vec![text("INTERFACE", "XBP")]);
+    assert_eq!(api.calls[5].outputs, vec!["RETURN".to_owned()]);
+    assert_eq!(api.calls[6].function, "BAPI_XMI_LOGOFF");
+    assert_eq!(api.calls[6].inputs, vec![text("INTERFACE", "XBP")]);
 }
 
 #[test]
 fn a_return_of_type_e_after_open_names_the_job_and_logs_off() {
     let mut api = FakeApi::new(vec![
+        screen_ok(vec![screen_row("P_DATE", "P")]),
         logon_ok(),
         ok(vec![
             text("JOBCOUNT", "12345678"),
@@ -359,12 +509,7 @@ fn a_return_of_type_e_after_open_names_the_job_and_logs_off() {
         ]),
         logoff_ok(),
     ]);
-    let step = JobStep {
-        program: "ZREPORT".to_owned(),
-        jobname: "ZJOB".to_owned(),
-        variant: None,
-        params: vec![("P_DATE".to_owned(), "20260101".to_owned())],
-    };
+    let step = step_with(&[("P_DATE", "20260101")]);
 
     let exit = submit(&mut api, "sapuser", &step);
 
@@ -382,6 +527,7 @@ fn a_return_of_type_e_after_open_names_the_job_and_logs_off() {
     assert_eq!(
         functions,
         vec![
+            "RS_SELECTIONS_DESCRIPTION_RFC",
             "BAPI_XMI_LOGON",
             "BAPI_XBP_JOB_OPEN",
             "BAPI_XBP_JOB_ADD_ABAP_STEP",
