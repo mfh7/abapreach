@@ -24,9 +24,13 @@ pub struct Cli {
 pub enum Command {
     /// Reads one object (source, XML or text pool) into a file
     #[command(
-        after_help = "DTEL, DOMA, TABL, TTYP and TEXT are read through a temporary class that \
-                      the command creates in $TMP and deletes again. TRAN is read by data \
-                      preview and uses the class only when the preview is refused."
+        after_help = "TEXT is read through a temporary class that the command creates in $TMP \
+                      and deletes again. DTEL, DOMA, TABL and TTYP are read over RFC without it \
+                      when the connection has RFC, --backend is not adt and the reader is \
+                      available. They use that class when the connection has no RFC, --backend is \
+                      adt or the reader is unavailable, unless --no-write or write: off refuses \
+                      it. A refused RFC logon ends the read. TRAN is read by data preview and \
+                      uses the class only when the preview is refused."
     )]
     Read {
         #[arg(value_parser = read_type::<ObjectKind>())]
@@ -71,7 +75,9 @@ pub enum Command {
         conn: String,
 
         /// Refuses a read that would create an object in SAP (DTEL, DOMA, TABL, TTYP, TRAN, TEXT
-        /// and extension types); TRAN only when its data preview is refused
+        /// and extension types); DTEL, DOMA, TABL and TTYP only when the connection has no RFC,
+        /// --backend is adt or the RFC reader is unavailable, TRAN only when its data preview is
+        /// refused
         #[arg(long)]
         no_write: bool,
     },

@@ -30,7 +30,7 @@ use abapreach::hash::source_hash;
 use abapreach::mcp::{ToolHandler, ToolResult};
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{McpTools, TokenGate};
-use abapreach::operation::ddic_reader::{read_doma, read_tabl};
+use abapreach::operation::ddic_reader::{read_doma, read_dtel, read_tabl, read_ttyp};
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::payload::Kind;
 use abapreach::operation::read_ddic::{RunnerRead, RunnerReader};
@@ -60,6 +60,8 @@ const PREFLIGHT: &str =
     "RUNNER: preflight T000 CCCATEGORY=C CCCORACTIV=1 CCNOCLIIND=- TRNSPACE /0CUST/ EDITFLAG=X";
 const DOMA_FUNCTION: &str = "DD_DOMA_GET";
 const TABL_FUNCTION: &str = "RS_ABAP_GET_DDIF_TABL_E";
+const DTEL_FUNCTION: &str = "SRTT_GET_REMOTE_DTEL_DEF";
+const TTYP_FUNCTION: &str = "SCI_GET_TTYP";
 const SYSTEM_INFO_FUNCTION: &str = "RFC_SYSTEM_INFO";
 const SYSTEM_INFO_STRUCTURE: &str = "RFCSI_EXPORT";
 /// The text pool fixture of a program, its literal hash and the row debris the client rule cuts.
@@ -222,6 +224,7 @@ struct Trace {
 /// and minimal parts, and records the object name it was asked for and its drop.
 struct Stub {
     release: String,
+    masterlang: String,
     trace: Rc<Trace>,
 }
 
@@ -257,6 +260,48 @@ impl Stub {
                 ("P_DD08V_TAB", Tables, Table, &[]),
                 ("P_DD35V_TAB", Tables, Table, &[]),
                 ("P_DD36M_TAB", Tables, Table, &[]),
+            ],
+            DTEL_FUNCTION => &[
+                ("IV_DTEL_NAME", Import, Char, &[]),
+                ("ET_TADIR", Export, Structure, &["MASTERLANG"]),
+                (
+                    "EV_DD04V",
+                    Export,
+                    Structure,
+                    &[
+                        "ROLLNAME",
+                        "DDLANGUAGE",
+                        "DOMNAME",
+                        "DDTEXT",
+                        "DTELMASTER",
+                        "DATATYPE",
+                    ],
+                ),
+                ("EV_GOTSTATE", Export, Char, &[]),
+            ],
+            TTYP_FUNCTION => &[
+                ("NAME", Import, Char, &[]),
+                ("STATE", Import, Char, &[]),
+                ("LANGU", Import, Char, &[]),
+                ("DD42V_TAB", Tables, Table, &[]),
+                ("DD43V_TAB", Tables, Table, &[]),
+                (
+                    "DD40V_WA",
+                    Export,
+                    Structure,
+                    &[
+                        "TYPENAME",
+                        "DDLANGUAGE",
+                        "DATATYPE",
+                        "ROWTYPE",
+                        "ROWKIND",
+                        "ACCESSMODE",
+                        "KEYDEF",
+                        "KEYKIND",
+                        "DDTEXT",
+                    ],
+                ),
+                ("GOTSTATE", Export, Char, &[]),
             ],
             _ => return None,
         };
@@ -303,7 +348,19 @@ impl Stub {
                 AbapType::Structure => {
                     let mut fields = Vec::new();
                     for field in parameter.fields {
-                        let text = if field.name == "DOMA" { "A" } else { "" };
+                        let text = match field.name.as_str() {
+                            "DOMA" => "A",
+                            "MASTERLANG" => self.masterlang.as_str(),
+                            "DDLANGUAGE" | "DTELMASTER" => "E",
+                            "DDTEXT" => "Test definition",
+                            "DATATYPE" => "CHAR",
+                            "ROWTYPE" => "ZTABL",
+                            "ROWKIND" => "S",
+                            "ACCESSMODE" => "T",
+                            "KEYDEF" => "D",
+                            "KEYKIND" => "N",
+                            _ => "",
+                        };
                         fields.push((field.name, TypedValue::Text(text.to_owned())));
                     }
                     TypedValue::Structure(fields)
@@ -340,11 +397,12 @@ impl FunctionApi for Stub {
             let outputs = vec![(SYSTEM_INFO_STRUCTURE.to_owned(), info)];
             return Ok(TypedResult { outputs });
         }
-        if let Some((_, TypedValue::Text(name))) = call
-            .inputs
-            .iter()
-            .find(|(name, _)| name == "P_NAME" || name == "DOMAIN_NAME")
-        {
+        if let Some((_, TypedValue::Text(name))) = call.inputs.iter().find(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "P_NAME" | "DOMAIN_NAME" | "IV_DTEL_NAME" | "NAME"
+            )
+        }) {
             self.trace.asked.borrow_mut().push(name.clone());
         }
 
@@ -361,12 +419,15 @@ impl Drop for Stub {
 fn rfc_fixture(kind: Kind, name: &str) -> (Vec<String>, String) {
     let mut stub = Stub {
         release: "758".to_owned(),
+        masterlang: "E".to_owned(),
         trace: Rc::default(),
     };
     let read = match kind {
         Kind::Doma => read_doma,
         Kind::Tabl => read_tabl,
-        _ => unreachable!("only DOMA and TABL read over RFC"),
+        Kind::Dtel => read_dtel,
+        Kind::Ttyp => read_ttyp,
+        _ => unreachable!("only DTEL, DOMA, TABL and TTYP read over RFC"),
     };
     let source = read(&mut stub, name, "EN").expect("the stub reads");
 
@@ -436,6 +497,8 @@ struct Fake {
     ping: Option<Result<(), TransportError>>,
     /// The release the stub answers; `758` when unset.
     stub_release: Option<&'static str>,
+    /// The master language the stub answers in `ET_TADIR`; `E` when unset.
+    stub_masterlang: Option<&'static str>,
     /// The trace shared with the stub of `function_api`.
     trace: Rc<Trace>,
     /// Writes this file when an ADT session opens, as a file that appears during a preview.
@@ -494,6 +557,7 @@ impl Factories for Fake {
 
         Ok(Box::new(Stub {
             release: self.stub_release.unwrap_or("758").to_owned(),
+            masterlang: self.stub_masterlang.unwrap_or("E").to_owned(),
             trace: self.trace.clone(),
         }))
     }
@@ -589,6 +653,7 @@ struct Case {
     existing: Option<&'static str>,
     ping: Option<Result<(), TransportError>>,
     stub_release: Option<&'static str>,
+    stub_masterlang: Option<&'static str>,
     trace: Rc<Trace>,
     write_out_on_adt_open: Option<&'static str>,
 }
@@ -621,11 +686,17 @@ impl Done {
 
 impl Case {
     fn new(kind: &'static str, name: &'static str, script: Script) -> Self {
+        let extra = if matches!(kind, "DTEL" | "TTYP") {
+            vec!["--backend", "adt"]
+        } else {
+            Vec::new()
+        };
+
         Self {
             kind,
             name,
             conn: "DEV_100",
-            extra: Vec::new(),
+            extra,
             sap: sap(true, PRESENT),
             script,
             namespace: None,
@@ -634,6 +705,7 @@ impl Case {
             existing: None,
             ping: None,
             stub_release: None,
+            stub_masterlang: None,
             trace: Rc::default(),
             write_out_on_adt_open: None,
         }
@@ -667,6 +739,7 @@ impl Case {
             rfc_opens: 0,
             ping: self.ping,
             stub_release: self.stub_release,
+            stub_masterlang: self.stub_masterlang,
             trace: trace.clone(),
             write_out_on_adt_open: self
                 .write_out_on_adt_open
@@ -799,10 +872,18 @@ fn an_rfc_only_connection_reads_on_rfc_without_a_flag() {
     let mut case = Case::new(kind, name, fixture_reply(xml, hash));
 
     case.conn = "QAS_100";
+    case.extra.clear();
+    case.ping = Some(Err(TransportError::PreSendConnectivity(
+        "no RFC logon in this test".to_owned(),
+    )));
 
     let done = case.go();
+    let note = format!(
+        "NOTE: read {kind} over RFC is not available (the RFC logon failed); using the temporary class"
+    );
 
     assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert!(done.exit.stderr.contains(&note), "{}", done.exit.stderr);
     runner_line(&done.exit.stdout, "sadt");
     assert_eq!((done.adt_opens, done.rfc_opens > 0), (0, true));
 }
@@ -1162,6 +1243,93 @@ fn no_write_and_write_off_open_nothing_more_after_a_refused_logon() {
 }
 
 #[test]
+fn dtel_and_ttyp_reads_over_rfc_write_the_file_without_a_class() {
+    for (kind, typed, name, upper) in [
+        ("DTEL", Kind::Dtel, "zdtel", "ZDTEL"),
+        ("TTYP", Kind::Ttyp, "zttyp", "ZTTYP"),
+    ] {
+        let (rows, hash) = rfc_fixture(typed, upper);
+        let xml = format!("{}\n", rows.join("\n"));
+        let guards = [
+            ("no guard", "DEV_100", &[][..]),
+            ("--no-write", "DEV_100", &["--no-write"][..]),
+            ("write: off", "DEV_OFF_100", &[][..]),
+        ];
+
+        for (label, conn, extra) in guards {
+            let mut case = Case::new(kind, name, no_class());
+
+            case.conn = conn;
+            case.extra = extra.to_vec();
+            case.ping = Some(Ok(()));
+
+            let done = case.go();
+            let out = done.out.display();
+            let expected = format!("{} lines -> {}\npackage $TMP\nhash {hash}", rows.len(), out);
+
+            assert_eq!(done.exit.code, 0, "{kind} {label}: {}", done.exit.stderr);
+            assert_eq!(done.exit.stderr, "", "{kind} {label}");
+            assert_eq!(
+                done.trace.asked.borrow().as_slice(),
+                [upper],
+                "{kind} {label}"
+            );
+            assert_eq!(done.file().as_deref(), Some(xml.as_str()), "{kind} {label}");
+            assert_eq!(done.exit.stdout, expected, "{kind} {label}");
+            assert_eq!(
+                (done.creates(), done.sap.borrow().posts),
+                (0, 0),
+                "{kind} {label}"
+            );
+            assert_clean(&done);
+        }
+    }
+}
+
+#[test]
+fn a_dtel_of_another_master_language_reads_through_the_class_or_stops() {
+    let (kind, xml, name, hash) = FIXTURES[0];
+    let note = "NOTE: read DTEL over RFC is not available (the data element master language is \
+                not the connection language); using the temporary class";
+    let mut case = Case::new(kind, name, fixture_reply(xml, hash));
+
+    case.extra.clear();
+    case.ping = Some(Ok(()));
+    case.stub_masterlang = Some("D");
+
+    let done = case.go();
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert_eq!(done.exit.stderr, note);
+    assert_eq!(done.file().as_deref(), Some(xml));
+    runner_line(&done.exit.stdout, "http");
+    assert_eq!((done.creates(), done.sap.borrow().posts), (1, 1));
+    assert_clean(&done);
+
+    let mut guarded = Case::new(kind, name, no_class());
+
+    guarded.conn = "DEV_OFF_100";
+    guarded.extra.clear();
+    guarded.ping = Some(Ok(()));
+    guarded.stub_masterlang = Some("D");
+
+    let done = guarded.go();
+    let stopped = "STOP: read DTEL is refused for DEV_OFF_100 (policy write: off)";
+
+    assert_eq!(done.exit.code, 2, "{}", done.exit.stderr);
+    assert_eq!(done.exit.stderr, format!("{note}\n{stopped}"));
+    assert_eq!(done.exit.stdout, "");
+    assert!(done.file().is_none());
+    assert_eq!((done.creates(), done.sap.borrow().posts), (0, 0));
+    assert_eq!((done.adt_opens, done.rfc_opens), (0, 0));
+    assert_eq!(
+        &done.trace.events.borrow()[..],
+        ["ping", "function_api", "drop"]
+    );
+    assert_clean(&done);
+}
+
+#[test]
 fn a_pinned_adt_backend_or_no_rfc_reads_as_today() {
     let (kind, xml, name, hash) = FIXTURES[2];
 
@@ -1278,7 +1446,7 @@ fn a_read_with_no_write_is_refused_before_any_request() {
     for (kind, name) in [("DTEL", "ZD"), ("TEXT", "ZPROG")] {
         let directory = tempfile::tempdir().unwrap();
         let out = directory.path().join("out.xml");
-        let args = [
+        let mut args: Vec<String> = [
             "abapreach",
             "read",
             kind,
@@ -1290,6 +1458,11 @@ fn a_read_with_no_write_is_refused_before_any_request() {
         ]
         .map(str::to_owned)
         .to_vec();
+
+        if kind == "DTEL" {
+            args.extend(["--backend".to_owned(), "adt".to_owned()]);
+        }
+
         let exit = run(args, env_in(directory.path()), &mut NoTransport);
 
         assert_eq!(exit.code, 2, "{kind}: {}", exit.stderr);
@@ -1655,6 +1828,10 @@ fn an_adt_session_without_state_reads_over_rfc_when_nothing_is_pinned() {
     let mut case = Case::new(kind, name, fixture_reply(xml, hash));
 
     case.sap = sap(false, PRESENT);
+    case.extra.clear();
+    case.ping = Some(Err(TransportError::PreSendConnectivity(
+        "no RFC logon in this test".to_owned(),
+    )));
 
     let done = case.go();
 
@@ -1663,7 +1840,10 @@ fn an_adt_session_without_state_reads_over_rfc_when_nothing_is_pinned() {
     runner_line(&done.exit.stdout, "sadt");
     assert_eq!(
         done.exit.stderr,
-        "NOTE: ADT HTTP is stateless on this release; the RFC path is used"
+        format!(
+            "NOTE: read {kind} over RFC is not available (the RFC logon failed); using the \
+             temporary class\nNOTE: ADT HTTP is stateless on this release; the RFC path is used"
+        )
     );
     assert_clean(&done);
 }
@@ -1747,15 +1927,22 @@ fn a_connection_that_cannot_be_opened_falls_back_to_rfc_before_anything_is_writt
     let mut case = Case::new(kind, name, fixture_reply(xml, hash));
 
     case.adt_down = true;
+    case.extra.clear();
+    case.ping = Some(Err(TransportError::PreSendConnectivity(
+        "no RFC logon in this test".to_owned(),
+    )));
 
     let done = case.go();
 
     assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
     assert_eq!(done.file().as_deref(), Some(xml));
     runner_line(&done.exit.stdout, "sadt");
-    assert!(
-        done.exit.stderr.contains(
-            "NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT"
+    assert_eq!(
+        done.exit.stderr,
+        format!(
+            "NOTE: read {kind} over RFC is not available (the RFC logon failed); using the \
+             temporary class\nNOTE: pre-send connectivity failure: no route\nNOTE: ADT HTTP \
+             failed before anything was written; falling back to RFC SADT"
         ),
         "{}",
         done.exit.stderr
@@ -2083,6 +2270,7 @@ fn mcp_read(
         rfc_opens: 0,
         ping,
         stub_release: None,
+        stub_masterlang: None,
         trace: Rc::default(),
         write_out_on_adt_open: None,
     };
@@ -2098,6 +2286,26 @@ fn mcp_reads_doma_and_tabl_over_rfc_without_a_class() {
     for (kind, name) in [(Kind::Doma, "ZDOMA"), (Kind::Tabl, "ZTABL")] {
         let (rows, hash) = rfc_fixture(kind, name);
         for p in [MCP_OFF, MCP_WRITE_OFF, MCP_TOKEN] {
+            let (result, fake) = mcp_read(p, true, kind.token(), name, no_class(), Some(Ok(())));
+            let text = &result.text;
+            assert!(!result.is_error, "{p}: {text}");
+            assert_eq!(result.structured["status"], "ACTIVE");
+            assert_eq!(result.structured["source"], rows.join("\n"));
+            assert_eq!(result.structured["hash"], hash);
+            assert!(text.contains(&format!("{} lines", rows.len())), "{text}");
+            assert!(text.contains("package $TMP"), "{text}");
+            assert!(text.contains(&format!("hash {hash}")), "{text}");
+            assert!(!text.contains("RUNNER:") && result.structured.get("plan_token").is_none());
+            assert_eq!(fake.sap.borrow().posts + fake.sap.borrow().classes.len(), 0);
+        }
+    }
+}
+
+#[test]
+fn mcp_reads_dtel_and_ttyp_over_rfc_without_a_class() {
+    for (kind, name) in [(Kind::Dtel, "ZDTEL"), (Kind::Ttyp, "ZTTYP")] {
+        let (rows, hash) = rfc_fixture(kind, name);
+        for p in [MCP_OFF, MCP_WRITE_OFF] {
             let (result, fake) = mcp_read(p, true, kind.token(), name, no_class(), Some(Ok(())));
             let text = &result.text;
             assert!(!result.is_error, "{p}: {text}");

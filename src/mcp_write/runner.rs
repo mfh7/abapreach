@@ -200,11 +200,11 @@ impl Drop for Scratch {
 }
 
 impl<G: WriteGate> McpTools<'_, G> {
-    /// `abap_read_source` of a DDIC, transaction or text pool type. A `DOMA` or `TABL` read on a
-    /// connection with `rfc` uses the RFC reader without a class; a guard refuses it only when
-    /// the reader is unavailable. Other reads create and delete a temporary class, refused where
-    /// MCP writes are off or `write: off`, except `TRAN`; under `confirm` and `token` nothing asks
-    /// and nothing takes a token, because nothing outlives the call.
+    /// `abap_read_source` of a DDIC, transaction or text pool type. A `DTEL`, `DOMA`, `TABL` or
+    /// `TTYP` read on a connection with `rfc` uses the RFC reader without a class; a guard refuses
+    /// it only when the reader is unavailable. Other reads create and delete a temporary class,
+    /// refused where MCP writes are off or `write: off`, except `TRAN`; under `confirm` and
+    /// `token` nothing asks and nothing takes a token, because nothing outlives the call.
     pub(super) fn runner_read(
         &mut self,
         arguments: &Map<String, Value>,

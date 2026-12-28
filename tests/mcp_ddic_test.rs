@@ -824,7 +824,10 @@ fn a_ddic_or_transaction_read_is_refused_under_off_with_the_reason_and_opens_not
         );
 
         assert!(result.is_error, "{kind}");
-        let note = matches!(kind, "DOMA" | "TABL").then(|| format!("NOTE: read {kind} over RFC is not available (the RFC function handle could not be opened); using the temporary class\n")).unwrap_or_default();
+        let note = format!(
+            "NOTE: read {kind} over RFC is not available (the RFC function handle could not be \
+             opened); using the temporary class\n"
+        );
         assert_eq!(
             result.text,
             format!(
@@ -913,7 +916,9 @@ fn mcp_ddic_reads_and_the_transport_log_are_refused_with_write_off() {
     assert!(dtel.is_error, "{}", dtel.text);
     assert_eq!(
         dtel.text,
-        "STOP: read DTEL is refused for DEV_100 (policy write: off)"
+        "NOTE: read DTEL over RFC is not available (the RFC function handle could not be \
+         opened); using the temporary class\n\
+         STOP: read DTEL is refused for DEV_100 (policy write: off)"
     );
     assert_eq!(
         (

@@ -159,7 +159,7 @@ fn a_write_off_connection_refuses_every_writing_command_before_any_connection() 
             "delete",
         ),
         (&["transport-log", "DEVK900001"], "transport-log"),
-        (&["read", "DTEL", "ZDT", "out.txt"], "read DTEL"),
+        (&["read", "TEXT", "ZDT", "out.txt"], "read TEXT"),
         (
             &["run", "PROG", "ZP", "--simulate", "--plan", "plan.json"],
             "run PROG",

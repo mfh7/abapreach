@@ -72,8 +72,9 @@ pub fn is_runner_type(token: &str) -> bool {
 }
 
 /// Whether a call takes the single in-flight slot: a write tool, a run tool, `abap_transport_log`
-/// and a read of a DDIC, transaction or text pool type. DOMA, TABL and TRAN still take it because
-/// an unguarded unavailable reader, or a refused preview, falls back to the temporary class.
+/// and a read of a DDIC, transaction or text pool type. DTEL, DOMA, TABL and TTYP still take it
+/// because an unguarded unavailable reader falls back to the temporary class, and TRAN because a
+/// refused preview does.
 pub fn holds_slot(name: &str, arguments: Option<&Map<String, Value>>) -> bool {
     WRITE_TOOLS.contains(&name)
         || RUN_TOOLS.contains(&name)
@@ -1196,7 +1197,7 @@ fn build_tools(
     let mut tools = vec![
         tool(
             "abap_read_source",
-            "Read live source and its hash. Read-only for PROG, FUNC, CLAS, INTF and MSAG; a message class is read in its master language, the file holds no translations, numbers that exist only in other languages or are not 3 digits, self-explanatory flags or long texts, and a `W:` note counts them or says `not checked`. For DTEL, DOMA, TABL, TTYP, TRAN and TEXT it takes the single in-flight slot and returns the XML (TRAN: six lines) and its hash: DTEL, TTYP and TEXT create and delete a temporary class in $TMP on the SAP system (no definition is written), DOMA and TABL are read over RFC without a class and use that class only when the connection has no RFC or the reader is unavailable, and TRAN is read by data preview and uses the class only when the preview is refused.",
+            "Read live source and its hash. Read-only for PROG, FUNC, CLAS, INTF and MSAG; a message class is read in its master language, the file holds no translations, numbers that exist only in other languages or are not 3 digits, self-explanatory flags or long texts, and a `W:` note counts them or says `not checked`. For DTEL, DOMA, TABL, TTYP, TRAN and TEXT it takes the single in-flight slot and returns the XML (TRAN: six lines) and its hash: TEXT creates and deletes a temporary class in $TMP on the SAP system (no definition is written), DTEL, DOMA, TABL and TTYP are read over RFC without a class and use that class only when the connection has no RFC or the reader is unavailable, and TRAN is read by data preview and uses the class only when the preview is refused.",
             json!({
                 "conn": conn, "type": object_type(&source_kinds), "name": name,
                 "include": include, "fugr": fugr, "main": main, "owner": owner,
