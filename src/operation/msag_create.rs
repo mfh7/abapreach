@@ -1,5 +1,5 @@
 //! Creating an empty message class: one POST of the create body, then a read back in a fresh
-//! session that decides the result.
+//! session that decides the result; an uncertain POST is settled by that one read.
 use crate::adt::{MessageClass, parse_message_class};
 use crate::app::{Attempt, Exit, Factories, Opened, end_session, route, stop};
 use crate::backend::{BackendKind, Failure, OperationKind, Selection, SelectionReason};
@@ -184,27 +184,54 @@ fn flow(
         Ok(response) => response,
         Err(error) if error.was_sent() => {
             let cause = format!("the create POST got no reply: {error}");
-            return finish_post(transport, cancel, uncertain(cause, params.name));
+            return settle_after_post(transport, cancel, fresh, params, cause);
         }
         Err(error) => return finish_post(transport, cancel, End::error(&error, true)),
     };
-    if let Some(end) = post_end(&response, params.name) {
-        return finish_post(transport, cancel, end);
+    if let Some(stop) = post_end(&response) {
+        return match stop {
+            PostStop::Uncertain(cause) => {
+                settle_after_post(transport, cancel, fresh, params, cause)
+            }
+            PostStop::Final(end) => finish_post(transport, cancel, end),
+        };
     }
     let close_note = end_session(transport);
     let (back, back_note) = read_back(fresh, params.name);
-    let mut end = match back {
+    let end = match back {
         Ok(Some(class)) => compare(&class, params),
         Ok(None) => End::rejected(format!(
             "MSAG {} was not found at read back; verify before repeating",
             params.name
         )),
-        Err(cause) => uncertain(cause, params.name),
+        Err(reason) => unreadable(reason, params.name),
     };
-    for note in [close_note, back_note].into_iter().flatten() {
+    canceled_after_post(cancel, with_notes(end, [close_note, back_note]))
+}
+fn settle_after_post(
+    transport: &mut dyn SadtTransport,
+    cancel: &CancelFlag,
+    fresh: &mut dyn FnMut() -> Opened,
+    params: &Params<'_>,
+    cause: String,
+) -> End {
+    let close_note = end_session(transport);
+    let (back, back_note) = read_back(fresh, params.name);
+    let end = match back {
+        Ok(Some(class)) => found_after_uncertain(&class, params, &cause),
+        Ok(None) => End::rejected(format!(
+            "{cause}; MSAG {} was not found at read back; verify before repeating",
+            params.name
+        )),
+        Err(reason) => unreadable(format!("{cause}; {reason}"), params.name),
+    };
+    canceled_after_post(cancel, with_notes(end, [close_note, back_note]))
+}
+fn with_notes(mut end: End, notes: [Option<String>; 2]) -> End {
+    for note in notes.into_iter().flatten() {
         end.warn(note);
     }
-    canceled_after_post(cancel, end)
+    end
 }
 fn read_back(
     fresh: &mut dyn FnMut() -> Opened,
@@ -234,7 +261,7 @@ fn parse_back(body: Vec<u8>) -> Result<Option<MessageClass>, String> {
         .map_err(|m| format!("the read back reply could not be read: {}", squeeze(&m)))?;
     Ok(Some(class))
 }
-fn compare(class: &MessageClass, params: &Params<'_>) -> End {
+fn differences(class: &MessageClass, params: &Params<'_>) -> Vec<String> {
     let language = params.language.trim().to_ascii_uppercase();
     let package = params.package.to_ascii_uppercase();
     let mut differs = Vec::new();
@@ -252,6 +279,10 @@ fn compare(class: &MessageClass, params: &Params<'_>) -> End {
     if !got.eq_ignore_ascii_case(&package) {
         differs.push(format!("package: sent {package:?}, read back {got:?}"));
     }
+    differs
+}
+fn compare(class: &MessageClass, params: &Params<'_>) -> End {
+    let differs = differences(class, params);
     if differs.is_empty() {
         End::with(
             Status::Active,
@@ -265,23 +296,41 @@ fn compare(class: &MessageClass, params: &Params<'_>) -> End {
         ))
     }
 }
-fn post_end(response: &Response, name: &str) -> Option<End> {
+fn found_after_uncertain(class: &MessageClass, params: &Params<'_>, cause: &str) -> End {
+    let differs = differences(class, params);
+    let read_back = if differs.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; the read back differs from the create: {}",
+            differs.join("; ")
+        )
+    };
+    End::partial(format!(
+        "{cause}; MSAG {} exists; the create is not repeated{read_back}",
+        params.name
+    ))
+}
+enum PostStop {
+    Final(End),
+    Uncertain(String),
+}
+fn post_end(response: &Response) -> Option<PostStop> {
     if let Some(error) = response.authorization_failure() {
-        return Some(End::error(&error, false));
+        return Some(PostStop::Final(End::error(&error, false)));
     }
     match response.status {
         200..=299 => None,
-        status @ 500..=599 => Some(uncertain(
-            format!("the create POST answered HTTP {status}"),
-            name,
-        )),
+        status @ 500..=599 => Some(PostStop::Uncertain(format!(
+            "the create POST answered HTTP {status}"
+        ))),
         status => {
             let body = String::from_utf8_lossy(&response.body);
             let reason = detail(&body).map_or_else(
                 || format!("HTTP {status}"),
                 |d| format!("HTTP {status}: {d}"),
             );
-            Some(End::rejected(reason))
+            Some(PostStop::Final(End::rejected(reason)))
         }
     }
 }
@@ -311,9 +360,10 @@ fn error_end(message: &str, failure: Failure, fallback_allowed: bool) -> End {
         ..End::new(None, 1)
     }
 }
-fn uncertain(cause: String, name: &str) -> End {
-    let message = format!("{cause}; check whether message class {name} exists before repeating");
-    error_end(&message, Failure::PostSendUncertain, false)
+fn unreadable(reason: String, name: &str) -> End {
+    End::partial(format!(
+        "{reason}; check whether message class {name} exists before repeating"
+    ))
 }
 fn cancel_before() -> End {
     End {

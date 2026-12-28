@@ -5629,7 +5629,6 @@ macro_rules! create_call {
 }
 const CANCELED_AFTER: &str = "CANCELED: interrupted during the create POST; result follows";
 const CANCELED_BEFORE: &str = "CANCELED: interrupted before the create POST: nothing was written";
-const HINT: &str = "; check whether message class ZMSG exists before repeating";
 fn message_class_posts(rig: &Rig) -> Vec<Request> {
     logged(rig)
         .into_iter()
@@ -5640,6 +5639,11 @@ fn created(package: &str) -> Reply {
     ok(reply_with_package(&format!(
         r#"<adtcore:packageRef adtcore:name="{package}"/>"#
     )))
+}
+fn class_reply(description: &str, master_language: &str, package: &str) -> Reply {
+    ok(format!(
+        r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:description="{description}" adtcore:language="EN" adtcore:masterLanguage="{master_language}"><adtcore:packageRef adtcore:name="{package}"/></mc:messageClass>"#
+    ))
 }
 fn absent_rig() -> Rig {
     let mut rig = make_rig("{}");
@@ -5800,29 +5804,191 @@ fn msag_create_read_back_decides_the_result() {
     assert_eq!(exit.code, 1);
     assert!(exit.stdout.contains("CREATE: PARTIAL"));
     assert!(exit.stdout.contains("package") && exit.stdout.contains("ZPKG"));
-}
-#[test]
-fn msag_create_never_repeats_or_confirms_a_failed_post() {
-    let mut rig = make_rig("{}");
-    rig.adt_replies_stateful(
-        vec![Ok(Response::text(404, "")), Ok(Response::text(400, ""))],
-        Some(true),
-    );
+    let mut rig = absent_rig();
+    rig.adt(class_reply("Other", "EN", "$TMP"));
     let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
     assert_eq!(exit.code, 1);
-    assert!(exit.stdout.contains("CREATE: REJECTED") && exit.stdout.contains("HTTP 400"));
+    assert!(exit.stdout.contains("CREATE: PARTIAL"));
+    assert!(
+        exit.stdout.contains("description")
+            && exit.stdout.contains(r#"sent "Text", read back "Other""#)
+    );
+    let mut rig = absent_rig();
+    rig.adt(class_reply("Text", "DE", "$TMP"));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 1);
+    assert!(exit.stdout.contains("CREATE: PARTIAL"));
+    assert!(
+        exit.stdout.contains("master language")
+            && exit.stdout.contains(r#"sent "EN", read back "DE""#)
+    );
+}
+#[test]
+fn msag_create_settles_an_uncertain_post_by_one_read() {
+    // A lost reply, then the class is found with another package.
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![
+            Ok(Response::text(404, "")),
+            Err(TransportError::PostSendUncertain("reply lost".into())),
+        ],
+        Some(true),
+    );
+    rig.adt(created("ZPKG"));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 1);
+    assert!(exit.stdout.contains("CREATE: PARTIAL"));
+    assert!(exit.stdout.contains("the create POST got no reply"));
+    assert!(
+        exit.stdout
+            .contains("MSAG ZMSG exists; the create is not repeated")
+    );
+    assert!(exit.stdout.contains("package") && exit.stdout.contains("ZPKG"));
+    assert!(exit.stderr.is_empty());
     assert_eq!(message_class_posts(&rig).len(), 1);
+    assert_eq!(rig.fake.log.adt.borrow().len(), 2);
+    assert_eq!(rig.fake.log.closes.get(), 2);
+    assert!(rig.fake.log.rfc.borrow().is_empty());
+
+    // A 500, then the class is absent.
     let mut rig = make_rig("{}");
     rig.adt_replies_stateful(
         vec![Ok(Response::text(404, "")), Ok(Response::text(500, ""))],
         Some(true),
     );
+    rig.adt(Ok(Response::text(404, "")));
     let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
     assert_eq!(exit.code, 1);
-    assert!(exit.stderr.starts_with("ERROR: "));
-    assert!(exit.stderr.contains(HINT));
-    assert!(!exit.stdout.contains("CREATE: ACTIVE") && !exit.stdout.contains("CREATE_SIM"));
+    assert!(exit.stdout.contains("CREATE: REJECTED"));
+    assert!(exit.stdout.contains("the create POST answered HTTP 500"));
+    assert!(exit.stdout.contains("not found at read back"));
+    assert!(exit.stdout.contains("verify before repeating"));
+    assert!(exit.stderr.is_empty());
     assert_eq!(message_class_posts(&rig).len(), 1);
+    assert_eq!(rig.fake.log.adt.borrow().len(), 2);
+    assert_eq!(rig.fake.log.closes.get(), 2);
+    assert!(rig.fake.log.rfc.borrow().is_empty());
+
+    // A 500, then the read back session does not open.
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), Ok(Response::text(500, ""))],
+        Some(true),
+    );
+    rig.fake
+        .adt
+        .push_back(Err(TransportError::PreSendConnectivity("no route".into())));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 1);
+    assert!(exit.stdout.contains("CREATE: PARTIAL"));
+    assert!(exit.stdout.contains("the create POST answered HTTP 500"));
+    assert!(exit.stdout.contains("the read back session could not open"));
+    assert!(
+        exit.stdout
+            .contains("check whether message class ZMSG exists before repeating")
+    );
+    assert!(exit.stderr.is_empty());
+    assert_eq!(message_class_posts(&rig).len(), 1);
+    assert_eq!(rig.fake.log.closes.get(), 1);
+    assert!(rig.fake.log.rfc.borrow().is_empty());
+}
+#[test]
+fn msag_create_reports_a_failed_read_back_as_partial() {
+    let mut rig = absent_rig();
+    rig.adt(ok("not a message class reply"));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 1);
+    assert!(exit.stdout.contains("CREATE: PARTIAL"));
+    assert!(
+        exit.stdout
+            .contains("the read back reply could not be read")
+    );
+    assert!(
+        exit.stdout
+            .contains("check whether message class ZMSG exists before repeating")
+    );
+    assert!(exit.stderr.is_empty());
+    assert_eq!(message_class_posts(&rig).len(), 1);
+    assert_eq!(rig.fake.log.adt.borrow().len(), 2);
+    assert_eq!(rig.fake.log.closes.get(), 2);
+}
+#[test]
+fn msag_create_never_repeats_or_confirms_a_failed_post() {
+    // A 4xx other than 401 is rejected with the SAP message.
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![
+            Ok(Response::text(404, "")),
+            Ok(Response::text(
+                400,
+                "<err><localizedMessage>Class is in repair</localizedMessage></err>",
+            )),
+        ],
+        Some(true),
+    );
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 1);
+    assert!(
+        exit.stdout.contains("CREATE: REJECTED")
+            && exit.stdout.contains("HTTP 400: Class is in repair")
+    );
+    assert_eq!(message_class_posts(&rig).len(), 1);
+
+    // A 401 on the POST is an error with no fallback and no read back.
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), Ok(Response::text(401, ""))],
+        Some(true),
+    );
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stderr, "ERROR: authorization failed: HTTP 401");
+    assert_eq!(rig.fake.log.adt.borrow().len(), 1);
+    assert!(rig.fake.log.rfc.borrow().is_empty());
+    assert_eq!(message_class_posts(&rig).len(), 1);
+
+    // A 5xx is settled by one read back: found, so partial and no second POST.
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), Ok(Response::text(500, ""))],
+        Some(true),
+    );
+    rig.adt(created("$TMP"));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 1);
+    assert!(exit.stdout.contains("CREATE: PARTIAL"));
+    assert!(
+        exit.stdout
+            .contains("MSAG ZMSG exists; the create is not repeated")
+    );
+    assert!(!exit.stdout.contains("CREATE: ACTIVE") && !exit.stdout.contains("CREATE_SIM"));
+    assert!(exit.stderr.is_empty());
+    assert_eq!(message_class_posts(&rig).len(), 1);
+    assert_eq!(rig.fake.log.adt.borrow().len(), 2);
+    assert_eq!(rig.fake.log.closes.get(), 2);
+
+    // A POST that was not sent is not uncertain: the RFC fallback may send the one POST.
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![
+            Ok(Response::text(404, "")),
+            Err(TransportError::PreSendConnectivity("no route".into())),
+        ],
+        Some(true),
+    );
+    rig.rfc_replies(vec![
+        Ok(Response::text(404, "")),
+        Ok(Response::text(201, "")),
+    ]);
+    rig.rfc(created("$TMP"));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 0);
+    assert!(exit.stdout.starts_with("backend: rfc\n"));
+    assert!(exit.stdout.contains("CREATE: ACTIVE"));
+    assert_eq!(rig.fake.log.adt.borrow().len(), 1);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 2);
+    // The fake logs a request before it answers, so the log holds the refused ADT attempt.
+    assert_eq!(message_class_posts(&rig).len(), 2);
 }
 #[test]
 fn msag_create_holds_ctrl_c_over_the_write() {
@@ -5841,6 +6007,14 @@ fn msag_create_holds_ctrl_c_over_the_write() {
     assert_eq!(exit.stderr, CANCELED_BEFORE);
     assert!(message_class_posts(&rig).is_empty());
     assert_eq!(rig.fake.log.closes.get(), 1);
+    let mut rig = absent_rig();
+    rig.adt(Ok(Response::text(503, "")));
+    rig.cancel_on_open(2);
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, INTERRUPT_EXIT_CODE);
+    assert!(exit.stdout.contains("CREATE: PARTIAL"));
+    assert_eq!(exit.stderr.lines().next(), Some(CANCELED_AFTER));
+    assert_eq!(rig.fake.log.closes.get(), 2);
 }
 fn stateless_http_adt(rig: &mut Rig) {
     let inner = Session {
