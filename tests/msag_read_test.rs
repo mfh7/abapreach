@@ -5736,9 +5736,14 @@ fn msag_create_checks_the_request_and_sends_it() {
         ],
         Some(true),
     );
-    rig.adt(created("ZPKG"));
+    let mut back = vec![created("ZPKG")];
+    back.extend(statement("E070", e070_rows(&[(TR, "")])));
+    back.extend(statement("E071", e071_rows(&[("R3TR", "MSAG", "ZMSG")])));
+    rig.adt_replies(back);
     let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR), false);
     assert_eq!(exit.code, 0);
+    assert_eq!(exit.stderr, "");
+    assert_eq!(rig.fake.log.closes.get(), 2);
     let posts = message_class_posts(&rig);
     assert_eq!(posts.len(), 1);
     assert_eq!(
@@ -5757,6 +5762,147 @@ fn msag_create_checks_the_request_and_sends_it() {
         format!("STOP: request {TR} is not modifiable (TRSTATUS=R)")
     );
     assert!(message_class_posts(&rig).is_empty());
+}
+fn request_create_rig(back: Vec<Reply>) -> Rig {
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![
+            Ok(Response::text(404, "")),
+            open_request(TR, "D", "user"),
+            Ok(Response::text(201, "")),
+        ],
+        Some(true),
+    );
+    rig.adt_replies(back);
+    rig
+}
+fn settled_request_rig(back: Vec<Reply>) -> Rig {
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![
+            Ok(Response::text(404, "")),
+            open_request(TR, "D", "user"),
+            Err(TransportError::PostSendUncertain("reply lost".into())),
+        ],
+        Some(true),
+    );
+    rig.adt_replies(back);
+    rig
+}
+#[test]
+fn msag_create_records_only_r3tr_msag_in_the_request() {
+    let mut proof = vec![created("ZPKG")];
+    proof.extend(statement("E070", e070_rows(&[(TR, "")])));
+    proof.extend(statement("E071", e071_rows(&[("R3TR", "MSAG", "ZMSG")])));
+    let mut rig = request_create_rig(proof);
+    let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR), false);
+    assert_eq!(exit.code, 0);
+    assert_eq!(exit.stderr, "");
+    assert!(exit.stdout.lines().any(|line| line == "CREATE: ACTIVE"));
+    assert!(!exit.stdout.contains("CREATE: PARTIAL"));
+    assert_eq!(message_class_posts(&rig).len(), 1);
+    assert_eq!(rig.fake.log.closes.get(), 2);
+
+    let mut proof = vec![created("ZPKG")];
+    proof.extend(statement("E070", e070_rows(&[(TR, "")])));
+    proof.extend(statement("E071", e071_rows(&[("LIMU", "MESS", "ZMSG")])));
+    let mut rig = request_create_rig(proof);
+    let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR), false);
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stderr, "");
+    assert_eq!(
+        exit.stdout
+            .lines()
+            .filter(|line| *line == "CREATE: PARTIAL")
+            .count(),
+        1
+    );
+    assert!(exit.stdout.contains(&format!(
+        "not recorded in the request {TR} (no R3TR MSAG ZMSG); check the request before releasing it"
+    )));
+    assert!(!exit.stdout.contains("CREATE: ACTIVE"));
+    assert_eq!(message_class_posts(&rig).len(), 1);
+    assert_eq!(rig.fake.log.closes.get(), 2);
+
+    let mut proof = vec![created("ZPKG")];
+    proof.extend(statement("E070", e070_rows(&[(TR, "")])));
+    proof.extend(statement("E071", Ok(Response::text(500, "<exc/>"))));
+    let mut rig = request_create_rig(proof);
+    let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR), false);
+    assert_eq!(exit.code, 1);
+    assert_eq!(
+        exit.stderr,
+        format!("W: request {TR} not checked (E071: HTTP 500)")
+    );
+    assert!(exit.stdout.lines().any(|line| line == "CREATE: ACTIVE"));
+    assert!(!exit.stdout.contains("CREATE: PARTIAL"));
+    assert_eq!(message_class_posts(&rig).len(), 1);
+    assert_eq!(rig.fake.log.closes.get(), 2);
+}
+#[test]
+fn msag_create_adds_the_request_check_to_a_settled_create() {
+    let mut back = vec![created("ZPKG")];
+    back.extend(statement("E070", e070_rows(&[(TR, "")])));
+    back.extend(statement("E071", e071_rows(&[])));
+    let mut rig = settled_request_rig(back);
+    let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR), false);
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stderr, "");
+    assert_eq!(
+        exit.stdout
+            .lines()
+            .filter(|line| *line == "CREATE: PARTIAL")
+            .count(),
+        1
+    );
+    assert!(exit.stdout.contains("the create POST got no reply"));
+    assert!(
+        exit.stdout
+            .contains("MSAG ZMSG exists; the create is not repeated")
+    );
+    assert!(exit.stdout.contains(&format!(
+        "not recorded in the request {TR} (no R3TR MSAG ZMSG); check the request before releasing it"
+    )));
+    assert!(!exit.stdout.contains("CREATE: ACTIVE"));
+    assert_eq!(message_class_posts(&rig).len(), 1);
+    assert_eq!(rig.fake.log.closes.get(), 2);
+
+    let mut back = vec![created("ZPKG")];
+    back.extend(statement("E070", e070_rows(&[(TR, "")])));
+    back.extend(statement("E071", e071_rows(&[("R3TR", "MSAG", "ZMSG")])));
+    let mut rig = settled_request_rig(back);
+    let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR), false);
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stderr, "");
+    assert_eq!(
+        exit.stdout
+            .lines()
+            .filter(|line| *line == "CREATE: PARTIAL")
+            .count(),
+        1
+    );
+    assert!(!exit.stdout.contains("not recorded in the request"));
+    assert_eq!(message_class_posts(&rig).len(), 1);
+
+    let mut back = vec![created("ZPKG")];
+    back.extend(statement("E070", e070_rows(&[(TR, "")])));
+    back.extend(statement("E071", Ok(Response::text(500, "<exc/>"))));
+    let mut rig = settled_request_rig(back);
+    let exit = create_call!(rig, None, "ZMSG", "Text", "ZPKG", Some(TR), false);
+    assert_eq!(exit.code, 1);
+    assert_eq!(
+        exit.stderr,
+        format!("W: request {TR} not checked (E071: HTTP 500)")
+    );
+    assert_eq!(
+        exit.stdout
+            .lines()
+            .filter(|line| *line == "CREATE: PARTIAL")
+            .count(),
+        1
+    );
+    assert!(!exit.stdout.contains("not recorded in the request"));
+    assert_eq!(message_class_posts(&rig).len(), 1);
 }
 #[test]
 fn msag_create_simulate_sends_no_post() {
@@ -6014,6 +6160,22 @@ fn msag_create_holds_ctrl_c_over_the_write() {
     assert_eq!(exit.code, INTERRUPT_EXIT_CODE);
     assert!(exit.stdout.contains("CREATE: PARTIAL"));
     assert_eq!(exit.stderr.lines().next(), Some(CANCELED_AFTER));
+    assert_eq!(rig.fake.log.closes.get(), 2);
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![
+            Ok(Response::text(404, "")),
+            Err(TransportError::PostSendUncertain("reply lost".into())),
+        ],
+        Some(true),
+    );
+    rig.adt(created("$TMP"));
+    rig.cancel_on_open(2);
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, INTERRUPT_EXIT_CODE);
+    assert_eq!(exit.stderr.lines().next(), Some(CANCELED_AFTER));
+    assert!(exit.stdout.contains("CREATE: PARTIAL"));
+    assert_eq!(message_class_posts(&rig).len(), 1);
     assert_eq!(rig.fake.log.closes.get(), 2);
 }
 fn stateless_http_adt(rig: &mut Rig) {

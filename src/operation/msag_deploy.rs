@@ -686,10 +686,14 @@ fn apply_evidence(proof: &mut Proof, before: &Evidence, after: Result<Evidence, 
     }
 }
 
-enum Recording {
+pub(crate) enum Recording {
     Recorded,
     Missing(String),
     NotChecked(String),
+}
+pub(crate) enum RecordingTarget<'a> {
+    Plan(&'a Plan),
+    Class,
 }
 const PARTIAL_HEADER: &str = "PARTIAL: the message class still differs from the file after the PUT as listed below (flag and long text lines: before -> after); check with read before retrying";
 const PARTIAL_RUNNER_HEADER: &str = "PARTIAL: the message class still differs from the file after the runner as listed below (flag and long text lines: before -> after); check with read before retrying";
@@ -934,7 +938,7 @@ fn prove_after_put(
                     &mut *c,
                     request,
                     name,
-                    plan,
+                    RecordingTarget::Plan(plan),
                     &conn.policies,
                 ));
             }
@@ -981,11 +985,11 @@ fn plan_numbers(plan: &Plan) -> BTreeSet<String> {
         .chain(plan.deleted.iter().map(|(number, _)| number.clone()))
         .collect()
 }
-fn check_recording(
+pub(crate) fn check_recording(
     transport: &mut dyn SadtTransport,
     request: &str,
     class: &str,
-    plan: &Plan,
+    target: RecordingTarget<'_>,
     policies: &Policies,
 ) -> Recording {
     let warn = |reason: String| {
@@ -1049,7 +1053,10 @@ fn check_recording(
         Ok(values) => values,
         Err(error) => return warn(check_reason(E071, error)),
     };
-    let numbers = plan_numbers(plan);
+    let (numbers, description, class_only) = match target {
+        RecordingTarget::Plan(plan) => (plan_numbers(plan), plan.description.is_some(), false),
+        RecordingTarget::Class => (BTreeSet::new(), false, true),
+    };
     let expected: BTreeMap<String, String> = numbers
         .iter()
         .map(|number| {
@@ -1059,7 +1066,6 @@ fn check_recording(
             )
         })
         .collect();
-    let description = plan.description.is_some();
     let mut found = BTreeSet::new();
     let mut description_found = false;
     for at in 0..pgmid.len() {
@@ -1069,6 +1075,9 @@ fn check_recording(
             && name.eq_ignore_ascii_case(class)
         {
             return Recording::Recorded;
+        }
+        if class_only {
+            continue;
         }
         if pgmid[at].eq_ignore_ascii_case("LIMU")
             && object[at].eq_ignore_ascii_case("MESS")
@@ -1083,6 +1092,11 @@ fn check_recording(
         {
             description_found = true;
         }
+    }
+    if class_only {
+        return Recording::Missing(format!(
+            "not recorded in the request {request} (no R3TR MSAG {class}); check the request before releasing it"
+        ));
     }
     let missing_description = description && !description_found;
     if found.len() == numbers.len() && !missing_description {

@@ -10,9 +10,11 @@ use crate::operation::create::End;
 use crate::operation::deploy::{CancelFlag, INTERRUPT_EXIT_CODE, leaf_texts};
 use crate::operation::dictionary::PreviewError;
 use crate::operation::msag::read_message_class;
+use crate::operation::msag_deploy::{Recording, RecordingTarget, check_recording};
 use crate::operation::msag_put::create_body;
 use crate::operation::text::squeeze;
 use crate::operation::transport_request::check_open_request;
+use crate::policy::Policies;
 use crate::transport::{Request, Response, SadtTransport, TransportError};
 const CONTENT_TYPE: &str = "application/vnd.sap.adt.mc.messageclass+xml";
 const CANCELED_BEFORE: &str = "CANCELED: interrupted before the create POST: nothing was written";
@@ -27,6 +29,7 @@ struct Params<'a> {
     simulate: bool,
     language: &'a str,
     user: &'a str,
+    policies: &'a Policies,
 }
 /// Creates an empty message class in `package` and reads it back in a new session. The write is
 /// one POST that is never repeated.
@@ -67,6 +70,7 @@ pub fn create(
         simulate,
         language: &language,
         user: &conn.user,
+        policies: &connection.policies,
     };
     route(
         OperationKind::CreateMsag,
@@ -197,16 +201,16 @@ fn flow(
         };
     }
     let close_note = end_session(transport);
-    let (back, back_note) = read_back(fresh, params.name);
-    let end = match back {
-        Ok(Some(class)) => compare(&class, params),
+    let back = read_back(fresh, params);
+    let end = match back.class {
+        Ok(Some(class)) => compare(&class, params, back.recording),
         Ok(None) => End::rejected(format!(
             "MSAG {} was not found at read back; verify before repeating",
             params.name
         )),
         Err(reason) => unreadable(reason, params.name),
     };
-    canceled_after_post(cancel, with_notes(end, [close_note, back_note]))
+    canceled_after_post(cancel, with_notes(end, [close_note, back.note]))
 }
 fn settle_after_post(
     transport: &mut dyn SadtTransport,
@@ -216,16 +220,16 @@ fn settle_after_post(
     cause: String,
 ) -> End {
     let close_note = end_session(transport);
-    let (back, back_note) = read_back(fresh, params.name);
-    let end = match back {
-        Ok(Some(class)) => found_after_uncertain(&class, params, &cause),
+    let back = read_back(fresh, params);
+    let end = match back.class {
+        Ok(Some(class)) => found_after_uncertain(&class, params, &cause, back.recording),
         Ok(None) => End::rejected(format!(
             "{cause}; MSAG {} was not found at read back; verify before repeating",
             params.name
         )),
         Err(reason) => unreadable(format!("{cause}; {reason}"), params.name),
     };
-    canceled_after_post(cancel, with_notes(end, [close_note, back_note]))
+    canceled_after_post(cancel, with_notes(end, [close_note, back.note]))
 }
 fn with_notes(mut end: End, notes: [Option<String>; 2]) -> End {
     for note in notes.into_iter().flatten() {
@@ -233,18 +237,24 @@ fn with_notes(mut end: End, notes: [Option<String>; 2]) -> End {
     }
     end
 }
-fn read_back(
-    fresh: &mut dyn FnMut() -> Opened,
-    name: &str,
-) -> (Result<Option<MessageClass>, String>, Option<String>) {
+struct ReadBack {
+    class: Result<Option<MessageClass>, String>,
+    recording: Option<Recording>,
+    note: Option<String>,
+}
+fn read_back(fresh: &mut dyn FnMut() -> Opened, params: &Params<'_>) -> ReadBack {
     let mut transport = match fresh() {
         Ok(transport) => transport,
         Err(error) => {
             let cause = format!("the read back session could not open: {error}");
-            return (Err(cause), None);
+            return ReadBack {
+                class: Err(cause),
+                recording: None,
+                note: None,
+            };
         }
     };
-    let back = match read_message_class(&mut *transport, name) {
+    let class = match read_message_class(&mut *transport, params.name) {
         Ok(body) => parse_back(body),
         Err(PreviewError::Rejected(_)) => Ok(None),
         Err(PreviewError::Failed { message, .. }) => {
@@ -252,7 +262,23 @@ fn read_back(
         }
         Err(PreviewError::Refused(message)) => Err(format!("the read back was refused: {message}")),
     };
-    (back, end_session(&mut *transport))
+    let recording = match (&class, params.tr) {
+        (Ok(Some(class)), Some(tr)) if differences(class, params).is_empty() => {
+            Some(check_recording(
+                &mut *transport,
+                tr,
+                params.name,
+                RecordingTarget::Class,
+                params.policies,
+            ))
+        }
+        _ => None,
+    };
+    ReadBack {
+        class,
+        recording,
+        note: end_session(&mut *transport),
+    }
 }
 fn parse_back(body: Vec<u8>) -> Result<Option<MessageClass>, String> {
     let xml =
@@ -281,22 +307,35 @@ fn differences(class: &MessageClass, params: &Params<'_>) -> Vec<String> {
     }
     differs
 }
-fn compare(class: &MessageClass, params: &Params<'_>) -> End {
+fn compare(class: &MessageClass, params: &Params<'_>, recording: Option<Recording>) -> End {
     let differs = differences(class, params);
-    if differs.is_empty() {
-        End::with(
-            Status::Active,
-            "CREATE: ACTIVE",
-            format!("MSAG {} created", params.name),
-        )
-    } else {
-        End::partial(format!(
+    if !differs.is_empty() {
+        return End::partial(format!(
             "the read back differs from the create: {}",
             differs.join("; ")
-        ))
+        ));
+    }
+    let mut end = End::with(
+        Status::Active,
+        "CREATE: ACTIVE",
+        format!("MSAG {} created", params.name),
+    );
+    match recording {
+        None | Some(Recording::Recorded) => end,
+        Some(Recording::Missing(line)) => End::partial(line),
+        Some(Recording::NotChecked(line)) => {
+            end.warn(line);
+            end.exit = 1;
+            end
+        }
     }
 }
-fn found_after_uncertain(class: &MessageClass, params: &Params<'_>, cause: &str) -> End {
+fn found_after_uncertain(
+    class: &MessageClass,
+    params: &Params<'_>,
+    cause: &str,
+    recording: Option<Recording>,
+) -> End {
     let differs = differences(class, params);
     let read_back = if differs.is_empty() {
         String::new()
@@ -306,10 +345,25 @@ fn found_after_uncertain(class: &MessageClass, params: &Params<'_>, cause: &str)
             differs.join("; ")
         )
     };
-    End::partial(format!(
+    let mut reason = format!(
         "{cause}; MSAG {} exists; the create is not repeated{read_back}",
         params.name
-    ))
+    );
+    let mut warning = None;
+    match recording {
+        None | Some(Recording::Recorded) => {}
+        Some(Recording::Missing(line)) => {
+            reason.push_str("; ");
+            reason.push_str(&line);
+        }
+        Some(Recording::NotChecked(line)) => warning = Some(line),
+    }
+    let mut end = End::partial(reason);
+    if let Some(line) = warning {
+        end.warn(line);
+        end.exit = 1;
+    }
+    end
 }
 enum PostStop {
     Final(End),
