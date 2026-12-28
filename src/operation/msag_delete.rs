@@ -1,4 +1,5 @@
-//! The library side of deleting a message class: a read-only simulate now, the real delete later.
+//! The library side of deleting a message class: a read-only simulate and the delete of a local
+//! class; transportable classes later.
 
 use crate::adt::{MessageClass, responsible_of};
 use crate::app::{Exit, Factories, done, end_session, preview_error_attempt, route};
@@ -39,6 +40,7 @@ pub struct MsagDelete<'a> {
     factories: &'a mut dyn Factories,
     pending_lines: Vec<String>,
     planned: Option<PlannedFacts>,
+    reconcile_facts: Option<(BackendKind, String)>,
     skip_where_used: bool,
 }
 
@@ -60,6 +62,7 @@ impl<'a> MsagDelete<'a> {
             factories,
             pending_lines: Vec::new(),
             planned: None,
+            reconcile_facts: None,
             skip_where_used: false,
         }
     }
@@ -113,19 +116,28 @@ impl<'a> MsagDelete<'a> {
 
     fn read_back(&mut self, name: &str, backend: BackendKind, master: &str) -> DeleteReply {
         let upper = name.to_ascii_uppercase();
+        match self.probe(name, backend, master) {
+            Probe::Gone => DeleteReply::Deleted,
+            Probe::StillExists => DeleteReply::Partial(format!(
+                "DELETE answered 2xx but {upper} still exists in a new session"
+            )),
+            Probe::Failed(reason) => DeleteReply::Partial(format!("{READ_BACK}: {reason}")),
+        }
+    }
+
+    fn probe(&mut self, name: &str, backend: BackendKind, master: &str) -> Probe {
+        let upper = name.to_ascii_uppercase();
         let opened = open_language_session(backend, master, self.connection, self.factories);
         let mut session = match opened {
             Ok(session) => session,
-            Err(error) => return DeleteReply::Partial(format!("{READ_BACK}: {error}")),
+            Err(error) => return Probe::Failed(error.to_string()),
         };
         let read = read_message_class(&mut *session, &upper);
         self.close_session(&mut *session);
         match read {
-            Err(PreviewError::Rejected(_)) => DeleteReply::Deleted,
-            Ok(_) => DeleteReply::Partial(format!(
-                "DELETE answered 2xx but {upper} still exists in a new session"
-            )),
-            Err(error) => DeleteReply::Partial(format!("{READ_BACK}: {}", preview_reason(&error))),
+            Err(PreviewError::Rejected(_)) => Probe::Gone,
+            Ok(_) => Probe::StillExists,
+            Err(error) => Probe::Failed(preview_reason(&error)),
         }
     }
 
@@ -171,8 +183,17 @@ impl DeleteBackend for MsagDelete<'_> {
         DeleteReply::Rejected(NOT_AVAILABLE.to_owned())
     }
 
-    fn reconcile(&mut self, _kind: DeleteKind, _name: &str) -> Reconcile {
-        Reconcile::Failed(NOT_AVAILABLE.to_owned())
+    fn reconcile(&mut self, _kind: DeleteKind, name: &str) -> Reconcile {
+        let cancel = self.factories.cancel();
+        let _scope = cancel.hold_write();
+        let Some((backend, master)) = self.reconcile_facts.take() else {
+            return Reconcile::Failed("the message class delete kept no backend".to_owned());
+        };
+        match self.probe(name, backend, &master) {
+            Probe::Gone => Reconcile::Gone,
+            Probe::StillExists => Reconcile::StillExists,
+            Probe::Failed(reason) => Reconcile::Failed(reason),
+        }
     }
 
     fn plans_in_run(&self, kind: DeleteKind) -> bool {
@@ -295,6 +316,7 @@ impl DeleteBackend for MsagDelete<'_> {
         let Some(facts) = self.planned.take() else {
             return DeleteReply::Rejected("the message class read chose no backend".to_owned());
         };
+        self.reconcile_facts = Some((facts.backend, facts.master.clone()));
         let mut session = match open_language_session(
             facts.backend,
             &facts.master,
@@ -368,18 +390,14 @@ impl DeleteBackend for MsagDelete<'_> {
             }
             Ok(response) if response.status == 404 => DeleteReply::NotFound,
             Ok(response) if response.status >= 500 => {
-                self.pending_lines
-                    .push(format!("W: {}", &LOCK_MAY_REMAIN[2..]));
-                DeleteReply::Partial(scrub(&failure("DELETE failed", &response), handle))
+                DeleteReply::Uncertain(scrub(&failure("DELETE failed", &response), handle))
             }
             Ok(response) => {
                 let reason = scrub(&failure("DELETE failed", &response), handle);
                 return self.refuse(&mut *session, &uri, handle, reason);
             }
             Err(error) if error.was_sent() => {
-                self.pending_lines
-                    .push(format!("W: {}", &LOCK_MAY_REMAIN[2..]));
-                DeleteReply::Partial(scrub(&format!("DELETE got no reply: {error}"), handle))
+                DeleteReply::Uncertain(scrub(&format!("DELETE got no reply: {error}"), handle))
             }
             Err(error) => {
                 let reason = scrub(&format!("DELETE not sent: {error}"), handle);
@@ -399,6 +417,12 @@ struct Planned {
     lines: Vec<String>,
     hash: String,
     tr: Option<String>,
+}
+
+enum Probe {
+    Gone,
+    StillExists,
+    Failed(String),
 }
 
 fn column(data: &TableData, name: &str) -> Result<Vec<String>, String> {
