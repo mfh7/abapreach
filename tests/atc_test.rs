@@ -2,13 +2,15 @@
 //! 2026-12-27.
 
 use abapreach::operation::atc::{
-    MAXIMUM_VERDICTS, customizing_request, parse_customizing, parse_run_reply, parse_worklist_id,
-    run_request, worklist_read_request, worklist_request,
+    Finding, MAXIMUM_VERDICTS, customizing_request, parse_customizing, parse_run_reply,
+    parse_worklist, parse_worklist_id, run_request, worklist_read_request, worklist_request,
 };
 use abapreach::operation::aunit::{AunitKind, AunitTarget};
 
 const CUSTOMIZING: &str = include_str!("fixtures/m7/atc-customizing.xml");
 const RUN_REPLY: &str = include_str!("fixtures/m7/atc-run.xml");
+const WORKLIST: &str = include_str!("fixtures/m7/atc-worklist.xml");
+const WORKLIST_EMPTY: &str = include_str!("fixtures/m7/atc-worklist-empty.xml");
 const WORKLIST_ID: &str = "0123456789ABCDEF0123456789abcdef";
 
 fn target(kind: AunitKind, name: &str) -> AunitTarget {
@@ -16,6 +18,52 @@ fn target(kind: AunitKind, name: &str) -> AunitTarget {
         kind,
         name: name.to_owned(),
     }
+}
+
+fn worklist_with_location(location: Option<&str>) -> String {
+    let attribute = r#"atcfinding:location="/sap/bc/adt/oo/classes/ytest_abapreach_atc/source/main#type=CLAS%2FOM;name=PROBE;start=3""#;
+
+    match location {
+        Some(location) => {
+            WORKLIST.replace(attribute, &format!(r#"atcfinding:location="{location}""#))
+        }
+        None => WORKLIST.replace(&format!(" {attribute}"), ""),
+    }
+}
+
+fn worklist_with_complete(value: Option<&str>) -> String {
+    let attribute = r#"atcworklist:objectSetIsComplete="true""#;
+
+    match value {
+        Some(value) => WORKLIST.replace(
+            attribute,
+            &format!(r#"atcworklist:objectSetIsComplete="{value}""#),
+        ),
+        None => WORKLIST.replace(&format!(" {attribute}"), ""),
+    }
+}
+
+fn worklist_with_priority(value: Option<&str>) -> String {
+    let attribute = r#"atcfinding:priority="2""#;
+
+    match value {
+        Some(value) => WORKLIST.replace(attribute, &format!(r#"atcfinding:priority="{value}""#)),
+        None => WORKLIST.replace(&format!(" {attribute}"), ""),
+    }
+}
+
+fn object_xml() -> &'static str {
+    let start = WORKLIST.find("<atcobject:object ").unwrap();
+    let end = WORKLIST.find("</atcobject:object>").unwrap() + "</atcobject:object>".len();
+
+    &WORKLIST[start..end]
+}
+
+fn finding_xml() -> &'static str {
+    let start = WORKLIST.find("<atcfinding:finding ").unwrap();
+    let end = WORKLIST.find("</atcfinding:finding>").unwrap() + "</atcfinding:finding>".len();
+
+    &WORKLIST[start..end]
 }
 
 #[test]
@@ -187,6 +235,128 @@ fn a_run_reply_without_a_valid_worklist_id_is_an_error() {
         parse_run_reply(&short).unwrap_err(),
         "not a 32 character worklist id: length 31"
     );
+}
+
+#[test]
+fn the_probed_worklists_parse_to_their_findings() {
+    let worklist = parse_worklist(WORKLIST).unwrap();
+    assert!(worklist.complete);
+    assert_eq!(
+        worklist.findings,
+        vec![Finding {
+            priority: 2,
+            object_type: "CLAS".to_owned(),
+            object_name: "YTEST_ABAPREACH_ATC".to_owned(),
+            check_title: "Extended Program Check (SLIN)".to_owned(),
+            message_title: "The line contains a BREAK-POINT statement.".to_owned(),
+            location: "PROBE:3".to_owned(),
+        }]
+    );
+
+    let empty = parse_worklist(WORKLIST_EMPTY).unwrap();
+    assert!(empty.complete);
+    assert!(empty.findings.is_empty());
+}
+
+#[test]
+fn a_location_without_both_name_and_start_shows_what_it_has() {
+    let cases = [
+        (Some("/x#start=3"), "3"),
+        (Some("/x#name=PROBE"), "PROBE"),
+        (Some("/x"), "-"),
+        (Some("/x#type=CLAS%2FOM"), "-"),
+        (Some("/x#name=%2FABC%2FPROBE;start=3"), "%2FABC%2FPROBE:3"),
+        (Some("/x#name=PROBE;start="), "PROBE"),
+        (Some("/x#name=;start=3"), "3"),
+        (Some("/x#start="), "-"),
+        (None, "-"),
+    ];
+
+    for (location, expected) in cases {
+        let xml = worklist_with_location(location);
+        let worklist = parse_worklist(&xml).unwrap();
+        assert_eq!(worklist.findings[0].location, expected);
+    }
+}
+
+#[test]
+fn a_worklist_not_marked_complete_is_incomplete() {
+    for value in [None, Some("false")] {
+        let xml = worklist_with_complete(value);
+        let worklist = parse_worklist(&xml).unwrap();
+        assert!(!worklist.complete);
+        assert_eq!(worklist.findings.len(), 1);
+    }
+}
+
+#[test]
+fn a_finding_without_a_numeric_priority_is_an_error() {
+    for value in [None, Some("x")] {
+        assert!(parse_worklist(&worklist_with_priority(value)).is_err());
+    }
+}
+
+#[test]
+fn a_finding_without_an_object_type_or_name_is_an_error() {
+    let object = object_xml();
+    let no_type = object.replace(r#" adtcore:type="CLAS""#, "");
+    let no_name = object.replace(r#" adtcore:name="YTEST_ABAPREACH_ATC""#, "");
+
+    for second in [&no_type, &no_name] {
+        let xml = WORKLIST.replace(
+            "</atcworklist:objects>",
+            &format!("{second}</atcworklist:objects>"),
+        );
+        assert!(parse_worklist(&xml).is_err());
+    }
+}
+
+#[test]
+fn a_missing_finding_title_is_an_empty_text() {
+    let finding = finding_xml();
+    let untitled = finding
+        .replace(
+            r#" atcfinding:checkTitle="Extended Program Check (SLIN)""#,
+            "",
+        )
+        .replace(
+            r#" atcfinding:messageTitle="The line contains a BREAK-POINT statement.""#,
+            "",
+        );
+    let xml = WORKLIST.replace(
+        "</atcobject:findings>",
+        &format!("{untitled}</atcobject:findings>"),
+    );
+    let worklist = parse_worklist(&xml).unwrap();
+
+    assert_eq!(worklist.findings.len(), 2);
+    assert_eq!(
+        worklist.findings[0].check_title,
+        "Extended Program Check (SLIN)"
+    );
+    assert_eq!(
+        worklist.findings[0].message_title,
+        "The line contains a BREAK-POINT statement."
+    );
+    assert_eq!(worklist.findings[1].check_title, "");
+    assert_eq!(worklist.findings[1].message_title, "");
+    assert_eq!(worklist.findings[1].priority, 2);
+    assert_eq!(worklist.findings[1].location, "PROBE:3");
+}
+
+#[test]
+fn a_worklist_that_is_not_the_expected_one_is_an_error() {
+    let renamed = WORKLIST
+        .replace("<atcworklist:worklist ", "<atcworklist:worklistX ")
+        .replace("</atcworklist:worklist>", "</atcworklist:worklistX>");
+    assert!(parse_worklist(&renamed).is_err());
+
+    let declaration = WORKLIST.split_once("<atcworklist:worklist").unwrap().0;
+    assert!(parse_worklist(declaration).is_err());
+
+    let mark = "</atcobject:findings>";
+    let end = WORKLIST.find(mark).unwrap() + mark.len();
+    assert!(parse_worklist(&WORKLIST[..end]).is_err());
 }
 
 #[test]

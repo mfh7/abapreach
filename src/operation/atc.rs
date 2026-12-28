@@ -352,6 +352,157 @@ fn finding_stats(description: &str) -> Option<[u32; 3]> {
     Some(counts)
 }
 
+/// A finding of a worklist.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Finding {
+    pub priority: u32,
+    pub object_type: String,
+    pub object_name: String,
+    pub check_title: String,
+    pub message_title: String,
+    pub location: String,
+}
+
+/// A finished worklist: whether its object set is complete and its findings in reply order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Worklist {
+    pub complete: bool,
+    pub findings: Vec<Finding>,
+}
+
+/// The findings and completeness of a worklist reply (root `worklist`).
+pub fn parse_worklist(xml: &str) -> Result<Worklist, String> {
+    let mut complete = false;
+    let mut findings = Vec::new();
+    let mut object: Option<(Option<String>, Option<String>)> = None;
+    let mut path: Vec<String> = Vec::new();
+
+    read_xml(xml, |event, depth| {
+        let element = match event {
+            Event::Start(element) | Event::Empty(element) => Some(element),
+            _ => None,
+        };
+
+        if let Some(element) = element {
+            let attribute = |wanted: &str| -> Result<Option<String>, String> {
+                for attribute in element.attributes() {
+                    let attribute = attribute.map_err(|error| error.to_string())?;
+
+                    if attribute.key.local_name().into_inner() == wanted {
+                        return attribute
+                            .normalized_value(XmlVersion::Implicit1_0)
+                            .map(|value| Some(value.into_owned()))
+                            .map_err(|error| error.to_string());
+                    }
+                }
+
+                Ok(None)
+            };
+            let name = element.local_name().into_inner();
+            let empty = matches!(event, Event::Empty(_));
+
+            if depth == 0 {
+                if name != "worklist" {
+                    return Err(format!("not a worklist reply: root {name}"));
+                }
+
+                complete = attribute("objectSetIsComplete")?.as_deref() == Some("true");
+
+                if !empty {
+                    path.push(name.to_owned());
+                }
+
+                return Ok(());
+            }
+
+            let parent = path.last().map(String::as_str);
+
+            match name {
+                "object" if parent == Some("objects") => {
+                    let kind = attribute("type")?;
+                    let object_name = attribute("name")?;
+
+                    if !empty {
+                        object = Some((kind, object_name));
+                    }
+                }
+                "finding" if parent == Some("findings") => {
+                    let priority_text = attribute("priority")?
+                        .ok_or_else(|| "a worklist finding has no priority".to_owned())?;
+                    let priority = priority_text.parse::<u32>().map_err(|_| {
+                        format!("a worklist finding has a non-numeric priority {priority_text:?}")
+                    })?;
+                    let (kind, object_name) = object
+                        .as_ref()
+                        .ok_or_else(|| "a worklist finding is outside an object".to_owned())?;
+                    let object_type = kind.clone().ok_or_else(|| {
+                        "a worklist finding belongs to an object without a type".to_owned()
+                    })?;
+                    let object_name = object_name.clone().ok_or_else(|| {
+                        "a worklist finding belongs to an object without a name".to_owned()
+                    })?;
+                    let location = attribute("location")?;
+
+                    findings.push(Finding {
+                        priority,
+                        object_type,
+                        object_name,
+                        check_title: attribute("checkTitle")?.unwrap_or_default(),
+                        message_title: attribute("messageTitle")?.unwrap_or_default(),
+                        location: finding_location(location.as_deref()),
+                    });
+                }
+                _ => {}
+            }
+
+            if !empty {
+                path.push(name.to_owned());
+            }
+
+            return Ok(());
+        }
+
+        if let Event::End(element) = event {
+            if element.local_name().into_inner() == "object" {
+                object = None;
+            }
+
+            path.pop();
+        }
+
+        Ok(())
+    })?;
+
+    Ok(Worklist { complete, findings })
+}
+
+/// The `<name>:<start>` part of a finding location, or `-` when it has neither.
+fn finding_location(location: Option<&str>) -> String {
+    let Some((_, fragment)) = location.and_then(|location| location.split_once('#')) else {
+        return "-".to_owned();
+    };
+    let (mut name, mut start) = (None, None);
+
+    for part in fragment.split(';') {
+        if let Some(value) = part.strip_prefix("name=")
+            && !value.is_empty()
+        {
+            name = Some(value);
+        } else if let Some(value) = part.strip_prefix("start=")
+            && !value.is_empty()
+        {
+            start = Some(value);
+        }
+    }
+
+    match (name, start) {
+        (Some(name), Some(start)) => format!("{name}:{start}"),
+        (Some(name), None) => name.to_owned(),
+        (None, Some(start)) => start.to_owned(),
+        (None, None) => "-".to_owned(),
+    }
+}
+
 /// The `systemCheckVariant` value of a customizing reply.
 pub fn parse_customizing(xml: &str) -> Result<String, String> {
     let mut variant = None;
