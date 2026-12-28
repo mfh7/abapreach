@@ -263,7 +263,7 @@ reading an old version, and deploy, create or delete of `TEXT`. The behavior and
 | Restore an old version | `rfc-deploy restore` | standard? |
 | Transport gate | `rfc-gate` | standard? |
 | Package export and drift | `export`, `drift` | standard? |
-| Own locks (SM12) and object status (in 0.20.0 as `locks` and `status`; `unlock` is not built) | `locks`, `status`, `unlock` | RFC for `locks`; ADT, RFC for `status` |
+| Own locks (SM12), object status and removal of own locks (in 0.20.0) | `locks`, `status`, `unlock` | RFC for `locks` and `unlock --simulate`; ADT or RFC for `status` and the `unlock` run |
 | ATC | `atc` | ADT |
 | `check <dir>`: syntax-check the ABAP files under a directory; an object that does not exist yet is `UNCHECKED` (#21, in 0.19.0) | new | ADT? |
 

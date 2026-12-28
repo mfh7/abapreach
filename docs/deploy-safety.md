@@ -334,8 +334,9 @@ reports `PARTIAL` with `the check failed`. In either case it skips the new-sessi
 
 For DDIC objects (`DOMA`, `DTEL`, `TABL`, `TTYP`) and transaction codes (`TRAN`), a create or
 delete is uncertain if ABAPReach sends the run and gets no usable reply (for example, after a
-dropped connection, a timeout or an ABAP runtime failure over SADT). An HTTP 5xx reply or
-truncated or broken run output also leaves the result uncertain.
+dropped connection, a timeout or an ABAP runtime failure over SADT). An HTTP 5xx reply,
+truncated or broken run output, or an [ABAP authorization error after sending the POST over RFC](#runner-authorization)
+also leaves the result uncertain.
 
 ABAPReach starts the first read after 20 s and starts each later read 10 s after the previous one
 ends. Each read uses several read-only data previews from a new session. ABAPReach compares the
@@ -426,6 +427,10 @@ neither is retried. ADT HTTP has no fault injection.
 their transport request and where-used references; no object is changed.
 
 The CLI has a separate procedure to [delete an empty transport request](#delete-a-transport-request).
+
+If the metadata names no package, the program has no `TADIR` entry, `TRDIR` lists it as `SUBC` 1,
+and no transaction names it, `delete --simulate` and `delete` reject the row with
+`cannot read PROG <NAME>: package is unknown; the program has no object directory entry; next step: delete PROG:<NAME> --remains`.
 
 - **Confirmation.** A delete through MCP always needs a human confirmation: the typed object name
   (or `DELETE <n>` for a batch of n). In `token` and `confirm` mode alike. A client that cannot
@@ -710,8 +715,9 @@ a class for each run. What a shared class prints:
     `RUNNER_LEFTOVER` report names the class and says which.
   - `retired, left in SAP`: the run is retired (see "Uncertain run"), so the command does not
     touch the class.
-- **Uncertain run.** If the status of a run is unknown (a lost classrun reply, or a reply that
-  cannot be believed, such as an HTTP 5xx), that run may still be going. ABAPReach sends nothing
+- **Uncertain run.** A lost classrun reply, an unusable reply such as HTTP 5xx, or an
+  [ABAP authorization error after sending the POST over RFC](#runner-authorization) leaves the
+  run's status unknown. The class may have run or may still be running. ABAPReach sends nothing
   more to the class, never removes it, and reports it as `RUNNER_LEFTOVER` with the hint
   `hint: the classrun of this class may still be in progress; delete the class only after that run has ended`
   and no delete command. The `RUNNER:` line of that run ends with `retired, left in SAP`.
@@ -740,17 +746,23 @@ and productive clients are refused the same way. `doctor` prints the preflight r
 connection. Ask the system owner before you run these types on a productive system: the temporary
 class is a repository change, and an audit can see it.
 
-**Authorization.** The run uses the authorization of the logged-on user; nothing is escalated.
+<a name="runner-authorization"></a>**Authorization.** The run uses the authorization of the logged-on user; nothing is escalated.
 The prerequisites are:
 
 - `S_DEVELOP` for `CLAS` in `$TMP`: create, change and activate of the temporary class;
 - `S_ADT_RES` for the classrun URI;
 - DDIC and CTS authorization for the target object.
 
-A refusal by SAP on the class create, activation or classrun POST (HTTP 403, `no authorization`) is
-`REJECTED`, exit 1, with the SAP text and the hint `the temporary runner class needs CLAS create/activate
-in $TMP and ADT classrun access`. There is no fallback to another path. `doctor` checks that the
-handlers exist, not the authorizations, and prints `authorization not probed`.
+An authorization refusal on class creation or activation is `REJECTED`, exit 1, with the SAP text
+and the hint `the temporary runner class needs CLAS create/activate in $TMP and ADT classrun access`.
+The same applies to HTTP 401 or 403 on the classrun POST, RFC logon or authorization failures
+(codes 2 and 29), and authorization errors before the POST is sent. There is no fallback.
+
+If a sent POST over RFC returns an ABAP error (RFC code 3, 4, 5 or 27) whose message contains
+`authori` (ignoring case), the class may have run. ABAPReach treats the result as uncertain and
+never resends the POST. `run` reports `RUN_UNKNOWN`. ABAPReach checks the result of a write the
+same way it checks other uncertain runs. `doctor` checks that the handlers exist, not the
+authorizations, and prints `authorization not probed`.
 **Gap:** the rc.6 matrix ran as one user with full authorization. No restricted user was available,
 so the authorization refusal is covered only by offline fixtures.
 
@@ -864,7 +876,9 @@ the run reads `RUN_UNKNOWN`. A catchable exception that reaches the runner (a sn
 an unhandled exception is a runtime error. Anything else that cuts the reply short (HTTP 5xx from the
 ICM, a timeout of `--timeout`, a dropped connection, a reply without a status line) is
 `RUN_UNKNOWN`: the work process may still be running the code. The `--timeout` limit ends the wait
-of the client only; it does not stop the code.
+of the client only; it does not stop the code. A sent classrun POST that returns an
+[ABAP authorization error over RFC](#runner-authorization) also gives `RUN_UNKNOWN`, even for
+RFC runtime failure code 3.
 
 `read_table_denied` and the other read policies do not apply inside a report or a snippet: the code
 reads with the authorizations of the logon user.
@@ -940,7 +954,7 @@ system also with `write: off`.
 | `STOP: ...` | 2 | input, configuration, or guard |
 | interrupt (Ctrl-C, or SIGTERM or SIGHUP on Unix) | 130 | a deploy that holds the lock releases it first, and exits 1 if the release fails; an interrupt after the activation started reports the real result; SIGKILL is not caught; see [Cancellation and SIGKILL](#cancellation-and-sigkill) and [Trace files and interrupts](getting-started.md#trace-files-and-interrupts) |
 | `run CLAS` reply; `run PROG` and `run SNIPPET`: CLI stderr ends in `RAN` | 0 | code ran and answered |
-| `RUN_FAILED`, `RUN_UNKNOWN`; `call` `ERROR` | 1 | the code ended in a runtime error or an exception, or the reply was lost; see [Run](#run) and [Call a function module](#call-a-function-module) |
+| `RUN_FAILED`, `RUN_UNKNOWN`; `call` `ERROR` | 1 | runtime error, exception, or lost reply; `run` also reports `RUN_UNKNOWN` if a sent POST returns an [ABAP authorization error over RFC](#runner-authorization). See [Run](#run) and [Call a function module](#call-a-function-module). |
 | `SNIPPET_ERROR: line <n>: ...` | 2 | the snippet does not compile; nothing ran |
 
 Exit code 3 is not used by this release.

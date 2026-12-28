@@ -961,11 +961,21 @@ The command prints one `FAILED <key>: <reason>` line for each object that failed
 - `SKIPPED FUGR <n>: function group includes are not exported` when the package has function
   groups.
 
-The last line is `SUMMARY: <n> files, <f> failed, <s> skipped, folder <DIR>/<package>`. A failed
-object does not stop the rest: the other files and the manifest are written. A failed listing, a
-refused logon of the run or a lost connection writes no file and no manifest. A refused logon in
-the master language of a message class is only a `FAILED` line for that class; the other files
-are still written and the run exits 1.
+The last line of a written export is `SUMMARY: <n> files, <f> failed, <s> skipped, folder <DIR>/<package>`.
+An object failure usually does not stop the other reads. With `--runner`, an uncertain run,
+a temporary class the command could not remove, or a runner `STOP` other than the stateless ADT
+case below stops all later DDIC and text pool reads. The read that left a class can still succeed.
+
+An uncertain run has the reason
+`read <TYPE> <NAME>: the runner status is uncertain (<cause>); nothing was written; run the read again`.
+The later objects whose reads did not run have the reason
+`not read: the runner reads stopped at <TYPE> <NAME>`. ABAPReach prints both reasons in
+`FAILED <key>: <reason>` lines and records them under `failed` in `.abapreach-export.json`,
+alongside the entries for the files it wrote.
+
+A failed listing, a refused logon of the run or a lost connection that ends the whole attempt
+leaves no new file or manifest. A refused logon in the master language of a message class is
+only a `FAILED` line for that class; the other files are still written and the run exits 1.
 
 A message class file holds the master language only. Translations, long texts and
 self-explanatory flags are not in it; `read MSAG` counts them. When the export writes a message
@@ -984,11 +994,14 @@ when ADT HTTP cannot connect; an RFC-only connection runs on RFC SADT. `--backen
 one path, and a pinned path never falls back. Exit is 0 when no object failed, 1 when an object
 failed or the run ended in `ERROR`, and 2 on a `STOP`.
 
-With `--runner`, a signal gives exit 130. Otherwise the exit is 1 when the temporary class stayed
-in SAP, as `RUNNER_LEFTOVER` reports, and else the normal exit above. On an ADT HTTP session that
-keeps no state, an unpinned run with RFC configured repeats the whole run over RFC; otherwise the
-run ends with `STOP`. The exit order above still applies: 130 after a signal, 1 when a class
-stayed, else 2. The command does not switch to RFC after a signal or when a class stayed.
+With `--runner`, a signal gives exit 130. Otherwise, exit is 1 if `RUNNER_LEFTOVER` reports that
+the temporary class stayed in SAP, or the normal exit above if it did not.
+
+If ADT HTTP cannot keep a stateful session, that attempt ends without a `FAILED` or `SKIPPED`
+line, an export file or a manifest. The command repeats the whole export over RFC only if you
+did not pass `--backend`, the connection has RFC configured, no signal arrived and no class
+stayed in SAP. Otherwise it prints `STOP: ...` and exits 130 after a signal, 1 if a class stayed,
+or 2 otherwise.
 
 ## Compare an export with the system
 
@@ -2468,8 +2481,8 @@ for every runner operation.
 | :--- | :---: | :--- |
 | class reply as is; report and snippet: CLI stderr ends in `RAN` | 0 | ran to its end; no rollback, as in SA38 |
 | `RUN_FAILED: exception <class>: <text>` | 1 | a catchable exception reached the runner (snippet); ABAPReach rolled back the work since the last `COMMIT WORK` |
-| `RUN_FAILED: runtime error; see ST22 (dumps)` | 1 | the server answered an ABAP runtime error (HTTP 500 with a dump page) or the call failed with a runtime failure (RFC); also a report that sends a screen (dump `DYNPRO_SEND_IN_BACKGROUND`) when the reply carries the English short text `Screen output without connection to user`; rolled back by the server to its last commit |
-| `RUN_UNKNOWN: the reply was lost; the code may have run` | 1 | any other HTTP 5xx (an ICM timeout can answer while the work process still runs), a timeout, a lost connection, or a reply without a status line; look at the effects in SAP before running again |
+| `RUN_FAILED: runtime error; see ST22 (dumps)` | 1 | SAP returned an ABAP runtime error (HTTP 500 with a dump page or an RFC runtime failure other than the authorization case below). This includes a report that sends a screen (dump `DYNPRO_SEND_IN_BACKGROUND`) when the reply carries `Screen output without connection to user`. SAP rolled back to its last commit. |
+| `RUN_UNKNOWN: the reply was lost; the code may have run` | 1 | Any other HTTP 5xx (an ICM timeout can answer while the work process still runs), a timeout, a lost connection, a reply without a status line, or a sent classrun POST that returns an [ABAP authorization error over RFC](deploy-safety.md#runner-authorization). Check the effects in SAP before running again. |
 | `SNIPPET_ERROR: line <n>: <text>` | 2 | the snippet does not compile; nothing ran |
 | `REJECTED: ...` | 1 | a check or the server refused; the code did not run |
 | `STOP: ...` | 2 | input, configuration or policy; or the system has no classrun (HTTP 404) |

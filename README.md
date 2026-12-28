@@ -375,7 +375,7 @@ reports the real result (for example `ACTIVE`, exit code 0).
     <td align="center">1</td>
   </tr>
   <tr>
-    <td align="left"><code>RUN_FAILED</code>, <code>RUN_UNKNOWN</code> (runtime error, exception, or lost reply)</td>
+    <td align="left"><code>RUN_FAILED</code>, <code>RUN_UNKNOWN</code> (runtime error, exception, or lost reply). <code>run</code> also reports <code>RUN_UNKNOWN</code> if a sent POST returns an <a href="docs/deploy-safety.md#runner-authorization">ABAP authorization error over RFC</a>.</td>
     <td align="center">1</td>
   </tr>
   <tr>
@@ -421,14 +421,14 @@ The MCP delete tools take `remains` for the same cleanup. The read, simulate, de
 tools take `TEXT`; the delete tools do not. `abap_ping` returns an error if the system ID it
 receives differs from the configured one.
 
-In 0.20.0: own locks (`locks` and `abap_locks`), `status`, `transport-log` and
+In 0.20.0: own locks (`locks` and `abap_locks`), CLI `unlock`, `status`, `transport-log` and
 `abap_transport_log`, `fields`, `--backend` on `read-table`, `sql`, `search` and `where-used`,
 `read --no-write`, a data-preview read of `TRAN`, package export and drift (`export`, `drift`),
 the transport gate `gate`, `call` and `abap_call`, message class (`MSAG`) read, deploy and
 where-used, and deletion of empty transport requests (`delete TR:`). `gate` does not run ATC or
 ABAP Unit yet.
 
-Planned for 0.20.0: message class create and delete, ATC, background jobs and `unlock`.
+Planned for 0.20.0: message class create and delete, ATC and background jobs.
 Later, on the way to 1.0.0 (among others): CDS, enhancements and restore.
 
 The full milestone list, with the path each feature uses, is in
