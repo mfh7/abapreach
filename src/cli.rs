@@ -145,6 +145,7 @@ pub enum Command {
         #[arg(long, required_if_eq_any = TEXT_REQUIRED)]
         text: Option<String>,
 
+        /// Required for MSAG, which has no default package.
         #[arg(long)]
         package: Option<String>,
 
@@ -856,8 +857,8 @@ pub const READ_RUNNER_KINDS: [Kind; 6] = [
     Kind::Text,
 ];
 
-/// The extra type tokens `read` and `deploy` take, after the runner types and before the extension
-/// ones.
+/// The extra type tokens `read`, `deploy` and `create` take, after the runner types and before
+/// the extension ones.
 const SIDE_TOKENS: [&str; 1] = ["MSAG"];
 
 /// The types `create` takes through the temporary class: [`RUNNER_KINDS`] and the text pool. The
@@ -869,18 +870,19 @@ pub const DELETE_RUNNER_KINDS: [Kind; 6] = READ_RUNNER_KINDS;
 
 /// The `kind` values of `create` that need `--text`: a DDIC object takes its description from the
 /// XML file, every other type has none.
-const TEXT_REQUIRED: [(&str, &str); 6] = [
+const TEXT_REQUIRED: [(&str, &str); 7] = [
     ("kind", "PROG"),
     ("kind", "FUGR"),
     ("kind", "FUNC"),
     ("kind", "CLAS"),
     ("kind", "INTF"),
     ("kind", "TRAN"),
+    ("kind", "MSAG"),
 ];
 
 /// The `kind` values of `create` that need a `name`: every built-in kind but `TR`, which SAP
 /// numbers. The types of an extension join this list in `command`, which knows their tokens.
-const NAME_REQUIRED: [(&str, &str); 11] = [
+const NAME_REQUIRED: [(&str, &str); 12] = [
     ("kind", "PROG"),
     ("kind", "FUGR"),
     ("kind", "FUNC"),
@@ -892,6 +894,7 @@ const NAME_REQUIRED: [(&str, &str); 11] = [
     ("kind", "TTYP"),
     ("kind", "TRAN"),
     ("kind", "TEXT"),
+    ("kind", "MSAG"),
 ];
 
 /// The object kinds `delete` accepts: the standard ones, the DDIC and transaction types, and the
@@ -1017,7 +1020,7 @@ impl FromStr for DeleteTarget {
 }
 
 /// The type argument of `read`, `deploy` and `create`: a standard type, a DDIC or transaction
-/// type, `MSAG` of `read` or `deploy`, or one of the registered extension.
+/// type, `MSAG`, or one of the registered extension.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TypeArg<K> {
     Standard(K),
@@ -1032,10 +1035,10 @@ impl<K: PartialEq> PartialEq<K> for TypeArg<K> {
     }
 }
 
-/// The standard types plus the types of [`CREATE_RUNNER_KINDS`].
+/// The standard types, [`CREATE_RUNNER_KINDS`] and [`SIDE_TOKENS`], for `create`.
 fn create_type<K: ValueEnum + Clone + Send + Sync + 'static>()
 -> impl TypedValueParser<Value = TypeArg<K>> {
-    extended_type::<K>(&CREATE_RUNNER_KINDS, Vec::new(), &[])
+    extended_type::<K>(&CREATE_RUNNER_KINDS, Vec::new(), &SIDE_TOKENS)
 }
 
 /// The standard types, [`READ_RUNNER_KINDS`] and [`SIDE_TOKENS`], for `read`.
@@ -1044,7 +1047,7 @@ fn read_type<K: ValueEnum + Clone + Send + Sync + 'static>()
     extended_type::<K>(&READ_RUNNER_KINDS, Vec::new(), &SIDE_TOKENS)
 }
 
-/// The standard types, the `runners` types, the `side` tokens (`read` and `deploy`) and
+/// The standard types, the `runners` types, the `side` tokens (`read`, `deploy` and `create`) and
 /// `extensions`, for a registered extension. The help of a type shows in the long `--help`.
 fn extended_type<K: ValueEnum + Clone + Send + Sync + 'static>(
     runners: &'static [Kind],
@@ -1148,7 +1151,7 @@ pub fn command(registry: &Registry) -> clap::Command {
                 arg.value_parser(extended_type::<CreateKind>(
                     &CREATE_RUNNER_KINDS,
                     creates.clone(),
-                    &[],
+                    &SIDE_TOKENS,
                 ))
             })
         })

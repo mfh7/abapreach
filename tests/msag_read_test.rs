@@ -1305,11 +1305,7 @@ fn deploy_msag_simulate_upper_cases_the_name_and_passes_the_result_through() {
 }
 #[test]
 fn msag_is_refused_by_every_other_command_and_write_tool() {
-    let cli_cases: [(&[&str], &str); 4] = [
-        (
-            &["create", "MSAG", "ZMSG", "--text", "t", "--conn", "DEV_100"],
-            "MSAG",
-        ),
+    let cli_cases: [(&[&str], &str); 3] = [
         (
             &["delete", "MSAG:ZMSG", "--plan", "p", "--conn", "DEV_100"],
             "MSAG:ZMSG",
@@ -5932,6 +5928,121 @@ fn msag_create_simulate_sends_no_post() {
         exit.stdout
             .contains("WILL CREATE MSAG ZMSG in package ZPKG (request DEVK900001)")
     );
+}
+#[test]
+fn msag_create_command_creates_the_class() {
+    let mut rig = absent_rig();
+    rig.adt(created("$TMP"));
+    let exit = rig.cli(&[
+        "create",
+        "MSAG",
+        "zmsg",
+        "--package",
+        "$TMP",
+        "--text",
+        "Text",
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert!(
+        exit.stdout.lines().any(|line| line == "CREATE: ACTIVE"),
+        "{}",
+        exit.stdout
+    );
+    assert_eq!(message_class_posts(&rig).len(), 1);
+}
+#[test]
+fn msag_create_command_passes_request_and_backend_to_the_simulate() {
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(
+        vec![Ok(Response::text(404, "")), open_request(TR, "D", "user")],
+        Some(true),
+    );
+    let exit = rig.cli(&[
+        "create",
+        "MSAG",
+        "zmsg",
+        "--package",
+        "ZPKG",
+        "--text",
+        "Text",
+        "--tr",
+        TR,
+        "--simulate",
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert!(
+        exit.stdout.contains(&format!(
+            "WILL CREATE MSAG ZMSG in package ZPKG (request {TR})"
+        )),
+        "{}",
+        exit.stdout
+    );
+    assert!(message_class_posts(&rig).is_empty());
+
+    let mut rig = make_rig("{}");
+    rig.rfc_replies(vec![Ok(Response::text(404, ""))]);
+    let exit = rig.cli(&[
+        "create",
+        "MSAG",
+        "zmsg",
+        "--package",
+        "$TMP",
+        "--text",
+        "Text",
+        "--backend",
+        "rfc",
+        "--simulate",
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert!(exit.stdout.starts_with("backend: rfc\n"), "{}", exit.stdout);
+    assert!(message_class_posts(&rig).is_empty());
+}
+#[test]
+fn msag_create_command_refuses_before_any_connection() {
+    let mut rig = make_rig("{}");
+    let exit = rig.cli(&[
+        "create", "MSAG", "zmsg", "--text", "Text", "--conn", "DEV_100",
+    ]);
+    assert_eq!(exit.code, 2, "{exit:?}");
+    assert_eq!(exit.stderr, "STOP: --package is required for MSAG");
+    assert!(rig.none_opened());
+
+    let mut rig = make_rig("{}");
+    let exit = rig.cli(&[
+        "create",
+        "MSAG",
+        "zmsg",
+        "--package",
+        "$TMP",
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 2, "{exit:?}");
+    assert!(exit.stderr.contains("--text"), "{}", exit.stderr);
+    assert!(rig.none_opened());
+
+    let mut rig = make_rig("{}");
+    let exit = rig.cli(&[
+        "create",
+        "MSAG",
+        "zmsg",
+        "--package",
+        "$TMP",
+        "--text",
+        "Text",
+        "missing.msag.xml",
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 2, "{exit:?}");
+    assert_eq!(exit.stderr, "STOP: FILE does not apply to MSAG");
+    assert!(rig.none_opened());
 }
 #[test]
 fn msag_create_read_back_decides_the_result() {

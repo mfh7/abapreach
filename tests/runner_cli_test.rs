@@ -365,7 +365,7 @@ fn an_unknown_type_lists_the_new_types() {
         ),
         (
             "create",
-            "PROG, FUGR, FUNC, CLAS, INTF, TR, DTEL, DOMA, TABL, TTYP, TRAN, TEXT",
+            "PROG, FUGR, FUNC, CLAS, INTF, TR, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG",
         ),
     ] {
         let exit = exit_of(&[verb, "BOGUS", "x", "y"]);

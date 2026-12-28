@@ -661,7 +661,7 @@ fn the_unknown_type_texts_list_the_extension_type() {
     );
     assert!(
         create.contains(
-            "[possible values: PROG, FUGR, FUNC, CLAS, INTF, TR, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, XTEST]"
+            "[possible values: PROG, FUGR, FUNC, CLAS, INTF, TR, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG, XTEST]"
         ),
         "{create}"
     );
@@ -804,6 +804,25 @@ fn an_option_of_the_type_given_with_a_standard_type_is_refused_before_any_connec
 
     assert_eq!(message, "STOP: --note only applies to XTEST");
     assert!(state.borrow().runs.is_empty());
+
+    let (message, fake) = stops(
+        &[
+            "create",
+            "MSAG",
+            "ZMSG",
+            "--package",
+            "$TMP",
+            "--text",
+            "t",
+            "--note",
+            "n",
+        ],
+        "dev_100",
+        &registry,
+    );
+
+    assert_eq!(message, "STOP: --note only applies to XTEST");
+    assert_eq!(fake.opens(), (0, 0, 0, 0));
 }
 
 #[test]

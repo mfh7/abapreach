@@ -47,6 +47,7 @@ use crate::operation::job;
 use crate::operation::locks;
 use crate::operation::mirror;
 use crate::operation::msag;
+use crate::operation::msag_create;
 use crate::operation::msag_deploy;
 use crate::operation::msag_plan;
 use crate::operation::msag_simulate;
@@ -1583,7 +1584,7 @@ fn write_off_refusal(command: &Command) -> Option<String> {
         } => None,
         Command::Deploy { .. } => Some("deploy".to_owned()),
         Command::Create { kind, simulate, .. } => {
-            let writes = !*simulate || !matches!(kind, TypeArg::Standard(_));
+            let writes = !*simulate || !matches!(kind, TypeArg::Standard(_) | TypeArg::Msag);
 
             writes.then(|| "create".to_owned())
         }
@@ -3089,7 +3090,42 @@ fn execute(
 
                     return runner_exit(checked);
                 }
-                TypeArg::Msag => return stop("MSAG is read only"),
+                TypeArg::Msag => {
+                    if let Some(message) = option_misuse(None, options, registry) {
+                        return stop(message);
+                    }
+
+                    let Some(package) = package.as_deref() else {
+                        return stop("--package is required for MSAG");
+                    };
+
+                    if file.is_some() {
+                        return stop("FILE does not apply to MSAG");
+                    }
+
+                    if fugr.is_some() {
+                        return stop("--fugr is only valid for FUNC");
+                    }
+
+                    if subc.is_some() {
+                        return stop("--subc only applies to PROG");
+                    }
+
+                    let Some(text) = text.as_deref() else {
+                        return stop("--text is required for MSAG");
+                    };
+
+                    return msag_create::create(
+                        connection,
+                        factories,
+                        backend.map(backend_kind),
+                        &name,
+                        text,
+                        package,
+                        tr.as_deref(),
+                        simulate,
+                    );
+                }
                 TypeArg::Extension(kind) => {
                     let text = text.unwrap_or_default();
                     let request = CreateRequest {

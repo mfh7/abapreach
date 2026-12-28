@@ -138,13 +138,17 @@ fn cli(args: &[&str], directory: &Path, fake: &mut Fake) -> Exit {
 
 #[test]
 fn a_write_off_connection_refuses_every_writing_command_before_any_connection() {
-    let rows: [(&[&str], &str); 12] = [
+    let rows: [(&[&str], &str); 13] = [
         (
             &["deploy", "PROG", "ZP", "missing.abap", "--simulate"],
             "deploy",
         ),
         (&["deploy", "MSAG", "ZMSG", "missing.msag.xml"], "deploy"),
         (&["create", "TR", "--text", "t"], "create"),
+        (
+            &["create", "MSAG", "ZMSG", "--package", "$TMP", "--text", "t"],
+            "create",
+        ),
         (
             &["delete", "TR:DEVK900001", "--plan", "plan.json"],
             "delete",
@@ -211,10 +215,20 @@ fn a_write_off_connection_still_reaches_sap_for_what_writes_nothing() {
     fs::write(&msag, MSAG_XML).unwrap();
 
     let msag_arg = msag.to_str().unwrap();
-    let rows: [Vec<&str>; 3] = [
+    let rows: [Vec<&str>; 4] = [
         vec!["delete", "PROG:ZP", "--simulate", "--plan", plan_arg],
         vec!["run", "CLAS", "ZCL_A", "--simulate", "--plan", plan_arg],
         vec!["deploy", "MSAG", "ZMSG", msag_arg, "--simulate"],
+        vec![
+            "create",
+            "MSAG",
+            "ZMSG",
+            "--package",
+            "$TMP",
+            "--text",
+            "t",
+            "--simulate",
+        ],
     ];
 
     for args in rows {

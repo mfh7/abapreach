@@ -3,13 +3,13 @@ Creates one object; a `PROG` create with a FILE then simulates a deploy of that 
 Usage: abapreach create [OPTIONS] --conn <CONN> <KIND> [NAME] [FILE]
 
 Arguments:
-  <KIND>  [possible values: PROG, FUGR, FUNC, CLAS, INTF, TR, DTEL, DOMA, TABL, TTYP, TRAN, TEXT]
+  <KIND>  [possible values: PROG, FUGR, FUNC, CLAS, INTF, TR, DTEL, DOMA, TABL, TTYP, TRAN, TEXT, MSAG]
   [NAME]  Every kind but `TR`: the name of the object; `TR` (a transport request) has none
   [FILE]  A `PROG` create: the source a simulate deploy checks after `CREATE: ACTIVE`. DTEL, DOMA, TABL, TTYP and TEXT: the XML file; for TEXT the shape `read TEXT` writes
 
 Options:
       --text <TEXT>        Required except for DTEL, DOMA, TABL and TTYP, whose description is in the XML file, and for TEXT, which takes none
-      --package <PACKAGE>  
+      --package <PACKAGE>  Required for MSAG, which has no default package
       --customizing        A `TR` create only: a customizing request (W) instead of a workbench request (K)
       --fugr <FUGR>        
       --prog <PROG>        A `TRAN` create only: the report the transaction starts
