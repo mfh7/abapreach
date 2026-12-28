@@ -204,8 +204,8 @@ RFC trace directory: RfcSetTraceDir exported, returned rc <rc>, environment only
 RFC trace directory: RfcSetTraceDir exported, not called (the temp directory is not ASCII and the library uses single-byte characters), environment only
 ```
 
-On Ctrl-C, ABAPReach exits with code 130 when no deploy lock is held. When a deploy holds
-the lock, the interrupt is deferred: the deploy finishes its lock release, prints
+On Ctrl-C, ABAPReach normally exits with code 130. When a deploy holds the lock, the interrupt
+is deferred: the deploy finishes its lock release, prints
 `CANCELED: interrupted while the lock was held` (or `CANCELED: interrupted before the
 activation` when the new source was already saved inactive), and exits with code 130. The
 exit code is 130 only after the lock is released; if the release fails, the exit code is 1 and
@@ -214,7 +214,8 @@ and the activation has started does not stop the activation: the command reports
 result (for example `ACTIVE`, exit code 0). On Unix, SIGTERM
 and SIGHUP (for example a dropped SSH session) take the same path. On
 Windows, CTRL_BREAK does too, but for CTRL_CLOSE, CTRL_LOGOFF and CTRL_SHUTDOWN the OS ends
-the process as soon as the handler returns, so a lock may stay held in SAP.
+the process as soon as the handler returns, so a lock may stay held in SAP. A `job submit` in
+flight handles Ctrl-C [differently](deploy-safety.md#cancellation-and-sigkill).
 
 ### Runner trace
 
@@ -402,6 +403,9 @@ The command line still allows these commands with `write: off`:
 - `export` and `drift` without `--runner`, which write nothing in SAP.
 - [`call`](#call-a-function-module) in every form: `--describe` and `--simulate` do not ask; every
   real call asks on the terminal. Without a terminal it stops with exit 2 before any request.
+- [Background jobs](#background-jobs): all four `job` commands stay allowed under the run policy.
+  Only a real submit asks on the terminal. Without a terminal it stops with exit 2 before any
+  SAP request. The prompt says `the report can change the system, also with write: off`.
 
 `run CLAS`, `aunit` and `atc` stay under their own policies. `run CLAS` and `aunit` run code that
 can change data. `atc` creates a check run on the SAP system. `call` asks on the terminal every time
@@ -409,8 +413,8 @@ with `write: off`: a called module can change the system even with that setting.
 
 ADT HTTP and RFC SADT also check every ADT request. They refuse every request that is not an
 allowed read, an allowed check run (the ATC check run is one) or the run of an existing class,
-including `LOCK`, `PUT`, `DELETE` and the run of a temporary runner class. A confirmed `call` is an
-RFC function call, which this check does not stop.
+including `LOCK`, `PUT`, `DELETE` and the run of a temporary runner class. This check does not
+stop the native RFC function calls that `call` and `job` use.
 
 `doctor` prints `policy write: on` or `policy write: off`. For a connection with `write: off`, the
 deploy capability line is `capability deploy PROG: none (write: off)`.
@@ -2563,7 +2567,7 @@ variant travel in the encoded payload.
   selection screen is `REJECTED: parameter <NAME> is not on the selection screen of report
   <REPORT>` and the report does not run. A parameter overrides the same field of a variant.
 - `--variant <NAME>` uses an existing selection variant of the report (`REJECTED` when it does not
-  exist). ABAPReach cannot create a variant; create it in SE38 or SA38.
+  exist). Create the saved variant in SE38 or SA38.
 - The simulate reads the report: it exists, is active, has `TRDIR-SUBC = 1` (other types such as
   module pools are refused), its package, author and active source hash. The plan binds the report
   name, its source hash, `SUBC`, package, every `--param`, `--variant`, `--alv` and `--alv-columns`.
@@ -2651,8 +2655,9 @@ print( |count: { lv_count }| ).
   of `A-Z`, `0-9` and `_`, and defaults to `YCL_ABAPREACH_RUN_`; a runner class is that prefix plus
   the eight generated characters (at most 30 characters).
 - The connection policy `run` decides how: `plan` (the default) needs the two steps above;
-  `direct` lets the CLI run without `--plan`; `off` refuses `run`, `aunit`, `atc` and `call` on the
-  CLI and their tools in MCP. See [MCP server: `mcp_run`](mcp.md#mcp_run) for the MCP opt-in.
+  `direct` lets the CLI run without `--plan`; `off` refuses `run`, `aunit`, `atc`, `call` and all
+  [background job commands](#background-jobs) on the CLI. See [MCP server: `mcp_run`](mcp.md#mcp_run)
+  for the corresponding MCP tools and their opt-in.
 - `--timeout <seconds>` (default 600, at most 3600) bounds the run request over ADT HTTP. The
   connect timeout stays at 45 s. The RFC library has no call timeout and no cancel, so `--timeout`
   on RFC is `STOP: --timeout is not supported over RFC` and an RFC run waits until SAP answers,
@@ -2805,6 +2810,70 @@ except after `RUN_UNKNOWN`. A second Ctrl-C leaves at once with 130, and the mod
 running.
 
 `abap_call` is the MCP tool for the same operation; see [MCP server: `mcp_run`](mcp.md#mcp_run).
+
+## Background jobs
+
+All four `job` commands take `--conn` and need an RFC connection and the SAP RFC library. They
+have no `--backend` option and use no temporary class. `run: off` gives `STOP` for all four. A productive
+client or an unreadable client role is `REJECTED`; a connection or authorization failure during the
+role check can instead give `ERROR`. The SAP function modules that `job` uses were checked on
+SAP_BASIS 758 only.
+
+### Submit a report
+
+`job submit PROG` adds one report step and asks SAP to start the job as soon as possible. With the
+default `run: plan`, simulate first and pass the saved plan to the submit. Use the same report,
+job name and selection arguments on both commands:
+
+```sh
+abapreach job submit PROG Z_SAMPLE_TOTALS --param P_YEAR=2026 --jobname SAMPLE_TOTALS --simulate --plan job.plan --conn QAX_100
+abapreach job submit PROG Z_SAMPLE_TOTALS --param P_YEAR=2026 --jobname SAMPLE_TOTALS --plan job.plan --conn QAX_100
+```
+
+The report needs an active version and must be executable (type 1). Only names starting with `Z`
+or `Y` are allowed unless you pass `--allow-standard`. Use `--variant <NAME>` for a saved selection
+variant or repeat `--param NAME=VALUE` for distinct fields; do not combine the two. The arguments
+otherwise use the same syntax as [`run PROG`](#run-a-report). ABAPReach sends each parameter with
+the field kind from the selection screen and a single inclusive equality (`SIGN I`, `OPTION EQ`),
+so a select-option takes one value. A parameter not on the screen, or a screen
+that cannot be read, gives `REJECTED` before any job call. `--jobname` takes 1 to 32 printable ASCII
+characters after trimming; if omitted, it uses the first 32 characters of the report name.
+
+`--simulate` creates no job. It prints `SIMULATED_OK job submit PROG <NAME>`, `JOBNAME`, `HASH` and
+`CLIENT`, and warns that a successful submit leaves the job, its spool request, an XMI log entry
+and, with parameters, a temporary variant in SAP. See [Background job outcomes](deploy-safety.md#background-jobs).
+Under `run: plan`, both commands need `--plan <FILE>`: the simulation writes it and the submit reads it.
+Under `run: direct`, a submit can run without a plan. If you supply a plan and the arguments or
+source hash no longer match, the submit gives `STOP`; simulate again.
+
+With [`write: off`](#refuse-writes-on-a-connection), a real submit asks `Submit? [y/N]` on the
+terminal. After a yes, ABAPReach reads the plan (if supplied) and checks the client role, active
+source and report type again. With `write: on`, it does not ask. A simulation and the job reads
+never ask. See [Background job outcomes](deploy-safety.md#background-jobs) for what `SUBMITTED`
+means and what to check before retrying.
+
+### Read the status, log or spool
+
+Use the job name and eight-digit job count from `SUBMITTED`. These commands can read only jobs
+scheduled by the logon user; a job scheduled by someone else is `REJECTED`.
+
+```sh
+abapreach job status SAMPLE_TOTALS 00001234 --conn QAX_100
+abapreach job log SAMPLE_TOTALS 00001234 --conn QAX_100
+abapreach job spool SAMPLE_TOTALS 00001234 --step 1 --out totals.txt --conn QAX_100
+```
+
+- `status` prints the state (scheduled, released, ready, running, finished or aborted) and any
+  available scheduled, start and end dates and times.
+- `log` prints the log lines or `NO LOG`. The CLI does not cut the log and masks configured
+  secrets with `***`.
+- `spool` prints the output of one step (default 1) or `NO SPOOL`. Use `--out <FILE>` to save the
+  output; without it, output over 1 MiB gives `ERROR`. An existing file gives `STOP` before
+  connecting unless you pass `--force`, which has no effect without `--out`. If there is no spool,
+  the command prints `NO SPOOL` without writing a file. If the spool contains a configured secret,
+  the command prints `REJECTED: payload contains a configured secret` and writes no file.
+
+For MCP, see [`abap_job`](mcp.md#abap_job).
 
 ## Tested environment
 

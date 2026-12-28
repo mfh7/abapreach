@@ -165,7 +165,7 @@ for Claude Code, OpenCode, pi and Codex, and the write policies, are in
 Both backends run the same ADT operations, so a command gives the same result on either
 one, except where a footnote below says otherwise. They differ in what they need and
 where they reach. Every feature has a path on both backends except `create TR`, which
-runs over ADT HTTP only, and `locks`, `call` and `unlock --simulate`, which run over RFC only.
+runs over ADT HTTP only, and `locks`, `call`, `job` and `unlock --simulate`, which run over RFC only.
 
 | Feature | ADT HTTP | RFC | Backend selection |
 | :--- | :---: | :---: | :--- |
@@ -185,6 +185,7 @@ runs over ADT HTTP only, and `locks`, `call` and `unlock --simulate`, which run 
 | `locks` | no | ✓ | RFC only |
 | `unlock` ¹ | ✓ ² (run only) | ✓ (simulate and run) | automatic, no pin |
 | `call FUNC` | no | ✓ | RFC only |
+| [`job`](docs/getting-started.md#background-jobs) | no | ✓ | RFC only |
 | `status` ⁷ | ✓ | ✓ | `--backend adt\|rfc` pins the object read |
 | `transport-log` ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
 | `export`, `drift` ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
@@ -288,8 +289,8 @@ error. ABAPReach does not fall back to another library in that case.
 
 ## Safety
 
-Source deploys use these guards on both backends. The plan row also covers `run`, `aunit`, `atc`
-and `call`; the secret guard applies to MCP deploys.
+Source deploys use these guards on both backends. The plan row also covers `run`, `aunit`, `atc`,
+`call` and `job submit`; the secret guard applies to MCP deploys.
 
 <table>
   <tr>
@@ -326,7 +327,7 @@ and `call`; the secret guard applies to MCP deploys.
   </tr>
   <tr>
     <td align="left">Plan and confirmation</td>
-    <td align="left">an unreviewed delete, run or MCP write: <code>delete</code> needs a plan file, <code>run</code>, <code>aunit</code>, <code>atc</code> and <code>call</code> follow the run policy, MCP writes are off by default</td>
+    <td align="left">an unreviewed delete, run or MCP write: <code>delete</code> needs a plan file, <code>run</code>, <code>aunit</code>, <code>atc</code>, <code>call</code> and <code>job submit</code> follow the run policy, MCP writes are off by default</td>
   </tr>
   <tr>
     <td align="left">Secret guard (MCP deploy)</td>
@@ -344,9 +345,10 @@ and resends the same request once, as with any ADT HTTP request. For any other l
 ABAPReach checks SAP in the same process without resending the create POST.
 See [Deploy safety](docs/deploy-safety.md#create-a-transport-request) before rerunning.
 
-A called module can change the system also with `write: off`. On upgrade, every connection with an
-RFC connection whose `run` is `plan` (the default) or `direct` gains `call`, `write: off`
-connections included (there with the question); `run: off` refuses it.
+On upgrade, RFC connections with `run: plan` (the default) or `run: direct` gain `call` and `job`,
+including with `write: off`, when a real call or job submit asks before it can change SAP. `run: off` refuses both.
+A successful submit leaves the job, its spool request, an XMI log entry and, with parameters, a temporary
+variant in SAP. See [Background job outcomes](docs/deploy-safety.md#background-jobs).
 
 ### Exit codes
 
@@ -364,7 +366,7 @@ reports the real result (for example `ACTIVE`, exit code 0).
     <th width="80" align="center"><div align="center">Exit</div></th>
   </tr>
   <tr>
-    <td align="left"><code>ACTIVE</code>, <code>SIMULATED_OK</code>, <code>no changes</code>, <code>CREATE: ACTIVE</code>, <code>CREATE_SIM: SIMULATED_OK</code>, <code>call</code> <code>--describe</code> lines or result JSON</td>
+    <td align="left"><code>ACTIVE</code>, <code>SIMULATED_OK</code>, <code>no changes</code>, <code>CREATE: ACTIVE</code>, <code>CREATE_SIM: SIMULATED_OK</code>, <code>call</code> <code>--describe</code> lines or result JSON; <code>SUBMITTED</code> (SAP accepted a job start request)</td>
     <td align="center">0</td>
   </tr>
   <tr>
@@ -372,7 +374,7 @@ reports the real result (for example `ACTIVE`, exit code 0).
     <td align="center">0</td>
   </tr>
   <tr>
-    <td align="left"><code>INACTIVE</code>, <code>REJECTED</code>, <code>PARTIAL</code>, <code>ACTIVE (reconciled)</code>, <code>CREATE: REJECTED</code>, <code>CREATE: PARTIAL</code>, <code>DELETED (reconciled)</code>, <code>HALF_DELETED</code>, <code>ERROR</code> of <code>call</code></td>
+    <td align="left"><code>INACTIVE</code>, <code>REJECTED</code>, <code>PARTIAL</code>, <code>ACTIVE (reconciled)</code>, <code>CREATE: REJECTED</code>, <code>CREATE: PARTIAL</code>, <code>DELETED (reconciled)</code>, <code>HALF_DELETED</code>, <code>ERROR</code> of <code>call</code> or <code>job</code></td>
     <td align="center">1</td>
   </tr>
   <tr>
@@ -392,7 +394,7 @@ reports the real result (for example `ACTIVE`, exit code 0).
     <td align="center">2</td>
   </tr>
   <tr>
-    <td align="left">interrupt (Ctrl-C, or SIGTERM or SIGHUP on Unix), after the lock release when a deploy holds the lock; a <code>call</code> waits for the reply and prints a successful result with exit 130</td>
+    <td align="left">interrupt (Ctrl-C, or SIGTERM or SIGHUP on Unix), after the lock release when a deploy holds the lock; a <code>call</code> or <code>job submit</code> in flight waits after the first Ctrl-C and prints a successful result with exit 130; see <a href="docs/deploy-safety.md#cancellation-and-sigkill">cancellation</a></td>
     <td align="center">130</td>
   </tr>
 </table>
@@ -428,10 +430,10 @@ In 0.20.0: own locks (`locks` and `abap_locks`), [CLI `unlock`](docs/getting-sta
 `read --no-write`, a data-preview read of `TRAN`, [RFC reads of DDIC and `TEXT` without a class](docs/getting-started.md#ddic-objects-and-transaction-codes),
 package export and drift (`export`, `drift`),
 the transport gate `gate`, `call` and `abap_call`, `atc`, message class (`MSAG`) read, deploy and
-where-used, and deletion of empty transport requests (`delete TR:`). `gate` does not run ATC or
-ABAP Unit yet.
+where-used, deletion of empty transport requests (`delete TR:`), and [background jobs](docs/getting-started.md#background-jobs)
+(`job` and [`abap_job`](docs/mcp.md#abap_job)). `gate` does not run ATC or ABAP Unit yet.
 
-Planned for 0.20.0: message class create and delete; background jobs.
+Planned for 0.20.0: message class create and delete.
 Later, on the way to 1.0.0 (among others): CDS, enhancements and restore.
 
 The full milestone list, with the path each feature uses, is in
@@ -466,6 +468,10 @@ abapreach run CLAS|PROG|SNIPPET <NAME|FILE> [--simulate] [--plan <FILE>] [--para
 abapreach call FUNC <NAME> --describe --conn <SID>_<client>
 abapreach call FUNC <NAME> [--args <FILE>] --simulate [--plan <FILE>] --conn <SID>_<client>
 abapreach call FUNC <NAME> [--args <FILE>] [--plan <FILE>] [--rows 1-100000] --conn <SID>_<client>
+abapreach job submit PROG <NAME> [--variant <V> | --param NAME=VALUE ...] [--jobname <JOBNAME>]
+    [--allow-standard] [--simulate] [--plan <FILE>] --conn <SID>_<client>
+abapreach job status|log <JOBNAME> <JOBCOUNT> --conn <SID>_<client>
+abapreach job spool <JOBNAME> <JOBCOUNT> [--step <N>] [--out <FILE>] [--force] --conn <SID>_<client>
 abapreach read-table <TABLE> [--fields <A,B>] [--where '<condition>'] [--rows 1-5000]
     [--backend adt|rfc] --conn <SID>_<client>
 abapreach sql '<SELECT ...>' | --file <FILE> [--rows 1-5000] [--backend adt|rfc] --conn <SID>_<client>

@@ -861,9 +861,10 @@ Safeguards, in the order they apply:
   stops when the arguments (name, parameters, variant, ALV options, snippet text), the source hash,
   `SUBC` or the package differ from it. The class also compares the active source hash of a report
   with the plan right before `SUBMIT`.
-- Policy: `run: off` refuses `run` and `call` on the CLI and in MCP. On the CLI it also refuses
-  `delete --remains` and [`unlock`](getting-started.md#remove-your-own-locks), including their
-  simulations. `direct` allows `run` and `call` on the CLI without a plan.
+- Policy: `run: off` refuses `run`, `call` and [`job`](#background-jobs) on the CLI and their MCP
+  tools. On the CLI it also refuses `delete --remains` and [`unlock`](getting-started.md#remove-your-own-locks),
+  including their simulations. `direct` allows `run`, `call` and `job submit` on the CLI without
+  a plan.
 - The run request is sent once. A lost reply is `RUN_UNKNOWN`, never a second request.
 - `run PROG` and `run SNIPPET` create a temporary runner class in `$TMP`, so a system or client that
   does not allow repository changes stops them with the reason before any request that changes
@@ -924,6 +925,33 @@ system also with `write: off`.
   single in-flight slot; the RFC call has no timeout or cancel.
 - Upgrade: every connection with an RFC connection whose `run` is `plan` (the default) or `direct`
   gains `call`, `write: off` connections included (there with the question). `run: off` refuses it.
+
+## Background jobs
+
+After checking the report and its selection arguments, ABAPReach logs on to XMI (XBP 3.0), opens
+one job as the logon user, adds one ABAP step, closes the job, asks SAP to start it as soon as
+possible, and logs off after a successful start request. ABAPReach never retries these calls or
+deletes a job. A failure after the job opens leaves the job in SAP.
+
+`SUBMITTED job <JOBNAME> <JOBCOUNT>` and exit 0 mean SAP accepted the start request. They do not
+say whether the report ran or how it ended. A successful submit leaves the job, its spool request
+and an XMI log entry in SAP. With selection parameters there is also a temporary variant. When
+SAP returns the variant name, ABAPReach prints `W: temporary variant <name> stays in SAP`. If the
+step call returned an RFC error after sending, or gave no variant name, ABAPReach prints
+`W: a temporary variant may stay in SAP`.
+
+These submit failures exit 1:
+
+| Result | Meaning |
+| :--- | :--- |
+| `ERROR: <why>` | A failure before the job calls, for example a failed logon or fact read. |
+| `ERROR: job submit: <why>` | A job call failed before ABAPReach obtained a job count. If the open may have run, ABAPReach also prints `W: job <JOBNAME> may have been opened`. A lost reply to the open prints `RUN_UNKNOWN` instead of `ERROR`, with the same warning. |
+| `PARTIAL: job <JOBNAME> <JOBCOUNT> stays in SAP, not started: <why>` | SAP opened the job, but it was not started. |
+| `PARTIAL: job <JOBNAME> <JOBCOUNT> stays in SAP; whether it started is unknown` | The reply to the start request was lost or unusable. Check the job in SAP (transaction `SM37`) before submitting again. |
+
+Check `SM37` before retrying if the job may have been opened and you have no job count. See
+[Background jobs](getting-started.md#background-jobs) for the commands to read the status, log and
+spool when you have the count.
 
 ## Remove own locks
 
@@ -996,6 +1024,12 @@ far the run has got:
   `PARTIAL: the new source is saved inactive and nothing was activated`. Through MCP, the next
   tool result carries a `W:` line that ends with `check the object before retrying`.
 - A cancel before the request starts sends nothing.
+- In `job submit`, once the submission calls begin (including the selection screen read for the
+  step), the first Ctrl-C prints
+  `I: run in progress on the server; waiting for the reply (Ctrl-C again to leave)`.
+  The submit continues and reports its result, with exit 130 in place of exit 0. A second Ctrl-C
+  exits at once with 130 and prints `W: job <JOBNAME> may have been opened or started; check SM37`.
+  For MCP, see [`abap_job` cancellation](mcp.md#cancellation).
 - **Session logoff (0.15.0).** Every ADT HTTP stateful session ends with a logoff
   (`GET /sap/public/bc/icf/logoff`) on every exit path: success, error and interrupt. This releases the
   enqueue locks that 0.14.0 left in SM12. A failed logoff prints `W: session close failed: <reason>`;
@@ -1028,6 +1062,8 @@ far the run has got:
 | interrupt (Ctrl-C, or SIGTERM or SIGHUP on Unix) | 130 | a deploy that holds the lock releases it first, and exits 1 if the release fails; an interrupt after the activation started reports the real result; SIGKILL is not caught; see [Cancellation and SIGKILL](#cancellation-and-sigkill) and [Trace files and interrupts](getting-started.md#trace-files-and-interrupts) |
 | `run CLAS` reply; `run PROG` and `run SNIPPET`: CLI stderr ends in `RAN` | 0 | code ran and answered |
 | `RUN_FAILED`, `RUN_UNKNOWN`; `call` `ERROR` | 1 | runtime error, exception, or lost reply; `run` also reports `RUN_UNKNOWN` if a sent POST returns an [ABAP authorization error over RFC](#runner-authorization). See [Run](#run) and [Call a function module](#call-a-function-module). |
+| `SUBMITTED job <JOBNAME> <JOBCOUNT>` | 0 | start request accepted; see [Background jobs](#background-jobs) |
+| `job` `ERROR`, `RUN_UNKNOWN`, `REJECTED` or `PARTIAL` | 1 | see [job outcomes](#background-jobs) before retrying |
 | `SNIPPET_ERROR: line <n>: ...` | 2 | the snippet does not compile; nothing ran |
 | `unlock --simulate`: entries or `NO LOCKS` followed by `plan -> <file>` | 0 or 1 | the plan was saved; check stderr for skipped rows (exit 1) |
 | `unlock`: `NO LOCKS` or all rows `UNLOCKED` with a successful class run | 0 | empty plan or every planned removal confirmed |

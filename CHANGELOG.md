@@ -18,6 +18,12 @@ internal repository where that implementation was developed. See the
 ## [Unreleased]
 
 ### Added
+- `abapreach job submit PROG <NAME>` schedules one report over RFC and asks SAP to start it as
+  soon as possible. A successful submit leaves the job, its spool request and an XMI log entry
+  in SAP, plus a temporary variant when you pass selection parameters. Use `job status`,
+  `job log` and `job spool` to inspect your own jobs. MCP provides the same actions through
+  `abap_job`, with typed confirmation for submit. See
+  [Background jobs](docs/getting-started.md#background-jobs) and [`abap_job`](docs/mcp.md#abap_job).
 - `abapreach delete TR:<TRKORR>` deletes an empty, modifiable transport request owned by the
   logon user. Simulate first to save a plan. After the delete, ABAPReach reads the request and
   its tasks to check what is left. See

@@ -10,7 +10,7 @@ last client gate recorded here ran in 0.16.0, with Claude Code on the 0.16.0-rc.
 the DDIC and `TRAN` tools in `off`, `token` and `confirm` modes on macOS, and in `token` mode on
 native Windows x64 (see [Support by client](#support-by-client)). This page records no client gate
 for 0.16.1 to 0.18.4, so it claims no client result for the tools added since (`abap_inactive`,
-`abap_activate`, `abap_run`, `abap_aunit`, `abap_atc`, `abap_call`, `abap_locks`,
+`abap_activate`, `abap_run`, `abap_aunit`, `abap_atc`, `abap_call`, `abap_job`, `abap_locks`,
 `abap_transport_log` and the 0.18.0 read tools).
 OpenCode, pi and Codex were not rerun for 0.16.0. Their behaviour is unchanged from the 0.14.0 gate
 and was not re-verified since.
@@ -52,8 +52,8 @@ The other keys of the file are omitted here. Add the server entries as described
 the CLI and needs RFC. Under `mcp_write: off`, a call to `abap_transport_log` is refused because it
 needs a temporary class. Under `off` the tool list shows `abap_read_source`, `abap_read_table`,
 `abap_inactive`, `abap_sql`, `abap_search`, `abap_where_used`, `abap_dumps`, `abap_dump`,
-`abap_ping`, `abap_locks` and `abap_transport_log` (plus `abap_run`, `abap_aunit`, `abap_atc` and
-`abap_call` where `mcp_run` allows them).
+`abap_ping`, `abap_locks` and `abap_transport_log` (plus `abap_run`, `abap_aunit`, `abap_atc`,
+`abap_call` and `abap_job` where [`mcp_run`](#mcp_run) allows them).
 
 - A `plan_token` is single-use and lives 15 minutes (`TOKEN_LIFETIME`). A token is also
   burned when its write is declined, times out or is cancelled.
@@ -112,6 +112,7 @@ prints the same text as the CLI: `STOP: <command> is refused for <conn> (policy 
 On a connection with `mcp_write: off`, the older `mcp_write` refusal comes first where
 `mcp_write` refuses the call. Neither the CLI `call` nor `abap_call` is refused on `write: off`: a
 real call asks the human, and a called module can change the system also with `write: off`.
+[`abap_job`](#abap_job) also stays available, subject to the run policy.
 
 For the tool list, all four simulate tools follow `mcp_write` alone. `abap_deploy`, `abap_create`,
 `abap_delete` and `abap_activate` are listed only when some connection has `mcp_write` `token` or
@@ -123,20 +124,21 @@ added after the server started runs with `write: off` until the next start.
 ### `mcp_run`
 
 `abap_run`, `abap_aunit` and `abap_call` run code on the SAP system with the authorizations of the
-logon user. `abap_atc` creates an ABAP Test Cockpit check run. These four tools have their own
-opt-in, independent of `mcp_write`. A connection with `mcp_write: off` can still allow runs, and
+logon user. `abap_atc` creates an ABAP Test Cockpit check run. With [`abap_job`](#abap_job), these
+five tools have a separate opt-in. With `mcp_write: off` you can still allow runs, and
 `mcp_write: token` does not waive confirmation.
 
 | Key | Values | Default | Meaning |
 | :--- | :--- | :--- | :--- |
-| `run` | `off`, `plan`, `direct` | `plan` | `off` refuses `run`, `aunit`, `atc`, `call`, `unlock` and `delete --remains` on the CLI. It refuses `abap_run`, `abap_aunit`, `abap_atc` and `abap_call` in MCP, whatever `mcp_run` says. MCP treats `direct` as `plan`. |
-| `mcp_run` | `off`, `confirm` | `off` | `off` lists none of the four run tools and refuses their calls. `confirm` lists all four when `run` is not `off`. Every `abap_run` that executes code, every `abap_aunit`, every `abap_atc` and every `abap_call` that invokes the module asks for confirmation, whatever `mcp_write` says. `abap_run` with `simulate` and `abap_call` with `describe` or `simulate` do not ask. |
-| `mcp_run_allow` | list of `TYPE:NAME` | `[]` | The exact objects MCP may run, each as `CLAS:NAME`, `PROG:NAME`, `FUGR:NAME` or `FUNC:NAME` (case ignored, no patterns; a function module name has at most 30 characters). An entry covers one type: `CLAS:ZX` does not allow `PROG ZX`. A plain name without a type stops the configuration load with the form to write. `abap_run` and `abap_call` require the exact `TYPE:NAME` entry in `mcp_run_allow` for a named target. That entry allows a standard name just as it allows a custom name. `abap_aunit` and `abap_atc` need every object of the call on the list, including each object a `package` or `tr` resolves to, and accept only plain `Z` and `Y` names. A temporary runner class (the `runner_prefix` of the connection or `YCL_ABAPREACH_RUN_`) is never run, even when listed (a runner class is that prefix plus exactly eight characters of `0-9A-Z`; a class that only starts with the prefix is an ordinary class). A name is one exact object name: a blank, a pattern character (`*`, `%`, `?`, `+`) or a character outside `A-Z 0-9 _ /`, or a length over the type limit (class 30, report 40, function group 26, function module 30), stops the configuration load. A 0.19.1 or earlier binary stops at start on a configuration with a `FUNC:NAME` entry; 0.20.0 reads it. |
+| `run` | `off`, `plan`, `direct` | `plan` | `off` refuses `run`, `aunit`, `atc`, `call`, `job`, `unlock` and `delete --remains` on the CLI. It refuses all five run tools in MCP, whatever `mcp_run` says. In MCP, `direct` has the same effect as `plan`. |
+| `mcp_run` | `off`, `confirm` | `off` | `off` refuses calls to all five run tools on that connection. `confirm` permits them when `run` is not `off`, subject to the allow-list where applicable. `abap_run` that executes code, `abap_aunit`, `abap_atc`, `abap_call` that invokes the module and `abap_job` that submits a job all ask for confirmation. Simulations, `abap_call` describe and job reads do not ask. |
+| `mcp_run_allow` | list of `TYPE:NAME` | `[]` | The exact objects MCP may run, each as `CLAS:NAME`, `PROG:NAME`, `FUGR:NAME` or `FUNC:NAME` (case ignored, no patterns; a function module name has at most 30 characters). An entry covers one type: `CLAS:ZX` does not allow `PROG ZX`. A plain name without a type stops the configuration load with the form to write. `abap_run` and `abap_call` require the exact `TYPE:NAME` entry in `mcp_run_allow` for a named target. That entry allows a standard name just as it allows a custom name. `abap_job` requires the exact `PROG:NAME` for submit (including simulation), even for a standard report; job reads need no entry. `abap_aunit` and `abap_atc` need every object of the call on the list, including each object a `package` or `tr` resolves to, and accept only plain `Z` and `Y` names. A temporary runner class (the `runner_prefix` of the connection or `YCL_ABAPREACH_RUN_`) is never run, even when listed (a runner class is that prefix plus exactly eight characters of `0-9A-Z`; a class that only starts with the prefix is an ordinary class). A name is one exact object name: a blank, a pattern character (`*`, `%`, `?`, `+`) or a character outside `A-Z 0-9 _ /`, or a length over the type limit (class 30, report 40, function group 26, function module 30), stops the configuration load. A 0.19.1 or earlier binary stops at start on a configuration with a `FUNC:NAME` entry; 0.20.0 reads it. |
 | `mcp_run_snippet` | `off`, `on` | `off` | A snippet runs only with `on`; the allow-list does not replace it, because a snippet has no name. |
 
-The gates apply in this order: `run: off`, then `mcp_run`, then the allow-list. The four tools are
-listed only if a connection has `mcp_run: confirm` and `run` is not `off`. On upgrade, a server with
-such a connection lists `abap_call`; it admits no module without a `FUNC:NAME` entry in
+The gates apply in this order: `run: off`, then `mcp_run`, then the allow-list where required. The
+five tools are listed only if a connection has `mcp_run: confirm` and `run` is not `off`. On upgrade,
+the server lists `abap_job`, and an existing `PROG:NAME` entry for `abap_run` also admits its submit.
+It lists `abap_call` too, but admits no module without a `FUNC:NAME` entry in
 `mcp_run_allow`. The server also lists `abap_atc`, which may check the `PROG`, `CLAS` and `FUGR`
 entries already on `mcp_run_allow`. The default for `mcp_run` is `off`. A 0.16 binary stops at
 start on a configuration with any of these keys (`unknown field`); they need 0.17.
@@ -194,8 +196,10 @@ the test code of an `abap_aunit` call read a table on the deny list with the aut
 logon user and can print it. `read_table_denied` does not cover `call` or `abap_call` either:
 `RFC_READ_TABLE` called this way can read a denied table. `RFC_ABAP_INSTALL_AND_RUN`, which runs
 ABAP source given as an argument, can be called; over MCP both points apply to a module on
-`mcp_run_allow`. The deny list does not filter `abap_atc` findings either. Put only objects you
-trust on `mcp_run_allow`, and use a logon user whose authorizations match what the agent may do.
+`mcp_run_allow`. The deny list does not filter `abap_atc` findings or protect against a background
+job: the report reads with the logon user's authorizations, and the job log and spool show what it
+wrote. List only objects you trust, and limit the logon user's authorizations to what the agent
+may do.
 
 ## Tools
 
@@ -261,7 +265,7 @@ Write tools (listed according to `mcp_write` and `write`; see [`write`](#write))
   With `run: off`, both tools refuse `remains: true` before connecting to SAP or checking the token:
   `STOP: run is off for <conn> (policy run)`.
   `run: off` is the only run setting that applies to `remains`. `mcp_run` and `mcp_run_allow`
-  gate `abap_run`, `abap_aunit`, `abap_atc` and `abap_call`, and `mcp_run_snippet` gates snippets of
+  apply to the [run tools](#mcp_run), and `mcp_run_snippet` gates snippets of
   `abap_run`. None of those policies gates a delete. An admitted `abap_delete` asks the human before
   it runs. The server stops without asking if the call has a missing or wrong `plan_token`, or if
   the client cannot answer a confirmation.
@@ -301,6 +305,7 @@ Run tools (listed only when a connection has `mcp_run: confirm` and `run` is not
 - `abap_atc`: creates an ABAP Test Cockpit check run, as `atc`, using the system check variant.
   Every object must be on `mcp_run_allow`.
 - `abap_call`: describes, simulates or calls a remote-enabled function module, as `call FUNC`.
+- [`abap_job`](#abap_job): the MCP tool for `job`.
 
 `abap_call` arguments: `conn`, `name`, `describe`, `simulate`, `args` (inline object, no file; not
 with `describe`) and `rows` (1 to 100000, default 100; call only; anything else is a `STOP` before
@@ -320,6 +325,20 @@ result, secret and error texts are those of the CLI. `abap_call`, describe and s
 takes the single in-flight slot, with no 55 s answer; the RFC call has no timeout or cancel.
 
 Input schemas are listed by the client through `tools/list`.
+
+### `abap_job`
+
+Pass `conn` (an RFC connection) and `action`. For `status`, `log` and `spool`, pass `jobname` and
+`jobcount` (eight digits) as strings. Reads cover only jobs scheduled by the logon user. Only `spool` takes an integer `step` (default 1).
+
+For `submit`, pass the report `name`, optional `jobname` and either `variant` or `params` (field names
+mapped to strings), if needed. There is no plan file, `plan_token`, `out` or `force`. `simulate: true`
+checks without asking or creating a job. For a real submit, the human types the report name in the form
+regardless of `write` or `mcp_write`. If the client cannot answer the form, no SAP request is sent.
+Submit and simulate refuse form text over 6000 characters, control or invisible characters, and
+configured secrets in the arguments. After confirmation the tool rechecks the report facts and stops
+with `STOP` if the source changed. If the checks pass, it sends the job once and asks SAP to start it as soon as possible.
+A successful submit leaves the job, its spool request, an XMI log entry and, with parameters, a temporary variant in SAP. See [Background job outcomes](deploy-safety.md#background-jobs).
 
 ### DDIC and `TRAN` types
 
@@ -592,17 +611,17 @@ The command descriptions are in [Getting started](getting-started.md#run-sql-wit
 - `where`: at most 2000 characters, identifiers at most 30, literals at most 255, nesting depth
   at most 16. Only fields, comparison operators, `AND`, `OR`, `NOT`, parentheses and literals are
   allowed.
-- Output: at most 1 MiB per result. When cut, the result carries
+- Output: at most 1 MiB per result. When a table result is cut, it carries
   `W: output cut at 1048576 bytes; N rows left out`.
 - One write runs at a time per server process. A read of a DDIC, `TRAN` or `TEXT` object, an
-  `abap_transport_log` call, an `abap_run`, `abap_aunit` or `abap_atc` call, and an `abap_call`
-  call (describe and simulate included) count as one. A run holds the slot until the run ends,
-  and `abap_call` holds it until the call returns. A second write while one is in flight
-  is refused:
-  `STOP: busy: another write is in flight; wait for its result`. Reads still run while a
-  confirmation form is open.
-- A write call has a 55 s deadline. A confirmation waits up to 300 s. `abap_call` has no 55 s
-  answer, and the RFC call has no timeout or cancel.
+  `abap_transport_log` call or any of the five run tools takes the same slot until it returns,
+  including every `abap_job` action. A second call that needs the slot gets
+  `STOP: busy: another write is in flight; wait for its result`. Other reads can still run.
+- A write call has a 55 s deadline. A confirmation waits up to 300 s. `abap_call` and `abap_job`
+  have no 55 s deadline; the RFC call has no timeout or cancel.
+- `abap_job` cuts a log at 1 MiB with `W: output cut at 1048576 bytes; N bytes left out`. A spool
+  over 1 MiB gives an error. The tool withholds output containing a configured secret, even if
+  the secret is beyond the point where the log would be cut.
 
 ## Client setup
 
@@ -729,6 +748,11 @@ Notes:
 - A cancel while the `abap_call` module runs waits for the reply. The next tool result carries
   `W: abap_call <NAME> was cancelled while it ran and ended with exit <n> status -; check the object
   before retrying`.
+- For `abap_job` submit, cancelling while the form is open gives `submit not confirmed: cancelled`.
+  After confirmation, cancelling before the job calls begin gives
+  `CANCELED: the request was cancelled before anything was sent`. Neither creates a job. Once the
+  job calls begin, the tool waits for the outcome and adds this warning to the next tool result:
+  `W: abap_job <JOBNAME> was cancelled while it ran and ended with exit <n> status -; check the object before retrying`.
 
 ## SIGKILL
 
