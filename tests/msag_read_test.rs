@@ -12,7 +12,9 @@ use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{
     Limits, McpTools, Operation, Ticket, TokenGate, WriteGate, confirmation_summary,
 };
-use abapreach::operation::delete::{Context, DeleteStatus, simulate as delete_simulate};
+use abapreach::operation::delete::{
+    Context, DeleteStatus, execute as delete_execute, simulate as delete_simulate,
+};
 use abapreach::operation::deploy::{CancelFlag, INTERRUPT_EXIT_CODE};
 use abapreach::operation::msag::{dokil_select, render};
 use abapreach::operation::msag_create::create as mc;
@@ -7082,4 +7084,145 @@ fn msag_delete_simulate_sends_one_dokil_statement_per_100_messages() {
     assert!(!dokil[0].contains("'ZMSG101'"), "{}", dokil[0]);
     assert_eq!(dokil[1].matches("'ZMSG").count(), 1);
     assert!(dokil[1].contains("'ZMSG101'"), "{}", dokil[1]);
+}
+
+fn msag_delete_reads(rig: &mut Rig, live: &str, usage: bool) {
+    rig.adt(ok(live));
+    rig.adt(ok(live));
+    let mut master = vec![ok(live)];
+    master.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    rig.adt_replies(master);
+    if usage {
+        rig.adt_replies(vec![ok(live), delete_usage_reply()]);
+    }
+}
+
+fn find_call(calls: &[Request], test: impl Fn(&Request) -> bool) -> usize {
+    calls.iter().position(test).unwrap()
+}
+fn msag_delete_plan(rig: &mut Rig, live: &str) -> abapreach::operation::delete::Plan {
+    msag_delete_reads(rig, live, true);
+    let report = msag_delete_simulate(rig, "ZMSG", Some(TR));
+    assert_eq!(report.results[0].status, DeleteStatus::SimulatedOk);
+    report.plan.expect("plan")
+}
+
+fn msag_delete_locked(rig: &mut Rig, lock: Reply, live: &str, stateful: Option<bool>) {
+    let mut replies = vec![lock, ok(live)];
+    replies.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    replies.push(ok(""));
+    rig.adt_replies_stateful(replies, stateful);
+}
+
+fn msag_delete_execute(
+    rig: &mut Rig,
+    name: &str,
+    tr: Option<&str>,
+    plan: &abapreach::operation::delete::Plan,
+) -> abapreach::operation::delete::DeleteReport {
+    let connection = connect(rig);
+    let policies = Policies::default();
+    let context = Context {
+        conn: "DEV_100",
+        user: "DEVUSER",
+        policies: &policies,
+        confirmer: &NoConfirm,
+    };
+    let targets = [DeleteTarget {
+        kind: DeleteKind::Msag,
+        name: name.to_owned(),
+    }];
+    let mut backend = MsagDelete::new(&connection, None, &mut rig.fake);
+    delete_execute(&mut backend, &context, &targets, tr, plan).expect("execute")
+}
+
+fn msag_delete_rejected(report: &abapreach::operation::delete::DeleteReport, reason: &str) {
+    assert_eq!(report.results[0].status, DeleteStatus::Rejected);
+    assert_eq!(report.results[0].reason.as_deref(), Some(reason));
+}
+
+#[test]
+fn msag_delete_execute_locks_compares_and_unlocks() {
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"))
+        .replace(r#"adtcore:name="ZMSG""#, r#"adtcore:name="zmsg""#);
+    let mut rig = make_rig("{}");
+    let plan = msag_delete_plan(&mut rig, &live);
+    rig.fake.log.calls.borrow_mut().clear();
+    msag_delete_reads(&mut rig, &live, false);
+    msag_delete_locked(&mut rig, lock_reply("h1", false, TR), &live, None);
+    let report = msag_delete_execute(&mut rig, "ZMSG", Some(TR), &plan);
+    msag_delete_rejected(&report, "delete of a message class is not available yet");
+    let calls = logged(&rig);
+    let lock = find_call(&calls, |c| c.uri.contains("_action=LOCK"));
+    let tail = &calls[lock..];
+    let uri = tail[0].uri.as_str();
+    assert!(uri.ends_with("/messageclass/zmsg?_action=LOCK&accessMode=MODIFY"));
+    let body = |call: &Request| String::from_utf8_lossy(&call.body).into_owned();
+    let get = find_call(tail, |c| c.method == "GET");
+    let dokil = find_call(tail, |c| body(c).contains("FROM DOKIL"));
+    let unlock = find_call(tail, |c| c.uri.contains("_action=UNLOCK"));
+    assert!(get < dokil && dokil < unlock);
+    assert!(body(&tail[dokil]).contains("'ZMSG001'"));
+    let count = |part: &str| tail.iter().filter(|c| c.uri.contains(part)).count();
+    assert_eq!((count("_action=LOCK"), count("_action=UNLOCK")), (1, 1));
+    let adt = rig.fake.log.adt.borrow();
+    assert_eq!(adt.last().unwrap().as_deref(), Some("EN"));
+    assert!(calls.iter().all(|c| c.method != "DELETE"));
+    assert!(!has(&calls, "usageReferences"));
+}
+
+#[test]
+fn msag_delete_execute_refuses_a_class_changed_before_or_under_the_lock() {
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    let changed = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "Other"));
+    let mut rig = make_rig("{}");
+    let plan = msag_delete_plan(&mut rig, &live);
+    msag_delete_reads(&mut rig, &changed, false);
+    let report = msag_delete_execute(&mut rig, "ZMSG", Some(TR), &plan);
+    msag_delete_rejected(&report, "Plan changed since simulate; simulate again");
+    assert!(!has(&logged(&rig), "_action=LOCK") && !has(&logged(&rig), "_action=UNLOCK"));
+
+    let mut rig = make_rig("{}");
+    let plan = msag_delete_plan(&mut rig, &live);
+    msag_delete_reads(&mut rig, &live, false);
+    msag_delete_locked(&mut rig, lock_reply("h2", false, TR), &changed, None);
+    let report = msag_delete_execute(&mut rig, "ZMSG", Some(TR), &plan);
+    msag_delete_rejected(&report, "Plan changed since simulate; simulate again");
+    assert!(has(&logged(&rig), "_action=UNLOCK"));
+}
+
+#[test]
+fn msag_delete_execute_refuses_without_a_lock_or_a_stateful_session() {
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    let mut rig = make_rig("{}");
+    let plan = msag_delete_plan(&mut rig, &live);
+    msag_delete_reads(&mut rig, &live, false);
+    let body = "<err><localizedMessage>Locked by user</localizedMessage></err>";
+    rig.adt(Ok(Response::text(403, body)));
+    let report = msag_delete_execute(&mut rig, "ZMSG", Some(TR), &plan);
+    msag_delete_rejected(&report, "lock failed: HTTP 403: Locked by user");
+    assert!(!has(&logged(&rig), "_action=UNLOCK"));
+
+    let mut rig = make_rig("{}");
+    let plan = msag_delete_plan(&mut rig, &live);
+    msag_delete_reads(&mut rig, &live, false);
+    msag_delete_locked(&mut rig, lock_reply("h3", false, TR), &live, Some(false));
+    let report = msag_delete_execute(&mut rig, "ZMSG", Some(TR), &plan);
+    let reason = "ADT HTTP stateful session unavailable (no sap-contextid)";
+    msag_delete_rejected(&report, reason);
+    assert!(has(&logged(&rig), "_action=UNLOCK"));
+}
+
+#[test]
+fn msag_delete_execute_cancelled_before_the_lock_sends_none() {
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    let mut rig = make_rig("{}");
+    let plan = msag_delete_plan(&mut rig, &live);
+    msag_delete_reads(&mut rig, &live, false);
+    rig.adt_replies(vec![]);
+    rig.fake.cancel.set();
+    let report = msag_delete_execute(&mut rig, "ZMSG", Some(TR), &plan);
+    msag_delete_rejected(&report, "CANCELED: interrupted before the lock was taken");
+    no_lock_or_delete(&rig);
+    assert!(!has(&logged(&rig), "_action=UNLOCK"));
 }

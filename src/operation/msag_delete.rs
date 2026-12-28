@@ -6,12 +6,16 @@ use crate::backend::{BackendKind, OperationKind};
 use crate::cli::DeleteKind;
 use crate::config::Connection;
 use crate::operation::delete::{
-    DeleteBackend, DeleteReply, ObjectFacts, Reconcile, RowPlan, TrLock, resolve_tr, sha256_hex,
+    DeleteBackend, DeleteReply, ObjectFacts, PLAN_CHANGED, Reconcile, RowPlan, TrLock, resolve_tr,
+    sha256_hex,
 };
+use crate::operation::delete_adt::NO_STATEFUL_SESSION;
 use crate::operation::dictionary::PreviewError;
 use crate::operation::msag::{
-    cells, dokil_select, master_session, open_language_session, read_message_class, render,
+    cells, check_language, dokil_select, fetch, master_session, open_language_session,
+    read_message_class, render,
 };
+use crate::operation::msag_deploy::{lock, unlock};
 use crate::operation::msag_lookup::{CHUNK_NUMBERS, run_select};
 use crate::operation::read_table::TableData;
 use crate::operation::where_used::{self, DEFAULT_MAX, Query};
@@ -20,6 +24,8 @@ use std::collections::BTreeSet;
 
 const NOT_AVAILABLE: &str = "delete of a message class is not available yet";
 const NO_PACKAGE: &str = "package is unknown";
+const BEFORE: &str = "CANCELED: interrupted before the lock was taken";
+const LOCK_MAY_REMAIN: &str = "; a lock may remain on the object";
 const TRANSLATIONS_WARNING: &str = "W: translations of every message are deleted with the class";
 const WHERE_USED_CAVEAT: &str = "W: a class where-used may not list every message use";
 
@@ -28,6 +34,14 @@ pub struct MsagDelete<'a> {
     backend: Option<BackendKind>,
     factories: &'a mut dyn Factories,
     pending_lines: Vec<String>,
+    planned: Option<PlannedFacts>,
+    skip_where_used: bool,
+}
+
+struct PlannedFacts {
+    backend: BackendKind,
+    master: String,
+    author: String,
 }
 
 impl<'a> MsagDelete<'a> {
@@ -41,6 +55,8 @@ impl<'a> MsagDelete<'a> {
             backend,
             factories,
             pending_lines: Vec::new(),
+            planned: None,
+            skip_where_used: false,
         }
     }
 
@@ -68,6 +84,12 @@ impl<'a> MsagDelete<'a> {
             Some("the message class operation failed".to_owned())
         } else {
             Some(reasons.join("; "))
+        }
+    }
+
+    fn close_session(&mut self, session: &mut dyn SadtTransport) {
+        if let Some(note) = end_session(session) {
+            self.pending_lines.push(note);
         }
     }
 
@@ -197,13 +219,103 @@ impl DeleteBackend for MsagDelete<'_> {
         let Some(planned) = ready else {
             return RowPlan::Rejected("the message class simulate planned no row".to_owned());
         };
+        self.planned = Some(PlannedFacts {
+            backend: live_backend,
+            master: master.clone(),
+            author,
+        });
         let mut lines = planned.lines;
-        lines.extend(self.where_used(name, live_backend, &master));
+        if !self.skip_where_used {
+            lines.extend(self.where_used(name, live_backend, &master));
+        }
         RowPlan::Ready {
             hash: planned.hash,
             tr: planned.tr,
             lines,
         }
+    }
+
+    fn delete_planned(
+        &mut self,
+        kind: DeleteKind,
+        name: &str,
+        tr: Option<&str>,
+        plan_hash: &str,
+    ) -> DeleteReply {
+        self.pending_lines.clear();
+        self.skip_where_used = true;
+        let planned = self.plan_row(kind, name, tr);
+        self.skip_where_used = false;
+
+        let hash = match planned {
+            RowPlan::Rejected(reason) => return DeleteReply::Rejected(reason),
+            RowPlan::NotFound => return DeleteReply::NotFound,
+            RowPlan::HalfDeleted(remains) => return DeleteReply::Rejected(remains),
+            RowPlan::Ready { hash, .. } => hash,
+        };
+        if hash != plan_hash {
+            return DeleteReply::Rejected(PLAN_CHANGED.to_owned());
+        }
+        let Some(facts) = self.planned.take() else {
+            return DeleteReply::Rejected("the message class read chose no backend".to_owned());
+        };
+        let mut session = match open_language_session(
+            facts.backend,
+            &facts.master,
+            self.connection,
+            self.factories,
+        ) {
+            Ok(session) => session,
+            Err(error) => return DeleteReply::Rejected(error.to_string()),
+        };
+        let cancel = self.factories.cancel();
+        let _scope = cancel.hold_lock();
+        if cancel.is_set() {
+            self.close_session(&mut *session);
+            return DeleteReply::Rejected(BEFORE.to_owned());
+        }
+        let uri = format!("/sap/bc/adt/messageclass/{}", name.to_ascii_lowercase());
+        let held = match lock(&mut *session, &uri, name) {
+            Ok(held) => held,
+            Err(end) => {
+                let exit = Exit {
+                    code: end.code,
+                    stdout: String::new(),
+                    stderr: end.stderr,
+                };
+                let reason = self
+                    .absorb_exit(&exit)
+                    .unwrap_or_else(|| "the message class operation failed".to_owned());
+                self.close_session(&mut *session);
+                return DeleteReply::Rejected(reason);
+            }
+        };
+        let mut reason = (|| -> Result<String, String> {
+            let class = fetch(&mut *session, name).map_err(|error| preview_reason(&error))?;
+            check_language(&class, &facts.master, facts.backend)
+                .map_err(|error| preview_reason(&error))?;
+            let planned = assemble(
+                &mut *session,
+                &class,
+                name,
+                &facts.author,
+                tr,
+                self.connection,
+            )?;
+            if planned.hash != plan_hash {
+                return Err(PLAN_CHANGED.to_owned());
+            }
+            if session.stateful_supported() == Some(false) {
+                return Err(NO_STATEFUL_SESSION.to_owned());
+            }
+            Ok(NOT_AVAILABLE.to_owned())
+        })()
+        .unwrap_or_else(|reason| reason);
+        if unlock(&mut *session, &uri, &held.handle).is_err() {
+            reason.push_str(LOCK_MAY_REMAIN);
+        }
+        self.close_session(&mut *session);
+        DeleteReply::Rejected(reason)
     }
 
     fn take_lines(&mut self) -> Vec<String> {

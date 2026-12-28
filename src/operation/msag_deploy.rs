@@ -1307,9 +1307,9 @@ fn check_request_in_session(
     }
 }
 
-struct End {
-    stderr: String,
-    code: i32,
+pub(crate) struct End {
+    pub(crate) stderr: String,
+    pub(crate) code: i32,
 }
 fn stop(stderr: String, code: i32) -> End {
     End { stderr, code }
@@ -1328,7 +1328,8 @@ fn read_class(transport: &mut dyn SadtTransport, name: &str) -> Result<MessageCl
     }
     Err(bad(format!("adtcore:name {:?} is not {name}", class.name)))
 }
-fn lock(transport: &mut dyn SadtTransport, uri: &str, name: &str) -> Result<LockInfo, End> {
+#[rustfmt::skip]
+pub(crate) fn lock(transport: &mut dyn SadtTransport, uri: &str, name: &str) -> Result<LockInfo, End> {
     let mut request = Request::post(format!("{uri}?_action=LOCK&accessMode=MODIFY"), Vec::new());
     request
         .headers
@@ -1362,7 +1363,8 @@ fn lock(transport: &mut dyn SadtTransport, uri: &str, name: &str) -> Result<Lock
         )
     })
 }
-fn unlock(transport: &mut dyn SadtTransport, uri: &str, handle: &str) -> Result<(), String> {
+#[rustfmt::skip]
+pub(crate) fn unlock(transport: &mut dyn SadtTransport, uri: &str, handle: &str) -> Result<(), String> {
     let path = format!(
         "{uri}?_action=UNLOCK&lockHandle={}",
         encode_lock_handle(handle)
