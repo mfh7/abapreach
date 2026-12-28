@@ -48,6 +48,7 @@ use crate::operation::locks;
 use crate::operation::mirror;
 use crate::operation::msag;
 use crate::operation::msag_create;
+use crate::operation::msag_delete::MsagDelete;
 use crate::operation::msag_deploy;
 use crate::operation::msag_plan;
 use crate::operation::msag_simulate;
@@ -1674,6 +1675,14 @@ fn execute(
         return stop(write_off_refusal_text(&connection.id, &refused));
     }
 
+    // A batch with an MSAG row holds MSAG rows only: a message class has a delete command of its
+    // own, so a mixed batch stops before the TR, remains and extension routes and any connection.
+    if let Command::Delete { targets, .. } = &command
+        && let Err(message) = delete::check_msag_only(targets)
+    {
+        return stop(message);
+    }
+
     // A TR target is the whole command: checked here, before the `--remains` and extension
     // routes, so a mixed batch never reaches them.
     if let Command::Delete {
@@ -1764,6 +1773,28 @@ fn execute(
                     plan,
                 )
             },
+        );
+    }
+
+    // An MSAG-only batch has a delete path of its own: the message class resolves its backends
+    // and checks in the library, and a real delete holds the write guard until the report is out.
+    if let Command::Delete {
+        targets,
+        simulate,
+        tr,
+        plan,
+        remains: false,
+        ..
+    } = &command
+        && targets.iter().all(|target| target.kind == DeleteKind::Msag)
+    {
+        return delete_msag_attempt(
+            connection,
+            factories,
+            targets,
+            tr.as_deref(),
+            *simulate,
+            plan,
         );
     }
 
@@ -3436,6 +3467,46 @@ fn backend_kind(backend: Backend) -> BackendKind {
         Backend::Adt => BackendKind::AdtHttp,
         Backend::Rfc => BackendKind::RfcSadt,
     }
+}
+
+/// One attempt of a delete batch of message classes. The library resolves its own reads and
+/// backends; a real delete holds the write guard around the run so a Ctrl-C is deferred until the
+/// report is printed.
+fn delete_msag_attempt(
+    connection: &Connection,
+    factories: &mut dyn Factories,
+    targets: &[DeleteTarget],
+    tr: Option<&str>,
+    simulate: bool,
+    plan: &Path,
+) -> Exit {
+    let cancel = factories.cancel();
+    let context = Context {
+        conn: &connection.id,
+        user: &connection.user,
+        policies: &connection.policies,
+        confirmer: &Terminal,
+    };
+    let mut backend = MsagDelete::new(connection, None, factories);
+    let mut outcome = {
+        let _write = (!simulate).then(|| cancel.hold_write());
+
+        delete::run_until(
+            &mut backend,
+            &context,
+            targets,
+            tr,
+            simulate,
+            plan,
+            &mut || cancel.is_set(),
+        )
+    };
+
+    if !simulate && cancel.is_set() {
+        outcome.exit = 130;
+    }
+
+    exit_of_outcome(outcome)
 }
 
 /// One attempt of a delete batch on the transport the router opened. `extension` is the backend

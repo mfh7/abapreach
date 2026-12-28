@@ -341,13 +341,13 @@ fn delete_accepts_the_new_types_and_refuses_bad_names_before_a_connection() {
     assert_stop(
         &["delete", "DTEL", "--plan", "p"],
         "error: invalid value 'DTEL' for '<TYPE:NAME>...': delete target must be TYPE:NAME \
-         (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT|TR): \"DTEL\"\n\n\
+         (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT|MSAG|TR): \"DTEL\"\n\n\
          For more information, try '--help'.",
     );
     assert_stop(
         &["delete", "VIEW:ZV", "--plan", "p"],
         "error: invalid value 'VIEW:ZV' for '<TYPE:NAME>...': delete target must be TYPE:NAME \
-         (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT|TR): \"VIEW:ZV\"\n\n\
+         (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT|MSAG|TR): \"VIEW:ZV\"\n\n\
          For more information, try '--help'.",
     );
 }

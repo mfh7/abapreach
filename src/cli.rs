@@ -477,6 +477,8 @@ pub enum Command {
     },
     /// Deletes objects from a plan written by `--simulate`.
     Delete {
+        /// `MSAG` rows take a command of their own, with no other type; only a class in a `$`
+        /// package can be deleted so far
         #[arg(required = true, value_name = "TYPE:NAME")]
         targets: Vec<DeleteTarget>,
 
@@ -936,7 +938,7 @@ impl DeleteKind {
     }
 
     /// [`DeleteKind::parse`] that also knows the types of `runners` and, for the command line,
-    /// the transport request `TR`.
+    /// `MSAG` and the transport request `TR`.
     fn parse_with(
         token: &str,
         extensions: &[ExtensionKind],
@@ -950,6 +952,7 @@ impl DeleteKind {
                     .find(|kind| kind.token() == token)
                     .map(|kind| Self::Runner(*kind))
             })
+            .or_else(|| (tr && token == "MSAG").then_some(Self::Msag))
             .or_else(|| (tr && token == "TR").then_some(Self::Tr))
             .or_else(|| Self::parse(token, extensions))
     }
@@ -969,13 +972,13 @@ impl DeleteTarget {
     }
 
     /// [`DeleteTarget::parse`] for the command line, which also knows the DDIC and transaction
-    /// types, `TEXT` and the transport request `TR`.
+    /// types, `TEXT`, `MSAG` and the transport request `TR`.
     pub fn parse_cli(text: &str, extensions: &[ExtensionKind]) -> Result<Self, String> {
         Self::parse_with(text, extensions, &DELETE_RUNNER_KINDS, true)
     }
 
     /// [`DeleteTarget::parse`] for the MCP write tool, which knows the DDIC and transaction types
-    /// but not `TEXT` or `TR`.
+    /// but not `TEXT`, `MSAG` or `TR`.
     pub fn parse_mcp(text: &str, extensions: &[ExtensionKind]) -> Result<Self, String> {
         Self::parse_with(text, extensions, &RUNNER_KINDS, false)
     }
@@ -991,6 +994,7 @@ impl DeleteTarget {
                 .iter()
                 .map(|(token, _)| *token)
                 .chain(runners.iter().map(|kind| kind.token()))
+                .chain(tr.then_some("MSAG"))
                 .chain(tr.then_some("TR"))
                 .chain(extensions.iter().map(|kind| kind.token()))
                 .collect::<Vec<_>>()

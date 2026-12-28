@@ -1355,11 +1355,7 @@ fn deploy_msag_simulate_upper_cases_the_name_and_passes_the_result_through() {
 }
 #[test]
 fn msag_is_refused_by_every_other_command_and_write_tool() {
-    let cli_cases: [(&[&str], &str); 3] = [
-        (
-            &["delete", "MSAG:ZMSG", "--plan", "p", "--conn", "DEV_100"],
-            "MSAG:ZMSG",
-        ),
+    let cli_cases: [(&[&str], &str); 2] = [
         (&["versions", "MSAG", "ZMSG", "--conn", "DEV_100"], "MSAG"),
         (&["activate", "MSAG/N:ZMSG", "--conn", "DEV_100"], "MSAG/N"),
     ];
@@ -7748,5 +7744,200 @@ fn msag_delete_refuses_a_stateless_session_it_cannot_leave() {
     assert!(!out.contains("SIMULATED_OK"), "{out}");
     assert_eq!(rig.fake.log.adt.borrow().len(), 1);
     assert_eq!(rig.fake.log.calls.borrow().len(), 1);
+    no_lock_or_delete(&rig);
+}
+
+#[test]
+fn msag_delete_cli_simulates_then_deletes_a_local_class() {
+    let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
+    let mut rig = make_rig("{}");
+    let plan = rig.dir.path().join("plan.json");
+    let plan_arg = plan.to_str().unwrap();
+    msag_delete_reads(&mut rig, &live, true);
+    let simulate = rig.cli(&[
+        "delete",
+        "MSAG:zmsg",
+        "--simulate",
+        "--plan",
+        plan_arg,
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(simulate.code, 0, "{}", simulate.stderr);
+    assert!(
+        simulate.stdout.contains("SIMULATED_OK"),
+        "{}",
+        simulate.stdout
+    );
+    let guards = "guards active: Z/Y scope, another object's documentation is never removed, \
+                   plan hash compared again under the lock";
+    assert!(simulate.stdout.contains(guards), "{}", simulate.stdout);
+    assert!(
+        simulate.stdout.contains(
+            "guards not applied on the ADT route: system change option, client CCNOCLIIND, \
+             SE06/software component, server-side self-guard"
+        ),
+        "{}",
+        simulate.stdout
+    );
+    assert!(
+        !simulate.stdout.contains("lock request agreement"),
+        "{}",
+        simulate.stdout
+    );
+    assert!(plan.exists());
+
+    rig.fake.log.calls.borrow_mut().clear();
+    msag_delete_reads(&mut rig, &live, false);
+    let mut locked = vec![lock_reply("h1", true, "")];
+    locked.push(ok(&live));
+    locked.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    locked.push(Ok(Response::empty(204)));
+    rig.adt_replies(locked);
+    rig.adt(Ok(Response::text(404, "")));
+    let delete = rig.cli(&[
+        "delete",
+        "MSAG:zmsg",
+        "--plan",
+        plan_arg,
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(delete.code, 0, "{}", delete.stderr);
+    assert!(
+        delete.stdout.contains("DELETE: DELETED"),
+        "{}",
+        delete.stdout
+    );
+    assert!(delete.stdout.contains("SUMMARY: 1 OK"), "{}", delete.stdout);
+    assert!(
+        logged(&rig).iter().any(|call| call.method == "DELETE"),
+        "{:?}",
+        logged(&rig)
+    );
+}
+
+#[test]
+fn msag_delete_cli_stops_a_mixed_batch_before_any_connection() {
+    let mut rig = make_rig("{}");
+    let plan = rig.dir.path().join("plan.json");
+    let plan_arg = plan.to_str().unwrap();
+    let exit = rig.cli(&[
+        "delete",
+        "MSAG:zmsg",
+        "CLAS:zcl_test",
+        "PROG:zprog",
+        "--simulate",
+        "--plan",
+        plan_arg,
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 2, "{exit:?}");
+    assert_eq!(
+        exit.stderr,
+        "STOP: a delete batch with MSAG holds MSAG rows only; delete CLAS:ZCL_TEST \
+         PROG:ZPROG with a second delete command"
+    );
+    assert!(rig.none_opened());
+    assert!(!plan.exists());
+
+    let missing = rig.dir.path().join("missing.json");
+    let missing_arg = missing.to_str().unwrap();
+    let exit = rig.cli(&[
+        "delete",
+        "MSAG:zmsg",
+        "TR:DEVK900001",
+        "--plan",
+        missing_arg,
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 2, "{exit:?}");
+    assert_eq!(
+        exit.stderr,
+        "STOP: a delete batch with MSAG holds MSAG rows only; delete TR:DEVK900001 with a \
+         second delete command"
+    );
+    assert!(rig.none_opened());
+
+    let mut rig = make_rig("{}");
+    rig.adt(Ok(Response::text(404, "<exc:exception/>")));
+    rig.adt(Ok(Response::text(404, "<exc:exception/>")));
+    let plan = rig.dir.path().join("plan.json");
+    let plan_arg = plan.to_str().unwrap();
+    let exit = rig.cli(&[
+        "delete",
+        "MSAG:ZMISS1",
+        "MSAG:ZMISS2",
+        "--simulate",
+        "--plan",
+        plan_arg,
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(
+        exit.stdout.matches("DELETE_SIM: NOT_FOUND").count(),
+        2,
+        "{}",
+        exit.stdout
+    );
+    assert_eq!(exit.stderr, "");
+}
+
+#[test]
+fn msag_delete_cli_holds_a_ctrl_c_until_the_report() {
+    let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
+    let mut rig = make_rig("{}");
+    let plan = rig.dir.path().join("plan.json");
+    let plan_arg = plan.to_str().unwrap();
+    msag_delete_reads(&mut rig, &live, true);
+    let simulate = rig.cli(&[
+        "delete",
+        "MSAG:zmsg",
+        "--simulate",
+        "--plan",
+        plan_arg,
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(simulate.code, 0, "{}", simulate.stderr);
+    rig.fake.log.calls.borrow_mut().clear();
+
+    msag_delete_reads(&mut rig, &live, false);
+    rig.adt_replies(vec![]);
+    let answer = Rc::new(Cell::new(None::<InterruptAction>));
+    let slot = answer.clone();
+    let opens = Rc::new(Cell::new(0));
+    let count = opens.clone();
+    rig.fake.on_open = Some(Box::new(move |cancel: &CancelFlag| {
+        count.set(count.get() + 1);
+        if count.get() == 1 {
+            slot.set(Some(cancel.on_interrupt()));
+        }
+    }));
+    let exit = rig.cli(&[
+        "delete",
+        "MSAG:zmsg",
+        "--plan",
+        plan_arg,
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(answer.get(), Some(InterruptAction::Deferred));
+    assert_eq!(exit.code, 130, "{exit:?}");
+    assert!(exit.stdout.contains("DELETE: REJECTED"), "{}", exit.stdout);
+    assert!(
+        exit.stdout
+            .contains("CANCELED: interrupted before the lock was taken"),
+        "{}",
+        exit.stdout
+    );
+    assert!(
+        exit.stdout.contains("SUMMARY: 0 OK, 1 FAILED"),
+        "{}",
+        exit.stdout
+    );
     no_lock_or_delete(&rig);
 }

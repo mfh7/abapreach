@@ -22,6 +22,8 @@ pub(crate) const PLAN_CHANGED: &str = "Plan changed since simulate; simulate aga
 const LOCK_MAY_REMAIN: &str = "W: a lock may remain on the object";
 const GUARDS_ACTIVE: &str = "guards active: Z/Y scope, self-guard, lock request agreement at execute, \
 request owner when the lock names it, foreign_inactive (policy {policy}), plan hash";
+const GUARDS_MSAG: &str = "guards active: Z/Y scope, another object's documentation is never removed, \
+plan hash compared again under the lock";
 const GUARDS_ABSENT: &str = "guards not applied on the ADT route: system change option, \
 client CCNOCLIIND, SE06/software component, server-side self-guard";
 
@@ -434,6 +436,30 @@ pub(crate) fn prepare(
     rows.sort_by_key(|(kind, _)| kind.rank());
 
     Ok((rows, tr.map(str::to_ascii_uppercase)))
+}
+
+/// A batch with an `MSAG` row holds `MSAG` rows only, because a message class has a delete command
+/// of its own. `Err` is the text of a `STOP` naming every other target, upper case, in the given
+/// order.
+pub fn check_msag_only(targets: &[DeleteTarget]) -> Result<(), String> {
+    if !targets.iter().any(|target| target.kind == DeleteKind::Msag) {
+        return Ok(());
+    }
+
+    let others: Vec<String> = targets
+        .iter()
+        .filter(|target| target.kind != DeleteKind::Msag)
+        .map(|target| format!("{}:{}", target.kind, target.name.to_ascii_uppercase()))
+        .collect();
+
+    if others.is_empty() {
+        return Ok(());
+    }
+
+    Err(format!(
+        "a delete batch with MSAG holds MSAG rows only; delete {} with a second delete command",
+        others.join(" ")
+    ))
 }
 
 /// The `check_delete_self` baseline plus the spec's `YFM_UTILS_*` function modules. `group` is
@@ -959,7 +985,10 @@ pub fn simulate(
     let mixed = has_extension(&rows);
 
     // The guards of a DDIC row run in its own run and are printed with the row.
-    if rows
+    if rows.iter().all(|(kind, _)| *kind == DeleteKind::Msag) {
+        batch.out.push(GUARDS_MSAG.to_owned());
+        batch.out.push(GUARDS_ABSENT.to_owned());
+    } else if rows
         .iter()
         .any(|(kind, _)| !matches!(kind, DeleteKind::Runner(_)))
     {

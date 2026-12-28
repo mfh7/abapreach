@@ -666,7 +666,7 @@ fn the_unknown_type_texts_list_the_extension_type() {
         "{create}"
     );
     assert!(
-        delete.contains("delete target must be TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT|TR|XTEST)"),
+        delete.contains("delete target must be TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT|MSAG|TR|XTEST)"),
         "{delete}"
     );
 }
@@ -690,7 +690,7 @@ fn without_an_extension_the_type_is_an_unknown_type() {
         "{read}"
     );
     assert!(
-        delete.contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT|TR)"),
+        delete.contains("(PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT|MSAG|TR)"),
         "{delete}"
     );
     assert!(option.contains("unexpected argument '--note'"), "{option}");
