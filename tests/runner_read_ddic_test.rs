@@ -25,8 +25,11 @@ mod common;
 
 use abapreach::backend::{BackendKind, Failure};
 use abapreach::cli::Owner;
-use abapreach::config::Connection;
+use abapreach::config::{Config, ConfigPaths, Connection};
 use abapreach::hash::source_hash;
+use abapreach::mcp::{ToolHandler, ToolResult};
+use abapreach::mcp_read::ReadTools;
+use abapreach::mcp_write::{McpTools, TokenGate};
 use abapreach::operation::ddic_reader::{read_doma, read_tabl};
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::payload::Kind;
@@ -2038,4 +2041,135 @@ fn runner_reader_ends_when_no_session_opens() {
     assert_eq!(reader_creates(&sap), 0, "no class for a stateless session");
     assert!(!left);
     assert!(sap.borrow().classes.is_empty());
+}
+
+// ---- MCP reads -------------------------------------------------------------------------------------
+
+const MCP_OFF: &str = r#"{"mcp_write":"off"}"#;
+const MCP_TOKEN: &str = r#"{"mcp_write":"token"}"#;
+const MCP_WRITE_OFF: &str = r#"{"mcp_write":"token","write":"off"}"#;
+
+fn no_route() -> Option<Result<(), TransportError>> {
+    Some(Err(TransportError::PreSendConnectivity("no route".into())))
+}
+
+fn mcp_read(
+    policies: &str,
+    rfc: bool,
+    kind: &str,
+    name: &str,
+    script: Script,
+    ping: Option<Result<(), TransportError>>,
+) -> (ToolResult, Fake) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("connections.json");
+    let rfc = [r#","rfc":{"ashost":"example.com","sysnr":"00"}"#, ""][usize::from(!rfc)];
+    let config = format!(
+        r#"{{"servers":[{{"systemId":"DEV","host":"example.com","port":443,"clients":["100"]{rfc},"policies":{policies}}}]}}"#
+    );
+    fs::write(&path, config).unwrap();
+    let env = BTreeMap::from([
+        ("ABAP_CONNECTIONS".to_owned(), path.display().to_string()),
+        ("DEV_100_USER".to_owned(), "user".to_owned()),
+        ("DEV_100_PASS".to_owned(), "secret-pw".to_owned()),
+    ]);
+    let mut fake = Fake {
+        sap: sap(true, PRESENT),
+        script,
+        cancel: CancelFlag::new(),
+        namespace: None,
+        adt_down: false,
+        adt_opens: 0,
+        rfc_opens: 0,
+        ping,
+        stub_release: None,
+        trace: Rc::default(),
+        write_out_on_adt_open: None,
+    };
+    let config = Config::load(ConfigPaths::from_env(&env).unwrap(), &env).unwrap();
+    let arguments = serde_json::json!({"conn": "DEV_100", "type": kind, "name": name});
+    let result = McpTools::new(ReadTools::new(config, env, &mut fake), TokenGate::default())
+        .call("abap_read_source", arguments.as_object().unwrap());
+    (result, fake)
+}
+
+#[test]
+fn mcp_reads_doma_and_tabl_over_rfc_without_a_class() {
+    for (kind, name) in [(Kind::Doma, "ZDOMA"), (Kind::Tabl, "ZTABL")] {
+        let (rows, hash) = rfc_fixture(kind, name);
+        for p in [MCP_OFF, MCP_WRITE_OFF, MCP_TOKEN] {
+            let (result, fake) = mcp_read(p, true, kind.token(), name, no_class(), Some(Ok(())));
+            let text = &result.text;
+            assert!(!result.is_error, "{p}: {text}");
+            assert_eq!(result.structured["status"], "ACTIVE");
+            assert_eq!(result.structured["source"], rows.join("\n"));
+            assert_eq!(result.structured["hash"], hash);
+            assert!(text.contains(&format!("{} lines", rows.len())), "{text}");
+            assert!(text.contains("package $TMP"), "{text}");
+            assert!(text.contains(&format!("hash {hash}")), "{text}");
+            assert!(!text.contains("RUNNER:") && result.structured.get("plan_token").is_none());
+            assert_eq!(fake.sap.borrow().posts + fake.sap.borrow().classes.len(), 0);
+        }
+    }
+}
+
+#[test]
+fn mcp_guarded_read_stops_when_the_reader_is_unavailable() {
+    for (p, kind, name) in [(MCP_OFF, "DOMA", "ZDOMA"), (MCP_WRITE_OFF, "TABL", "ZTABL")] {
+        let (result, fake) = mcp_read(p, true, kind, name, no_class(), no_route());
+        let stop = if p == MCP_OFF {
+            format!("STOP: reading {kind} needs a temporary class; mcp_write is off for DEV_100")
+        } else {
+            format!("STOP: read {kind} is refused for DEV_100 (policy write: off)")
+        };
+        let text = format!(
+            "NOTE: read {kind} over RFC is not available (the RFC logon failed); using the temporary class\n{stop}"
+        );
+        assert!(result.is_error && result.text == text);
+        assert_eq!(result.structured["exit"], 2);
+        assert!(result.structured["status"].is_null());
+        assert_eq!(result.structured["output"], "");
+        assert_eq!(result.structured["notes"], text);
+        assert_eq!(result.structured["message"], text);
+        assert_eq!(fake.sap.borrow().posts + fake.sap.borrow().classes.len(), 0);
+        assert_eq!(&fake.trace.events.borrow()[..], ["ping"]);
+    }
+    let (result, fake) = mcp_read(MCP_OFF, false, "TABL", "ZTABL", no_class(), None);
+    let text = "STOP: reading TABL needs a temporary class; mcp_write is off for DEV_100";
+    assert!(result.is_error && result.text == text);
+    assert_eq!(result.structured, serde_json::json!({"message": text}));
+    assert_eq!(fake.sap.borrow().posts + fake.sap.borrow().classes.len(), 0);
+    assert!(fake.trace.events.borrow().is_empty());
+}
+
+#[test]
+fn mcp_unguarded_read_falls_back_to_the_class() {
+    let (kind, xml, name, hash) = FIXTURES[1];
+    let script = fixture_reply(xml, hash);
+    let (result, fake) = mcp_read(MCP_TOKEN, true, kind, name, script, no_route());
+    let note = "NOTE: read DOMA over RFC is not available (the RFC logon failed); using the temporary class";
+    assert!(!result.is_error && result.structured["exit"] == 0);
+    assert_eq!(result.structured["status"], "ACTIVE");
+    assert_eq!(result.structured["source"], rows_of(xml).join("\n"));
+    assert_eq!(result.structured["hash"], hash);
+    assert_eq!(result.structured["notes"], note);
+    let runner = result.text.find("RUNNER: YCL_ABAPREACH_RUN_").unwrap();
+    assert!(runner < result.text.find(note).unwrap(), "{}", result.text);
+    assert_eq!(fake.sap.borrow().posts, 1);
+    assert_eq!(fake.sap.borrow().classes.len(), 0);
+}
+
+#[test]
+fn mcp_refused_logon_opens_nothing_more() {
+    let error = "ERROR: authorization failed: HTTP 401";
+    let ping = Some(Err(TransportError::Authorization("HTTP 401".to_owned())));
+    let (result, fake) = mcp_read(MCP_OFF, true, "DOMA", "ZDOMA", no_class(), ping);
+    assert!(result.is_error && result.text == error);
+    assert_eq!(result.structured["exit"], 1);
+    assert!(result.structured["status"].is_null());
+    assert_eq!(result.structured["output"], "");
+    assert_eq!(result.structured["notes"], error);
+    assert_eq!(result.structured["message"], error);
+    assert_eq!(fake.sap.borrow().posts + fake.sap.borrow().classes.len(), 0);
+    assert_eq!(&fake.trace.events.borrow()[..], ["ping"]);
 }

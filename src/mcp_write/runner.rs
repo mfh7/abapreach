@@ -200,11 +200,11 @@ impl Drop for Scratch {
 }
 
 impl<G: WriteGate> McpTools<'_, G> {
-    /// `abap_read_source` of a DDIC, transaction or text pool type. It creates and deletes a
-    /// temporary class, so it is refused where MCP writes are off or the connection has
-    /// `write: off`; a `TRAN` still reads by data preview and uses the class only if refused.
-    /// Under `confirm` and `token` it runs without a question and without a token, because
-    /// nothing outlives it.
+    /// `abap_read_source` of a DDIC, transaction or text pool type. A `DOMA` or `TABL` read on a
+    /// connection with `rfc` uses the RFC reader without a class; a guard refuses it only when
+    /// the reader is unavailable. Other reads create and delete a temporary class, refused where
+    /// MCP writes are off or `write: off`, except `TRAN`; under `confirm` and `token` nothing asks
+    /// and nothing takes a token, because nothing outlives the call.
     pub(super) fn runner_read(
         &mut self,
         arguments: &Map<String, Value>,
@@ -213,18 +213,17 @@ impl<G: WriteGate> McpTools<'_, G> {
         let kind = runner_read_type_of(arguments)
             .ok_or("type must be a DDIC, transaction or text pool type")?;
         let connection = self.read.connection(arguments)?;
+        let rfc_reader = read_ddic::uses_rfc_reader(kind, &connection, None);
 
-        if connection.policies.mcp_write == McpWrite::Off && kind != Kind::Tran {
-            return Err(format!(
-                "reading {} needs a temporary class; mcp_write is off for {}",
-                kind.token(),
-                connection.id
-            ));
+        if !rfc_reader && connection.policies.mcp_write == McpWrite::Off && kind != Kind::Tran {
+            return Err(read_ddic::mcp_write_refusal_text(kind, &connection.id));
         }
 
         let command = (kind != Kind::Tran).then(|| format!("read {}", kind.token()));
 
-        refuse_write_off(&connection, command.as_deref())?;
+        if !rfc_reader {
+            refuse_write_off(&connection, command.as_deref())?;
+        }
 
         let name = required(arguments, "name")?;
         let owner = owner_of(arguments, Some(kind))?;
@@ -254,6 +253,28 @@ impl<G: WriteGate> McpTools<'_, G> {
                 &connection,
                 None,
                 &TranRead { name, out: &out },
+                &mut factories,
+                fallback,
+            )
+        } else if rfc_reader {
+            let fallback = if connection.policies.mcp_write == McpWrite::Off {
+                read_ddic::Fallback::Off(&connection.id)
+            } else if connection.policies.write == WritePolicy::Off {
+                read_ddic::Fallback::WriteOff(&connection.id)
+            } else {
+                read_ddic::Fallback::Class
+            };
+
+            read_ddic::read_cli(
+                &connection,
+                None,
+                &DdicRead {
+                    kind,
+                    name,
+                    out: &out,
+                    force: false,
+                    owner,
+                },
                 &mut factories,
                 fallback,
             )

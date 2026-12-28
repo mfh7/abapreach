@@ -824,9 +824,13 @@ fn a_ddic_or_transaction_read_is_refused_under_off_with_the_reason_and_opens_not
         );
 
         assert!(result.is_error, "{kind}");
+        let note = matches!(kind, "DOMA" | "TABL").then(|| format!("NOTE: read {kind} over RFC is not available (the RFC function handle could not be opened); using the temporary class\n")).unwrap_or_default();
         assert_eq!(
             result.text,
-            format!("STOP: reading {kind} needs a temporary class; mcp_write is off for DEV_100")
+            format!(
+                "{note}STOP: reading {kind} needs a temporary class; mcp_write is off for DEV_100"
+            ),
+            "{kind}"
         );
         assert_eq!((lab.opened(), lab.posts(), lab.classes()), ((0, 0), 0, 0));
     }

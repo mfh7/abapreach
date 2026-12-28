@@ -1,6 +1,6 @@
-//! `read` of a `DTEL`, `DOMA`, `TABL`, or `TTYP`: an eligible CLI `DOMA` or `TABL` read uses the
-//! RFC reader of `ddic_reader` when it can, and falls back to the temporary runner class unless a
-//! write guard refuses the class; every other read goes through the class (M6 Task 18).
+//! `read` of a `DTEL`, `DOMA`, `TABL`, or `TTYP`: an eligible `DOMA` or `TABL` read, from the CLI
+//! or MCP, uses the RFC reader of `ddic_reader` when it can, falls back to the temporary runner
+//! class unless a write guard refuses the class; every other read goes through the class (M6 Task 18).
 //!
 //! One run of the runner cycle (`runner.rs`) in mode `READ`: the class is generated from the
 //! constant DDIC template and one encoded payload that holds the object and the nonce, and the run
@@ -107,12 +107,20 @@ pub(crate) enum Fallback<'a> {
     NoWrite,
     /// A `write: off` connection: the NOTE, then the policy STOP, exit 2.
     WriteOff(&'a str),
+    /// MCP with `mcp_write: off`: the NOTE, then the refusal STOP, exit 2.
+    Off(&'a str),
 }
 
-/// The CLI entry of a DDIC `read`: a `DOMA` or `TABL` read on a connection with `rfc`, when
-/// `--backend` is not `ADT`, tries the RFC reader first. A guard does not stop it before the
-/// reader; when the reader answers, the read is done without a class. Every other read is today's
-/// class read.
+/// Refusal text when a read needs a temporary class but MCP writes are off.
+pub(crate) fn mcp_write_refusal_text(kind: Kind, connection: &str) -> String {
+    let token = kind.token();
+    format!("reading {token} needs a temporary class; mcp_write is off for {connection}")
+}
+
+/// The CLI and MCP entry of a DDIC `read`: a `DOMA` or `TABL` read on a connection with `rfc`,
+/// when `--backend` is not `ADT` (MCP has no backend pin), tries the RFC reader first. A guard
+/// does not stop it before the reader; when the reader answers, the read is done without a class.
+/// Every other read is today's class read.
 pub(crate) fn read_cli(
     connection: &Connection,
     explicit: Option<BackendKind>,
@@ -171,6 +179,14 @@ pub(crate) fn read_cli(
                         conn,
                         &format!("read {}", request.kind.token()),
                     ));
+
+                    Exit {
+                        stderr: format!("{note}\n{}", stopped.stderr),
+                        ..stopped
+                    }
+                }
+                Fallback::Off(conn) => {
+                    let stopped = stop(mcp_write_refusal_text(request.kind, conn));
 
                     Exit {
                         stderr: format!("{note}\n{}", stopped.stderr),
