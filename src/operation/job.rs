@@ -4,9 +4,13 @@
 //! ABAP step, closes the job and starts it as soon as possible.
 
 use crate::app::{Exit, append_note};
+use crate::cli::RunKind;
 use crate::operation::locks::printable;
 use crate::operation::run::RUN_UNKNOWN;
+use crate::operation::run_plan::{RawArgs, RunArgs, plan_changed_text, plan_mismatch_text};
 use crate::transport::rfc::{FunctionApi, TypedCall, TypedValue};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 const LOGON: &str = "BAPI_XMI_LOGON";
 const JOB_OPEN: &str = "BAPI_XBP_JOB_OPEN";
@@ -16,6 +20,8 @@ const JOB_START_ASAP: &str = "BAPI_XBP_JOB_START_ASAP";
 const LOGOFF: &str = "BAPI_XMI_LOGOFF";
 const RETURN: &str = "RETURN";
 const XBP: &str = "XBP";
+const JOB_NAME_MAX: usize = 32;
+const JOB_PLAN_VERSION: u32 = 1;
 
 /// One ABAP step of a background job: a report, an optional variant and selection screen
 /// parameters.
@@ -25,6 +31,121 @@ pub struct JobStep {
     pub jobname: String,
     pub variant: Option<String>,
     pub params: Vec<(String, String)>,
+}
+
+/// Builds the step of a report job with the argument rules of `run PROG` and the job name rule.
+pub fn job_step(
+    program: &str,
+    variant: Option<&str>,
+    params: &[String],
+    jobname: Option<&str>,
+    allow_standard: bool,
+) -> Result<JobStep, String> {
+    let args = RunArgs::parse(
+        &RawArgs {
+            kind: RunKind::Prog,
+            target: program,
+            params,
+            variant,
+            alv: None,
+            alv_columns: None,
+            max_output: None,
+        },
+        None,
+    )?;
+    args.check_scope(allow_standard)?;
+    if args.variant.is_some() && !args.params.is_empty() {
+        return Err("--variant and --param cannot be combined".to_owned());
+    }
+    let jobname = match jobname {
+        Some(text) => {
+            let trimmed = text.trim();
+            let valid = !trimmed.is_empty()
+                && trimmed.len() <= JOB_NAME_MAX
+                && trimmed
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() || byte == b' ');
+            if !valid {
+                return Err("job name must be 1-32 printable ASCII characters".to_owned());
+            }
+            trimmed.to_owned()
+        }
+        None => args.name.chars().take(JOB_NAME_MAX).collect(),
+    };
+    Ok(JobStep {
+        program: args.name,
+        jobname,
+        variant: args.variant,
+        params: args.params,
+    })
+}
+
+/// The plan file of a `job submit`: written by its simulate and read by the submit that follows.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobPlan {
+    pub version: u32,
+    pub conn: String,
+    pub client: String,
+    pub backend: String,
+    pub name: String,
+    pub hash: String,
+    pub jobname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<(String, String)>,
+}
+
+impl JobPlan {
+    /// Reads the plan file of a job submit; a file of another version is refused.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("plan file cannot be read: {}: {error}", path.display()))?;
+        let plan: Self = serde_json::from_str(&text)
+            .map_err(|error| format!("plan file cannot be read: {}: {error}", path.display()))?;
+        if plan.version != JOB_PLAN_VERSION {
+            return Err(format!(
+                "plan file {} has version {}; this program writes version {JOB_PLAN_VERSION}; \
+                 simulate again",
+                path.display(),
+                plan.version
+            ));
+        }
+        Ok(plan)
+    }
+
+    /// Writes the plan file; an existing file is replaced.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
+        std::fs::write(path, json)
+            .map_err(|error| format!("plan file cannot be written: {}: {error}", path.display()))
+    }
+
+    /// The first argument the plan does not bind to, or `None` when the plan is the plan of
+    /// these arguments. The source hash is not part of this comparison.
+    pub fn argument_mismatch(&self, expected: &Self) -> Option<String> {
+        [
+            ("conn", self.conn == expected.conn),
+            ("client", self.client == expected.client),
+            ("backend", self.backend == expected.backend),
+            ("name", self.name == expected.name),
+            ("jobname", self.jobname == expected.jobname),
+            ("variant", self.variant == expected.variant),
+            ("params", self.params == expected.params),
+        ]
+        .into_iter()
+        .find_map(|(field, equal)| (!equal).then(|| plan_mismatch_text(field)))
+    }
+
+    /// `None` when the live source hash still matches the plan.
+    pub fn source_mismatch(&self, live_hash: &str) -> Option<String> {
+        if live_hash == self.hash {
+            None
+        } else {
+            Some(plan_changed_text("source hash"))
+        }
+    }
 }
 
 enum Reply {
