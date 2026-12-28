@@ -415,6 +415,56 @@ fn dokil_rows(rows: &[(&str, &str, &str, &str)]) -> Reply {
         ("SELFDEF", &flags),
     ]))
 }
+fn doc_header_rows(rows: &[(&str, &str, &str)]) -> Reply {
+    let objects: Vec<Option<&str>> = rows.iter().map(|(object, ..)| Some(*object)).collect();
+    let languages: Vec<Option<&str>> = rows.iter().map(|(_, langu, _)| Some(*langu)).collect();
+    let states: Vec<Option<&str>> = rows.iter().map(|(_, _, state)| Some(*state)).collect();
+    ok(common::preview(&[
+        ("OBJECT", &objects),
+        ("LANGU", &languages),
+        ("DOKSTATE", &states),
+    ]))
+}
+fn doc_line_rows(rows: &[(&str, &str, &str)]) -> Reply {
+    let objects: Vec<Option<&str>> = rows.iter().map(|(object, ..)| Some(*object)).collect();
+    let languages: Vec<Option<&str>> = rows.iter().map(|(_, langu, _)| Some(*langu)).collect();
+    let counts: Vec<Option<&str>> = rows.iter().map(|(_, _, count)| Some(*count)).collect();
+    ok(common::preview(&[
+        ("OBJECT", &objects),
+        ("LANGU", &languages),
+        ("CNT", &counts),
+    ]))
+}
+fn translation_rows(rows: &[(&str, &str, &str)]) -> Reply {
+    let numbers: Vec<Option<&str>> = rows.iter().map(|(number, ..)| Some(*number)).collect();
+    let languages: Vec<Option<&str>> = rows
+        .iter()
+        .map(|(_, language, _)| Some(*language))
+        .collect();
+    let texts: Vec<Option<&str>> = rows.iter().map(|(_, _, text)| Some(*text)).collect();
+    ok(common::preview(&[
+        ("MSGNR", &numbers),
+        ("SPRSL", &languages),
+        ("TEXT", &texts),
+    ]))
+}
+fn evidence_replies(
+    headers: &[(&str, &str, &str)],
+    lines: &[(&str, &str, &str)],
+    translations: &[(&str, &str, &str)],
+    flags: &[(&str, &str)],
+) -> Vec<Reply> {
+    let mut replies = Vec::new();
+    replies.extend(statement("DOKHL", doc_header_rows(headers)));
+    replies.extend(statement("DOKTL", doc_line_rows(lines)));
+    replies.extend(statement("T100", translation_rows(translations)));
+    replies.extend(statement("T100U", t100u_rows(flags)));
+
+    replies
+}
+fn evidence_for_one() -> Vec<Reply> {
+    evidence_replies(&[], &[], &[], &[("001", "1")])
+}
 
 fn flagged(number: &str, text: &str, flag: &str) -> String {
     format!(
@@ -4291,11 +4341,13 @@ fn runner_leftover_rig(live: &str, updated: &str) -> (Rig, Shared) {
     lock_replies.push(ok(""));
     let (mut rig, sap) = runner_deploy_rig(live, lock_replies);
     sap.borrow_mut().failing_deletes = 10;
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 2);
     rig.adt_replies(proof_steps(
         e070_rows(&[(TR, "")]),
         e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
     ));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 4);
 
     (rig, sap)
@@ -4316,11 +4368,13 @@ fn mcp_runner_rig(live: &str, updated: &str, failing_deletes: bool) -> (Rig, Sha
     let sap = new_sap(true, &now, Box::new(|_| World::default()));
     sap.borrow_mut().reply_with = Some(msag_reply_with(&["001 done"], "ACTIVE"));
     sap.borrow_mut().failing_deletes = usize::from(failing_deletes) * 10;
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 2);
     rig.adt_replies(proof_steps(
         e070_rows(&[(TR, "")]),
         e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
     ));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, if failing_deletes { 4 } else { 3 });
 
     (rig, sap)
@@ -4351,11 +4405,13 @@ fn deploy_msag_writes_case_d_through_the_runner() {
     lock_replies.push(ok(""));
     let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
     let path = write_msag(&rig, "zmsg.msag.xml", &xml);
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 2);
     rig.adt_replies(proof_steps(
         e070_rows(&[(TR, "")]),
         e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
     ));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 3);
     let exit = rig.cli(&[
         "deploy",
@@ -4518,6 +4574,7 @@ fn msag_deploy_refuses_a_case_d_text_the_runner_payload_refuses() {
         let mut lock_replies = flagged_lock_replies(&live);
         lock_replies.push(ok(""));
         let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+        rig.adt_replies(evidence_for_one());
         let exit = deploy_call(&mut rig, &file, Some(BackendKind::AdtHttp), None);
         assert_eq!(exit.code, 2, "{text:?}: {exit:?}");
         assert!(
@@ -4542,11 +4599,13 @@ fn msag_deploy_writes_case_d_through_the_runner_and_sends_no_put_when_nothing_is
     lock_replies.push(ok(&updated));
     lock_replies.push(ok(""));
     let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 2);
     rig.adt_replies(proof_steps(
         e070_rows(&[(TR, "")]),
         e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
     ));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 3);
     let exit = runner_deploy(&mut rig, &file);
     assert_exit(&exit, 0, "");
@@ -4598,9 +4657,52 @@ fn msag_deploy_writes_case_d_through_the_runner_and_sends_no_put_when_nothing_is
         .unwrap();
     assert!(lock_at < posts[0], "{lock_at} {posts:?}");
     assert!(unlock_at < delete_at, "{unlock_at} {delete_at}");
+    let body_at = |at: usize| String::from_utf8_lossy(&calls[at].body).to_ascii_uppercase();
+    let selects = |needle: &str| -> Vec<usize> {
+        calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| {
+                let body = String::from_utf8_lossy(&call.body).to_ascii_uppercase();
+                body.contains("SELECT") && body.contains(needle)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let dokhl = selects("FROM DOKHL");
+    let doktl = selects("FROM DOKTL");
+    let t100 = selects("TEXT FROM T100");
+    let t100u: Vec<usize> = selects("FROM T100U")
+        .into_iter()
+        .filter(|at| {
+            (dokhl.first().is_some_and(|start| *start < *at) && *at < posts[0])
+                || (dokhl.get(1).is_some_and(|start| *start < *at) && *at < unlock_at)
+        })
+        .collect();
+    let tables = [&dokhl, &doktl, &t100, &t100u];
+    for positions in tables {
+        assert_eq!(positions.len(), 2, "{positions:?} in {calls:?}");
+        assert!(positions[0] < posts[0], "{positions:?} {posts:?}");
+        assert!(
+            posts[0] < positions[1] && positions[1] < unlock_at,
+            "{positions:?} {} {unlock_at}",
+            posts[0]
+        );
+    }
+    assert_eq!(dokhl.len() + doktl.len() + t100.len() + t100u.len(), 8);
+    for at in [dokhl[0], dokhl[1], doktl[0], doktl[1]] {
+        let body = body_at(at);
+        assert_eq!(body.matches("'ZMSG").count(), 1, "{body}");
+        assert!(body.contains("'ZMSG001'"), "{body}");
+    }
+    for at in [t100[0], t100[1]] {
+        let body = body_at(at);
+        assert_eq!(body.matches("MSGNR IN").count(), 1, "{body}");
+        assert!(body.contains("MSGNR IN ( '001' )"), "{body}");
+    }
     assert!(sap.borrow().classes.is_empty());
     assert!(rig.fake.adt.is_empty());
-    assert_eq!(rig.fake.log.closes.get(), 11);
+    assert_eq!(rig.fake.log.closes.get(), 13);
 }
 
 #[test]
@@ -4614,11 +4716,13 @@ fn msag_deploy_puts_the_other_messages_without_the_runner_texts() {
     lock_replies.push(ok(&updated));
     lock_replies.push(ok(""));
     let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 2);
     rig.adt_replies(proof_steps(
         e070_rows(&[(TR, "")]),
         e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
     ));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 3);
     let exit = runner_deploy(&mut rig, &file);
     assert_eq!(exit.code, 0, "{exit:?}");
@@ -4666,11 +4770,13 @@ fn msag_deploy_puts_the_other_messages_without_the_runner_texts() {
     let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
     let cancel = rig.fake.cancel.clone();
     sap.borrow_mut().on_post = Some(Box::new(move || cancel.set()));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 2);
     rig.adt_replies(proof_steps(
         e070_rows(&[(TR, "")]),
         e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
     ));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 3);
     let exit = runner_deploy(&mut rig, &file);
     assert_eq!(exit.code, 0, "{exit:?}");
@@ -4711,9 +4817,11 @@ fn msag_deploy_exits_1_when_the_put_after_the_runner_is_not_sent() {
         lock_replies.push(Err(TransportError::PreSendConnectivity("down".into())));
         lock_replies.push(ok(""));
         let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+        rig.adt_replies(evidence_for_one());
         rig.runner_sessions(&sap, 2);
         rig.adt_replies(vec![ok(back)]);
         rig.adt_replies(proof);
+        rig.adt_replies(evidence_for_one());
         rig.runner_sessions(&sap, 3);
         let exit = runner_deploy(&mut rig, &file);
         assert_eq!(exit.code, 1, "{exit:?}");
@@ -4754,8 +4862,10 @@ fn msag_deploy_reports_a_refused_put_after_the_runner() {
     lock_replies.push(ok(&back_class));
     lock_replies.push(ok(""));
     let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 2);
     rig.adt_replies(long_texts(&[]));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 3);
     let exit = runner_deploy(&mut rig, &file);
     assert_eq!(exit.code, 1, "{exit:?}");
@@ -4801,8 +4911,10 @@ fn msag_deploy_names_the_runner_when_it_sent_no_put() {
         lock_replies.push(ok(back));
         lock_replies.push(ok(""));
         let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+        rig.adt_replies(evidence_for_one());
         rig.runner_sessions(&sap, 2);
         rig.adt_replies(long_texts(&[]));
+        rig.adt_replies(evidence_for_one());
         rig.runner_sessions(&sap, 3);
         let exit = runner_deploy(&mut rig, &file);
         assert_exit(&exit, 1, "");
@@ -4832,11 +4944,13 @@ fn msag_deploy_exits_1_when_the_runner_class_is_not_removed() {
     lock_replies.push(ok(""));
     let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
     sap.borrow_mut().failing_deletes = 10;
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 2);
     rig.adt_replies(proof_steps(
         e070_rows(&[(TR, "")]),
         e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
     ));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 4);
     let exit = runner_deploy(&mut rig, &file);
     assert_eq!(exit.code, 1, "{exit:?}");
@@ -4891,6 +5005,7 @@ fn msag_deploy_unlocks_and_writes_nothing_when_the_runner_does_not_start() {
         let mut lock_replies = flagged_lock_replies(&live);
         lock_replies.push(ok(""));
         let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+        rig.adt_replies(evidence_for_one());
         let (line, code) = match case {
             "http 405" => {
                 sap.borrow_mut()
@@ -4953,6 +5068,7 @@ fn msag_deploy_keeps_130_when_a_cancelled_runner_leaves_its_class() {
     lock_replies.push(ok(""));
     let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
     sap.borrow_mut().failing_deletes = 10;
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions_cancelling_on_inactive_get(&sap, 4);
     let exit = runner_deploy(&mut rig, &file);
     assert_eq!(exit.code, 130, "{exit:?}");
@@ -4995,8 +5111,10 @@ fn msag_deploy_sends_no_put_after_an_unfinished_runner() {
     lock_replies.push(ok(""));
     let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
     sap.borrow_mut().post_replies.push_back(PostReply::Lost);
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 4);
     rig.adt_replies(long_texts(&[]));
+    rig.adt_replies(evidence_for_one());
     let mut clock = ReadyClock;
     let exit = runner_deploy_with_clock(&mut rig, &file_with_added, &mut clock);
     assert_eq!(exit.code, 1, "{exit:?}");
@@ -5020,11 +5138,13 @@ fn msag_deploy_sends_no_put_after_an_unfinished_runner() {
     lock_replies.push(ok(""));
     let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
     sap.borrow_mut().reply_with = Some(msag_reply_with(&["001 failed"], "REJECTED"));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 2);
     rig.adt_replies(proof_steps(
         e070_rows(&[(TR, "")]),
         e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
     ));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 3);
     let exit = runner_deploy(&mut rig, &file_one);
     assert_eq!(exit.code, 1, "{exit:?}");
@@ -5046,8 +5166,10 @@ fn msag_deploy_sends_no_put_after_an_unfinished_runner() {
     lock_replies.push(ok(""));
     let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
     sap.borrow_mut().reply_with = Some(msag_reply_with(&["001 failed"], "REJECTED"));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 2);
     rig.adt_replies(long_texts(&[]));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 3);
     let exit = runner_deploy(&mut rig, &file_with_added);
     assert_eq!(exit.code, 1, "{exit:?}");
@@ -5070,6 +5192,7 @@ fn msag_deploy_keeps_the_runner_lines_when_the_read_back_fails() {
     lock_replies.push(ok(""));
     let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
     sap.borrow_mut().post_replies.push_back(PostReply::Lost);
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 4);
     let mut clock = ReadyClock;
     let exit = runner_deploy_with_clock(&mut rig, &file, &mut clock);
@@ -5094,8 +5217,10 @@ fn msag_deploy_reports_a_missing_request_entry_after_an_unfinished_runner() {
     lock_replies.push(ok(""));
     let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
     sap.borrow_mut().reply_with = Some(msag_reply_with(&["001 failed"], "REJECTED"));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 2);
     rig.adt_replies(proof_steps(e070_rows(&[(TR, "")]), e071_rows(&[])));
+    rig.adt_replies(evidence_for_one());
     rig.runner_sessions(&sap, 3);
     let exit = runner_deploy(&mut rig, &file);
     assert_eq!(exit.code, 1, "{exit:?}");
@@ -5112,4 +5237,224 @@ fn msag_deploy_reports_a_missing_request_entry_after_an_unfinished_runner() {
     );
     assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1));
     assert!(sap.borrow().classes.is_empty());
+}
+
+#[test]
+fn msag_deploy_writes_nothing_when_the_rows_cannot_be_read() {
+    let live = class_with_package("Old");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    rig.adt_replies(vec![dd02l("DOKHL"), Ok(Response::text(500, "<exc/>"))]);
+    let exit = runner_deploy(&mut rig, &file);
+    assert_eq!(exit.code, 2, "{exit:?}");
+    assert!(
+        exit.stderr
+            .contains("STOP: documentation, flags and translations cannot be read (DOKHL: "),
+        "{}",
+        exit.stderr
+    );
+    assert!(
+        exit.stderr.ends_with("): nothing was written"),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(classrun_posts(&rig), 0);
+    assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1));
+    assert!(sap.borrow().classes.is_empty());
+}
+
+#[test]
+fn msag_deploy_reports_partial_when_the_rows_differ_after_the_write() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(&updated));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    rig.adt_replies(evidence_replies(
+        &[],
+        &[],
+        &[("001", "F", "Alt")],
+        &[("001", "1")],
+    ));
+    rig.runner_sessions(&sap, 2);
+    rig.adt_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
+    rig.adt_replies(evidence_replies(
+        &[],
+        &[],
+        &[("001", "F", "Neu")],
+        &[("001", "1")],
+    ));
+    rig.runner_sessions(&sap, 3);
+    let exit = runner_deploy(&mut rig, &file);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    let lines: Vec<&str> = exit.stdout.lines().collect();
+    let header = "PARTIAL: the message class still differs from the file after the runner as listed below (flag and long text lines: before -> after); check with read before retrying";
+    let at = lines
+        .iter()
+        .position(|line| *line == header)
+        .expect("after the runner header");
+    assert_eq!(
+        lines[at + 1],
+        "translation 001: F \"Alt\" -> F \"Neu\"",
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.starts_with("ACTIVE") && !line.starts_with("hash ")),
+        "{lines:?}"
+    );
+    assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1));
+    assert!(sap.borrow().classes.is_empty());
+
+    let live = class_with_package("Old");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(&live));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    sap.borrow_mut().reply_with = Some(msag_reply_with(&["001 failed"], "REJECTED"));
+    rig.adt_replies(evidence_replies(
+        &[],
+        &[("ZMSG001", "D", "2")],
+        &[],
+        &[("001", "1")],
+    ));
+    rig.runner_sessions(&sap, 2);
+    rig.adt_replies(long_texts(&[]));
+    rig.adt_replies(evidence_replies(
+        &[],
+        &[("ZMSG001", "D", "1")],
+        &[],
+        &[("001", "1")],
+    ));
+    rig.runner_sessions(&sap, 3);
+    let exit = runner_deploy(&mut rig, &file);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    let lines: Vec<&str> = exit.stdout.lines().collect();
+    assert!(
+        lines.contains(&"PARTIAL: the message class still differs from the file after the runner stopped (001 failed); check with read before retrying"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"runner done: none; not done: 001"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"changed 001: \"Old\" -> \"New\""),
+        "{lines:?}"
+    );
+    assert!(lines.contains(&"doc lines 001: D=2 -> D=1"), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.contains("W: the runner may still be running")),
+        "{lines:?}"
+    );
+    assert!(sap.borrow().classes.is_empty());
+
+    let live = class_with_package("Old");
+    let updated = class_of(&[("001", "New", "false"), ("002", "Added", "false")]);
+    let file = parsed("E", "Text", &[("001", "New"), ("002", "Added")]);
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(""));
+    lock_replies.push(ok(&updated));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    rig.adt_replies(evidence_replies(
+        &[("ZMSG001", "E", "A")],
+        &[],
+        &[],
+        &[("001", "1")],
+    ));
+    rig.runner_sessions(&sap, 2);
+    rig.adt_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
+    rig.adt_replies(evidence_replies(&[], &[], &[], &[("001", "1")]));
+    rig.runner_sessions(&sap, 3);
+    let exit = runner_deploy(&mut rig, &file);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    let lines: Vec<&str> = exit.stdout.lines().collect();
+    let header = "PARTIAL: the message class still differs from the file after the PUT as listed below (flag and long text lines: before -> after); check with read before retrying";
+    let at = lines
+        .iter()
+        .position(|line| *line == header)
+        .expect("after the PUT header");
+    let doc = lines[at + 1];
+    assert!(doc.starts_with("doc header 001: "), "{doc}");
+    assert!(doc.ends_with(" -> none"), "{doc}");
+    assert_eq!(message_class_put_and_unlock_calls(&rig), (1, 1));
+    assert!(sap.borrow().classes.is_empty());
+}
+
+#[test]
+fn msag_deploy_warns_when_the_rows_after_the_write_cannot_be_read() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(&updated));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    rig.adt_replies(evidence_for_one());
+    rig.runner_sessions(&sap, 2);
+    rig.adt_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
+    rig.adt_replies(vec![dd02l("DOKHL"), Ok(Response::text(500, "<exc/>"))]);
+    rig.runner_sessions(&sap, 3);
+    let exit = runner_deploy(&mut rig, &file);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    let lines: Vec<&str> = exit.stdout.lines().collect();
+    assert!(lines.contains(&"ACTIVE"), "{lines:?}");
+    let hash_line = format!("hash {}", rendered(&updated).hash);
+    assert!(lines.contains(&hash_line.as_str()), "{lines:?}");
+    let last = lines.last().expect("the warning line");
+    assert!(
+        last.starts_with("W: documentation, flags and translations not checked (DOKHL: "),
+        "{last}"
+    );
+    assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1));
+    assert!(sap.borrow().classes.is_empty());
+
+    let live = class_with_package("Old");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(&live));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    sap.borrow_mut().post_replies.push_back(PostReply::Lost);
+    rig.adt_replies(evidence_for_one());
+    rig.runner_sessions(&sap, 4);
+    rig.adt_replies(long_texts(&[]));
+    rig.adt_replies(vec![dd02l("DOKHL"), Ok(Response::text(500, "<exc/>"))]);
+    let mut clock = ReadyClock;
+    let exit = runner_deploy_with_clock(&mut rig, &file, &mut clock);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    let lines: Vec<&str> = exit.stdout.lines().collect();
+    assert!(
+        lines.contains(&"REJECTED: the message class is unchanged after the runner stopped (the runner reply was lost or cut); check with read before retrying"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"W: the runner may still be running"),
+        "{lines:?}"
+    );
+    let last = lines.last().expect("the warning line");
+    assert!(
+        last.starts_with("W: documentation, flags and translations not checked (DOKHL: "),
+        "{last}"
+    );
+    assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1));
 }

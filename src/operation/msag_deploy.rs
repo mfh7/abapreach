@@ -10,6 +10,7 @@ use crate::operation::deploy::{
 };
 use crate::operation::dictionary::PreviewError;
 use crate::operation::msag::{check_language, open_language_session, read_message_class, render};
+use crate::operation::msag_evidence::{self, Evidence};
 use crate::operation::msag_lookup::{Findings, long_text_rows, lookup};
 use crate::operation::msag_plan::{ParsedFile, Plan, plan};
 use crate::operation::msag_put::put_body;
@@ -267,6 +268,28 @@ fn run_deploy(
                         .expect("put_body accepted the package")
                         .to_owned();
                     request = chosen.clone();
+                    let before = match read_evidence(
+                        conn,
+                        factories,
+                        pass.backend,
+                        &pass.master,
+                        name,
+                        &file.master_language,
+                        &runner_numbers,
+                    ) {
+                        Ok(before) => before,
+                        Err(reason) => {
+                            let mut end = stop(
+                                format!(
+                                    "STOP: documentation, flags and translations cannot be read ({reason}): nothing was written"
+                                ),
+                                2,
+                            );
+                            append_note(&mut end.stderr, close_note);
+
+                            return Err(end);
+                        }
+                    };
                     let mut written = match msag_runner::write(MsagWrite {
                         connection: conn,
                         backend: pass.backend,
@@ -309,7 +332,7 @@ fn run_deploy(
                             report.push(line);
                         }
                         let back = read_back(&mut *b, name, file, pass.backend, &pass.master);
-                        let proof = match &back {
+                        let mut proof = match &back {
                             Ok(back) => Some(prove_after_put(
                                 &class,
                                 &back.class,
@@ -325,6 +348,20 @@ fn run_deploy(
                             )),
                             Err(_) => None,
                         };
+                        if let Some(proof) = proof.as_mut()
+                            && back.is_ok()
+                        {
+                            let after = read_evidence(
+                                conn,
+                                written.factories(),
+                                pass.backend,
+                                &pass.master,
+                                name,
+                                &file.master_language,
+                                &runner_numbers,
+                            );
+                            apply_evidence(proof, &before, after);
+                        }
                         let stopped_info = match &written.outcome {
                             Outcome::Unfinished {
                                 done,
@@ -422,7 +459,7 @@ fn run_deploy(
                         if let Some(line) = transport_line {
                             report.push(line);
                         }
-                        let proof = match &put_written.back {
+                        let mut proof = match &put_written.back {
                             Ok(back) => Some(prove_after_put(
                                 &class,
                                 &back.class,
@@ -438,6 +475,20 @@ fn run_deploy(
                             )),
                             Err(_) => None,
                         };
+                        if let Some(proof) = proof.as_mut()
+                            && put_written.back.is_ok()
+                        {
+                            let after = read_evidence(
+                                conn,
+                                written.factories(),
+                                pass.backend,
+                                &pass.master,
+                                name,
+                                &file.master_language,
+                                &runner_numbers,
+                            );
+                            apply_evidence(proof, &before, after);
+                        }
                         let code = result_lines(
                             &mut report,
                             put_written.sent.as_ref(),
@@ -616,9 +667,32 @@ fn send_and_read_back(
 struct Proof {
     flags: Vec<String>,
     long_texts: Vec<String>,
+    documents: Vec<String>,
     warnings: Vec<String>,
     recording: Option<Recording>,
     note: Option<String>,
+}
+
+fn read_evidence(
+    conn: &Connection,
+    factories: &mut dyn Factories,
+    backend: BackendKind,
+    master: &str,
+    name: &str,
+    master_language: &str,
+    numbers: &BTreeSet<String>,
+) -> Result<Evidence, String> {
+    let mut open = |_: &str| open_language_session(backend, master, conn, factories);
+    msag_evidence::read(&mut open, name, master_language, numbers, &conn.policies)
+}
+
+fn apply_evidence(proof: &mut Proof, before: &Evidence, after: Result<Evidence, String>) {
+    match after {
+        Ok(after) => proof.documents = msag_evidence::compare(before, &after),
+        Err(reason) => proof.warnings.push(format!(
+            "W: documentation, flags and translations not checked ({reason})"
+        )),
+    }
 }
 
 enum Recording {
@@ -698,7 +772,9 @@ fn result_lines_for(
         }
         Ok(back) => {
             let proof = proof.expect("a readable read back has its proof");
-            let differs = !proof.flags.is_empty() || !proof.long_texts.is_empty();
+            let differs = !proof.flags.is_empty()
+                || !proof.long_texts.is_empty()
+                || !proof.documents.is_empty();
             if let Some(stopped) = stopped {
                 stopped_result_lines(report, back, live_hash, proof, stopped);
                 return 1;
@@ -747,6 +823,7 @@ fn result_lines_for(
                 }
                 lines.extend(proof.flags.iter().cloned());
                 lines.extend(proof.long_texts.iter().cloned());
+                lines.extend(proof.documents.iter().cloned());
                 if back.plan == Plan::default()
                     && let Some(Recording::Missing(line)) = recording
                 {
@@ -775,7 +852,8 @@ fn stopped_result_lines(
     proof: &Proof,
     stopped: &Stopped<'_>,
 ) {
-    let differs = !proof.flags.is_empty() || !proof.long_texts.is_empty();
+    let differs =
+        !proof.flags.is_empty() || !proof.long_texts.is_empty() || !proof.documents.is_empty();
     let state = if back.plan == Plan::default() && !differs {
         ClassState::EqualsFile
     } else if back.plan != Plan::default() && back.hash == live_hash && !differs {
@@ -808,6 +886,7 @@ fn stopped_result_lines(
             }
             lines.extend(proof.flags.iter().cloned());
             lines.extend(proof.long_texts.iter().cloned());
+            lines.extend(proof.documents.iter().cloned());
             if back.plan == Plan::default()
                 && let Some(Recording::Missing(line)) = recording
             {
@@ -839,6 +918,7 @@ fn prove_after_put(
     let mut proof = Proof {
         flags,
         long_texts: Vec::new(),
+        documents: Vec::new(),
         warnings: Vec::new(),
         recording: None,
         note: None,
