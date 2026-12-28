@@ -7,10 +7,11 @@
 use crate::app::{Exit, Factories, append_note, end_session, stop};
 use crate::backend::BackendKind;
 use crate::cli::{ObjectKind, RunKind};
-use crate::config::Connection;
+use crate::config::{Connection, scrub};
 use crate::hash::{local_source_lines, source_hash};
+use crate::operation::call::finish_call;
 use crate::operation::locks::printable;
-use crate::operation::run::{RUN_UNKNOWN, Stop, check_client, column, get, preview};
+use crate::operation::run::{RUN_UNKNOWN, Stop, WAIT_TEXT, check_client, column, get, preview};
 use crate::operation::run_plan::{
     RawArgs, RunArgs, cli_gate_for, plan_changed_text, plan_mismatch_text,
 };
@@ -209,7 +210,7 @@ fn report_facts(
 
 /// Runs the preconditions of a `job submit`. `--simulate` reads the facts, reads the selection
 /// screen with `--param` and writes a plan file with a path; without `--simulate` the plan and the
-/// facts are checked and nothing is sent.
+/// facts are checked and the job is sent.
 #[allow(clippy::too_many_arguments)]
 pub fn submit_cli(
     connection: &Connection,
@@ -343,7 +344,26 @@ fn send_submit(
         return with_note(stop(printable(&message)), note);
     }
 
-    with_note(stop("job submit can only be simulated so far"), note)
+    let mut api = match factories.function_api(connection) {
+        Ok(api) => api,
+        Err(error) => return with_note(plain_error_exit(&error.to_string()), note),
+    };
+    let cancel = factories.cancel();
+    let leftover = scrub(
+        format!(
+            "W: job {} may have been opened or started; check SM37",
+            step.jobname
+        ),
+        &connection.secrets(),
+    );
+    let result = {
+        let _running = cancel.hold_run_leaving(WAIT_TEXT, leftover);
+
+        submit(&mut *api, &connection.user, step)
+    };
+    let interrupted = cancel.run_interrupted();
+
+    finish_call(result, interrupted, note)
 }
 
 /// The plan file of a `job submit`: written by its simulate and read by the submit that follows.

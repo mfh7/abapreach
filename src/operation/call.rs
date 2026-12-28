@@ -720,7 +720,7 @@ fn escape_prompt(text: &str) -> String {
     }
     escaped
 }
-fn finish_call(mut exit: Exit, interrupted: bool, note: Option<String>) -> Exit {
+pub(crate) fn finish_call(mut exit: Exit, interrupted: bool, note: Option<String>) -> Exit {
     if interrupted {
         if exit.code == 0 {
             exit.code = INTERRUPT_EXIT_CODE;

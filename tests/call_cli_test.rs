@@ -54,6 +54,8 @@ const ARGUMENTS: &str = r#"{"IMPORTING":{"IV_TEXT":"HELLO"}}"#;
 const ARGUMENTS_SHA: &str = "2c9eaec1a91727e6b7302a2c29955e7af0170ef9db75beed1439129cbf9972f9";
 const SECRET_REJECTED: &str = "REJECTED: payload contains a configured secret";
 const INTERRUPTED: &str = "I: interrupted; the call had finished before the reply was read";
+const CLOSE_NOTE: &str = "W: session close failed: protocol error: gone";
+const DONE: &str = "W: the job, its spool request and the XMI log entry stay in SAP";
 const SEARCH: &str = concat!(
     r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core">"#,
     r#"<adtcore:objectReference adtcore:type="FUGR/FF" adtcore:name="ZTEST" "#,
@@ -135,6 +137,7 @@ struct ApiState {
     cancel: CancelFlag,
     interrupts: usize,
     seen_interrupts: Vec<InterruptAction>,
+    seen_leftovers: Vec<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -142,6 +145,16 @@ enum CallReply {
     Result(TypedResult),
     Error(TransportError),
     Unexpected,
+    Sequence(VecDeque<CallReply>),
+}
+
+impl CallReply {
+    fn next(&mut self) -> CallReply {
+        match self {
+            CallReply::Sequence(replies) => replies.pop_front().expect("unexpected typed call"),
+            other => other.clone(),
+        }
+    }
 }
 
 fn screen_result(rows: &[(&str, &str)]) -> CallReply {
@@ -171,6 +184,70 @@ fn screen_result(rows: &[(&str, &str)]) -> CallReply {
     })
 }
 
+fn sequence(replies: Vec<CallReply>) -> CallReply {
+    CallReply::Sequence(replies.into())
+}
+
+fn text(name: &str, value: &str) -> (String, TypedValue) {
+    (name.to_owned(), TypedValue::Text(value.to_owned()))
+}
+
+fn ok_return() -> (String, TypedValue) {
+    (
+        "RETURN".to_owned(),
+        TypedValue::Structure(vec![
+            text("TYPE", "S"),
+            text("ID", ""),
+            text("NUMBER", "000"),
+            text("MESSAGE", ""),
+        ]),
+    )
+}
+
+fn typed_outputs(outputs: Vec<(String, TypedValue)>) -> CallReply {
+    CallReply::Result(TypedResult { outputs })
+}
+
+fn pass_reply() -> CallReply {
+    typed_outputs(vec![ok_return()])
+}
+
+fn job_open_reply() -> CallReply {
+    typed_outputs(vec![text("JOBCOUNT", "12345678"), ok_return()])
+}
+
+fn job_add_step_reply(params: bool) -> CallReply {
+    let mut outputs = vec![text("STEP_NUMBER", "1")];
+    if params {
+        outputs.push(text("TEMP_VARIANT", "TMPVAR1"));
+    }
+    outputs.push(ok_return());
+    typed_outputs(outputs)
+}
+
+fn job_plan(conn: &str, params: &[(&str, &str)]) -> JobPlan {
+    JobPlan {
+        version: 1,
+        conn: conn.to_owned(),
+        client: "100".to_owned(),
+        backend: "rfc".to_owned(),
+        name: "ZTEST".to_owned(),
+        hash: SOURCE_HASH.to_owned(),
+        jobname: "ZTEST".to_owned(),
+        variant: None,
+        params: params
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+    }
+}
+
+fn call_input<'a>(call: &'a TypedCall, name: &str) -> Option<&'a TypedValue> {
+    call.inputs
+        .iter()
+        .find_map(|(field, value)| (field == name).then_some(value))
+}
+
 #[derive(Clone)]
 struct FakeApi(Rc<RefCell<ApiState>>);
 
@@ -192,6 +269,7 @@ impl FakeApi {
             cancel: CancelFlag::new(),
             interrupts: 0,
             seen_interrupts: Vec::new(),
+            seen_leftovers: Vec::new(),
         })))
     }
 
@@ -225,14 +303,17 @@ impl FunctionApi for FakeApi {
         let mut state = self.0.borrow_mut();
         state.calls += 1;
         state.sent.push(call.clone());
+        let leftover = state.cancel.run_leftover();
+        state.seen_leftovers.push(leftover);
         for _ in 0..state.interrupts {
             let action = state.cancel.on_interrupt();
             state.seen_interrupts.push(action);
         }
-        match &state.call_reply {
-            CallReply::Result(result) => Ok(result.clone()),
-            CallReply::Error(error) => Err(error.clone()),
+        match state.call_reply.next() {
+            CallReply::Result(result) => Ok(result),
+            CallReply::Error(error) => Err(error),
             CallReply::Unexpected => panic!("unexpected typed call"),
+            CallReply::Sequence(_) => unreachable!("a sequence yields its own replies"),
         }
     }
 }
@@ -800,17 +881,36 @@ fn a_job_plan_of_other_arguments_or_a_changed_source_sends_nothing() {
         format!("STOP: plan changed since simulate (source hash); simulate again\n{close_note}")
     );
     assert_eq!(fake.counts, [0, 1, 1, 0]);
+}
 
-    let good_path = save_job_plan(&directory, "good.json", &good);
+#[test]
+fn job_submit_sends_the_job_once_and_prints_name_and_count() {
+    let directory = tempfile::tempdir().unwrap();
+    let good = save_job_plan(
+        &directory,
+        "good.json",
+        &job_plan("DEV_100", &[("P_A", "1")]),
+    );
+    let api = FakeApi::with_call(
+        Ok(None),
+        sequence(vec![
+            screen_result(&[("P_A", "P")]),
+            pass_reply(),
+            job_open_reply(),
+            job_add_step_reply(true),
+            pass_reply(),
+            pass_reply(),
+            pass_reply(),
+        ]),
+    );
     let mut fake = Fake::new(
         Some(vec![
             client("C"),
             reply(SOURCE.to_owned()),
             trdir(Some("1")),
         ]),
-        None,
+        Some(api.clone()),
     );
-    fake.close_failure = Some(TransportError::Protocol("gone".to_owned()));
     let exit = run_args(
         &[
             "job",
@@ -820,25 +920,281 @@ fn a_job_plan_of_other_arguments_or_a_changed_source_sends_nothing() {
             "--param",
             "p_a=1",
             "--plan",
-            good_path.to_str().unwrap(),
+            good.to_str().unwrap(),
             "--conn",
             "DEV_100",
         ],
         &mut fake,
     );
-    assert_eq!(exit.code, 2, "{}", exit.stderr);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "SUBMITTED job ZTEST 12345678");
+    assert_eq!(
+        exit.stderr,
+        format!("{DONE}\nW: temporary variant TMPVAR1 stays in SAP")
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert_eq!(fake.rfc_sessions.len(), 1);
+    assert_eq!(fake.rfc_sessions[0].borrow().closes, 1);
+    let state = api.0.borrow();
+    let functions: Vec<&str> = state
+        .sent
+        .iter()
+        .map(|call| call.function.as_str())
+        .collect();
+    assert_eq!(
+        functions,
+        [
+            "RS_SELECTIONS_DESCRIPTION_RFC",
+            "BAPI_XMI_LOGON",
+            "BAPI_XBP_JOB_OPEN",
+            "BAPI_XBP_JOB_ADD_ABAP_STEP",
+            "BAPI_XBP_JOB_CLOSE",
+            "BAPI_XBP_JOB_START_ASAP",
+            "BAPI_XMI_LOGOFF",
+        ]
+    );
+    assert_eq!(
+        call_input(&state.sent[2], "EXTERNAL_USER_NAME"),
+        Some(&TypedValue::Text("USER".to_owned()))
+    );
+    assert_eq!(
+        call_input(&state.sent[3], "ABAP_PROGRAM_NAME"),
+        Some(&TypedValue::Text("ZTEST".to_owned()))
+    );
+    drop(state);
+
+    let api = FakeApi::with_call(
+        Ok(None),
+        sequence(vec![
+            pass_reply(),
+            job_open_reply(),
+            job_add_step_reply(false),
+            pass_reply(),
+            pass_reply(),
+            pass_reply(),
+        ]),
+    );
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        Some(api.clone()),
+    );
+    fake.close_failure = Some(TransportError::Protocol("gone".to_owned()));
+    let exit = run_args(
+        &["job", "submit", "PROG", "ZTEST", "--conn", "DIRECT_100"],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "SUBMITTED job ZTEST 12345678");
+    assert_eq!(exit.stderr, format!("{DONE}\n{CLOSE_NOTE}"));
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert_eq!(api.0.borrow().sent.len(), 6);
+}
+
+#[test]
+fn a_refused_screen_name_or_a_failed_open_sends_no_job() {
+    let directory = tempfile::tempdir().unwrap();
+    let good = save_job_plan(
+        &directory,
+        "good.json",
+        &job_plan("DEV_100", &[("P_A", "1")]),
+    );
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        None,
+    );
+    fake.close_failure = Some(TransportError::Protocol("gone".to_owned()));
+    fake.function_failure = Some(TransportError::PreSendConnectivity("no route".to_owned()));
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--param",
+            "p_a=1",
+            "--plan",
+            good.to_str().unwrap(),
+            "--conn",
+            "DEV_100",
+        ],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
     assert_eq!(exit.stdout, "");
     assert_eq!(
         exit.stderr,
-        format!("STOP: job submit can only be simulated so far\n{close_note}")
+        format!("ERROR: pre-send connectivity failure: no route\n{CLOSE_NOTE}")
     );
-    assert_eq!(fake.counts, [0, 1, 1, 0]);
-    let session = fake.rfc_sessions[0].borrow();
-    assert_eq!(session.closes, 1);
-    assert_eq!(session.calls.len(), 3);
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+
+    let api = FakeApi::with_call(Ok(None), sequence(vec![screen_result(&[("P_A", "P")])]));
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        Some(api.clone()),
+    );
+    fake.close_failure = Some(TransportError::Protocol("gone".to_owned()));
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--param",
+            "p_b=1",
+            "--conn",
+            "DIRECT_100",
+        ],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
     assert_eq!(
-        String::from_utf8(session.calls[2].body.clone()).unwrap(),
-        "SELECT SUBC FROM TRDIR WHERE NAME = 'ZTEST'"
+        exit.stderr,
+        format!(
+            "REJECTED: parameter P_B is not on the selection screen of report ZTEST\n{CLOSE_NOTE}"
+        )
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert_eq!(api.0.borrow().sent.len(), 1);
+    assert_eq!(
+        api.0.borrow().sent[0].function,
+        "RS_SELECTIONS_DESCRIPTION_RFC"
+    );
+}
+
+#[test]
+fn a_ctrl_c_during_a_job_submit_prints_the_interrupted_line_and_exits_130() {
+    let api = FakeApi::with_call(
+        Ok(None),
+        sequence(vec![
+            pass_reply(),
+            job_open_reply(),
+            job_add_step_reply(false),
+            pass_reply(),
+            pass_reply(),
+            pass_reply(),
+        ]),
+    )
+    .with_interrupts(1);
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        Some(api.clone()),
+    );
+    fake.close_failure = Some(TransportError::Protocol("gone".to_owned()));
+    let exit = run_args(
+        &["job", "submit", "PROG", "ZTEST", "--conn", "DIRECT_100"],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 130, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "SUBMITTED job ZTEST 12345678");
+    assert_eq!(exit.stderr, format!("{DONE}\n{INTERRUPTED}\n{CLOSE_NOTE}"));
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    let state = api.0.borrow();
+    assert_eq!(state.sent.len(), 6);
+    assert_eq!(
+        state.seen_interrupts.first(),
+        Some(&InterruptAction::Waiting(WAIT_TEXT))
+    );
+    let leftover = "W: job ZTEST may have been opened or started; check SM37";
+    assert_eq!(state.seen_leftovers, vec![Some(leftover.to_owned()); 6]);
+    drop(state);
+
+    let api = FakeApi::with_call(
+        Ok(None),
+        sequence(vec![
+            pass_reply(),
+            job_open_reply(),
+            job_add_step_reply(false),
+            pass_reply(),
+            CallReply::Error(TransportError::PostSendUncertain("lost".to_owned())),
+        ]),
+    )
+    .with_interrupts(1);
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        Some(api.clone()),
+    );
+    let exit = run_args(
+        &["job", "submit", "PROG", "ZTEST", "--conn", "DIRECT_100"],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(
+        exit.stdout,
+        "PARTIAL: job ZTEST 12345678 stays in SAP; whether it started is unknown"
+    );
+    assert_eq!(
+        exit.stderr,
+        "RUN_UNKNOWN: the reply was lost; the code may have run"
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert_eq!(api.0.borrow().sent.len(), 5);
+
+    let api = FakeApi::with_call(
+        Ok(None),
+        sequence(vec![
+            pass_reply(),
+            job_open_reply(),
+            job_add_step_reply(false),
+            pass_reply(),
+            pass_reply(),
+            pass_reply(),
+        ]),
+    );
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        Some(api.clone()),
+    );
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--jobname",
+            "secret-pw",
+            "--conn",
+            "DIRECT_100",
+        ],
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(api.0.borrow().sent.len(), 6);
+    let leftover = "W: job *** may have been opened or started; check SM37";
+    assert_eq!(
+        api.0.borrow().seen_leftovers,
+        vec![Some(leftover.to_owned()); 6]
     );
 }
 
