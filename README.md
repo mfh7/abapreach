@@ -84,7 +84,8 @@ What it covers today:
   list version history, read and compare old versions, check a directory, create
   transport requests and [delete empty requests](docs/getting-started.md#delete-a-transport-request).
 - **Run and test.** List inactive objects, activate your own inactive `Z` and `Y`
-  objects, run ABAP Unit, and run a class, a report or a code snippet.
+  objects, run ABAP Unit or ABAP Test Cockpit (ATC) checks, and run a class, a report or a
+  code snippet.
 - **Explore with evidence.** Read table data, run read-only SQL with joins, search
   objects, list where an object is used, show short dumps, and ping the system.
 - **AI assistants.** The MCP server offers tools with writes off by default and human
@@ -176,6 +177,7 @@ runs over ADT HTTP only, and `locks` and `call`, which run over RFC only.
 | Delete (DDIC and `TRAN` via runner ¹) | ✓ ² | ✓ | automatic, no pin |
 | `inactive`, `activate` | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
 | ABAP Unit (`aunit`) | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
+| ABAP Test Cockpit (`atc`) | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `run CLAS` ⁵ | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `run PROG`, `run SNIPPET` ⁴ ⁵ | ✓ ² ³ | ✓ | `--backend adt\|rfc` pins it |
 | `read-table`, `sql`, `search`, `where-used` | ✓ | ✓ | `--backend adt\|rfc` pins it |
@@ -287,8 +289,8 @@ error. ABAPReach does not fall back to another library in that case.
 
 ## Safety
 
-Source deploys use these guards on both backends. The plan row also covers `run`, `aunit` and
-`call`; the secret guard applies to MCP deploys.
+Source deploys use these guards on both backends. The plan row also covers `run`, `aunit`, `atc`
+and `call`; the secret guard applies to MCP deploys.
 
 <table>
   <tr>
@@ -325,7 +327,7 @@ Source deploys use these guards on both backends. The plan row also covers `run`
   </tr>
   <tr>
     <td align="left">Plan and confirmation</td>
-    <td align="left">an unreviewed delete, run or MCP write: <code>delete</code> needs a plan file, <code>run</code>, <code>aunit</code> and <code>call</code> follow the run policy, MCP writes are off by default</td>
+    <td align="left">an unreviewed delete, run or MCP write: <code>delete</code> needs a plan file, <code>run</code>, <code>aunit</code>, <code>atc</code> and <code>call</code> follow the run policy, MCP writes are off by default</td>
   </tr>
   <tr>
     <td align="left">Secret guard (MCP deploy)</td>
@@ -424,11 +426,11 @@ receives differs from the configured one.
 In 0.20.0: own locks (`locks` and `abap_locks`), CLI `unlock`, `status`, `transport-log` and
 `abap_transport_log`, `fields`, `--backend` on `read-table`, `sql`, `search` and `where-used`,
 `read --no-write`, a data-preview read of `TRAN`, package export and drift (`export`, `drift`),
-the transport gate `gate`, `call` and `abap_call`, message class (`MSAG`) read, deploy and
+the transport gate `gate`, `call` and `abap_call`, `atc`, message class (`MSAG`) read, deploy and
 where-used, and deletion of empty transport requests (`delete TR:`). `gate` does not run ATC or
 ABAP Unit yet.
 
-Planned for 0.20.0: message class create and delete, ATC and background jobs.
+Planned for 0.20.0: message class create and delete; background jobs.
 Later, on the way to 1.0.0 (among others): CDS, enhancements and restore.
 
 The full milestone list, with the path each feature uses, is in
@@ -478,6 +480,8 @@ abapreach inactive [--all] [--backend adt|rfc] --conn <SID>_<client>
 abapreach activate TYPE/SUBTYPE:NAME... [--simulate] [--backend adt|rfc] --conn <SID>_<client>
 abapreach aunit PROG|CLAS|FUGR <NAME> | --package <PACKAGE> | --tr <request> [--backend adt|rfc]
     --conn <SID>_<client>
+abapreach atc (PROG|CLAS|FUGR <NAME> | --package <PACKAGE> | --tr <request>)
+    [--variant <V>] [--backend adt|rfc] --conn <SID>_<client>
 abapreach locks [--name <NAME>] --conn <SID>_<client>
 abapreach status PROG|FUNC|CLAS|INTF|DOMA|DTEL|TABL|TTYP <NAME> [--backend adt|rfc] --conn <SID>_<client>
 abapreach transport-log <TRKORR> [--backend adt|rfc] --conn <SID>_<client>
@@ -528,10 +532,10 @@ and its log steps; `fields` prints the active fields of a table or structure. Se
 `versions` (0.18.4) lists the version history of an object; see
 [Getting started](docs/getting-started.md#list-the-versions-of-an-object). `sql`, `search`,
 `where-used`, `dumps`, `dump` and `ping` (0.18.0) are read-only; see
-[Getting started](docs/getting-started.md#run-sql-with-joins). `inactive`, `activate` and `aunit` are described in
-[Getting started](docs/getting-started.md#inactive-objects-activation-and-abap-unit). `run` is not a
-dry run: see [Getting started](docs/getting-started.md#run-a-class-a-report-or-a-snippet). `run PROG`
-and `run SNIPPET` use a temporary runner class and so work on development systems only.
+[Getting started](docs/getting-started.md#run-sql-with-joins). For `inactive`, `activate`, `aunit`
+and `atc`, see [Getting started](docs/getting-started.md#inactive-objects-activation-and-abap-unit).
+`run` is not a dry run: see [Getting started](docs/getting-started.md#run-a-class-a-report-or-a-snippet).
+`run PROG` and `run SNIPPET` use a temporary runner class and so work on development systems only.
 The program include grammar (`create PROG --subc I`, `--main`) and its limits are in
 [Getting started](docs/getting-started.md#program-includes).
 [Getting started](docs/getting-started.md#other-source-objects) has examples.

@@ -106,6 +106,9 @@ internal repository where that implementation was developed. See the
   [MCP server](docs/mcp.md#mcp_run).
 - `mcp_run_allow` accepts `FUNC:NAME` entries for a function module name of at most 30 characters.
   See [MCP server](docs/mcp.md#mcp_run).
+- `atc` and `abap_atc` run ABAP Test Cockpit checks for an object, a package or a transport request.
+  See [Getting started](docs/getting-started.md#inactive-objects-activation-and-abap-unit) and
+  [MCP server](docs/mcp.md#mcp_run).
 
 ### Changed
 - `check` checks an empty class include as the one comment line `*` and leaves the file on disk
@@ -136,8 +139,8 @@ internal repository where that implementation was developed. See the
   `TSTC` row names it in `PGMNA`. No transport request records the delete. If the read after the
   run still finds a `TRDIR` row, the result is `PARTIAL`. See
   [Remove leftover class or program data](docs/deploy-safety.md#remove-leftover-class-or-program-data). (#46)
-- When a program's package is unknown, it has no `TADIR` entry, `TRDIR` lists it as `SUBC` 1, and
-  no transaction names it, `delete --simulate` and `delete` give this reason:
+- `delete --simulate` and `delete` give the reason below when all of these hold: the program's
+  package is unknown, it has no `TADIR` entry, `TRDIR` lists it as `SUBC` 1, and no transaction names it.
   `package is unknown; the program has no object directory entry; next step: delete PROG:<NAME> --remains`.
 - After a lost reply to a DDIC deploy, create or delete, or to a `TRAN` create or delete,
   ABAPReach counts 120 s from the start of each wait for SAP state to settle, instead of from
@@ -150,6 +153,9 @@ internal repository where that implementation was developed. See the
   `mcp_run_allow`; 0.20.0 reads it.
 - A server with `mcp_run: confirm` lists `abap_call` after an upgrade; it admits no module until a
   `FUNC:NAME` entry is added to `mcp_run_allow`.
+- After an upgrade, a server with a connection that has `mcp_run: confirm` and `run` not `off` also
+  lists `abap_atc`, which may check the `PROG`, `CLAS` and `FUGR` entries already on
+  `mcp_run_allow`.
 
 ### Fixed
 - ABAPReach no longer treats an [ABAP authorization error after sending a classrun POST over RFC](docs/deploy-safety.md#runner-authorization)

@@ -399,13 +399,14 @@ The command line still allows these commands with `write: off`:
 - [`call`](#call-a-function-module) in every form: `--describe` and `--simulate` do not ask; every
   real call asks on the terminal. Without a terminal it stops with exit 2 before any request.
 
-`run CLAS` and `aunit` stay under their own policies. They run code, and that code can change data.
-`call` asks on the terminal every time with `write: off`: a called module can change the system
-also with `write: off`.
+`run CLAS`, `aunit` and `atc` stay under their own policies. `run CLAS` and `aunit` run code that
+can change data. `atc` creates a check run on the SAP system. `call` asks on the terminal every time
+with `write: off`: a called module can change the system even with that setting.
 
 ADT HTTP and RFC SADT also check every ADT request. They refuse every request that is not an
-allowed read or the run of an existing class, including `LOCK`, `PUT`, `DELETE` and the run of a
-temporary runner class. A confirmed `call` is an RFC function call, which this check does not stop.
+allowed read, an allowed check run (the ATC check run is one) or the run of an existing class,
+including `LOCK`, `PUT`, `DELETE` and the run of a temporary runner class. A confirmed `call` is an
+RFC function call, which this check does not stop.
 
 `doctor` prints `policy write: on` or `policy write: off`. For a connection with `write: off`, the
 deploy capability line is `capability deploy PROG: none (write: off)`.
@@ -1770,20 +1771,63 @@ goes on. A batch without objects exits 1: an empty gate is not a pass.
 - `--package` takes the programs, classes and function groups of the package (`TADIR`, not deleted);
   program includes are skipped. `--tr` takes the request and its tasks: `R3TR` programs, classes and
   function groups, and the parts of a class (`LIMU METH`, `CPUB`, `CPRO`, `CPRI`, `CLSD`, `CINC`,
-  `CDEF`, `CIMP`), which stand for the class. Other `LIMU` entries (`REPS`, `FUNC`) are not mapped and
-  are counted in a `W:` line. A batch holds at most 100 objects on the CLI. The MCP tool `abap_aunit`
-  refuses a batch of more than 60 objects: its confirmation form lists at most 60, and a run is
-  never confirmed from a cut list.
+  `CDEF`, `CIMP`), which stand for the class. `LIMU FUNC` stands for its function group. `LIMU REPS`
+  and `REPT` stand for their class, function group or program. If an entry of those types cannot
+  be placed, it gets a `NOT-CHECKED` line. Only other `LIMU` parts count toward the `W:` line for
+  unmapped entries. A batch holds at most 100 objects on the CLI. The MCP tools `abap_aunit` and
+  `abap_atc` refuse batches of more than 60 objects so the confirmation form can show the full list.
 
-`inactive`, `activate` and `aunit` take `--backend adt|rfc` like `deploy`. Without it they start on ADT
-HTTP, and when the first reply shows a session that keeps no state (a 7.40 system), they stop before
-anything is written and run again over RFC, with the `NOTE: ADT HTTP session is stateless on this
-release` and `NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT` lines. A
-command that ran over RFC prints `backend: rfc` and `reason: <why>` ahead of its output. A stateless
-session may answer 404 for an object that exists, so with `--backend adt` (or without an RFC route) a
-404 stops with the reason instead of `does not exist`. `run PROG` and `run SNIPPET` choose the same
-way; `run CLAS` needs no stateful session and stays on ADT HTTP. The plan file of a run records the
-backend its simulate used, and the run keeps to it.
+`atc` runs ABAP Test Cockpit checks by sending ADT requests over ADT HTTP or RFC SADT. It requires
+`--conn` and needs no plan file. Choose one `PROG`, `CLAS` or `FUGR` by name, a package, or a
+transport request:
+
+```text
+abapreach atc CLAS <NAME> --conn <CONN>
+abapreach atc --package <PACKAGE> --variant <V> --conn <CONN>
+abapreach atc --tr <request> --backend rfc --conn <CONN>
+```
+
+- As with `aunit`, only plain Z and Y object names qualify, and a batch holds up to 100 objects.
+  `--package` takes the programs, classes and function groups in that package, skipping program
+  includes and leaving out subpackages. `--tr` uses the request and task rules above.
+- Without `--variant`, `atc` uses the system check variant from ATC customizing. If the variant
+  has no global row in `SCICHKV_HD`, `atc` prints `REJECTED:` and runs no check.
+- A missing single object gives `REJECTED:`. In a batch it gives `NOT-CHECKED <TYPE> <NAME>`.
+  Unlike `aunit`, any other error when checking whether an object exists ends the whole run: no
+  object is checked, and the command prints `ERROR:` or `REJECTED:` and exits 1. One exception: if
+  ADT HTTP gives no reply, RFC is configured and `--backend` is not set, `atc` starts again over
+  RFC. If no objects remain, the command exits 1 and reports
+  `W: no PROG, CLAS or FUGR object (Z/Y) to check` without a `REJECTED:` prefix.
+- Each finding prints `<priority> <TYPE> <NAME> <location> <check title>: <message>`.
+  A line longer than 400 characters keeps the first 400 and adds `...`. The location is
+  `<name>:<start>`, `<start>`, `<name>` or `-`. For a method location `<name>:<start>`, the line
+  number counts from the start of the method, not the class source. The report omits exempted
+  findings. An empty list does not prove that SAP checked an object.
+- The report ends with `ATC: <n> findings (<a> priority 1, <b> priority 2, <c> priority 3)`.
+  The command exits 1 if it lists a priority 1 finding, if it lists 10000 or more findings
+  (the list may be cut), or if SAP does not mark the worklist complete. Otherwise it exits 0.
+  It prints the report in either case, without an `ERROR:` or `REJECTED:` prefix on the report.
+  If SAP's finding count differs from the list or is missing, that alone adds only a `W:` line.
+- The run request has a 600 s limit over ADT HTTP and no limit over RFC. If the reply is lost,
+  ABAPReach does not send the run again. When the check itself fails or is refused, the command
+  exits 1 with `ERROR:` or `REJECTED:`, except for the empty batch described above.
+- The `run: off` policy blocks `atc` with `STOP` and exit 2. Both `run: plan` and `run: direct`
+  allow it, including with `write: off`. ABAPReach refuses a productive client or one whose
+  role it cannot read.
+
+`inactive`, `activate`, `aunit` and `atc` take `--backend adt|rfc` like `deploy`. Without it they
+start on ADT HTTP if configured, or RFC SADT otherwise. If the first ADT HTTP reply shows a
+stateless session and RFC is configured, the command starts again over RFC before any write. It
+prints `NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT`. If the RFC
+attempt exits 0, the first diagnostic is `NOTE: ADT HTTP session is stateless on this release`;
+otherwise it keeps its `ERROR:` prefix. A command that runs over RFC prints `backend: rfc` and
+`reason: <why>` ahead of its output. With `--backend adt` or without an RFC route, `atc` can
+check an existing object on a stateless session. A 404 on such a session does not prove that an
+object is missing: instead of `does not exist`, `atc` and `aunit` give a reason with the hint
+`use --backend rfc`. `run PROG` does the same for its report when the connection has no RFC route.
+`run PROG` and `run SNIPPET` choose the backend the same way; `run CLAS` needs no stateful session
+and stays on ADT HTTP. The plan file of a run records the backend its simulate used, and the run
+keeps to it.
 
 ## Create a transport request
 
@@ -2455,8 +2499,8 @@ print( |count: { lv_count }| ).
   of `A-Z`, `0-9` and `_`, and defaults to `YCL_ABAPREACH_RUN_`; a runner class is that prefix plus
   the eight generated characters (at most 30 characters).
 - The connection policy `run` decides how: `plan` (the default) needs the two steps above;
-  `direct` lets the CLI run without `--plan`; `off` refuses `run`, `aunit` and `call` on the CLI and
-  in MCP. See [MCP server: `mcp_run`](mcp.md#mcp_run) for the MCP opt-in.
+  `direct` lets the CLI run without `--plan`; `off` refuses `run`, `aunit`, `atc` and `call` on the
+  CLI and their tools in MCP. See [MCP server: `mcp_run`](mcp.md#mcp_run) for the MCP opt-in.
 - `--timeout <seconds>` (default 600, at most 3600) bounds the run request over ADT HTTP. The
   connect timeout stays at 45 s. The RFC library has no call timeout and no cancel, so `--timeout`
   on RFC is `STOP: --timeout is not supported over RFC` and an RFC run waits until SAP answers,
@@ -2481,7 +2525,7 @@ for every runner operation.
 | :--- | :---: | :--- |
 | class reply as is; report and snippet: CLI stderr ends in `RAN` | 0 | ran to its end; no rollback, as in SA38 |
 | `RUN_FAILED: exception <class>: <text>` | 1 | a catchable exception reached the runner (snippet); ABAPReach rolled back the work since the last `COMMIT WORK` |
-| `RUN_FAILED: runtime error; see ST22 (dumps)` | 1 | SAP returned an ABAP runtime error (HTTP 500 with a dump page or an RFC runtime failure other than the authorization case below). This includes a report that sends a screen (dump `DYNPRO_SEND_IN_BACKGROUND`) when the reply carries `Screen output without connection to user`. SAP rolled back to its last commit. |
+| `RUN_FAILED: runtime error; see ST22 (dumps)` | 1 | SAP returned an ABAP runtime error (HTTP 500 with a dump page or an RFC runtime failure other than the authorization case below). This includes a report that sends a screen (dump `DYNPRO_SEND_IN_BACKGROUND`) when the reply carries the English short text `Screen output without connection to user`. SAP rolled back to its last commit. |
 | `RUN_UNKNOWN: the reply was lost; the code may have run` | 1 | Any other HTTP 5xx (an ICM timeout can answer while the work process still runs), a timeout, a lost connection, a reply without a status line, or a sent classrun POST that returns an [ABAP authorization error over RFC](deploy-safety.md#runner-authorization). Check the effects in SAP before running again. |
 | `SNIPPET_ERROR: line <n>: <text>` | 2 | the snippet does not compile; nothing ran |
 | `REJECTED: ...` | 1 | a check or the server refused; the code did not run |

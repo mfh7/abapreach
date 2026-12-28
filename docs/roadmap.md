@@ -28,7 +28,7 @@ release (0.12.0, 0.13.0, ...); 1.0.0 follows when every feature below is release
 | 0.18.4 | `versions` lists the version history of a `PROG`, `FUNC`, `CLAS` or `INTF`; `read TEXT` reads a text pool; a CLI `deploy` of a DDIC object and a CLI `delete` batch of two or more DDIC or `TRAN` rows use one temporary runner class; `delete` reports `HALF_DELETED` after an OK delete and for an interface; the runner retries a disturbed write or activation up to three times, except after a retried runner creation; a `systemId` that is not upper case stops configuration loading (released) |
 | 0.19.0 | `TEXT` deploy, create and delete (CLI; MCP read, deploy and create); reading an old version and its diff (`read --version`, `--diff`; CLI); `abapreach check <dir>` checks the syntax of the ABAP files under a directory (#21); [`create TR` on the CLI](getting-started.md#create-a-transport-request) (#23; command and docs complete); a connection ID prefix per server (#29); `read` of namespaced classes (#37); [remove the remains of a half-deleted class](deploy-safety.md#remove-the-remains-of-a-half-deleted-class) (#38; CLI and MCP done) (released) |
 | 0.19.1 | `check` reads `.abap` files without an abapGit name, checks function modules and include programs under their main program or function group, and takes `--map` (#55); `delete --remains` also handles half-deleted programs and inactive-only class-pool includes (#38, #45) (released) |
-| 0.20.0 | Message classes (`MSAG`): read, deploy and where-used; `call FUNC` and `abap_call` (planned) |
+| 0.20.0 | Message classes (`MSAG`): read, deploy and where-used; `call FUNC` and `abap_call`; ABAP Test Cockpit checks with `atc` and `abap_atc` |
 | later | The remaining features below, one milestone at a time |
 
 Platforms come before new features, so every feature after 0.12.0 is built and tested on
@@ -133,7 +133,7 @@ Every other operation needs a modifiable system and developer authorization. Set
 Not in 0.16.0: messages (`MSAG`), text pools (`TEXT`), CDS (`DDLS`), enhancements (`ENHO`), restore
 of an old version (`rfc-deploy restore`), and the lifecycle (inactive, activate, ATC, ABAP Unit).
 Deploy of `TRAN` does not exist: a transaction code is created and deleted, not changed.
-Inactive objects, activation and ABAP Unit shipped in 0.17.0; ATC is still planned.
+Inactive objects, activation and ABAP Unit shipped in 0.17.0. ATC is in 0.20.0.
 
 ## Shipped in 0.16.1
 
@@ -264,7 +264,7 @@ reading an old version, and deploy, create or delete of `TEXT`. The behavior and
 | Transport gate | `rfc-gate` | standard? |
 | Package export and drift | `export`, `drift` | standard? |
 | Own locks (SM12), object status and removal of own locks (in 0.20.0) | `locks`, `status`, `unlock` | RFC for `locks` and `unlock --simulate`; ADT or RFC for `status` and the `unlock` run |
-| ATC | `atc` | ADT |
+| ABAP Test Cockpit checks (0.20.0) | `atc`, `abap_atc` | ADT HTTP, RFC SADT |
 | `check <dir>`: syntax-check the ABAP files under a directory; an object that does not exist yet is `UNCHECKED` (#21, in 0.19.0) | new | ADT? |
 
 ### SAP_BASIS 758 follow-ups

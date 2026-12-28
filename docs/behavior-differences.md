@@ -340,6 +340,30 @@ defaults to 50, where 0 means all). A table is a plain array of row objects, not
 `count` and `rows` object.
 Matrix: not exercised.
 
+### 22. `atc` and `abap_atc` limits (0.20.0)
+
+`atc` accepts programs, classes and function groups with plain Z or Y names. It takes up to
+100 objects per run; `abap_atc` takes up to 60. The check variant needs a global row in
+`SCICHKV_HD`. The CLI defaults to the system check variant from ATC customizing; the MCP tool
+always uses that variant and takes no `variant` argument.
+
+An empty findings list does not prove that SAP checked an object. In a batch, a missing object gets
+a `NOT-CHECKED` line. Any other error of an existence read ends the whole run before any object is
+checked, with `ERROR:` or `REJECTED:` and exit 1. One exception: if ADT HTTP gives no reply, RFC is
+configured and `--backend` is not set, `atc` starts again over RFC. This exception is for the CLI;
+`abap_atc` does not switch backends after the confirmation.
+For a method location `<name>:<start>`, count the line from the start of the method, not from the
+start of the class source. A finding line longer than 400 characters keeps the first 400 and
+adds `...`. The CLI exits 1 when it lists 10000 or more findings, because the list may be cut.
+
+The run request has a 600 s limit on ADT HTTP only. If the first ADT HTTP reply shows a stateless
+session, the CLI switches to RFC SADT when RFC is configured and `--backend` is not set. If the
+command stays on stateless ADT HTTP, it can check an existing object. A 404 on the existence read
+then gives `REJECTED:` with the hint `use --backend rfc`, because that session cannot show that the
+object is missing. The MCP tool settles its backend before asking for confirmation and does not
+switch afterwards.
+Matrix: not exercised.
+
 ## `create PROG` grammar (0.15.0)
 
 The 0.15.0 grammar covers the create and delete cases of the reference test suite
