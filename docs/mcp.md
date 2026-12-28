@@ -231,7 +231,8 @@ Read tools (always listed):
   single in-flight slot. It creates and removes a temporary class in `$TMP`, asks no question and
   needs no token. The result carries `output`, `exit`, `status` (null) and `notes`.
 
-`versions` (0.18.4), `status`, `fields` and `unlock` have no MCP tool; use the CLI commands.
+Use the CLI for `versions`, `read --version`, `check`, `create TR`, `delete TR:`, `delete TEXT`,
+`doctor`, `unlock`, `status`, `fields`, `export`, `drift` and `gate`. These commands have no MCP tool.
 
 Write tools (listed according to `mcp_write` and `write`; see [`write`](#write)):
 
@@ -329,16 +330,19 @@ Input schemas are listed by the client through `tools/list`.
 ### `abap_job`
 
 Pass `conn` (an RFC connection) and `action`. For `status`, `log` and `spool`, pass `jobname` and
-`jobcount` (eight digits) as strings. Reads cover only jobs scheduled by the logon user. Only `spool` takes an integer `step` (default 1).
+`jobcount` (eight digits) as strings. Reads cover only jobs scheduled by the logon user. Only
+`spool` takes an integer `step` (default 1).
 
-For `submit`, pass the report `name`, optional `jobname` and either `variant` or `params` (field names
-mapped to strings), if needed. There is no plan file, `plan_token`, `out` or `force`. `simulate: true`
-checks without asking or creating a job. For a real submit, the human types the report name in the form
-regardless of `write` or `mcp_write`. If the client cannot answer the form, no SAP request is sent.
-Submit and simulate refuse form text over 6000 characters, control or invisible characters, and
-configured secrets in the arguments. After confirmation the tool rechecks the report facts and stops
-with `STOP` if the source changed. If the checks pass, it sends the job once and asks SAP to start it as soon as possible.
-A successful submit leaves the job, its spool request, an XMI log entry and, with parameters, a temporary variant in SAP. See [Background job outcomes](deploy-safety.md#background-jobs).
+For `submit`, pass the report `name`, optional `jobname` and either `variant` or `params` (field
+names mapped to strings), if needed. There is no plan file, `plan_token`, `out` or `force`.
+`simulate: true` checks without asking or creating a job. For a real submit, the human types the
+report name in the form regardless of `write` or `mcp_write`. If the client cannot answer the
+form, no SAP request is sent. Submit and simulate refuse form text over 6000 characters, control
+or invisible characters, and configured secrets in the arguments. After confirmation the tool
+rechecks the report facts and stops with `STOP` if the source changed. If the checks pass, it
+sends the job once and asks SAP to start it as soon as possible.
+A successful submit leaves the job, its spool request, an XMI log entry and, with parameters, a
+temporary variant in SAP. See [Background job outcomes](deploy-safety.md#background-jobs).
 
 ### DDIC and `TRAN` types
 

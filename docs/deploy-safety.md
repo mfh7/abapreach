@@ -16,8 +16,10 @@ for reviewing your local change and your SAP transport state.
 `--simulate` runs through the syntax check without saving and releases its
 lock. A deploy that reaches comparison prints a unified diff and the live
 hash. `--base` checks that the active source still has the expected hash,
-including after the lock. `--backend adt|rfc` selects a backend explicitly;
-either `--backend` or `--base` prevents automatic fallback to another backend.
+including after the lock. `--backend adt|rfc` selects a backend explicitly and
+prevents automatic fallback. For `deploy`, `--base` also prevents fallback,
+except for DDIC types and `TEXT`. If RFC is configured and you omit
+`--backend`, those deploys can fall back to RFC before anything is written.
 
 An MCP deploy by `edits` (0.18.0) keeps the base check and the `plan_token` binding (`base` and the
 hash of the edits), and every MCP deploy has a secret guard: it is refused with
@@ -1037,9 +1039,10 @@ far the run has got:
 - SIGKILL cannot be caught. A write killed while it holds an ADT lock can leave that lock on the
   object. Check `SM12` before retrying. On SAP_BASIS 758, you can [remove your own lock with
   `unlock`](#remove-own-locks). In one live check on 758 involving a program lock, the ADT client
-  that held the lock got HTTP 423 on its next source write after the lock was removed. In the same
-  check, a killed ADT HTTP process left its lock behind for about 30 minutes. Other holders, such
-  as an open SAP GUI editor, were not checked. The lock holder may still be working or writing.
+  that held the lock got HTTP 423 on its next source write after the lock was removed.
+  The lock holder may still be working or writing. In the same check, a killed ADT HTTP process
+  left its lock behind for about 30 minutes. Other holders, such as an open SAP GUI editor, were
+  not checked.
 
 ## Status and exit summary
 
@@ -1068,7 +1071,8 @@ far the run has got:
 | `unlock`: `NO LOCKS` or all rows `UNLOCKED` with a successful class run | 0 | empty plan or every planned removal confirmed |
 | `unlock --simulate`: `ERROR` without `plan -> <file>` | 1 | the logon, lock read or plan save failed |
 | `unlock`: `GONE_OR_CHANGED`, `STILL_LOCKED`, `UNKNOWN`, `REJECTED` or `RUNNER_LEFTOVER` | 1 without an interrupt | check the [row statuses](getting-started.md#remove-your-own-locks) and [recovery steps](#remove-own-locks) |
-| `unlock`: `STOP` or interrupt | 2 or 130, respectively | see [policy and plan checks](getting-started.md#remove-your-own-locks) and [Ctrl-C during `unlock`](#ctrl-c-during-unlock) for exceptions |
+| `unlock`: `STOP` | 2 | see [policy and plan checks](getting-started.md#remove-your-own-locks) |
+| `unlock`: interrupt | 130 | see [Ctrl-C during `unlock`](#ctrl-c-during-unlock) for exceptions |
 
 Exit code 3 is not used by this release.
 

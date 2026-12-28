@@ -128,7 +128,8 @@ internal repository where that implementation was developed. See the
 - For DDIC, `TRAN` and `TEXT` operations that use a temporary class, ABAPReach now logs on over
   ADT HTTP in the server entry's `lang` (default `EN`) instead of the SAP user's default language.
   This applies to delete batches that use the class, `export --runner` and `drift --runner`.
-  Set `lang` to keep using the SAP user's default if it is not `EN`, or to choose another language.
+  To keep the SAP user's default language, set `lang` to that language. You can also set `lang`
+  to another language.
   If the SAP user's default differs from `lang`, ABAPReach can reject an older `--base` hash
   (MCP `base`) or delete plan, even for a batch where only `TRAN` objects need the class. Read the
   object again for a fresh hash or simulate the delete again. `create TR` and commands on source

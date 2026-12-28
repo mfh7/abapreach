@@ -346,7 +346,8 @@ ABAPReach checks SAP in the same process without resending the create POST.
 See [Deploy safety](docs/deploy-safety.md#create-a-transport-request) before rerunning.
 
 On upgrade, RFC connections with `run: plan` (the default) or `run: direct` gain `call` and `job`,
-including with `write: off`, when a real call or job submit asks before it can change SAP. `run: off` refuses both.
+even with `write: off`. With `write: off`, a real `call` or `job submit` asks for confirmation
+before it can change SAP. `run: off` refuses both.
 A successful submit leaves the job, its spool request, an XMI log entry and, with parameters, a temporary
 variant in SAP. See [Background job outcomes](docs/deploy-safety.md#background-jobs).
 
@@ -502,10 +503,11 @@ In `--conn <SID>_<client>`, `<SID>` is the `id` of the server when the server ha
 [Two systems with the same SID](docs/getting-started.md#two-systems-with-the-same-sid).
 
 `read` refuses to overwrite an existing file unless `--force` is set; with `--lines`, the output
-must be `-` (stdout). `--base` and `--backend` both pin the backend, so a failed attempt never
-switches to the other one. `--include` and `--create-include` apply to `CLAS` only. `--main` applies to
-a `PROG` include only. `--subc` applies to `PROG` only. `--prog` is required for `TRAN` and applies to
-`TRAN` only. `--text` is required except for `DTEL`, `DOMA`, `TABL` and `TTYP`, whose description is in
+must be `-` (stdout). `--backend` prevents automatic fallback. For `deploy`, `--base` does too,
+except for DDIC types and `TEXT`: if RFC is configured and `--backend` is omitted, those deploys
+can still fall back to RFC before anything is written. `--include` and `--create-include` apply to
+`CLAS` only. `--main` applies to a `PROG` include only. `--subc` applies to `PROG` only. `--prog` is
+required for `TRAN` and applies to `TRAN` only. `--text` is required except for `DTEL`, `DOMA`, `TABL` and `TTYP`, whose description is in
 the XML file, and for `TEXT`, which takes none. `read TEXT` (0.18.4) reads the text pool of a
 program, class or function group; see
 [Getting started](docs/getting-started.md#ddic-objects-and-transaction-codes). `--owner` applies to
@@ -530,7 +532,7 @@ allows eligible RFC reads of DDIC and `TEXT` and data-preview reads of `TRAN`; s
 [DDIC objects and transaction codes](docs/getting-started.md#ddic-objects-and-transaction-codes).
 
 `locks` lists the logon user's own SM12 entries over RFC only. On SAP_BASIS 758, [`unlock`](docs/getting-started.md#remove-your-own-locks)
-removes your own locks from a saved plan. `status` shows the lock holders,
+removes the locks listed in a saved plan. `status` shows the lock holders,
 the inactive entry and the last change of one object; `transport-log` shows one transport request
 and its log steps; `fields` prints the active fields of a table or structure. See
 [Locks and object status](docs/getting-started.md#locks-and-object-status),

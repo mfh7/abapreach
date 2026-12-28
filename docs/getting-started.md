@@ -1689,15 +1689,17 @@ but nothing else is removed.
 **Release differences.**
 
 - **7.50.** The data preview refuses `SNAP`. ABAPReach recognises the refusal by its English
-  text (`You cannot display SNAP with the standard tools`). For `dump` and `dumps`, ADT HTTP logs
-  on in the SAP user's default language, while RFC uses the server entry's `lang` (default `EN`).
-  In another logon language, ABAPReach shows the preview error as SAP returned it. On the CLI,
-  use `--backend rfc` with `lang` set to `EN` if you get that error.
-  When ABAPReach recognises the refusal over ADT HTTP and RFC is configured, it tries RFC unless
-  you pinned `--backend adt`. The MCP tools `abap_dumps` and `abap_dump` also try RFC when configured.
-  With `--backend adt`, or when no RFC backend is configured, the CLI stops with exit 2:
+  text (`You cannot display SNAP with the standard tools`). When ABAPReach recognises the refusal
+  over ADT HTTP, it tries RFC if configured, unless you pinned `--backend adt`. The MCP tools
+  `abap_dumps` and `abap_dump` also try RFC when configured. If ABAPReach recognises the refusal
+  but cannot fall back because ADT is pinned or RFC is not configured, the CLI stops with exit 2:
   `SAP does not show SNAP in the data preview of this release; use --backend rfc to read it through RFC_READ_TABLE`.
   The RFC paths read `SNAP` through the standard function module `RFC_READ_TABLE`, a field group at a time.
+
+  For `dump` and `dumps`, ADT HTTP logs on in the SAP user's default language, while RFC uses the
+  server entry's `lang` (default `EN`). In another logon language, ABAPReach shows the preview
+  error as SAP returned it. On the CLI, use `--backend rfc` with `lang` set to `EN` if you get
+  that error.
 - **7.40 and 758.** The data preview reads `SNAP` directly.
 - **Dump content.** A dump is stored in the columns `FLIST` to `FLIST08` (eight columns of 200
   characters). ABAPReach reads all of them; the reference tooling reads `FLIST` to `FLIST05` only.
@@ -2094,6 +2096,8 @@ After upgrading, if the SAP user's default language differs from `lang`, ABAPRea
 `--base` hash (MCP `base`) or delete plan from an earlier version, even for a delete batch where
 only `TRAN` objects need the class. Read the object again for a fresh hash or simulate the delete
 again for a new plan.
+
+To see which backend ran a command:
 
 - CLI `deploy`, `create` and their simulations print `backend: rfc` or `backend: adt`, even when
   the reply is lost. RFC is used when pinned, on an RFC-only entry, or when the command reports
@@ -2643,9 +2647,10 @@ print( |count: { lv_count }| ).
   of `A-Z`, `0-9` and `_`, and defaults to `YCL_ABAPREACH_RUN_`; a runner class is that prefix plus
   the eight generated characters (at most 30 characters).
 - The connection policy `run` decides how: `plan` (the default) needs the two steps above;
-  `direct` lets the CLI run without `--plan`; `off` refuses `run`, `aunit`, `atc`, `call` and all
-  [background job commands](#background-jobs) on the CLI. See [MCP server: `mcp_run`](mcp.md#mcp_run)
-  for the corresponding MCP tools and their opt-in.
+  `direct` lets the CLI run without `--plan`. On the CLI, `off` refuses `run`, `aunit`, `atc`,
+  `call`, all [background job commands](#background-jobs), `unlock` and `delete --remains`,
+  including simulations. See [MCP server: `mcp_run`](mcp.md#mcp_run) for the corresponding run
+  tools and their opt-in.
 - `--timeout <seconds>` (default 600, at most 3600) bounds the run request over ADT HTTP. The
   connect timeout stays at 45 s. The RFC library has no call timeout and no cancel, so `--timeout`
   on RFC is `STOP: --timeout is not supported over RFC` and an RFC run waits until SAP answers,
@@ -2809,9 +2814,12 @@ SAP_BASIS 758 only.
 
 ### Submit a report
 
-`job submit PROG` adds one report step and asks SAP to start the job as soon as possible. With the
-default `run: plan`, simulate first and pass the saved plan to the submit. Use the same report,
-job name and selection arguments on both commands:
+`job submit PROG` adds one report step and asks SAP to start the job as soon as possible.
+A successful submit leaves the job, its spool request and an XMI log entry in SAP. If you pass
+selection parameters, it also leaves a temporary variant.
+
+With the default `run: plan`, simulate first and pass the saved plan to the submit. Use the same
+report, job name and selection arguments on both commands:
 
 ```sh
 abapreach job submit PROG Z_SAMPLE_TOTALS --param P_YEAR=2026 --jobname SAMPLE_TOTALS --simulate --plan job.plan --conn QAX_100
@@ -2828,8 +2836,8 @@ that cannot be read, gives `REJECTED` before any job call. `--jobname` takes 1 t
 characters after trimming; if omitted, it uses the first 32 characters of the report name.
 
 `--simulate` creates no job. It prints `SIMULATED_OK job submit PROG <NAME>`, `JOBNAME`, `HASH` and
-`CLIENT`, and warns that a successful submit leaves the job, its spool request, an XMI log entry
-and, with parameters, a temporary variant in SAP. See [Background job outcomes](deploy-safety.md#background-jobs).
+`CLIENT`, and warns what a successful submit leaves in SAP. See
+[Background job outcomes](deploy-safety.md#background-jobs).
 Under `run: plan`, both commands need `--plan <FILE>`: the simulation writes it and the submit reads it.
 Under `run: direct`, a submit can run without a plan. If you supply a plan and the arguments or
 source hash no longer match, the submit gives `STOP`; simulate again.
