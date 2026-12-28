@@ -644,6 +644,122 @@ fn atc_runs_one_object_through_the_router_and_prints_the_report() {
 }
 
 #[test]
+fn atc_checks_the_objects_of_a_package_or_a_request_in_one_run() {
+    let (sap, opened) = adt(vec![
+        client("T"),
+        ok(&preview(&[
+            ("OBJECT", &[Some("CLAS"), Some("CLAS")]),
+            ("OBJ_NAME", &[Some("ZCL_ONE"), Some("ZCL_TWO")]),
+        ])),
+        ok("<class/>"),
+        ok("<class/>"),
+        atc_global_row("ZVAR"),
+        ok(ATC_WORKLIST_ID),
+        ok(ATC_RUN),
+        ok(ATC_WORKLIST),
+    ]);
+    let mut fake = Fake::default();
+
+    fake.adt.push_back(opened);
+
+    let exit = go(
+        &[
+            "atc",
+            "--package",
+            "ZPKG",
+            "--variant",
+            "ZVAR",
+            "--conn",
+            "dev_100",
+        ],
+        "{}",
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+
+    let sap = sap.borrow();
+    let runs: Vec<_> = sap
+        .calls
+        .iter()
+        .filter(|call| call.uri.starts_with("/sap/bc/adt/atc/runs"))
+        .collect();
+
+    assert_eq!(runs.len(), 1);
+
+    let body = String::from_utf8_lossy(&runs[0].body);
+
+    assert!(body.contains("/sap/bc/adt/oo/classes/zcl_one"), "{body}");
+    assert!(body.contains("/sap/bc/adt/oo/classes/zcl_two"), "{body}");
+
+    let (sap, opened) = adt(vec![
+        client("T"),
+        ok(&preview(&[("TRKORR", &[Some("DEVK900001")])])),
+        ok(&preview(&[
+            ("PGMID", &[Some("R3TR")]),
+            ("OBJECT", &[Some("CLAS")]),
+            ("OBJ_NAME", &[Some("ZCL_ASSIGN")]),
+        ])),
+        ok("<class/>"),
+        atc_global_row("ZVAR"),
+        ok(ATC_WORKLIST_ID),
+        ok(ATC_RUN),
+        ok(ATC_WORKLIST),
+    ]);
+    let mut fake = Fake::default();
+
+    fake.adt.push_back(opened);
+
+    let exit = go(
+        &[
+            "atc",
+            "--tr",
+            "DEVK900001",
+            "--variant",
+            "ZVAR",
+            "--conn",
+            "dev_100",
+        ],
+        "{}",
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+
+    let sap = sap.borrow();
+    let runs: Vec<_> = sap
+        .calls
+        .iter()
+        .filter(|call| call.uri.starts_with("/sap/bc/adt/atc/runs"))
+        .collect();
+
+    assert_eq!(runs.len(), 1);
+
+    let body = String::from_utf8_lossy(&runs[0].body);
+
+    assert!(body.contains("/sap/bc/adt/oo/classes/zcl_assign"), "{body}");
+}
+
+#[test]
+fn atc_stops_locally_on_a_bad_scope() {
+    for args in [
+        vec!["atc", "--conn", "dev_100"],
+        vec!["atc", "--package", "Z PKG", "--conn", "dev_100"],
+        vec![
+            "atc",
+            "--package",
+            "ZPKG",
+            "--tr",
+            "DEVK900001",
+            "--conn",
+            "dev_100",
+        ],
+    ] {
+        assert_stops_before_connecting(&args, "{}", "");
+    }
+}
+
+#[test]
 fn atc_is_refused_before_any_connection_when_run_is_off_or_the_name_is_bad() {
     assert_stops_before_connecting(
         &["atc", "PROG", "SAPMSYST", "--conn", "dev_100"],
@@ -654,6 +770,11 @@ fn atc_is_refused_before_any_connection_when_run_is_off_or_the_name_is_bad() {
         &["atc", "PROG", "SAPMSYST", "--conn", "dev_100"],
         "{}",
         "only plain Z and Y objects are tested: SAPMSYST",
+    );
+    assert_stops_before_connecting(
+        &["atc", "--package", "Z PKG", "--conn", "dev_100"],
+        r#"{"run":"off"}"#,
+        "atc is off for DEV_100 (policy run)",
     );
 }
 

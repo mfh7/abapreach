@@ -24,7 +24,7 @@ Commands:
   inactive       Lists the inactive objects of the logon user, one `<ADT type> <name> <user>` line each
   activate       Activates own inactive Z/Y objects, named as `inactive` prints them
   aunit          Runs ABAP Unit (harmless tests, every duration) of an object, a package or a request
-  atc            Runs the ABAP Test Cockpit (ATC) checks of one object
+  atc            Runs the ABAP Test Cockpit (ATC) checks of an object, a package or a request
   run            Runs a class, a report or a snippet with the authorizations of the logon user
   call           Calls a remote-enabled function module once; needs an RFC connection
   job            Runs a report as a background job through the XBP function modules; needs an RFC connection

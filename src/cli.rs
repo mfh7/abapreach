@@ -557,14 +557,25 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
-    /// Runs the ABAP Test Cockpit (ATC) checks of one object.
+    /// Runs the ABAP Test Cockpit (ATC) checks of an object, a package or a request.
     #[command(
         after_help = "Z and Y objects only. A productive client is refused. Policy `run: off` \
                       refuses the command."
     )]
     Atc {
-        kind: AunitKind,
-        name: String,
+        #[arg(requires = "name")]
+        kind: Option<AunitKind>,
+
+        #[arg(requires = "kind")]
+        name: Option<String>,
+
+        /// Every program, class and function group of the package.
+        #[arg(long, conflicts_with_all = ["kind", "tr"])]
+        package: Option<String>,
+
+        /// Every program, class and function group of the request and its tasks.
+        #[arg(long, conflicts_with_all = ["kind", "package"])]
+        tr: Option<String>,
 
         /// The ATC check variant; the system check variant from the ATC customizing when omitted.
         #[arg(long)]

@@ -2449,6 +2449,8 @@ fn execute(
         Command::Atc {
             kind,
             name,
+            package,
+            tr,
             variant,
             backend,
             ..
@@ -2457,10 +2459,11 @@ fn execute(
                 return stop(format!("atc is off for {} (policy run)", connection.id));
             }
 
-            let scope = match Scope::parse(Some((kind, &name)), None, None) {
-                Ok(scope) => scope,
-                Err(message) => return stop(message),
-            };
+            let scope =
+                match Scope::parse(kind.zip(name.as_deref()), package.as_deref(), tr.as_deref()) {
+                    Ok(scope) => scope,
+                    Err(message) => return stop(message),
+                };
 
             route(
                 OperationKind::Atc,

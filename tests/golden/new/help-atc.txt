@@ -1,12 +1,14 @@
-Runs the ABAP Test Cockpit (ATC) checks of one object
+Runs the ABAP Test Cockpit (ATC) checks of an object, a package or a request
 
-Usage: abapreach atc [OPTIONS] --conn <CONN> <KIND> <NAME>
+Usage: abapreach atc [OPTIONS] --conn <CONN> [KIND] [NAME]
 
 Arguments:
-  <KIND>  [possible values: CLAS, FUGR, PROG]
-  <NAME>  
+  [KIND]  [possible values: CLAS, FUGR, PROG]
+  [NAME]  
 
 Options:
+      --package <PACKAGE>  Every program, class and function group of the package
+      --tr <TR>            Every program, class and function group of the request and its tasks
       --variant <VARIANT>  The ATC check variant; the system check variant from the ATC customizing when omitted
       --backend <BACKEND>  [possible values: adt, rfc]
       --conn <CONN>        
