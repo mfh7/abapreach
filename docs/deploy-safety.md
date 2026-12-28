@@ -176,8 +176,10 @@ For source objects, `create` makes an empty object (a skeleton). The source come
   [Getting started](getting-started.md#other-source-objects). The matrix does not exercise them.
 - `create PROG --subc I` creates an include; see [Program includes](#program-includes).
 
-**Uncertain create.** When the create POST outcome is unknown, ABAPReach reads the object (a
-read-only GET) and does not send the POST again:
+**Uncertain create.** For source objects, ABAPReach uses read-only `GET` requests to check the
+result and does not resend the create POST. A `PROG` name may need two requests: ABAPReach checks
+the program URI first and checks the include URI only if the first request returns 404. For DDIC
+and `TRAN`, see [Lost create and delete replies](#lost-create-and-delete-replies).
 
 | Object after the uncertain create | Result | Exit |
 | :--- | :--- | :---: |
@@ -313,20 +315,69 @@ the result line and exits 130.
 
 ## Lost create and delete replies
 
-For object creates and deletes, a lost reply is settled by one read from a new connection.
-ABAPReach does not resend the write after losing the reply and does not attempt a rollback.
+On the CLI and through MCP, ABAPReach checks an uncertain create or delete without resending the
+request or rolling back the change.
+
+For source objects (`CLAS`, `INTF`, `PROG`, `FUNC`, `FUGR`), a create or delete is uncertain if
+ABAPReach sends the request and gets no usable reply or gets an HTTP 5xx reply. After an uncertain
+create, ABAPReach uses read-only `GET` requests as described in [Create](#create). The CLI exits 1,
+or 130 after Ctrl-C. The result depends on what the read finds:
+
+- Found: `CREATE: PARTIAL`, with `the create is not repeated; check whether the object exists and remove it manually if it is unwanted`.
+- Not found: `CREATE: REJECTED`, with `was not found at read-back; verify before repeating`.
+- Unreadable: `CREATE: PARTIAL`, with `the object cannot be read back (<reason>); check whether the object exists and remove it manually if it is unwanted`.
+
+After an uncertain source delete, ABAPReach checks the object's status with one `GET` from a new
+session. For a `FUNC`, it first uses the batch's session to look up the module's function group.
+If the search returns no reference, ABAPReach counts the module as gone. If the search fails, it
+reports `PARTIAL` with `the check failed`. In either case it skips the new-session check.
+
+For DDIC objects (`DOMA`, `DTEL`, `TABL`, `TTYP`) and transaction codes (`TRAN`), a create or
+delete is uncertain if ABAPReach sends the run and gets no usable reply (for example, after a
+dropped connection, a timeout or an ABAP runtime failure over SADT). An HTTP 5xx reply or
+truncated or broken run output also leaves the result uncertain.
+
+ABAPReach starts the first read after 20 s and starts each later read 10 s after the previous one
+ends. Each read uses several read-only data previews from a new session. ABAPReach compares the
+object's definition and directory rows until two reads in a row agree. It gives up when a read
+returns 120 s or more after the wait began and there is still no pair of matching reads. A matching
+read can settle the wait even after 120 s. If the pair does not show whether the object exists,
+ABAPReach makes one more `READ` run in a temporary class.
+
+An uncertain DDIC or `TRAN` create prints one of these lines. The CLI exits 1 unless interrupted:
+
+- `CREATE: PARTIAL; the object exists after an uncertain create; check with read before retrying`
+- `CREATE: REJECTED; the object does not exist after an uncertain create; check with read before retrying`
+- `PARTIAL: reconciliation incomplete; <reason>; check with read before retrying` if the state did
+  not settle or ABAPReach could not read it.
+
+Only the incomplete result adds this `I:` hint. Here, `<conn>` stands for the connection option:
+
+- DDIC: `I: check with abapreach status <TYPE> <NAME> <conn>, abapreach locks <conn> and abapreach dumps <conn>`
+- `TRAN`: `I: check with abapreach locks <conn> and abapreach dumps <conn>`
+
+For a DDIC or `TRAN` create or delete, the first Ctrl-C does not stop the wait. A second Ctrl-C can
+end it early. The CLI exits 130 after Ctrl-C.
+
+For an uncertain source, DDIC or `TRAN` delete, ABAPReach reports `DELETED (reconciled)` if the
+object is gone, or `PARTIAL` if it still exists or the check failed. The CLI exits 1 unless
+interrupted. ABAPReach prints one of these warnings:
+
+- `W: reply lost (<reason>); a new session no longer finds the object: check before retrying`
+- `W: status unknown: reply lost (<reason>); the object still exists`
+- `W: status unknown: reply lost (<reason>); the check failed: <failure>` (for example,
+  `the check failed: the state did not settle within 120 s`)
+
+It then prints `W: a lock may remain on the object`. If a `CLAS`, `PROG` or `INTF` is gone,
+ABAPReach checks for remains: the row can report `HALF_DELETED` instead of `DELETED (reconciled)`.
+The `W:` lines print either way. The batch stops after the uncertain row and marks later rows
+`SKIPPED`.
+
 `create TEXT` and `delete TEXT` are exceptions: ABAPReach does not read from a new connection.
 A create reports `PARTIAL: reconciliation incomplete; ...` and a delete reports `PARTIAL` with
 `W:` lines, both with exit 1. See [Create a text pool](getting-started.md#create-a-text-pool) and
-[Delete a text pool](getting-started.md#delete-a-text-pool). Other exit codes:
-- `CREATE: PARTIAL` (exit 1): the object is found, or the read fails.
-- `DELETED (reconciled)` (exit 1): a new connection no longer finds the object.
-- `PARTIAL` (exit 1): the state is unknown.
+[Delete a text pool](getting-started.md#delete-a-text-pool).
 
-An uncertain create ends its message with `the create is not repeated; check with read before
-repeating; a lock may remain`. An uncertain delete prints `W: reply lost (<reason>); a new session
-no longer finds the object: check before retrying` for `DELETED (reconciled)`, or `W: status
-unknown: reply lost (<reason>); ...` for `PARTIAL`, and then `W: a lock may remain on the object`.
 Read the object before any retry.
 
 ## Transport requests and failed activation
@@ -379,12 +430,13 @@ The CLI has a separate procedure to [delete an empty transport request](#delete-
 - **Confirmation.** A delete through MCP always needs a human confirmation: the typed object name
   (or `DELETE <n>` for a batch of n). In `token` and `confirm` mode alike. A client that cannot
   answer the form is refused. See [MCP server](mcp.md#mcp_write).
-- **Reconciliation.** When the reply of a delete is lost, ABAPReach reads the object once from a
-  new session and never sends the delete again. The result is one of:
-  - `DELETED (reconciled)`: a new session no longer finds the object. The message says
-    `check before retrying`, and the exit code is 1.
-  - `PARTIAL`: the status is unknown. The object still exists, or the check failed. The message
-    names a possible remaining lock. Read the object before any retry.
+- **Reconciliation.** After an uncertain delete of a source object, ABAPReach checks its status
+  once from a new session. For a `FUNC`, it first looks up the module's function group in the
+  batch's session and skips the new-session check if the search returns no reference or fails.
+  For DDIC and `TRAN`, see the wait for matching reads in
+  [Lost create and delete replies](#lost-create-and-delete-replies). ABAPReach never resends an
+  uncertain delete. With `delete --remains`, a lost reply gives `RUN_UNKNOWN`; the
+  [read after the run](#batch-limits-and-recovery) determines the row status.
   A TEXT row is the exception: ABAPReach does not read from a new session, reports `PARTIAL` with
   the reason `a text pool cannot be settled from a new session`, and does not resend the delete.
   The objects after the uncertain one are `SKIPPED`; the batch stops.
@@ -761,8 +813,8 @@ A name that exists is `CREATE: REJECTED`. A failed activation after the create i
 (exit 1): the object exists and is inactive. A failed insert of a transaction code removes the
 `TADIR` row it wrote; if that cleanup fails, the result is `CREATE: PARTIAL` (exit 1) and names the
 left-behind `TADIR` entry; this path has offline evidence only (see
-[Fixture-only cases](getting-started.md#fixture-only-cases)). The uncertain-create rules of
-[Create](#create) apply.
+[Fixture-only cases](getting-started.md#fixture-only-cases)). For an uncertain create, see
+[Lost create and delete replies](#lost-create-and-delete-replies).
 
 **Delete.** A batch runs in this order: `TRAN`, `TTYP`, `TABL`, `DTEL`, `DOMA`. Before any delete, the
 simulate checks that the object is not in use, that a table holds no rows, and that the plan is still
