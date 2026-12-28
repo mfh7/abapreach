@@ -15,9 +15,13 @@ use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::msag::{dokil_select, render};
 use abapreach::operation::msag_deploy::deploy;
 use abapreach::operation::msag_plan::{FileMessage, ParsedFile};
+use abapreach::operation::msag_route::Outcome;
+use abapreach::operation::msag_runner::{self, MsagWrite};
 use abapreach::operation::msag_simulate::simulate;
+use abapreach::operation::runner_reconcile::Clock;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
+use common::runner_fake::{Shared, World, http_session, msag_reply_with, new_sap};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -62,6 +66,23 @@ impl SadtTransport for Session {
     }
     fn stateful_supported(&self) -> Option<bool> {
         self.stateful
+    }
+}
+struct Recorded {
+    inner: Box<dyn SadtTransport>,
+    log: Log,
+}
+impl SadtTransport for Recorded {
+    fn request(&mut self, request: Request) -> Reply {
+        self.log.calls.borrow_mut().push(request.clone());
+        self.inner.request(request)
+    }
+    fn close(&mut self) -> Result<(), TransportError> {
+        self.log.closes.set(self.log.closes.get() + 1);
+        self.inner.close()
+    }
+    fn stateful_supported(&self) -> Option<bool> {
+        self.inner.stateful_supported()
     }
 }
 #[derive(Default)]
@@ -153,6 +174,17 @@ impl Rig {
     fn adt(&mut self, reply: Reply) {
         let s = self.session(vec![reply]);
         self.fake.adt.push_back(s);
+    }
+    fn runner_sessions(&mut self, sap: &Shared, sessions: usize) {
+        for _ in 0..sessions {
+            let opened = http_session(sap).map(|inner| {
+                Box::new(Recorded {
+                    inner,
+                    log: self.fake.log.clone(),
+                }) as Box<dyn SadtTransport>
+            });
+            self.fake.adt.push_back(opened);
+        }
     }
     fn rfc(&mut self, reply: Reply) {
         let s = self.session(vec![reply]);
@@ -4067,4 +4099,79 @@ fn msag_deploy_reads_the_request_for_a_description_only_plan() {
     assert_eq!(exit.stdout, want);
     assert_eq!(exit.stdout.matches("W: ").count(), 1);
     assert_eq!(rig.fake.log.rfc.borrow().len(), 4);
+}
+
+struct NoWait;
+impl Clock for NoWait {
+    fn wait(&mut self, _: Duration, _: &dyn Fn() -> bool) -> bool {
+        panic!("a successful run does not wait");
+    }
+    fn elapsed(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+#[test]
+fn msag_runner_runs_from_the_message_class_test_rig() {
+    let mut rig = make_rig("{}");
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    let sap = new_sap(true, &now, Box::new(|_| World::default()));
+    sap.borrow_mut().reply_with = Some(msag_reply_with(&["001 done"], "ACTIVE"));
+    rig.adt(ok(""));
+    rig.runner_sessions(&sap, 5);
+    rig.adt(ok(""));
+    let connection = connect(&rig);
+    let mut before = rig.fake.adt(&connection).expect("the before session");
+    before.request(Request::get("/before")).unwrap();
+    let cancel = CancelFlag::new();
+    let mut clock = NoWait;
+    let messages = [("001", "First")];
+    let written = msag_runner::write(MsagWrite {
+        connection: &connection,
+        backend: BackendKind::AdtHttp,
+        master: "EN",
+        factories: &mut rig.fake,
+        name: "ZMSG",
+        package: "ZPKG",
+        tr: Some(TR),
+        messages: &messages,
+        now: 1_800_000_000,
+        cancel: &cancel,
+        announce: None,
+        clock: &mut clock,
+    })
+    .expect("the write ran");
+
+    assert_eq!(
+        written.outcome,
+        Outcome::Done {
+            done: vec!["001".to_owned()],
+        }
+    );
+    assert!(!written.retired);
+    let closed = written.close();
+    assert!(closed.leftovers.is_empty(), "{:?}", closed.leftovers);
+    assert!(!closed.left_a_class);
+    assert!(sap.borrow().classes.is_empty());
+    let mut after = rig.fake.adt(&connection).expect("the after session");
+    after.request(Request::get("/after")).unwrap();
+
+    assert!(rig.fake.adt.is_empty());
+    let calls = rig.fake.log.calls.borrow();
+    assert_eq!(calls.first().map(|call| call.uri.as_str()), Some("/before"));
+    assert_eq!(calls.last().map(|call| call.uri.as_str()), Some("/after"));
+    let posts: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| {
+            call.method == "POST" && call.uri.starts_with("/sap/bc/adt/oo/classrun/")
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(posts.len(), 1, "{calls:?}");
+    assert!(
+        posts[0] > 0 && posts[0] + 1 < calls.len(),
+        "{posts:?} in {} calls",
+        calls.len()
+    );
 }
