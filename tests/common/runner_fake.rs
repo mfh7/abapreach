@@ -133,8 +133,8 @@ pub fn msag_reply_with<S: AsRef<str>>(lines: &[S], status: &str) -> ReplyWith {
     })
 }
 
-/// The nonce of the payload inside a generated runner class source.
-fn nonce_of(source: &str) -> String {
+/// The decoded payload text inside a generated runner class source.
+pub fn payload_of(source: &str) -> String {
     const PREFIX: &str = "    lv_b64 = lv_b64 && '";
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let encoded: String = source
@@ -153,8 +153,12 @@ fn nonce_of(source: &str) -> String {
         }
     }
 
-    String::from_utf8(bytes)
-        .unwrap()
+    String::from_utf8(bytes).unwrap()
+}
+
+/// The nonce of the payload inside a generated runner class source.
+fn nonce_of(source: &str) -> String {
+    payload_of(source)
         .lines()
         .find_map(|line| line.strip_prefix("NONCE=").map(str::to_owned))
         .expect("nonce in the posted payload")

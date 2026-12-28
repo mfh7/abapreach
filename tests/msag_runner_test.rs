@@ -5,10 +5,12 @@
 mod common;
 
 use abapreach::backend::BackendKind;
+use abapreach::config::Connection;
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::msag_route::Outcome;
-use abapreach::operation::msag_runner::msag_result;
+use abapreach::operation::msag_runner::{MsagWrite, msag_result, write as msag_write};
 use abapreach::operation::payload::{MsagMessage, MsagRequest, encode_msag};
+use abapreach::operation::run_runner::expiry;
 use abapreach::operation::runner::{
     ClassScope, CycleExtras, CycleInput, PostRoute, RunnerEnd, run_cycle_in,
 };
@@ -16,8 +18,11 @@ use abapreach::operation::runner_reconcile::settle;
 use abapreach::operation::runner_template::{MSAG_TEMPLATE, OutType, generate};
 use abapreach::runner_protocol::{Nonce, Parsed, RunMode, RunStatus, parse_post_reply};
 use abapreach::transport::{Response, TransportError};
-use common::runner_fake::{World, http_session, msag_reply_with, new_sap};
-use std::cell::Cell;
+use abapreach::{Factories, Opened, RfcLibraryInfo};
+use common::runner_fake::{
+    PostReply, Shared, World, http_session, msag_reply_with, new_sap, payload_of,
+};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -38,6 +43,42 @@ fn framed(lines: &[String]) -> String {
 
 fn hex(text: &str) -> String {
     text.bytes().map(|byte| format!("{byte:02X}")).collect()
+}
+
+fn connection() -> Connection {
+    let mut connection = Connection::test_insecure();
+
+    connection.user = "DEVUSER".to_owned();
+    connection.runner_prefix = PREFIX.to_owned();
+
+    connection
+}
+
+struct RecordingFactories {
+    sap: Shared,
+    languages: Rc<RefCell<Vec<Option<String>>>>,
+}
+
+impl Factories for RecordingFactories {
+    fn adt(&mut self, connection: &Connection) -> Opened {
+        self.languages
+            .borrow_mut()
+            .push(connection.http_language.clone());
+
+        http_session(&self.sap)
+    }
+
+    fn rfc(&mut self, _: &Connection) -> Opened {
+        unreachable!("no RFC session in this test")
+    }
+
+    fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
+        unreachable!("no library")
+    }
+
+    fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> {
+        unreachable!("no ping")
+    }
 }
 
 fn cycle_input<'a>(build: &'a dyn Fn(&str, OutType) -> Result<String, String>) -> CycleInput<'a> {
@@ -217,5 +258,179 @@ fn msag_result_when_nothing_ran_names_the_cause() {
             "{cause}"
         );
         assert!(notes.is_empty(), "{cause}");
+    }
+}
+
+#[test]
+fn msag_runner_writes_all_messages_with_user_and_expiry_and_keeps_the_class_until_close() {
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    let sap = new_sap(true, &now, Box::new(|_| World::default()));
+    let languages = Rc::new(RefCell::new(Vec::new()));
+    let mut factories = RecordingFactories {
+        sap: sap.clone(),
+        languages: languages.clone(),
+    };
+    let connection = connection();
+    let cancel = CancelFlag::new();
+    let messages = [("001", "First"), ("002", "Second")];
+    let now_unix = 1_800_000_000;
+    sap.borrow_mut().reply_with = Some(msag_reply_with(&["001 done", "002 done"], "ACTIVE"));
+
+    let result = msag_write(MsagWrite {
+        connection: &connection,
+        backend: BackendKind::AdtHttp,
+        master: "EN",
+        factories: &mut factories,
+        name: "ZMSG",
+        package: "ZPKG",
+        tr: Some("ZREQ"),
+        messages: &messages,
+        now: now_unix,
+        cancel: &cancel,
+    })
+    .expect("the write ran");
+
+    assert_eq!(sap.borrow().posts, 1);
+    let payload = payload_of(&sap.borrow().posted[0]);
+    let lines: Vec<&str> = payload.lines().collect();
+    let expires = format!("EXPIRES={}", expiry(now_unix, BackendKind::AdtHttp, 0));
+    assert!(lines.contains(&"LANG=E"), "{payload}");
+    assert!(lines.contains(&"USER=DEVUSER"), "{payload}");
+    assert!(lines.contains(&expires.as_str()), "{payload}");
+    assert!(lines.contains(&"MSG=001=First"), "{payload}");
+    assert!(lines.contains(&"MSG=002=Second"), "{payload}");
+    assert!(
+        languages
+            .borrow()
+            .iter()
+            .all(|language| language.as_deref() == Some("EN")),
+        "{:?}",
+        languages.borrow()
+    );
+    assert_eq!(
+        result.outcome,
+        Outcome::Done {
+            done: strings(&["001", "002"]),
+        }
+    );
+    assert_eq!(sap.borrow().classes.len(), 1);
+
+    let closed = result.close();
+
+    assert!(closed.leftover.is_none(), "{:?}", closed.leftover);
+    assert!(sap.borrow().classes.is_empty());
+    assert_eq!(languages.borrow().len(), sap.borrow().sessions);
+    assert!(
+        languages
+            .borrow()
+            .iter()
+            .all(|language| language.as_deref() == Some("EN")),
+        "{:?}",
+        languages.borrow()
+    );
+}
+
+#[test]
+fn msag_runner_refuses_a_call_with_no_message_before_any_session() {
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    let sap = new_sap(true, &now, Box::new(|_| World::default()));
+    let languages = Rc::new(RefCell::new(Vec::new()));
+    let mut factories = RecordingFactories {
+        sap: sap.clone(),
+        languages: languages.clone(),
+    };
+    let connection = connection();
+    let cancel = CancelFlag::new();
+
+    let error = msag_write(MsagWrite {
+        connection: &connection,
+        backend: BackendKind::AdtHttp,
+        master: "EN",
+        factories: &mut factories,
+        name: "ZMSG",
+        package: "ZPKG",
+        tr: Some("ZREQ"),
+        messages: &[],
+        now: 1_800_000_000,
+        cancel: &cancel,
+    })
+    .err()
+    .expect("refused");
+
+    assert_eq!(error, "an MSAG payload needs at least one message");
+    assert_eq!(sap.borrow().sessions, 0);
+    assert!(sap.borrow().log.is_empty());
+    assert!(languages.borrow().is_empty());
+}
+
+#[test]
+fn msag_runner_lost_reply_leaves_every_number_not_done_and_the_close_sends_nothing() {
+    for (label, reply) in [
+        ("lost reply", PostReply::Lost),
+        ("cut reply", PostReply::Output(String::new())),
+    ] {
+        let now = Rc::new(Cell::new(Duration::ZERO));
+        let sap = new_sap(true, &now, Box::new(|_| World::default()));
+        sap.borrow_mut().post_replies.push_back(reply);
+        let languages = Rc::new(RefCell::new(Vec::new()));
+        let mut factories = RecordingFactories {
+            sap: sap.clone(),
+            languages: languages.clone(),
+        };
+        let connection = connection();
+        let cancel = CancelFlag::new();
+        let messages = [("001", "First"), ("002", "Second")];
+
+        let result = msag_write(MsagWrite {
+            connection: &connection,
+            backend: BackendKind::AdtHttp,
+            master: "EN",
+            factories: &mut factories,
+            name: "ZMSG",
+            package: "ZPKG",
+            tr: Some("ZREQ"),
+            messages: &messages,
+            now: 1_800_000_000,
+            cancel: &cancel,
+        })
+        .expect("the call ran");
+
+        assert_eq!(sap.borrow().posts, 1, "{label}");
+        assert_eq!(
+            result.outcome,
+            Outcome::Unfinished {
+                done: Vec::new(),
+                not_done: strings(&["001", "002"]),
+                reason: "the runner reply was lost or cut".to_owned(),
+            },
+            "{label}"
+        );
+        assert!(
+            result
+                .notes
+                .iter()
+                .any(|note| note.contains("the classrun status is uncertain")),
+            "{label}: {:?}",
+            result.notes
+        );
+        assert!(
+            result
+                .runner_line
+                .as_deref()
+                .is_some_and(|line| line.contains("retired, left in SAP")),
+            "{label}: {:?}",
+            result.runner_line
+        );
+        assert_eq!(sap.borrow().classes.len(), 1, "{label}");
+        let sessions = sap.borrow().sessions;
+        let requests = sap.borrow().log.len();
+
+        let closed = result.close();
+
+        assert!(closed.leftover.is_none(), "{label}: {:?}", closed.leftover);
+        assert_eq!(sap.borrow().sessions, sessions, "{label}");
+        assert_eq!(sap.borrow().log.len(), requests, "{label}");
+        assert_eq!(sap.borrow().posts, 1, "{label}");
+        assert_eq!(sap.borrow().classes.len(), 1, "{label}");
     }
 }

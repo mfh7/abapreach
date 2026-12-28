@@ -1,8 +1,184 @@
-//! The outcome and notes of an MSAG runner write run.
+//! The call that writes message texts through the runner and the outcome and notes of a run.
 
+use crate::app::Factories;
+use crate::backend::BackendKind;
+use crate::config::Connection;
+use crate::operation::deploy::CancelFlag;
+use crate::operation::language::sap_language;
+use crate::operation::msag::open_language_session;
 use crate::operation::msag_route::{Outcome, outcome};
-use crate::operation::runner::RunnerEnd;
+use crate::operation::payload::{MsagMessage, MsagRequest, encode_msag};
+use crate::operation::run_runner::expiry;
+use crate::operation::runner::{
+    ClassScope, CycleExtras, CycleInput, PostRoute, RunnerEnd, ScopeClose, run_cycle_in,
+};
+use crate::operation::runner_reconcile::settle;
+use crate::operation::runner_route::random_nonce;
+use crate::operation::runner_template::{MSAG_TEMPLATE, OutType, generate_for};
 use crate::runner_protocol::{Nonce, Parsed, RunMode, parse_post_reply};
+
+const OPERATION: &str = "deploy MSAG";
+
+/// The input of one write of message texts through the `MSAG` runner mode.
+pub struct MsagWrite<'a> {
+    pub connection: &'a Connection,
+    pub backend: BackendKind,
+    /// The master language of the message class as its two-letter code.
+    pub master: &'a str,
+    pub factories: &'a mut dyn Factories,
+    pub name: &'a str,
+    pub package: &'a str,
+    pub tr: Option<&'a str>,
+    /// The `(number, new text)` rows to write, in order.
+    pub messages: &'a [(&'a str, &'a str)],
+    /// The start of the run, seconds since the epoch.
+    pub now: u64,
+    pub cancel: &'a CancelFlag,
+}
+
+/// What one write returned and the class it left for the caller to close.
+pub struct MsagWritten<'a> {
+    pub outcome: Outcome,
+    /// The notes of the run, after the uncertainty rule, then the notes of `msag_result`.
+    pub notes: Vec<String>,
+    /// The `RUNNER:` line of the class, after the uncertainty rule.
+    pub runner_line: Option<String>,
+    scope: ClassScope,
+    connection: &'a Connection,
+    backend: BackendKind,
+    master: &'a str,
+    factories: &'a mut dyn Factories,
+    cancel: &'a CancelFlag,
+}
+
+/// Writes the message texts through one runner cycle and returns what was written.
+///
+/// Input errors are an `Err` before any session opens. Every other end is the outcome and notes of
+/// the run. A class the cycle keeps stays until [`MsagWritten::close`] removes it; a retired class
+/// stays in SAP and the close sends nothing.
+pub fn write(input: MsagWrite<'_>) -> Result<MsagWritten<'_>, String> {
+    let MsagWrite {
+        connection,
+        backend,
+        master,
+        factories,
+        name,
+        package,
+        tr,
+        messages,
+        now,
+        cancel,
+    } = input;
+    let Some(key) = sap_language(master) else {
+        return Err(format!(
+            "language code {master:?} is not a known SAP language code"
+        ));
+    };
+    let nonce_text = random_nonce();
+    let expires = expiry(now, backend, 0);
+    let key = key.to_string();
+    let asked: Vec<String> = messages
+        .iter()
+        .map(|(number, _)| (*number).to_owned())
+        .collect();
+    let payload = {
+        let rows: Vec<MsagMessage<'_>> = messages
+            .iter()
+            .map(|(number, text)| MsagMessage { number, text })
+            .collect();
+
+        encode_msag(&MsagRequest {
+            nonce: &nonce_text,
+            user: &connection.user,
+            expires: &expires,
+            name,
+            language: &key,
+            package,
+            tr,
+            messages: &rows,
+        })?
+    };
+    let nonce = Nonce::parse(&nonce_text).expect("random_nonce is 32 upper-case hex digits");
+    let (mut run, mut scope) = {
+        let build =
+            |runner: &str, out: OutType| generate_for(&MSAG_TEMPLATE, runner, &payload, out);
+        let cycle_input = CycleInput {
+            operation: OPERATION,
+            sid: &connection.system_id,
+            client: &connection.client,
+            conn: &connection.id,
+            prefix: &connection.runner_prefix,
+            user: &connection.user,
+            language: master,
+            backend,
+            rfc_available: connection.rfc.is_some(),
+            build: &build,
+        };
+        let mut open = || open_language_session(backend, master, connection, factories);
+        let mut scope = ClassScope::default();
+        let run = run_cycle_in(
+            &mut scope,
+            &cycle_input,
+            &mut open,
+            PostRoute::Cycle,
+            cancel,
+            &CycleExtras::default(),
+        );
+
+        (run, scope)
+    };
+
+    settle(&mut run, &nonce, RunMode::Msag);
+    scope.retire_if_uncertain(&mut run);
+    let runner_line = run.runner_line();
+    let (outcome, result_notes) = msag_result(&asked, &run.end, &nonce);
+    let mut notes = std::mem::take(&mut run.notes);
+    notes.extend(result_notes);
+
+    Ok(MsagWritten {
+        outcome,
+        notes,
+        runner_line,
+        scope,
+        connection,
+        backend,
+        master,
+        factories,
+        cancel,
+    })
+}
+
+impl MsagWritten<'_> {
+    /// Removes the class the run kept and returns the notes and leftover of that close as they are.
+    pub fn close(self) -> ScopeClose {
+        let MsagWritten {
+            mut scope,
+            connection,
+            backend,
+            master,
+            factories,
+            cancel,
+            ..
+        } = self;
+        // The close never builds a source, so this build is never called.
+        let unused = |_: &str, _: OutType| Ok(String::new());
+        let cycle_input = CycleInput {
+            operation: OPERATION,
+            sid: &connection.system_id,
+            client: &connection.client,
+            conn: &connection.id,
+            prefix: &connection.runner_prefix,
+            user: &connection.user,
+            language: master,
+            backend,
+            rfc_available: connection.rfc.is_some(),
+            build: &unused,
+        };
+        let mut open = || open_language_session(backend, master, connection, factories);
+
+        scope.close(&cycle_input, &mut open, cancel)
+    }
+}
 
 /// Reads how the runner cycle ended into what was written and the `W:` notes of the run.
 pub fn msag_result(asked: &[String], end: &RunnerEnd, nonce: &Nonce) -> (Outcome, Vec<String>) {
