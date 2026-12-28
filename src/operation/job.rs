@@ -15,7 +15,7 @@ use crate::operation::run_plan::{
     RawArgs, RunArgs, cli_gate_for, plan_changed_text, plan_mismatch_text,
 };
 use crate::operation::run_runner::subc_query;
-use crate::policy::RunPolicy;
+use crate::policy::{RunPolicy, WritePolicy};
 use crate::transport::TransportError;
 use crate::transport::rfc::{FunctionApi, TypedCall, TypedValue};
 use clap::ValueEnum;
@@ -207,8 +207,9 @@ fn report_facts(
     Ok(hash)
 }
 
-/// Runs the preconditions of a `job submit`, reads the report facts and the selection screen over
-/// RFC, and writes a plan file only when `plan` is given.
+/// Runs the preconditions of a `job submit`. `--simulate` reads the facts, reads the selection
+/// screen with `--param` and writes a plan file with a path; without `--simulate` the plan and the
+/// facts are checked and nothing is sent.
 #[allow(clippy::too_many_arguments)]
 pub fn submit_cli(
     connection: &Connection,
@@ -249,7 +250,7 @@ pub fn submit_cli(
         return stop(printable(&message));
     }
     if !simulate {
-        return stop("job submit can only be simulated so far");
+        return send_submit(connection, &step, plan, factories);
     }
 
     let (hash, note) = match submit_facts(connection, &step, factories) {
@@ -294,6 +295,55 @@ pub fn submit_cli(
         },
         note,
     )
+}
+
+fn send_submit(
+    connection: &Connection,
+    step: &JobStep,
+    plan: Option<&Path>,
+    factories: &mut dyn Factories,
+) -> Exit {
+    if connection.policies.write == WritePolicy::Off {
+        return stop(format!(
+            "job submit on {} cannot ask before it sends yet (policy write: off)",
+            connection.id
+        ));
+    }
+    let expected = JobPlan {
+        version: JOB_PLAN_VERSION,
+        conn: connection.id.clone(),
+        client: connection.client.clone(),
+        backend: BackendKind::RfcSadt.token().to_owned(),
+        name: step.program.clone(),
+        hash: String::new(),
+        jobname: step.jobname.clone(),
+        variant: step.variant.clone(),
+        params: step.params.clone(),
+    };
+    let plan_file = match plan {
+        Some(path) => {
+            let loaded = match JobPlan::load(path) {
+                Ok(loaded) => loaded,
+                Err(message) => return stop(printable(&message)),
+            };
+            if let Some(message) = loaded.argument_mismatch(&expected) {
+                return stop(printable(&message));
+            }
+            Some(loaded)
+        }
+        None => None,
+    };
+    let (hash, note) = match submit_facts(connection, step, factories) {
+        Ok(facts) => facts,
+        Err(exit) => return exit,
+    };
+    if let Some(loaded) = &plan_file
+        && let Some(message) = loaded.source_mismatch(&hash)
+    {
+        return with_note(stop(printable(&message)), note);
+    }
+
+    with_note(stop("job submit can only be simulated so far"), note)
 }
 
 /// The plan file of a `job submit`: written by its simulate and read by the submit that follows.

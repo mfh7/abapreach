@@ -601,11 +601,10 @@ fn job_submit_is_refused_before_any_connection_without_rfc_or_with_run_off() {
                 .to_owned(),
         ),
         (
-            vec![
-                "job", "submit", "PROG", "ZTEST", "--plan", plan_arg, "--conn", "DEV_100",
-            ],
+            vec!["job", "submit", "PROG", "ZTEST", "--conn", "WRITEOFF_100"],
             false,
-            "STOP: job submit can only be simulated so far".to_owned(),
+            "STOP: job submit on WRITEOFF_100 cannot ask before it sends yet (policy write: off)"
+                .to_owned(),
         ),
         (
             vec![
@@ -616,11 +615,24 @@ fn job_submit_is_refused_before_any_connection_without_rfc_or_with_run_off() {
                 "--plan",
                 plan_arg,
                 "--conn",
-                "INSECURE_100",
+                "WRITEPLAN_100",
             ],
             false,
+            "STOP: job submit on WRITEPLAN_100 cannot ask before it sends yet (policy write: off)"
+                .to_owned(),
+        ),
+        (
+            vec!["job", "submit", "PROG", "ZTEST", "--conn", "WRITEPLAN_100"],
+            false,
+            "STOP: job submit needs --plan <FILE> from job submit --simulate for WRITEPLAN_100 \
+             (policy run is plan)"
+                .to_owned(),
+        ),
+        (
+            vec!["job", "submit", "PROG", "ZTEST", "--conn", "INSECURE_100"],
+            true,
             "WARNING: connection INSECURE_100 uses insecure TLS or HTTP.\n\
-             STOP: job submit can only be simulated so far"
+             STOP: job needs the SAP RFC library: libsapnwrfc.so not found"
                 .to_owned(),
         ),
     ];
@@ -638,6 +650,196 @@ fn job_submit_is_refused_before_any_connection_without_rfc_or_with_run_off() {
         assert_eq!(fake.counts[3], 0, "{args:?}");
     }
     assert!(!plan.exists());
+}
+
+fn save_job_plan(directory: &tempfile::TempDir, file: &str, plan: &JobPlan) -> std::path::PathBuf {
+    let path = directory.path().join(file);
+    plan.save(&path).unwrap();
+
+    path
+}
+
+#[test]
+fn a_job_plan_of_other_arguments_or_a_changed_source_sends_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let close_note = "W: session close failed: protocol error: gone";
+    let good = JobPlan {
+        version: 1,
+        conn: "DEV_100".to_owned(),
+        client: "100".to_owned(),
+        backend: "rfc".to_owned(),
+        name: "ZTEST".to_owned(),
+        hash: SOURCE_HASH.to_owned(),
+        jobname: "ZTEST".to_owned(),
+        variant: None,
+        params: vec![("P_A".to_owned(), "1".to_owned())],
+    };
+    let old = JobPlan {
+        hash: "0".repeat(64),
+        ..good.clone()
+    };
+
+    let other = save_job_plan(
+        &directory,
+        "other.json",
+        &JobPlan {
+            name: "ZOTHER".to_owned(),
+            ..old.clone()
+        },
+    );
+    let mut fake = Fake::new(None, None);
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--param",
+            "p_a=1",
+            "--plan",
+            other.to_str().unwrap(),
+            "--conn",
+            "DEV_100",
+        ],
+        &mut fake,
+    );
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "STOP: plan does not match the arguments (name); simulate again"
+    );
+    assert_eq!(fake.counts, [0, 0, 1, 0]);
+
+    let missing = directory.path().join("missing.json");
+    let error = fs::read_to_string(&missing).unwrap_err();
+    let mut fake = Fake::new(None, None);
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--param",
+            "p_a=1",
+            "--plan",
+            missing.to_str().unwrap(),
+            "--conn",
+            "DEV_100",
+        ],
+        &mut fake,
+    );
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!(
+            "STOP: plan file cannot be read: {}: {error}",
+            missing.display()
+        )
+    );
+    assert_eq!(fake.counts, [0, 0, 1, 0]);
+
+    let old_path = save_job_plan(&directory, "old.json", &old);
+    let mut fake = Fake::new(Some(vec![client("P")]), None);
+    fake.close_failure = Some(TransportError::Protocol("gone".to_owned()));
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--param",
+            "p_a=1",
+            "--plan",
+            old_path.to_str().unwrap(),
+            "--conn",
+            "DEV_100",
+        ],
+        &mut fake,
+    );
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!(
+            "REJECTED: client 100 is productive (T000 CCCATEGORY P); nothing was sent\n{close_note}"
+        )
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 0]);
+
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        None,
+    );
+    fake.close_failure = Some(TransportError::Protocol("gone".to_owned()));
+    fake.function_failure = Some(TransportError::PreSendConnectivity("no route".to_owned()));
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--param",
+            "p_a=1",
+            "--plan",
+            old_path.to_str().unwrap(),
+            "--conn",
+            "DEV_100",
+        ],
+        &mut fake,
+    );
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!("STOP: plan changed since simulate (source hash); simulate again\n{close_note}")
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 0]);
+
+    let good_path = save_job_plan(&directory, "good.json", &good);
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        None,
+    );
+    fake.close_failure = Some(TransportError::Protocol("gone".to_owned()));
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--param",
+            "p_a=1",
+            "--plan",
+            good_path.to_str().unwrap(),
+            "--conn",
+            "DEV_100",
+        ],
+        &mut fake,
+    );
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!("STOP: job submit can only be simulated so far\n{close_note}")
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 0]);
+    let session = fake.rfc_sessions[0].borrow();
+    assert_eq!(session.closes, 1);
+    assert_eq!(session.calls.len(), 3);
+    assert_eq!(
+        String::from_utf8(session.calls[2].body.clone()).unwrap(),
+        "SELECT SUBC FROM TRDIR WHERE NAME = 'ZTEST'"
+    );
 }
 
 #[test]
