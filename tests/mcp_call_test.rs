@@ -1744,6 +1744,44 @@ fn abap_job_log_is_cut_at_1_mib_and_withheld_with_a_secret() {
 }
 
 #[test]
+fn abap_job_log_with_a_secret_across_the_limit_shows_none_of_it() {
+    let policy = r#"{"mcp_run":"confirm"}"#;
+    let prefix = "20261228 101501 00 516 ";
+    let lead = (1 << 20) - prefix.len() - "secret-p".len();
+    let line = format!("{}{PASSWORD}", "A".repeat(lead));
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(vec![client("C")]);
+    rig.fake.logon.push_back(job_api(vec![
+        job_return_ok(),
+        job_head_ok(),
+        job_log_ok(vec![job_protocol_row(
+            "20261228", "101501", "00", "516", &line,
+        )]),
+        job_return_ok(),
+    ]));
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "log",
+            "jobname": "ZJOB",
+            "jobcount": "12345678"
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "REJECTED: payload contains a configured secret"
+    );
+    assert!(!result.text.contains("secret-"), "{}", result.text);
+    assert!(!result.text.contains("output cut"), "{}", result.text);
+    assert!(!result.structured.to_string().contains("secret-"));
+    assert!(!result.structured.to_string().contains("output cut"));
+}
+
+#[test]
 fn abap_job_spool_over_the_limit_is_an_error_without_the_out_hint() {
     let line = "A".repeat(1048577);
     let mut rig = rig_for(r#"{"mcp_run":"confirm"}"#, true);

@@ -202,7 +202,7 @@ impl<G: WriteGate> McpTools<'_, G> {
         drop(factories);
 
         let mut exit = exit;
-        let cut = cut_output(&mut exit.stdout);
+        let cut = cut_output(&connection, &mut exit.stdout);
 
         if let Some(note) = cut {
             exit.stderr = if exit.stderr.is_empty() {
@@ -495,9 +495,10 @@ pub(super) fn run_summary(
     Ok(summary)
 }
 
-/// Cuts `stdout` at [`MCP_MAX_OUTPUT`] bytes on a character boundary; the note says so.
-pub(super) fn cut_output(stdout: &mut String) -> Option<String> {
-    if stdout.len() <= MCP_MAX_OUTPUT {
+/// Cuts `stdout` at [`MCP_MAX_OUTPUT`] bytes on a character boundary; the note says so. A text
+/// that holds a configured secret is left uncut so the secret check sees all of it.
+pub(super) fn cut_output(connection: &Connection, stdout: &mut String) -> Option<String> {
+    if stdout.len() <= MCP_MAX_OUTPUT || connection.holds_secret(stdout) {
         return None;
     }
 
@@ -774,13 +775,14 @@ mod tests {
 
     #[test]
     fn the_output_cut_keeps_characters_whole() {
+        let connection = Connection::test_insecure();
         let mut short = "abc".to_owned();
 
-        assert_eq!(cut_output(&mut short), None);
+        assert_eq!(cut_output(&connection, &mut short), None);
 
         // A two-byte character straddles the bound: the cut moves back to its start.
         let mut text = format!("{}ä", "a".repeat(MCP_MAX_OUTPUT - 1));
-        let note = cut_output(&mut text).unwrap();
+        let note = cut_output(&connection, &mut text).unwrap();
 
         assert_eq!(text.len(), MCP_MAX_OUTPUT - 1);
         assert_eq!(note, "W: output cut at 1048576 bytes; 2 bytes left out");

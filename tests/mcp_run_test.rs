@@ -744,6 +744,62 @@ fn output_that_holds_a_configured_secret_is_withheld_but_the_run_is_reported() {
 }
 
 #[test]
+fn abap_run_with_a_secret_across_the_output_limit_shows_none_of_it() {
+    let mut rig = rig(OPEN);
+    let mut output = "A".repeat((1 << 20) - "secret-p".len());
+
+    output.push_str(PASSWORD);
+
+    rig.sap.adt.push_back(reads());
+    rig.sap.adt.push_back(reads());
+    rig.sap.adt.push_back(vec![ok(&output)]);
+
+    let result = rig.call(&mut Human::typing("ZCL_A"), args());
+
+    assert!(result.is_error);
+    assert!(
+        result
+            .text
+            .starts_with("REJECTED: payload contains a configured secret"),
+        "{}",
+        result.text
+    );
+    assert!(result.text.contains("the run itself has happened"));
+    assert!(!result.text.contains("secret-"), "{}", result.text);
+    assert!(!result.text.contains("output cut"), "{}", result.text);
+    assert!(!result.structured.to_string().contains("secret-"));
+    assert!(!result.structured.to_string().contains("output cut"));
+}
+
+#[test]
+fn abap_run_with_a_secret_behind_the_output_limit_is_withheld() {
+    let mut rig = rig(OPEN);
+    let mut output = "A".repeat(1 << 20);
+
+    output.push_str(PASSWORD);
+
+    rig.sap.adt.push_back(reads());
+    rig.sap.adt.push_back(reads());
+    rig.sap.adt.push_back(vec![ok(&output)]);
+
+    let result = rig.call(&mut Human::typing("ZCL_A"), args());
+
+    assert!(result.is_error);
+    assert!(
+        result
+            .text
+            .starts_with("REJECTED: payload contains a configured secret"),
+        "{}",
+        result.text
+    );
+    assert!(result.text.contains("the run itself has happened"));
+    assert!(!result.text.contains("secret-"), "{}", result.text);
+    assert!(!result.text.contains("output cut"), "{}", result.text);
+    assert!(!result.structured.to_string().contains("secret-"));
+    assert!(!result.structured.to_string().contains("output cut"));
+}
+
+#[test]
 fn the_output_of_one_call_is_cut_at_one_mebibyte() {
     let mut rig = rig(OPEN);
     let big = "ä".repeat(600_000);

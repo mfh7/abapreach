@@ -76,7 +76,7 @@ impl<G: WriteGate> McpTools<'_, G> {
         let mut exit = read_job(&connection, read, jobname, jobcount, self.read.factories());
 
         if matches!(action, Action::Log)
-            && let Some(note) = cut_output(&mut exit.stdout)
+            && let Some(note) = cut_output(&connection, &mut exit.stdout)
         {
             exit.stderr = if exit.stderr.is_empty() {
                 note
