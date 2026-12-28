@@ -204,12 +204,13 @@ impl Rig {
     }
 }
 
-/// A client that can answer a form and types `text`; it keeps the text of the last form.
-struct Typing(&'static str, usize, String);
+/// A client that can answer a form and types `text`; it keeps the text of the last form and the
+/// lines given to `log`.
+struct Typing(&'static str, usize, String, Vec<String>);
 
 impl Typing {
     fn new(text: &'static str) -> Self {
-        Self(text, 0, String::new())
+        Self(text, 0, String::new(), Vec::new())
     }
 }
 
@@ -235,7 +236,9 @@ impl Session for Typing {
         Answer::Accepted(self.0.to_owned())
     }
 
-    fn log(&mut self, _: &str) {}
+    fn log(&mut self, line: &str) {
+        self.3.push(line.to_owned());
+    }
 }
 
 fn client(category: &str) -> Reply {
@@ -340,8 +343,8 @@ fn abap_aunit_is_listed_only_for_a_server_that_allows_runs() {
         .map(|key| key.as_str().unwrap())
         .collect();
 
-    assert_eq!(properties, ["conn", "name", "type"]);
-    assert_eq!(required, ["conn", "type", "name"]);
+    assert_eq!(properties, ["conn", "name", "package", "tr", "type"]);
+    assert_eq!(required, ["conn"]);
     assert_eq!(atc["annotations"]["readOnlyHint"], false);
     assert!(atc["description"].as_str().unwrap().contains("DEV_100"));
     assert!(abapreach::mcp::RUN_TOOLS.contains(&"abap_atc"));
@@ -1401,6 +1404,276 @@ fn abap_atc_runs_the_object_the_human_confirmed() {
 }
 
 #[test]
+fn abap_atc_checks_a_confirmed_package_in_one_run() {
+    // The package resolves to two classes, both exist, and one run checks both.
+    {
+        let mut rig = rig(ALLOW_AB);
+        let tadir = ok(&preview(&[
+            ("OBJECT", &[Some("CLAS"), Some("CLAS")]),
+            ("OBJ_NAME", &[Some("ZCL_A"), Some("ZCL_B")]),
+        ]));
+
+        rig.session(vec![tadir]);
+
+        let calls = rig.session(vec![
+            client("T"),
+            ok("<class/>"),
+            ok("<class/>"),
+            ok(ATC_CUSTOMIZING),
+            atc_default_variant(),
+            ok("00000000000000000000000000000001"),
+            ok(&atc_run_reply()),
+            ok(ATC_WORKLIST),
+        ]);
+        let mut typing = Typing::new("RUN 2");
+        let result = rig.call(
+            &mut typing,
+            "abap_atc",
+            json!({"conn": "DEV_100", "package": "ZPKG"}),
+        );
+
+        assert!(!result.is_error, "{}", result.text);
+        assert!(typing.2.contains("objects (2):"), "{}", typing.2);
+        assert!(typing.2.contains("CLAS ZCL_A"), "{}", typing.2);
+        assert!(typing.2.contains("CLAS ZCL_B"), "{}", typing.2);
+        assert_eq!(typing.1, 1);
+        assert_eq!(result.structured["status"], "ACTIVE");
+
+        let recorded = calls.borrow();
+
+        assert!(
+            recorded
+                .iter()
+                .all(|call| { !String::from_utf8_lossy(&call.body).contains("TADIR") })
+        );
+
+        let runs: Vec<&Request> = recorded
+            .iter()
+            .filter(|call| call.uri.starts_with("/sap/bc/adt/atc/runs?worklistId="))
+            .collect();
+
+        assert_eq!(runs.len(), 1, "{recorded:?}");
+        assert_eq!(runs[0].method, "POST");
+
+        let body = String::from_utf8_lossy(&runs[0].body);
+
+        assert!(body.contains("/sap/bc/adt/oo/classes/zcl_a"), "{body}");
+        assert!(body.contains("/sap/bc/adt/oo/classes/zcl_b"), "{body}");
+        assert_eq!(body.matches("adtcore:uri=\"").count(), 2, "{body}");
+    }
+
+    // One resolved class is missing: it is listed as NOT-CHECKED and only the other one runs.
+    {
+        let mut rig = rig(ALLOW_AB);
+        let tadir = ok(&preview(&[
+            ("OBJECT", &[Some("CLAS"), Some("CLAS")]),
+            ("OBJ_NAME", &[Some("ZCL_A"), Some("ZCL_B")]),
+        ]));
+
+        rig.session(vec![tadir]);
+
+        let calls = rig.session(vec![
+            client("T"),
+            ok("<class/>"),
+            Ok(Response::empty(404)),
+            ok(ATC_CUSTOMIZING),
+            atc_default_variant(),
+            ok("00000000000000000000000000000001"),
+            ok(&atc_run_reply()),
+            ok(ATC_WORKLIST),
+        ]);
+        let mut typing = Typing::new("RUN 2");
+        let result = rig.call(
+            &mut typing,
+            "abap_atc",
+            json!({"conn": "DEV_100", "package": "ZPKG"}),
+        );
+
+        assert!(!result.is_error, "{}", result.text);
+        assert!(
+            result.text.contains("NOT-CHECKED CLAS ZCL_B"),
+            "{}",
+            result.text
+        );
+
+        let recorded = calls.borrow();
+        let runs: Vec<&Request> = recorded
+            .iter()
+            .filter(|call| call.uri.starts_with("/sap/bc/adt/atc/runs?worklistId="))
+            .collect();
+
+        assert_eq!(runs.len(), 1, "{recorded:?}");
+
+        let body = String::from_utf8_lossy(&runs[0].body);
+
+        assert!(body.contains("/sap/bc/adt/oo/classes/zcl_a"), "{body}");
+        assert!(!body.contains("zcl_b"), "{body}");
+        assert_eq!(body.matches("adtcore:uri=\"").count(), 1, "{body}");
+    }
+
+    // A transport request resolves to the same two classes before the form and runs them once.
+    {
+        let mut rig = rig(ALLOW_AB);
+        let first = rig.session(vec![
+            ok(&preview(&[("TRKORR", &[Some("DEVK900001")])])),
+            ok(&preview(&[
+                ("PGMID", &[Some("R3TR"), Some("R3TR")]),
+                ("OBJECT", &[Some("CLAS"), Some("CLAS")]),
+                ("OBJ_NAME", &[Some("ZCL_A"), Some("ZCL_B")]),
+            ])),
+        ]);
+        let calls = rig.session(vec![
+            client("T"),
+            ok("<class/>"),
+            ok("<class/>"),
+            ok(ATC_CUSTOMIZING),
+            atc_default_variant(),
+            ok("00000000000000000000000000000001"),
+            ok(&atc_run_reply()),
+            ok(ATC_WORKLIST),
+        ]);
+        let mut typing = Typing::new("RUN 2");
+        let result = rig.call(
+            &mut typing,
+            "abap_atc",
+            json!({"conn": "DEV_100", "tr": "DEVK900001"}),
+        );
+
+        assert!(!result.is_error, "{}", result.text);
+        assert!(typing.2.contains("objects (2):"), "{}", typing.2);
+        assert!(typing.2.contains("CLAS ZCL_A"), "{}", typing.2);
+        assert!(typing.2.contains("CLAS ZCL_B"), "{}", typing.2);
+        assert_eq!(typing.1, 1);
+        assert_eq!(result.structured["status"], "ACTIVE");
+
+        let resolved = first.borrow();
+
+        assert_eq!(resolved.len(), 2);
+        assert!(resolved[0].uri.contains("E070"), "{}", resolved[0].uri);
+        assert!(resolved[1].uri.contains("E071"), "{}", resolved[1].uri);
+
+        let recorded = calls.borrow();
+
+        assert!(recorded.iter().all(|call| {
+            let body = String::from_utf8_lossy(&call.body);
+
+            !body.contains("E070") && !body.contains("E071")
+        }));
+
+        let runs: Vec<&Request> = recorded
+            .iter()
+            .filter(|call| call.uri.starts_with("/sap/bc/adt/atc/runs?worklistId="))
+            .collect();
+
+        assert_eq!(runs.len(), 1, "{recorded:?}");
+        assert_eq!(runs[0].method, "POST");
+
+        let body = String::from_utf8_lossy(&runs[0].body);
+
+        assert!(body.contains("/sap/bc/adt/oo/classes/zcl_a"), "{body}");
+        assert!(body.contains("/sap/bc/adt/oo/classes/zcl_b"), "{body}");
+        assert_eq!(body.matches("adtcore:uri=\"").count(), 2, "{body}");
+    }
+}
+
+#[test]
+fn abap_atc_refuses_a_batch_off_the_allow_list_or_over_the_form_limit() {
+    // 61 objects, one off the allow list: the form limit is checked first.
+    {
+        let names: Vec<String> = (0..61).map(|number| format!("ZCL_{number:02}")).collect();
+        let allow: Vec<String> = names
+            .iter()
+            .skip(1)
+            .map(|name| format!("\"CLAS:{name}\""))
+            .collect();
+        let mut rig = rig(&format!(
+            r#"{{"mcp_run":"confirm","mcp_run_allow":[{}]}}"#,
+            allow.join(",")
+        ));
+        let kinds = vec![Some("CLAS"); names.len()];
+        let objects: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
+
+        rig.session(vec![ok(&preview(&[
+            ("OBJECT", &kinds),
+            ("OBJ_NAME", &objects),
+        ]))]);
+
+        let mut typing = Typing::new("RUN 61");
+        let result = rig.call(
+            &mut typing,
+            "abap_atc",
+            json!({"conn": "DEV_100", "package": "ZPKG"}),
+        );
+
+        assert!(result.is_error);
+        assert!(result.text.contains("61 objects found"), "{}", result.text);
+        assert_eq!(typing.1, 0);
+        assert_eq!(rig.opened(), 1);
+    }
+
+    // Two objects with the second one off the allow list refuses the whole batch.
+    {
+        let mut rig = rig(r#"{"mcp_run":"confirm","mcp_run_allow":["CLAS:ZCL_A"]}"#);
+        let tadir = ok(&preview(&[
+            ("OBJECT", &[Some("CLAS"), Some("CLAS")]),
+            ("OBJ_NAME", &[Some("ZCL_A"), Some("ZCL_B")]),
+        ]));
+
+        rig.session(vec![tadir]);
+
+        let mut typing = Typing::new("RUN 2");
+        let result = rig.call(
+            &mut typing,
+            "abap_atc",
+            json!({"conn": "DEV_100", "package": "ZPKG"}),
+        );
+
+        assert!(result.is_error);
+        assert!(
+            result
+                .text
+                .contains("not on mcp_run_allow of DEV_100: CLAS:ZCL_B; nothing was run"),
+            "{}",
+            result.text
+        );
+        assert_eq!(typing.1, 0);
+        assert_eq!(rig.opened(), 1);
+    }
+}
+
+#[test]
+fn a_refused_fallback_names_the_confirmation_for_both_tools() {
+    for (tool, kind) in [("abap_aunit", "aunit"), ("abap_atc", "atc")] {
+        let mut rig = rig_with_rfc(ALLOW_TEST);
+
+        // Only the probe session is scripted: the pinned ADT run cannot open.
+        rig.session(vec![ok("<class/>")]);
+
+        let mut typing = Typing::new("ZCL_TEST");
+        let result = rig.call(&mut typing, tool, aunit_arguments());
+
+        assert!(result.is_error);
+        assert!(
+            result.text.contains(&format!(
+                "{kind} cannot fall back after pre-send connectivity: the confirmation pins the backend"
+            )),
+            "{}",
+            result.text
+        );
+        assert!(!result.text.contains("--backend"), "{}", result.text);
+        assert!(!result.text.contains("plan_token"), "{}", result.text);
+        assert!(
+            typing
+                .3
+                .iter()
+                .any(|line| *line == format!("abapreach-mcp: {tool} exit 1 status -")),
+            "{:?}",
+            typing.3
+        );
+    }
+}
+
+#[test]
 fn abap_atc_reports_a_rejection_and_a_failed_request() {
     {
         let mut rig = rig(ALLOW_TEST);
@@ -1507,19 +1780,15 @@ fn abap_atc_is_refused_before_any_request() {
         assert_eq!(rig.opened(), 0);
     }
 
-    // No `variant`, `package` or `tr` in this ticket.
+    // No `variant` in this ticket.
     for (arguments, expected) in [
         (
             json!({"conn": "DEV_100", "type": "CLAS", "name": "ZCL_TEST", "variant": "ZVAR"}),
             "abap_atc takes no variant; it uses the system check variant of the system",
         ),
         (
-            json!({"conn": "DEV_100", "type": "CLAS", "name": "ZCL_TEST", "package": "ZPKG"}),
-            "abap_atc takes type and name only",
-        ),
-        (
-            json!({"conn": "DEV_100", "type": "CLAS", "name": "ZCL_TEST", "tr": "DEVK900001"}),
-            "abap_atc takes type and name only",
+            json!({"conn": "DEV_100"}),
+            "name an object (PROG|CLAS|FUGR NAME), --package or --tr",
         ),
     ] {
         let mut rig = rig(ALLOW_TEST);

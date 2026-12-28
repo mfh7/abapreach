@@ -1396,15 +1396,17 @@ fn build_tools(
         tools.push(tool(
             "abap_atc",
             &format!(
-                "Check one PROG, CLAS or FUGR object with the system ATC check variant and report its findings. Creates an ATC check run on the SAP system; the user always confirms, and the single in-flight slot is held until the run ends. Only objects on the connection's mcp_run_allow list are checked. Runnable connections: {}.",
+                "Check a PROG, CLAS or FUGR, or every such object of a package or a request, with the system ATC check variant and report its findings. Creates an ATC check run on the SAP system; the user always confirms, and the single in-flight slot is held until the run ends. Every checked object must be on the connection's mcp_run_allow list. Runnable connections: {}.",
                 runnable.join(", ")
             ),
             json!({
                 "conn": conn,
                 "type": object_type(&["PROG", "CLAS", "FUGR"]),
                 "name": name,
+                "package": property("string", "Check every program, class and function group of this package (instead of type and name)"),
+                "tr": property("string", "Check every program, class and function group of this request and its tasks (instead of type and name)"),
             }),
-            &["conn", "type", "name"],
+            &["conn"],
         ));
         tools.push(call_tool(runnable));
     }

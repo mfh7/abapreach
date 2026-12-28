@@ -163,6 +163,21 @@ pub fn worklist_read_request(worklist_id: &str) -> Request {
     request
 }
 
+/// Runs ATC once over objects that were already resolved (and, for MCP, approved): the client
+/// check, the existence reads, the variant, the worklist, the run and its findings.
+pub fn run_resolved(
+    transport: &mut dyn SadtTransport,
+    targets: &[AunitTarget],
+    client: &str,
+    batch: bool,
+    variant: Option<&str>,
+    notes: &[String],
+) -> Result<Outcome, QualityError> {
+    check_client(transport, client)?;
+
+    run_targets(transport, targets, batch, variant, notes)
+}
+
 /// Runs ATC once over `scope`: the client check, the scope, the variant, the worklist, the run
 /// and its findings.
 pub fn run(
@@ -173,14 +188,32 @@ pub fn run(
 ) -> Result<Outcome, QualityError> {
     check_client(transport, client)?;
 
-    let (targets, mut notes) = resolve_scope(transport, scope)?;
+    let (targets, notes) = resolve_scope(transport, scope)?;
+
+    run_targets(
+        transport,
+        &targets,
+        !matches!(scope, Scope::Object(_)),
+        variant,
+        &notes,
+    )
+}
+
+fn run_targets(
+    transport: &mut dyn SadtTransport,
+    targets: &[AunitTarget],
+    batch: bool,
+    variant: Option<&str>,
+    notes: &[String],
+) -> Result<Outcome, QualityError> {
+    let mut notes = notes.to_vec();
     let mut kept = Vec::new();
     let mut missing = Vec::new();
 
     for target in targets {
-        if object_exists(transport, &target)? {
-            kept.push(target);
-        } else if matches!(scope, Scope::Object(_)) {
+        if object_exists(transport, target)? {
+            kept.push(target.clone());
+        } else if !batch {
             return Err(QualityError::rejected(format!("{target} does not exist")));
         } else {
             missing.push(format!("NOT-CHECKED {target}"));

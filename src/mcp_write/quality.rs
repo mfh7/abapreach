@@ -151,17 +151,11 @@ impl<G: WriteGate> McpTools<'_, G> {
         let mut deadline = Deadline::start(self.limits.call);
         let connection = self.run_connection(arguments)?;
 
-        if tool == QualityTool::Atc {
-            if optional(arguments, "variant")?.is_some() {
-                return Err(
-                    "abap_atc takes no variant; it uses the system check variant of the system"
-                        .to_owned(),
-                );
-            }
-
-            if optional(arguments, "package")?.is_some() || optional(arguments, "tr")?.is_some() {
-                return Err("abap_atc takes type and name only".to_owned());
-            }
+        if tool == QualityTool::Atc && optional(arguments, "variant")?.is_some() {
+            return Err(
+                "abap_atc takes no variant; it uses the system check variant of the system"
+                    .to_owned(),
+            );
         }
 
         let object = match optional(arguments, "type")? {
@@ -366,7 +360,14 @@ impl<G: WriteGate> McpTools<'_, G> {
                     QualityTool::Aunit => {
                         aunit::run_resolved(transport, &targets, &connection.client, batch, &notes)
                     }
-                    QualityTool::Atc => atc::run(transport, &scope, None, &connection.client),
+                    QualityTool::Atc => atc::run_resolved(
+                        transport,
+                        &targets,
+                        &connection.client,
+                        batch,
+                        None,
+                        &notes,
+                    ),
                 };
                 let attempt = quality::attempt(result, end_session(transport));
 
@@ -382,6 +383,10 @@ impl<G: WriteGate> McpTools<'_, G> {
         exit.stdout = exit.stdout.replace(
             &format!("reason: {}", SelectionReason::ExplicitBackend),
             "reason: backend of the confirmation",
+        );
+        exit.stderr = exit.stderr.replace(
+            "--backend pins the backend",
+            "the confirmation pins the backend",
         );
 
         let label = tokens.join(" ");
