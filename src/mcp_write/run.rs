@@ -496,7 +496,7 @@ pub(super) fn run_summary(
 }
 
 /// Cuts `stdout` at [`MCP_MAX_OUTPUT`] bytes on a character boundary; the note says so.
-fn cut_output(stdout: &mut String) -> Option<String> {
+pub(super) fn cut_output(stdout: &mut String) -> Option<String> {
     if stdout.len() <= MCP_MAX_OUTPUT {
         return None;
     }

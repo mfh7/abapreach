@@ -266,7 +266,7 @@ fn the_tool_is_offered_only_with_a_connection_that_opted_in_and_names_it() {
     assert_eq!(run["annotations"]["destructiveHint"], true);
     assert_eq!(run["inputSchema"]["required"], json!(["conn", "type"]));
     // Reads and writes keep their own switches; the run opt-in lists `abap_run`, `abap_aunit`,
-    // `abap_atc` and `abap_call`.
+    // `abap_atc`, `abap_call` and `abap_job`.
     assert!(without.iter().all(|tool| tool["name"] != "abap_aunit"));
     assert!(with.iter().any(|tool| tool["name"] == "abap_aunit"));
 
@@ -284,7 +284,7 @@ fn the_tool_is_offered_only_with_a_connection_that_opted_in_and_names_it() {
         call["inputSchema"]["properties"]["describe"]["type"],
         "boolean"
     );
-    assert_eq!(with.len(), without.len() + 4);
+    assert_eq!(with.len(), without.len() + 5);
     assert!(
         run["inputSchema"]["properties"]
             .get("alv_columns")

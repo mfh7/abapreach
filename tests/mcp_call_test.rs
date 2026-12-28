@@ -45,7 +45,7 @@ struct ApiState {
     described: Vec<String>,
     called: usize,
     sent: Vec<TypedCall>,
-    call_reply: Result<TypedResult, TransportError>,
+    call_replies: VecDeque<Result<TypedResult, TransportError>>,
     cancel: Option<CancelFlag>,
 }
 
@@ -66,12 +66,19 @@ impl FakeApi {
         reply: Result<Option<TypedFunction>, TransportError>,
         call_reply: Result<TypedResult, TransportError>,
     ) -> Self {
+        Self::with_calls(reply, vec![call_reply])
+    }
+
+    fn with_calls(
+        reply: Result<Option<TypedFunction>, TransportError>,
+        call_replies: Vec<Result<TypedResult, TransportError>>,
+    ) -> Self {
         Self(Rc::new(RefCell::new(ApiState {
             reply,
             described: Vec::new(),
             called: 0,
             sent: Vec::new(),
-            call_reply,
+            call_replies: call_replies.into(),
             cancel: None,
         })))
     }
@@ -105,7 +112,10 @@ impl FunctionApi for FakeApi {
         let mut state = self.0.borrow_mut();
         state.called += 1;
         state.sent.push(call.clone());
-        let reply = state.call_reply.clone();
+        let reply = state
+            .call_replies
+            .pop_front()
+            .expect("a queued reply for every typed call");
         if let Some(cancel) = &state.cancel {
             cancel.set();
         }
@@ -250,6 +260,12 @@ impl Rig {
         let mut tools = self.tools();
 
         tools.call_in("abap_call", arguments.as_object().unwrap(), session)
+    }
+
+    fn call_job(&mut self, session: &mut dyn Session, arguments: Value) -> ToolResult {
+        let mut tools = self.tools();
+
+        tools.call_in("abap_job", arguments.as_object().unwrap(), session)
     }
 }
 
@@ -419,6 +435,86 @@ fn text_function() -> TypedFunction {
     }
 }
 
+fn job_text(name: &str, value: &str) -> (String, TypedValue) {
+    (name.to_owned(), TypedValue::Text(value.to_owned()))
+}
+
+fn job_return(kind: &str, id: &str, number: &str, message: &str) -> TypedValue {
+    TypedValue::Structure(vec![
+        job_text("TYPE", kind),
+        job_text("ID", id),
+        job_text("NUMBER", number),
+        job_text("MESSAGE", message),
+    ])
+}
+
+fn job_ok(outputs: Vec<(String, TypedValue)>) -> Result<TypedResult, TransportError> {
+    Ok(TypedResult { outputs })
+}
+
+fn job_return_ok() -> Result<TypedResult, TransportError> {
+    job_ok(vec![("RETURN".to_owned(), job_return("S", "", "000", ""))])
+}
+
+fn job_head_ok() -> Result<TypedResult, TransportError> {
+    job_ok(vec![
+        (
+            "JOB_HEAD".to_owned(),
+            TypedValue::Structure(vec![job_text("SDLUNAME", "USER")]),
+        ),
+        ("RETURN".to_owned(), job_return("S", "", "000", "")),
+    ])
+}
+
+fn job_status_ok(code: &str) -> Result<TypedResult, TransportError> {
+    job_ok(vec![
+        job_text("STATUS", code),
+        ("RETURN".to_owned(), job_return("S", "", "000", "")),
+    ])
+}
+
+fn job_protocol_row(
+    enterdate: &str,
+    entertime: &str,
+    msgid: &str,
+    msgno: &str,
+    message: &str,
+) -> Vec<(String, TypedValue)> {
+    vec![
+        job_text("ENTERDATE", enterdate),
+        job_text("ENTERTIME", entertime),
+        job_text("MSGID", msgid),
+        job_text("MSGNO", msgno),
+        job_text("TEXT", message),
+    ]
+}
+
+fn job_log_ok(rows: Vec<Vec<(String, TypedValue)>>) -> Result<TypedResult, TransportError> {
+    job_ok(vec![
+        ("JOB_PROTOCOL".to_owned(), TypedValue::Table(rows)),
+        ("RETURN".to_owned(), job_return("S", "", "000", "")),
+    ])
+}
+
+fn job_spool_ok(lines: &[&str]) -> Result<TypedResult, TransportError> {
+    job_ok(vec![
+        (
+            "SPOOL_LIST_PLAIN".to_owned(),
+            TypedValue::Table(
+                lines
+                    .iter()
+                    .map(|line| vec![job_text("LINE", line)])
+                    .collect(),
+            ),
+        ),
+        ("RETURN".to_owned(), job_return("S", "", "000", "")),
+    ])
+}
+
+fn job_api(replies: Vec<Result<TypedResult, TransportError>>) -> FakeApi {
+    FakeApi::with_calls(Ok::<Option<TypedFunction>, TransportError>(None), replies)
+}
+
 fn names(tools: &[Value]) -> Vec<&str> {
     tools
         .iter()
@@ -516,6 +612,330 @@ fn abap_call_needs_mcp_run_and_the_func_entry_before_any_connection() {
         assert!(result.text.contains(reason), "{policies}: {}", result.text);
         assert_eq!(rig.fake.activity(), [0, 0, 0], "{policies}");
     }
+}
+
+#[test]
+fn abap_job_reads_status_log_and_spool_of_an_own_job() {
+    let policy = r#"{"mcp_run":"confirm"}"#;
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(vec![client("C")]);
+    rig.fake.logon.push_back(job_api(vec![
+        job_return_ok(),
+        job_head_ok(),
+        job_status_ok("F"),
+        job_return_ok(),
+    ]));
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "status",
+            "jobname": "ZJOB",
+            "jobcount": "12345678"
+        }),
+    );
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.text, "STATUS ZJOB 12345678 F finished");
+    assert_eq!(result.structured["type"], "JOB");
+    assert_eq!(result.structured["name"], "ZJOB");
+    assert_eq!(rig.fake.activity(), [1, 1, 1]);
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(vec![client("C")]);
+    rig.fake.logon.push_back(job_api(vec![
+        job_return_ok(),
+        job_head_ok(),
+        job_log_ok(vec![job_protocol_row(
+            "20261228",
+            "101501",
+            "00",
+            "516",
+            "Job started",
+        )]),
+        job_return_ok(),
+    ]));
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "log",
+            "jobname": "ZJOB",
+            "jobcount": "12345678"
+        }),
+    );
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.text, "20261228 101501 00 516 Job started");
+    assert_eq!(result.structured["type"], "JOB");
+    assert_eq!(result.structured["name"], "ZJOB");
+
+    let mut rig = rig_for(policy, true);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.txt");
+    rig.fake.rfc_replies.push_back(vec![client("C")]);
+    let api = job_api(vec![
+        job_return_ok(),
+        job_head_ok(),
+        job_spool_ok(&["line one", "line two"]),
+        job_return_ok(),
+    ]);
+    rig.fake.logon.push_back(api.clone());
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "spool",
+            "jobname": "ZJOB",
+            "jobcount": "12345678",
+            "step": 2,
+            "out": path.display().to_string(),
+            "force": true
+        }),
+    );
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.text, "line one\nline two");
+    assert_eq!(result.structured["type"], "JOB");
+    assert_eq!(result.structured["name"], "ZJOB");
+    assert!(!path.exists());
+    let sent = api.0.borrow().sent.clone();
+    let spool_call = sent
+        .iter()
+        .find(|call| call.function == "BAPI_XBP_JOB_SPOOLLIST_READ_20")
+        .unwrap();
+    assert!(spool_call.inputs.contains(&job_text("STEP_NUMBER", "2")));
+    assert!(spool_call.inputs.contains(&job_text("PLAIN", "X")));
+}
+
+#[test]
+fn abap_job_is_listed_with_the_run_tools_and_refused_before_any_connection() {
+    let plain = tool_list_for(&["DEV_100".to_owned()]);
+    let running = tool_list_running(&[], &["DEV_100".to_owned()], &[]);
+
+    assert!(!names(&plain).contains(&"abap_job"));
+    assert!(names(&running).contains(&"abap_job"));
+
+    let job = running
+        .iter()
+        .find(|tool| tool["name"] == "abap_job")
+        .unwrap();
+    let description = job["description"].as_str().unwrap();
+
+    assert!(description.contains("logon user"), "{description}");
+    assert!(description.contains("RFC connection"), "{description}");
+    assert!(description.contains("DEV_100"), "{description}");
+    assert_eq!(job["annotations"]["readOnlyHint"], false);
+    assert_eq!(job["annotations"]["destructiveHint"], true);
+    assert_eq!(
+        job["inputSchema"]["required"],
+        json!(["conn", "action", "jobname", "jobcount"])
+    );
+    let properties: Vec<&str> = job["inputSchema"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        properties,
+        ["action", "conn", "jobcount", "jobname", "step"]
+    );
+    assert_eq!(
+        job["inputSchema"]["properties"]["action"]["enum"],
+        json!(["status", "log", "spool"])
+    );
+    assert_eq!(job["inputSchema"]["properties"]["step"]["minimum"], 1);
+    assert_eq!(
+        job["inputSchema"]["properties"]["step"]["maximum"],
+        2147483647
+    );
+    assert!(abapreach::mcp::RUN_TOOLS.contains(&"abap_job"));
+    assert!(holds_slot("abap_job", None));
+    assert!(holds_slot("abap_job", Some(&Map::new())));
+
+    let mut rig = rig_for("{}", true);
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "status",
+            "jobname": "ZJOB",
+            "jobcount": "12345678"
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: MCP runs are off for DEV_100 (policy mcp_run)"
+    );
+    assert_eq!(rig.fake.activity(), [0, 0, 0]);
+
+    let mut rig = rig_for(r#"{"mcp_run":"confirm"}"#, true);
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "log",
+            "jobname": "ZJOB",
+            "jobcount": "12345678",
+            "step": 2
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: abap_job takes step with action spool only"
+    );
+    assert_eq!(rig.fake.activity(), [0, 0, 0]);
+
+    let mut rig = rig_for(r#"{"mcp_run":"confirm"}"#, true);
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "delete",
+            "jobname": "ZJOB",
+            "jobcount": "12345678"
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: abap_job action must be status, log or spool"
+    );
+    assert_eq!(rig.fake.activity(), [0, 0, 0]);
+}
+
+#[test]
+fn abap_job_log_is_cut_at_1_mib_and_withheld_with_a_secret() {
+    let policy = r#"{"mcp_run":"confirm"}"#;
+    let prefix = "20261228 101501 00 516 ";
+    let huge = "A".repeat(1048580 - prefix.len());
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(vec![client("C")]);
+    rig.fake.logon.push_back(job_api(vec![
+        job_return_ok(),
+        job_head_ok(),
+        job_log_ok(vec![job_protocol_row(
+            "20261228", "101501", "00", "516", &huge,
+        )]),
+        job_return_ok(),
+    ]));
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "log",
+            "jobname": "ZJOB",
+            "jobcount": "12345678"
+        }),
+    );
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.structured["output"].as_str().unwrap().len(), 1048576);
+    assert!(
+        result
+            .text
+            .ends_with("W: output cut at 1048576 bytes; 4 bytes left out"),
+        "{}",
+        result.text.len()
+    );
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(vec![client("C")]);
+    rig.fake.logon.push_back(job_api(vec![
+        job_return_ok(),
+        job_head_ok(),
+        job_log_ok(vec![job_protocol_row(
+            "20261228",
+            "101501",
+            "00",
+            "516",
+            &format!("value {PASSWORD}"),
+        )]),
+        job_return_ok(),
+    ]));
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "log",
+            "jobname": "ZJOB",
+            "jobcount": "12345678"
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "REJECTED: payload contains a configured secret"
+    );
+    assert!(!result.text.contains(PASSWORD));
+    assert!(!result.structured.to_string().contains(PASSWORD));
+}
+
+#[test]
+fn abap_job_spool_over_the_limit_is_an_error_without_the_out_hint() {
+    let line = "A".repeat(1048577);
+    let mut rig = rig_for(r#"{"mcp_run":"confirm"}"#, true);
+
+    rig.fake.rfc_replies.push_back(vec![client("C")]);
+    rig.fake.logon.push_back(job_api(vec![
+        job_return_ok(),
+        job_head_ok(),
+        job_spool_ok(&[line.as_str()]),
+        job_return_ok(),
+    ]));
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "spool",
+            "jobname": "ZJOB",
+            "jobcount": "12345678"
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "ERROR: the spool is 1048577 bytes, over the limit of 1048576 bytes"
+    );
+
+    // A failed logoff appends its W: line; the out hint stays out of the error line.
+    let line = "A".repeat(1048577);
+    let mut rig = rig_for(r#"{"mcp_run":"confirm"}"#, true);
+    rig.fake.rfc_replies.push_back(vec![client("C")]);
+    rig.fake.logon.push_back(job_api(vec![
+        job_return_ok(),
+        job_head_ok(),
+        job_spool_ok(&[line.as_str()]),
+        job_ok(vec![(
+            "RETURN".to_owned(),
+            job_return("E", "ZBAPI", "001", "logoff refused"),
+        )]),
+    ]));
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "spool",
+            "jobname": "ZJOB",
+            "jobcount": "12345678"
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "ERROR: the spool is 1048577 bytes, over the limit of 1048576 bytes\nW: XMI logoff failed"
+    );
 }
 
 #[test]

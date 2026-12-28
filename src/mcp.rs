@@ -61,9 +61,16 @@ pub const WRITE_TOOLS: [&str; 8] = [
     "abap_activate",
 ];
 
-/// The tools that run code: each takes the single in-flight slot like a write tool, and is
-/// offered on its own opt-in (`mcp_run`), not on `mcp_write`.
-pub const RUN_TOOLS: [&str; 4] = ["abap_run", "abap_aunit", "abap_atc", "abap_call"];
+/// The tools behind the `mcp_run` opt-in: run code or read jobs of the logon user. Each takes the
+/// single in-flight slot like a write tool, and is offered on its own opt-in (`mcp_run`), not on
+/// `mcp_write`.
+pub const RUN_TOOLS: [&str; 5] = [
+    "abap_run",
+    "abap_aunit",
+    "abap_atc",
+    "abap_call",
+    "abap_job",
+];
 
 /// Whether `token` names a DDIC or transaction type or `TEXT`: the types that run through a
 /// temporary class.
@@ -229,7 +236,8 @@ pub struct Server<H> {
     executing_offered: bool,
     /// The connections that may write; the write tool descriptions name them.
     writable: Vec<String>,
-    /// The connections that may run code; `abap_run` exists exactly when there is one.
+    /// The connections that may run code or read jobs; the run tools and `abap_job` exist exactly
+    /// when there is one.
     runnable: Vec<String>,
     /// Whether the client that initialized can answer a form.
     elicitation: bool,
@@ -285,7 +293,8 @@ impl<H: ToolHandler> Server<H> {
         self
     }
 
-    /// Offers `abap_run` exactly when `runnable` is not empty, and names those connections.
+    /// Offers the run tools and `abap_job` exactly when `runnable` is not empty, and names those
+    /// connections.
     pub fn with_runnable(mut self, runnable: Vec<String>) -> Self {
         self.runnable = runnable;
 
@@ -943,7 +952,7 @@ pub fn tool_list_with(writable: &[String], kinds: &[ExtensionKind]) -> Vec<Value
     )
 }
 
-/// [`tool_list_with`] for a server whose `runnable` connections may run code.
+/// [`tool_list_with`] for a server whose `runnable` connections may run code or read jobs.
 pub fn tool_list_running(
     writable: &[String],
     runnable: &[String],
@@ -1052,6 +1061,37 @@ pub fn call_tool(runnable: &[String]) -> Value {
             },
         }),
         &["conn", "name"],
+    )
+}
+
+/// The `abap_job` tool; `runnable` are the connections whose server opted in with `mcp_run`.
+pub fn job_tool(runnable: &[String]) -> Value {
+    tool(
+        "abap_job",
+        &format!(
+            "Read the status, log or spool of one background job of the logon user only (own \
+             jobs). Needs an RFC connection. Reads only, never writes a local file. The log is \
+             cut at 1 MiB; a spool over 1 MiB is an error. The call takes the single in-flight \
+             slot. Runnable connections: {}.",
+            runnable.join(", ")
+        ),
+        json!({
+            "conn": property("string", "Connection id, e.g. DEV_100"),
+            "action": {
+                "type": "string",
+                "description": "Which part of the job to read",
+                "enum": ["status", "log", "spool"],
+            },
+            "jobname": property("string", "Job name"),
+            "jobcount": property("string", "Eight-digit job count"),
+            "step": {
+                "type": "integer",
+                "description": "Step number of the spool to read (action spool only, default 1)",
+                "minimum": 1,
+                "maximum": 2147483647,
+            },
+        }),
+        &["conn", "action", "jobname", "jobcount"],
     )
 }
 
@@ -1409,6 +1449,7 @@ fn build_tools(
             &["conn"],
         ));
         tools.push(call_tool(runnable));
+        tools.push(job_tool(runnable));
     }
 
     tools

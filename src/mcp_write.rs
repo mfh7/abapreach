@@ -55,6 +55,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod call;
+mod job;
 mod quality;
 mod run;
 mod runner;
@@ -2285,6 +2286,7 @@ impl<G: WriteGate> McpTools<'_, G> {
             "abap_atc" => self.atc(arguments, session),
             "abap_run" => self.run(arguments, session),
             "abap_call" => self.call_module(arguments, session),
+            "abap_job" => self.job(arguments, session),
             "abap_read_source" if runner::runner_read_type_of(arguments).is_some() => {
                 self.runner_read(arguments, session)
             }
