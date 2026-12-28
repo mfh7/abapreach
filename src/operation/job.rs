@@ -147,6 +147,24 @@ pub(crate) fn submit_facts(
     }
 }
 
+/// Checks that every parameter of `step` is on the selection screen of its report. Without
+/// parameters nothing is opened; with parameters it opens one function layer and reads the screen
+/// once.
+pub(crate) fn check_params(
+    connection: &Connection,
+    step: &JobStep,
+    factories: &mut dyn Factories,
+) -> Result<(), Exit> {
+    if step.params.is_empty() {
+        return Ok(());
+    }
+    let mut api = match factories.function_api(connection) {
+        Ok(api) => api,
+        Err(error) => return Err(plain_error_exit(&error.to_string())),
+    };
+    selection_kinds(&mut *api, step).map(|_| ())
+}
+
 fn report_facts(
     transport: &mut dyn crate::transport::SadtTransport,
     connection: &Connection,
@@ -189,8 +207,8 @@ fn report_facts(
     Ok(hash)
 }
 
-/// Runs the preconditions of a `job submit`, reads the report facts over RFC and writes the plan
-/// file of the simulate.
+/// Runs the preconditions of a `job submit`, reads the report facts and the selection screen over
+/// RFC, and writes a plan file only when `plan` is given.
 #[allow(clippy::too_many_arguments)]
 pub fn submit_cli(
     connection: &Connection,
@@ -238,6 +256,9 @@ pub fn submit_cli(
         Ok(facts) => facts,
         Err(exit) => return exit,
     };
+    if let Err(exit) = check_params(connection, &step, factories) {
+        return with_note(exit, note);
+    }
     let mut stdout = format!(
         "SIMULATED_OK job submit PROG {}\nJOBNAME {}\nHASH {hash}\nCLIENT {} (not productive)",
         step.program, step.jobname, connection.client

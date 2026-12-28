@@ -144,6 +144,33 @@ enum CallReply {
     Unexpected,
 }
 
+fn screen_result(rows: &[(&str, &str)]) -> CallReply {
+    let rows = rows
+        .iter()
+        .map(|(name, kind)| {
+            vec![
+                ("NAME".to_owned(), TypedValue::Text((*name).to_owned())),
+                ("KIND".to_owned(), TypedValue::Text((*kind).to_owned())),
+            ]
+        })
+        .collect();
+    let header = |name: &str, value: &str| (name.to_owned(), TypedValue::Text(value.to_owned()));
+    CallReply::Result(TypedResult {
+        outputs: vec![
+            ("FIELD_INFO".to_owned(), TypedValue::Table(rows)),
+            (
+                "RETURN".to_owned(),
+                TypedValue::Structure(vec![
+                    header("TYPE", "S"),
+                    header("ID", ""),
+                    header("NUMBER", "000"),
+                    header("MESSAGE", ""),
+                ]),
+            ),
+        ],
+    })
+}
+
 #[derive(Clone)]
 struct FakeApi(Rc<RefCell<ApiState>>);
 
@@ -237,6 +264,7 @@ struct Fake {
     rfc_sessions: Vec<Rc<RefCell<ScriptedTransport>>>,
     open_failure: Option<TransportError>,
     close_failure: Option<TransportError>,
+    function_failure: Option<TransportError>,
     cancel: CancelFlag,
 }
 
@@ -274,6 +302,7 @@ impl Fake {
             rfc_sessions: Vec::new(),
             open_failure: None,
             close_failure: None,
+            function_failure: None,
             cancel,
         }
     }
@@ -310,6 +339,9 @@ impl Factories for Fake {
 
     fn function_api(&mut self, _: &Connection) -> Result<Box<dyn FunctionApi>, TransportError> {
         self.counts[3] += 1;
+        if let Some(error) = self.function_failure.clone() {
+            return Err(error);
+        }
         let api = self
             .logon
             .pop_front()
@@ -613,13 +645,14 @@ fn job_submit_simulate_writes_the_plan_file() {
     let directory = tempfile::tempdir().unwrap();
     let plan = directory.path().join("plan.json");
     let plan_arg = plan.to_str().unwrap();
+    let api = FakeApi::with_call(Ok(None), screen_result(&[("P_A", "P")]));
     let mut fake = Fake::new(
         Some(vec![
             client("C"),
             reply(SOURCE.to_owned()),
             trdir(Some("1")),
         ]),
-        None,
+        Some(api.clone()),
     );
     let exit = run_args(
         &[
@@ -666,7 +699,8 @@ fn job_submit_simulate_writes_the_plan_file() {
             params: vec![("P_A".to_owned(), "1".to_owned())],
         }
     );
-    assert_eq!(fake.counts[3], 0);
+    assert_eq!(fake.counts[3], 1);
+    assert_eq!(api.0.borrow().sent.len(), 1);
     let session = fake.rfc_sessions[0].borrow();
     assert_eq!(session.closes, 1);
     assert_eq!(session.calls.len(), 3);
@@ -758,6 +792,180 @@ fn job_submit_simulate_writes_the_plan_file() {
     );
     assert_eq!(fake.counts[3], 0);
     assert_eq!(fake.rfc_sessions[0].borrow().closes, 1);
+}
+
+#[test]
+fn job_submit_simulate_reads_the_screen_only_with_params_and_a_refused_name_writes_no_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let close_note = "W: session close failed: protocol error: gone";
+    let rejected = "REJECTED: parameter P_B is not on the selection screen of report ZTEST";
+
+    let plan = directory.path().join("plan-1.json");
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        None,
+    );
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--simulate",
+            "--conn",
+            "WRITEPLAN_100",
+        ],
+        &mut fake,
+    );
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(
+        exit.stderr,
+        "W: a submit leaves the job, its spool request and an XMI log entry in SAP"
+    );
+    assert!(plan.exists());
+    assert_eq!(fake.counts[3], 0);
+
+    let api = FakeApi::with_call(Ok(None), screen_result(&[("P_A", "P")]));
+    let plan = directory.path().join("plan-2.json");
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        Some(api.clone()),
+    );
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--param",
+            "p_b=1",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--simulate",
+            "--conn",
+            "WRITEPLAN_100",
+        ],
+        &mut fake,
+    );
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(exit.stderr, rejected);
+    assert_eq!(fake.counts[3], 1);
+    assert_eq!(api.0.borrow().sent.len(), 1);
+    assert!(!plan.exists());
+
+    let api = FakeApi::with_call(Ok(None), screen_result(&[("P_A", "P")]));
+    let plan = directory.path().join("plan-3.json");
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        Some(api.clone()),
+    );
+    fake.close_failure = Some(TransportError::Protocol("gone".to_owned()));
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--param",
+            "p_b=1",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--simulate",
+            "--conn",
+            "WRITEPLAN_100",
+        ],
+        &mut fake,
+    );
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(exit.stderr, format!("{rejected}\n{close_note}"));
+    assert_eq!(fake.counts[3], 1);
+    assert_eq!(api.0.borrow().sent.len(), 1);
+    assert!(!plan.exists());
+
+    let plan = directory.path().join("plan-4.json");
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        None,
+    );
+    fake.function_failure = Some(TransportError::PreSendConnectivity("no route".to_owned()));
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--param",
+            "p_b=1",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--simulate",
+            "--conn",
+            "WRITEPLAN_100",
+        ],
+        &mut fake,
+    );
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "ERROR: pre-send connectivity failure: no route"
+    );
+    assert_eq!(fake.counts[3], 1);
+    assert!(!plan.exists());
+
+    let plan = directory.path().join("plan-5.json");
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("I")),
+        ]),
+        None,
+    );
+    let exit = run_args(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--param",
+            "p_b=1",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--simulate",
+            "--conn",
+            "WRITEPLAN_100",
+        ],
+        &mut fake,
+    );
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "REJECTED: report ZTEST is not an executable program (SUBC=I); only type 1 runs"
+    );
+    assert_eq!(fake.counts[3], 0);
+    assert!(!plan.exists());
 }
 
 #[test]
