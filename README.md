@@ -176,7 +176,7 @@ runs over ADT HTTP only, and `locks` and `call`, which run over RFC only.
 | Create (including `FUGR`; DDIC and `TRAN` via runner ¹) | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
 | Delete (DDIC and `TRAN` via runner ¹) | ✓ ² | ✓ | automatic, no pin |
 | `inactive`, `activate` | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
-| ABAP Unit (`aunit`) | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
+| ABAP Unit (`aunit`) | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | ABAP Test Cockpit (`atc`) | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `run CLAS` ⁵ | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `run PROG`, `run SNIPPET` ⁴ ⁵ | ✓ ² ³ | ✓ | `--backend adt\|rfc` pins it |
@@ -191,14 +191,12 @@ runs over ADT HTTP only, and `locks` and `call`, which run over RFC only.
 | `doctor` | probes it | probes it | every configured path |
 | MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read --version`, `check`, `create TR`, `delete TEXT`, `doctor`, `status`, `fields`, `export`, `drift`, `gate`, `delete TR:` |
 
-¹ DDIC, `TRAN`, `TEXT` and `transport-log` operations use a runner: a temporary helper
-class ABAPReach creates in SAP in `$TMP` to run one step, then removes. `export --runner` and
-`drift --runner` use one temporary class for the DDIC objects and text pools they read.
-`read TRAN` reads through the data preview first and creates the class only when the preview is
-refused; a read by preview creates no class and prints no `RUNNER:` line. Nothing is installed on the
-SAP system, but the user needs developer authorization for that class, and the system must
-allow repository changes. The CLI also deploys, creates and deletes `TEXT`.
-See [Deploy safety: DDIC and TRAN](docs/deploy-safety.md#ddic-and-tran).
+¹ DDIC, `TRAN` and `TEXT` writes and their simulations, as well as `transport-log`, use a
+runner: a temporary helper class ABAPReach creates in SAP in `$TMP`, runs and removes.
+`export --runner` and `drift --runner` use one class for the DDIC objects and text pools they
+read. Eligible DDIC and `TEXT` reads can use RFC without a class; `read TRAN` tries data preview
+first. See [DDIC read routes](docs/getting-started.md#ddic-objects-and-transaction-codes) and
+[temporary class requirements](docs/deploy-safety.md#ddic-and-tran).
 
 ² The runner needs a stateful ADT session. On the tested 7.50 and 758 systems ADT HTTP
 works; a 7.40 system that keeps no stateful session cannot run the runner over ADT HTTP,
@@ -425,7 +423,8 @@ receives differs from the configured one.
 
 In 0.20.0: own locks (`locks` and `abap_locks`), CLI `unlock`, `status`, `transport-log` and
 `abap_transport_log`, `fields`, `--backend` on `read-table`, `sql`, `search` and `where-used`,
-`read --no-write`, a data-preview read of `TRAN`, package export and drift (`export`, `drift`),
+`read --no-write`, a data-preview read of `TRAN`, [RFC reads of DDIC and `TEXT` without a class](docs/getting-started.md#ddic-objects-and-transaction-codes),
+package export and drift (`export`, `drift`),
 the transport gate `gate`, `call` and `abap_call`, `atc`, message class (`MSAG`) read, deploy and
 where-used, and deletion of empty transport requests (`delete TR:`). `gate` does not run ATC or
 ABAP Unit yet.
@@ -517,9 +516,8 @@ unchecked files with no errors, and 0 otherwise.
 `read --version <id>` (0.19.0) reads an old version of a `PROG`, `FUNC`, `CLAS` or `INTF`, and
 `--diff` compares it with the active source; see
 [Read an old version](docs/getting-started.md#read-an-old-version).
-`read --no-write` (CLI only) refuses a read that would create an object in SAP: `DTEL`, `DOMA`,
-`TABL`, `TTYP`, `TEXT` and extension types stop with exit 2. `read TRAN` still reads by data
-preview and stops only when the preview is refused, after a `NOTE:` line; see
+`read --no-write` (CLI only) stops with exit 2 if a read needs a temporary class in SAP. It still
+allows eligible RFC reads of DDIC and `TEXT` and data-preview reads of `TRAN`; see
 [DDIC objects and transaction codes](docs/getting-started.md#ddic-objects-and-transaction-codes).
 
 `locks` lists the logon user's own SM12 entries over RFC only; `status` shows the lock holders,

@@ -44,7 +44,7 @@ The other keys of the file are omitted here. Add the server entries as described
 
 | Value | Meaning |
 | :--- | :--- |
-| `off` | Default when the key is absent. Only the read tools are listed, whatever `write` says. `abap_read_source` refuses the DDIC and `TEXT` types; a `TRAN` read works by data preview and stops only when the preview is refused (see [DDIC and `TRAN`](#ddic-and-tran-types)). |
+| `off` | Default when the key is absent. Write tools are not listed, whatever `write` says. `abap_read_source` allows [RFC reads of DDIC and `TEXT`, and `TRAN` data previews](#ddic-and-tran-types), but refuses reads that need a temporary class. |
 | `token` | Write tools are listed as [`write`](#write) describes. A simulate returns a `plan_token`; a write runs only with that token. |
 | `confirm` | Write tools are listed as [`write`](#write) describes. Every write also needs a human answer through an elicitation form. |
 
@@ -102,10 +102,11 @@ prints the same text as the CLI: `STOP: <command> is refused for <conn> (policy 
   or `TR` row.
 - `abap_activate` (`abap_activate_simulate` stays allowed).
 - `abap_transport_log`.
-- `abap_read_source` for `DTEL`, `DOMA`, `TABL`, `TTYP` and `TEXT`.
+- `abap_read_source` for `DTEL`, `DOMA`, `TABL`, `TTYP` and `TEXT` on connections without `rfc`.
 - `abap_run` for `PROG` and `SNIPPET`, also with `simulate`.
 
-Reads of `TRAN` stay allowed; see [DDIC and `TRAN` types](#ddic-and-tran-types). `abap_run` of
+`TRAN` reads by data preview and [RFC reads of DDIC and `TEXT`](#ddic-and-tran-types) stay allowed;
+`write: off` stops them only if they need a class. `abap_run` of
 `CLAS`, `abap_aunit` and `abap_atc` stay under their own policies. `abap_run` of `CLAS` and
 `abap_aunit` run code that can change data. `abap_atc` creates a check run on the SAP system.
 On a connection with `mcp_write: off`, the older `mcp_write` refusal comes first where
@@ -203,11 +204,11 @@ Read tools (always listed):
 - `abap_read_source`: reads the active source of one object, same as `read`. For `TEXT`, use the
   optional `owner` (`PROG`, `CLAS` or `FUGR`) when several objects share the name. There is no
   `version` argument; reading an old version is CLI only. For `DTEL`, `DOMA`, `TABL`, `TTYP` and
-  `TEXT` it returns the XML and creates a temporary class, so it is not read-only for those types.
-  `TRAN` returns six lines (`TRAN <tcode>`, `program=`, `dynpro=`, `cinfo=`, `text=`, `package=`)
-  and is read through the data preview first; it creates the temporary class only when the
-  preview is refused, and still takes the write slot. See [DDIC and `TRAN`](#ddic-and-tran-types).
-  With `lines` it returns an excerpt and, since 0.18.0, the `hash` of the whole source: see
+  `TEXT` it returns XML and tries RFC first if the connection has `rfc`. `TRAN` returns six lines
+  (`TRAN <tcode>`, `program=`, `dynpro=`, `cinfo=`, `text=`, `package=`) and tries data preview
+  first. All six types take the single in-flight slot even when the read needs no class. See
+  [DDIC and `TRAN`](#ddic-and-tran-types). For source types that accept `lines`, it returns an
+  excerpt and, since 0.18.0, the `hash` of the whole source: see
   [Deploy by edits](#deploy-by-edits-and-the-hash-of-a-partial-read-0180).
 - `abap_read_table`: reads rows of one table through the ADT data preview, same as `read-table`.
   Arguments: `table`, `fields`, `where`, `rows` (default 100, maximum 1000).
@@ -335,12 +336,10 @@ of the five.
 whose XML carries the description; required for `TRAN`). `lines`, `include`, `fugr`, `subc`, `main` and
 `create_include` are refused for these types.
 
-- **Footprint.** Every operation on these types creates one temporary class in `$TMP`, runs it and
-  deletes it: `abap_read_source` and every simulate included, except a `TRAN` read that the data
-  preview answers. That read creates no class and its result carries no `RUNNER:` line; the class
-  is created only when the preview is refused. A deploy does it twice (run 1 shows the diff and the
-  live hash, run 2 writes). MCP does not share a class: each run, and each row of a delete batch,
-  has its own. Each result that uses the class carries a `RUNNER:` line with the class name and the
+- **Footprint.** Writes, simulations and reads that need a class create, run and delete a
+  temporary class in `$TMP`. A [read that succeeds without a class](getting-started.md#ddic-objects-and-transaction-codes)
+  carries no `RUNNER:` line. A deploy uses one class to show the diff and live hash and a second
+  to write. MCP does not reuse classes across runs or rows of a delete batch. Each result that uses the class carries a `RUNNER:` line with the class name and the
   post transport. If a class cannot be removed, the call ends with an error, and the data of that call
   carries `runner_leftovers`, the list of the class names that stay in the order they were left,
   and `runner_leftover`, the first of them. One call can leave two classes. For example, a delete
@@ -349,20 +348,18 @@ whose XML carries the description; required for `TRAN`). `lines`, `include`, `fu
   command for a half-deleted class whose include list reached the row limit or for a class whose
   includes could not be checked. See
   [runner cleanup in Deploy safety](deploy-safety.md#ddic-and-tran) for when the commands appear.
-- **Reading takes the write slot.** A read of these types counts as a write: it takes the single
-  in-flight slot, so a second write or a second such read while it runs is refused with
-  `STOP: busy: another write is in flight; wait for its result`. Under `confirm` and `token` it runs
-  without a question and without a token. Under `off` a read of `DTEL`, `DOMA`, `TABL`, `TTYP` or
-  `TEXT` is refused: `STOP: reading <TYPE> needs a temporary class; mcp_write is off for
-  <connection>`. A `TRAN` read still works under `off` through the data preview and still takes
-  the slot; if the preview is refused, it stops instead of using a temporary class. On a
-  connection with `write: off`, a read of `DTEL`, `DOMA`, `TABL`, `TTYP` or `TEXT` is refused with
-  `STOP: read DTEL is refused for <connection> (policy write: off)`, using the type of the call in
-  place of `DTEL`. `TRAN` stays allowed through data preview; if the preview is refused, the read
-  stops instead of using a temporary class. `abap_transport_log` always takes the slot too.
+- **Reading takes the write slot.** `abap_read_source` takes the single in-flight slot for these
+  types and `TEXT`, even when it creates no class. A second write or such a read gets
+  `STOP: busy: another write is in flight; wait for its result`. Reads need no confirmation or token.
+  MCP has no backend argument to skip the RFC reader. If the RFC port does not answer, each read
+  that reaches RFC logon waits for it to fail before falling back or stopping. A read
+  that needs a class is refused under `mcp_write: off` or `write: off`; see the
+  [guard order and messages](getting-started.md#reading-without-a-temporary-class). A `TRAN` read
+  still tries data preview under either guard and stops if the preview is refused.
+  `abap_transport_log` always takes the slot too.
 - **Permission advice.** `abap_read_source` is no longer marked read-only (`readOnlyHint` is `false`
   for the tool, for every type). A client that auto-allows `abap_read_source` also allows the temporary
-  classes of the DDIC and `TRAN` reads; the other tools keep their hints.
+  classes of DDIC, `TEXT` and `TRAN` reads when they need one; the other tools keep their hints.
 - **Token binding.** For these types `plan_token` also binds `package`, `prog`, `text`, the SHA-256
   of the XML, and the backend. The conversion verdict is not part of the token: run 2 of a deploy
   computes it again.
@@ -396,10 +393,22 @@ refuse a `TEXT:<NAME>` row:
 `delete target must be TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN): "TEXT:<NAME>"`.
 A call that passes an `owner` for another type gets `owner only applies to TEXT`; an invalid
 owner gives `owner must be one of PROG, CLAS, FUGR`. `source` carries the XML rows; a read
-returns them with their `hash`. The CLI rules for [deploy](getting-started.md#deploy-a-text-pool)
-and [create](getting-started.md#create-a-text-pool) apply, as do the DDIC `mcp_write` rules above:
-one temporary class in `$TMP` per run and one write in flight. A `TEXT` read uses that same slot.
-Another write or such a read gets `STOP: busy: another write is in flight; wait for its result`.
+returns them with their `hash`. [Deploy](getting-started.md#deploy-a-text-pool) and
+[create](getting-started.md#create-a-text-pool) follow the CLI's class rules. A read tries the
+[RFC reader](getting-started.md#read-a-text-pool) if the entry has `rfc`. The MCP guards and the
+single in-flight slot work as for [DDIC reads](#ddic-and-tran-types).
+
+If the SAP user's default language differs from `lang`, always pass the read hash as `base` when
+deploying. Without it, an ADT HTTP deploy can replace the whole default-language pool with a file
+read in `lang`. If `base` is refused on ADT HTTP, run `read TEXT <NAME> <NEW_FILE> --backend adt`
+on the CLI to get the file and hash for that language.
+
+`abap_deploy` and `abap_create` run on the backend pinned by their simulation's token and identify
+it in the `backend:` line. The write does not print a fallback note. For read-back use the CLI's
+`--backend rfc` or `--backend adt` to match that line (no flag is needed on an RFC-only entry).
+When the languages differ, `abap_read_source` on an entry with RFC cannot confirm an ADT HTTP
+write: it can read the pool in `lang` instead. See
+[Languages and read-back after a write](getting-started.md#languages-and-read-back-after-a-write).
 
 For deploy, pass `tr` only to `abap_deploy`. The `plan_token` binds the XML's SHA-256 and `owner`,
 not `tr`. Under `confirm`, the question names the owner and request before the second run writes.

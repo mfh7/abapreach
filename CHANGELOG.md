@@ -74,11 +74,10 @@ internal repository where that implementation was developed. See the
   [Locks and object status](docs/getting-started.md#locks-and-object-status).
 - `read-table`, `sql`, `search` and `where-used` take `--backend adt|rfc`; a pinned backend does
   not fall back. See [Ping the system](docs/getting-started.md#ping-the-system).
-- `read --no-write`, CLI only, refuses a read that would create an object in SAP. `DTEL`, `DOMA`,
-  `TABL`, `TTYP` and `TEXT` stop with exit 2 and print
-  `STOP: read <TYPE> needs a temporary class in $TMP, which --no-write refuses`; extension types
-  are refused too. `read TRAN` still reads by data preview and stops only when the preview is
-  refused, and reads of `PROG`, `FUNC`, `CLAS`, `INTF` and `MSAG` are not affected. See
+- `read --no-write`, CLI only, refuses a read that needs a temporary class in SAP (exit 2).
+  Eligible RFC reads of `DTEL`, `DOMA`, `TABL`, `TTYP` and `TEXT` and data-preview reads of `TRAN`
+  can still run. Extension types are refused; reads of `PROG`, `FUNC`, `CLAS`, `INTF` and `MSAG`
+  are unaffected. See
   [DDIC objects and transaction codes](docs/getting-started.md#ddic-objects-and-transaction-codes).
 - `where-used MSAG <CLASS>` lists the objects that use a message class, and `--message <NNN>` (3
   digits) searches for one message; the MCP tool `abap_where_used` takes `message` too. A class
@@ -111,6 +110,17 @@ internal repository where that implementation was developed. See the
   [MCP server](docs/mcp.md#mcp_run).
 
 ### Changed
+- `read` and `abap_read_source` try the RFC reader first for `DTEL`, `DOMA`, `TABL`, `TTYP` and
+  `TEXT` on connections with `rfc`, unless the CLI pins `--backend adt`. The reader returns active
+  definitions only on SAP 758; `DTEL` also requires the master language to match `lang`. It prints
+  the hash and the package from data preview without a class, `RUNNER:` line or repository preflight.
+  A failed package preview warns without failing the read. An unavailable reader prints a `NOTE:`
+  before using the class, or stops if `--no-write`, `write: off` or `mcp_write: off` blocks it.
+  A refused RFC logon ends the read without fallback. MCP reads still take the single in-flight
+  slot and keep `readOnlyHint: false`. RFC reads use `lang`; the class over ADT HTTP uses the SAP
+  user's default language. If they differ, pass the read hash as `--base` (MCP `base`) so deploy
+  stops on a mismatch. Without it, deploy can write texts into the other language. If ADT HTTP
+  deploy refuses the hash, read again with the CLI's `--backend adt`. See [DDIC objects and transaction codes](docs/getting-started.md#ddic-objects-and-transaction-codes).
 - `check` checks an empty class include as the one comment line `*` and leaves the file on disk
   as it is. An empty main source still prints `UNCHECKED <file>: source file is empty`, and
   `deploy` still refuses an empty file. See

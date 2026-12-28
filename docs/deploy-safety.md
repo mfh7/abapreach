@@ -428,8 +428,9 @@ their transport request and where-used references; no object is changed.
 
 The CLI has a separate procedure to [delete an empty transport request](#delete-a-transport-request).
 
-If the metadata names no package, the program has no `TADIR` entry, `TRDIR` lists it as `SUBC` 1,
-and no transaction names it, `delete --simulate` and `delete` reject the row with
+`delete --simulate` and `delete` reject the row with the message below when all of these hold:
+the program's package is unknown, it has no `TADIR` entry, `TRDIR` lists it as `SUBC` 1, and no
+transaction names it.
 `cannot read PROG <NAME>: package is unknown; the program has no object directory entry; next step: delete PROG:<NAME> --remains`.
 
 - **Confirmation.** A delete through MCP always needs a human confirmation: the typed object name
@@ -643,15 +644,15 @@ See [MCP tools](mcp.md#tools) for tokens, confirmation, the refusal under `run: 
 
 ## DDIC and TRAN
 
-This section covers the data elements (`DTEL`), domains (`DOMA`), tables (`TABL`: transparent tables
-and structures), table types (`TTYP`) and transaction codes (`TRAN`) of 0.16.0. They run on the 7.50
-and 7.40 systems through a temporary class (classrun). Nothing is installed on the SAP system.
+This section covers data elements (`DTEL`), domains (`DOMA`), tables (`TABL`: transparent tables
+and structures), table types (`TTYP`), transaction codes (`TRAN`) and text pools (`TEXT`).
+[Eligible RFC reads and `TRAN` data previews](getting-started.md#ddic-objects-and-transaction-codes)
+can run without a class. On 7.50 and 7.40, DDIC and `TEXT` reads still use the temporary class.
 
-**Footprint.** Every operation on these types, `read` and every simulate included, creates one
-temporary class in `$TMP`, runs it and deletes it, except a `TRAN` read that the data preview
-answers: that read creates no class and prints no `RUNNER:` line. The class is created for a
-`TRAN` read only when the data preview is refused. The `TADIR` entry of that class is created and
-removed; no transport request entry is written for it. A deploy makes two runs: run 1 shows the
+**Footprint.** Deploy, create, delete and their simulations use a temporary class in `$TMP`.
+A read that succeeds without a class prints no `RUNNER:` line. When ABAPReach uses a class, it
+creates and removes the class's `TADIR` entry without recording it on a transport request.
+A deploy makes two runs: run 1 shows the
 diff and the live hash, run 2 writes. The CLI runs both in one class (see below); MCP creates and
 deletes a class for each run. Each result that uses the class prints a `RUNNER:` line with the
 class name and the transport. If cleanup cannot confirm that the class and its directory entry
@@ -697,9 +698,9 @@ class, each later run rewrites and activates it under the same name, unless a re
 class (see the [runner retries in Behavior differences](behavior-differences.md#sap-740-runner-creation)),
 and the end of the command removes it and proves it gone. If a retry replaces the class, the
 command removes the replacement class at its end. The exception is a retired class (see
-"Uncertain run"), which the command never removes. `read` (except a `TRAN` read that the data
-preview answers), `create`, `simulate`, a delete of one DDIC or `TRAN` row and every MCP call keep
-a class for each run. What a shared class prints:
+"Uncertain run"), which the command never removes. A class-based `read`, `create`, a standalone
+deploy simulation, a delete of one DDIC or `TRAN` row and each MCP run that needs a class use a
+separate class per run. What a shared class prints:
 
 - **Name before create.** The command prints this line on stderr before the create request, so a
   process that is killed still leaves a name to look for:
@@ -737,9 +738,10 @@ If a run dumps on the server, the short dump stays in transaction `ST22`. The re
 failure. Read the dump in `ST22` before any retry. The rc.6 access path comparison counted no new dump on
 either system; the release matrix does not read `ST22`.
 
-**Modifiable system (SE06).** A run creates a class, which is a change to the repository. A system
-whose system change option does not allow repository changes is refused before any class is
-created: the preflight stops with exit 2 and the message
+**Modifiable system (SE06).** Creating the temporary class changes the repository. A read that
+succeeds without a class skips the repository preflight. When a command needs a class and the
+system change option forbids repository changes, the preflight stops with exit 2 before creating
+it, with the message
 `<operation> <TYPE> needs a temporary class; repository changes are not allowed on <system>/<client> (<reason>)`.
 The reason is the SE06 setting or the client setting. Client restrictions such as `CCNOCLIIND`
 and productive clients are refused the same way. `doctor` prints the preflight result for each
@@ -771,7 +773,8 @@ simulate with `--base`, review the diff, then deploy. After activation the file 
 active definition. The master language fields (`DTELMASTER`, `DOMMASTER`, `MASTERLANG`) do not fail
 that check when the file leaves them empty; SAP fills them, and the result carries the note
 `W: active definition differs from the file (SAP canonical); run read again before the next edit`.
-Read the object again before the next edit, so the file holds the canonical form.
+Read the object again on [the backend that wrote it](getting-started.md#languages-and-read-back-after-a-write)
+before the next edit, so the file holds the canonical form.
 
 <a name="text-pool-deploy"></a>
 
@@ -795,8 +798,9 @@ ERROR: deploy TEXT <NAME>: the read-back text pool does not match the file (file
 
 If class cleanup fails after a verified write, `ACTIVE` still prints, with exit 1 and a
 `RUNNER_LEFTOVER` report. A rejection in run 2 does not prove nothing was written: the request
-check follows `INSERT TEXTPOOL`. Read the pool with `read TEXT` into a new file before retrying.
-If the write reply is lost, the CLI exits 1 without resending or reconciling the write:
+check follows `INSERT TEXTPOOL`. Before retrying, read the pool with `read TEXT` into a new file.
+Match the deploy's `backend:` line with `--backend rfc` or `--backend adt`; an RFC-only entry needs
+no flag. If the write reply is lost, the CLI exits 1 without resending or reconciling the write:
 
 ```text
 PARTIAL: reconciliation incomplete; the reply of the write was lost and a text pool cannot be settled; check with read before retrying

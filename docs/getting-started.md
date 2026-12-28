@@ -218,10 +218,10 @@ the process as soon as the handler returns, so a lock may stay held in SAP.
 
 ### Runner trace
 
-To see where the time of a runner cycle goes, set `ABAPREACH_RUNNER_TRACE=1` (since 0.18.4). A CLI
-command that creates a temporary runner class (DDIC objects, `TRAN` operations, `read TEXT`,
-`run PROG`, `run SNIPPET`, `transport-log`) then prints, on stderr, one summary line and one step
-line for each distinct request of every runner cycle:
+Set `ABAPREACH_RUNNER_TRACE=1` to see the time spent in each runner cycle (since 0.18.4). A CLI
+command that uses a temporary class prints one summary line and a step line for each distinct
+request of every cycle on stderr. An [RFC read of `TEXT` or a DDIC object](#ddic-objects-and-transaction-codes)
+uses a class only if it falls back to one. The trace format is:
 
 ```text
 RUNNER_TRACE: name=<class> backend=<adt-http|rfc-sadt> post=<sadt|http> end=<end> cycle_ms=<n> opens=<n> open_ms=<n> closes=<n> close_ms=<n> requests=<n> failed=<n> non2xx=<n> request_ms=<n> pauses=<n> pause_ms=<n>
@@ -372,8 +372,9 @@ field, so remove the key before you use that binary.
 The guard lives in the configuration only; nothing on the SAP system turns it on. Set it on a
 quality system.
 
-With `write: off`, the command line refuses the following commands before it opens a connection,
-prints `STOP: <command> is refused for <conn> (policy write: off)`, and exits 2:
+With `write: off`, the command line refuses the following commands with
+`STOP: <command> is refused for <conn> (policy write: off)` and exit 2. It stops before opening
+a connection unless it first tries a read without a class:
 
 - `deploy` and `deploy --simulate`, except `deploy --simulate MSAG`.
 - `create` without `--simulate`, and `create --simulate` for `DTEL`, `DOMA`, `TABL`, `TTYP`,
@@ -382,7 +383,8 @@ prints `STOP: <command> is refused for <conn> (policy write: off)`, and exits 2:
 - `activate` without `--simulate`.
 - `transport-log`.
 - `export --runner` and `drift --runner`.
-- `read` of `DTEL`, `DOMA`, `TABL`, `TTYP`, `TEXT` and extension types.
+- `read` of extension types, and [reads of `DTEL`, `DOMA`, `TABL`, `TTYP` and `TEXT`](#ddic-objects-and-transaction-codes)
+  when they need a temporary class.
 - `run PROG` and `run SNIPPET`, also with `--simulate`.
 
 The command line still allows these commands with `write: off`:
@@ -393,8 +395,9 @@ The command line still allows these commands with `write: off`:
 - `delete --simulate` without `--remains`, but only for rows of `PROG`, `FUGR`, `FUNC`, `CLAS`,
   `INTF` or `TR`. Rows of `DTEL`, `DOMA`, `TABL`, `TTYP`, `TRAN`, `TEXT` or an extension type are
   refused.
-- Reads of every other type, including `read TRAN`, which reads through data preview. If the
-  preview is refused, the read stops instead of using a temporary class.
+- Reads of other types, including `TRAN` by data preview, and [RFC reads of `DTEL`, `DOMA`,
+  `TABL`, `TTYP` and `TEXT`](#ddic-objects-and-transaction-codes). None can fall back to a class
+  with `write: off`.
 - `export` and `drift` without `--runner`, which write nothing in SAP.
 - [`call`](#call-a-function-module) in every form: `--describe` and `--simulate` do not ask; every
   real call asks on the terminal. Without a terminal it stops with exit 2 before any request.
@@ -1926,10 +1929,11 @@ abapreach create TRAN ZEXAMPLE --prog ZEXAMPLE_REPORT --text 'Example transactio
 abapreach delete --simulate TRAN:ZEXAMPLE --plan delete.plan --conn A4H_001
 ```
 
-Every operation on these types uses a runner, except a `read TRAN` that the data preview answers.
-The runner is a temporary helper class ABAPReach creates in SAP in `$TMP` to run one step, then
-removes. The system must allow repository changes and the user needs developer authorization for
-that class. `read TRAN` reads the transaction through the data preview (tables `TSTC`, `TSTCT` and
+Deploy, create, delete and their simulations use a runner: a temporary helper class ABAPReach
+creates in SAP in `$TMP`, runs and removes. The system must allow repository changes and the user
+needs developer authorization for that class. Reads can use the class or run without it.
+
+`read TRAN` reads the transaction through the data preview (tables `TSTC`, `TSTCT` and
 `TADIR`) and creates the class only when the preview is refused, with
 `NOTE: read TRAN by data preview failed (<reason>); using the temporary class`. A read by preview
 creates no class and prints no `RUNNER:` line. It takes the text in the language of `lang` (the
@@ -1938,37 +1942,104 @@ transaction has texts in other languages, stderr gets
 `W: no text in language <lang>; the transaction has texts in: <list>`. Simulate, create and delete
 still use the temporary class.
 
-`read --no-write` (CLI only) refuses a read that would create an object in SAP. A `read` of `DTEL`,
-`DOMA`, `TABL`, `TTYP` or `TEXT` stops before connecting with exit 2:
-`STOP: read <TYPE> needs a temporary class in $TMP, which --no-write refuses`. Extension types are
-refused too. `read TRAN` still reads by data preview and stops with that message only when the
-preview is refused, after the `NOTE:` line. Reads of `PROG`, `FUNC`, `CLAS`, `INTF` and `MSAG` are
-not affected.
+### Reading without a temporary class
+
+For `DTEL`, `DOMA`, `TABL`, `TTYP` and `TEXT`, `read` tries the RFC reader first when the connection
+has an `rfc` block, unless you specify `--backend adt`. This includes `--backend rfc` and RFC-only
+connections. `abap_read_source` has no backend argument and tries the reader on every connection
+with an `rfc` block.
+
+The reader works only on SAP release 758 and returns the active definition. On other releases,
+including 7.40 and 7.50, the reader falls back to the class unless a guard blocks it. For `DTEL`,
+the object's master language must match the connection's `lang`. A successful RFC read prints the
+hash and skips the class and repository preflight. There is no `RUNNER:` line. The package preview
+adds a `package` line; if that preview fails, the read still succeeds with a `W:` line.
+
+If the reader is unavailable, ABAPReach prints
+`NOTE: read <TYPE> over RFC is not available (<reason>); using the temporary class`. Reasons include
+an unavailable RFC library, a connection failure during RFC logon, an unsupported release, a
+missing or refused function module, no active definition, or a value the reader cannot write. A refused RFC logon instead gives
+`ERROR: <error>` (exit 1 on the CLI), with no class. Without a write guard, an unavailable reader
+falls back to the class on the backend the command selects. A missing object still ends `NOT_FOUND`
+if the class can check it.
+
+Write guards allow the RFC reader but stop the fallback after the `NOTE:`:
+
+| Guard | Result when the read needs a class |
+| :--- | :--- |
+| CLI `--no-write` | `STOP: read <TYPE> needs a temporary class in $TMP, which --no-write refuses` (exit 2) |
+| `write: off` | `STOP: read <TYPE> is refused for <conn> (policy write: off)` (exit 2 on the CLI); takes precedence over `--no-write` |
+| MCP `mcp_write: off` | `STOP: reading <TYPE> needs a temporary class; mcp_write is off for <conn>`; takes precedence over `write: off` |
+
+With one of these guards, a missing object that makes the RFC reader unavailable gives `NOTE:`
+and `STOP:`, not `NOT_FOUND`. Without an `rfc` block, or with `--backend adt`, the command goes
+straight to the class route. In that case a guard stops it before connecting, with no `NOTE:`.
+Extension types also stop before connecting under `--no-write` or `write: off`. `read TRAN` still
+tries data preview under `--no-write` and stops only if the preview is refused, after its `NOTE:`.
+`--no-write` does not affect reads of `PROG`, `FUNC`, `CLAS`, `INTF` or `MSAG`.
 
 `TRAN` has no deploy; use `create` and `delete`. The `DDIC` conversion rules, the footprint and the
 authorizations are in [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran). The path each
 type takes on the 7.50 and 7.40 systems is in
 [Behavior differences: Access path comparison](behavior-differences.md#access-path-comparison-0160-rc6).
 
-Since 0.18.4, `read` also takes `TEXT`, the active text pool of a program, a class or a function
-group (text symbols, selection texts and list headings). It reads in the logon language and
-writes the pool as XML rows to the output file, then prints their hash, as for a DDIC object:
+### Read a text pool
+
+`read TEXT` writes the active text pool of a program, class or function group as XML and prints
+its hash. A pool contains text symbols, selection texts and list headings. The RFC reader uses
+`lang`; a class-based read uses the [language of its backend](#languages-and-read-back-after-a-write).
 
 ```sh
 abapreach read TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --conn A4H_001
 abapreach read TEXT ZCL_DEMO ./ZCL_DEMO_TEXT.xml --owner CLAS --conn A4H_001
 ```
 
-ABAPReach looks for a program, a class and a function group of that name. If more than one exists,
-`read` stops with `TEXT <NAME> names more than one owner: <list>; give --owner`. `--owner PROG`,
-`CLAS` or `FUGR` picks one; the flag applies only to `read TEXT`, `deploy TEXT --simulate`,
-`deploy TEXT`, `create TEXT` and `delete TEXT`. For other types, the CLI gives
-`STOP: --owner applies only to TEXT`. If no such object exists, `read TEXT` gives `NOT_FOUND`.
-An existing object whose text pool is empty is not an error. The runner rules above apply to this
-read. The MCP tools `abap_read_source`, `abap_simulate`, `abap_deploy`, `abap_create_simulate` and
-`abap_create` take [`TEXT`](mcp.md#text-pool-text), while the MCP delete tools refuse it.
-See [Deploy a text pool](#deploy-a-text-pool),
-[Create a text pool](#create-a-text-pool) and [Delete a text pool](#delete-a-text-pool).
+Before trying the RFC reader, ABAPReach uses data preview to find the program that holds the pool.
+Without a backend pin it uses ADT HTTP if configured and retries over RFC if ADT HTTP cannot be
+reached before sending the request. A refused logon, a lost reply or another failed lookup ends the
+read without a class. No matching object, multiple owners, a refused preview or an inactive version
+of the pool makes the reader unavailable and follows the fallback rules above.
+
+If the read reaches the class, a missing owner gives `NOT_FOUND` and an ambiguous name gives
+`TEXT <NAME> names more than one owner: <list>; give --owner`. If a guard blocks the fallback,
+ABAPReach prints the reason in the `NOTE:` and stops instead. Use `--owner PROG`, `CLAS` or `FUGR`
+to pick one owner. The flag applies only to `read TEXT`, `deploy TEXT --simulate`, `deploy TEXT`,
+`create TEXT` and `delete TEXT`. For other types, the CLI gives `STOP: --owner applies only to TEXT`.
+An existing owner with no rows in the selected language can return a successful read with `<TPOOL/>`.
+See [TEXT in MCP](mcp.md#text-pool-text) for the tools that accept it.
+
+### Languages and read-back after a write
+
+The RFC reader uses the connection's `lang`, including for `TEXT`. It reads `DTEL` in the master
+language, which must match `lang`. The class uses `lang` over RFC SADT and the SAP user's default
+language over ADT HTTP, which sends no `sap-language`. This applies both to class reads and to deploy.
+
+If the default language differs from `lang`, always pass the read hash as `--base` on the CLI or
+`base` in MCP when deploying DDIC XML or a text pool. Without it, deploy takes the current live
+hash as the base and can write texts into the other language. In particular, a `TEXT` file read in
+`lang` can replace the whole default-language pool when deployed over ADT HTTP. If ADT HTTP deploy
+refuses the RFC read hash, read again with the CLI's `--backend adt` and use that file and hash.
+MCP reads have no backend argument.
+
+To check a write, use the backend that actually ran it: `read --backend rfc` after an RFC write
+(no flag is needed on an RFC-only entry), or `read --backend adt` after an ADT HTTP write. When
+languages differ, a read that tries RFC after an ADT HTTP write can show an unchanged or empty pool
+while the written pool exists, or still show rows after the default-language pool was deleted.
+
+- CLI `deploy`, `create` and their simulations print `backend: rfc` or `backend: adt`, even when
+  the reply is lost. RFC is used when pinned, on an RFC-only entry, or when the command reports
+  `NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT` or
+  `NOTE: ADT HTTP is stateless on this release; the RFC path is used`.
+- CLI `delete` has no backend flag or `backend:` line for these types. It uses RFC on an RFC-only
+  entry or if the delete itself prints `NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT`
+  (also the message for stateless ADT HTTP on delete). Otherwise it runs over ADT HTTP.
+- An MCP write uses the backend of its simulation, pinned by the plan token. The write does not
+  print a fallback note. `abap_deploy` and `abap_create` print `backend:`; for `abap_delete`, use
+  the fallback note from `abap_delete_simulate` or check whether the entry is RFC-only. MCP delete
+  does not accept `TEXT`. When an entry has RFC and the languages differ, `abap_read_source` cannot
+  confirm an ADT HTTP write; use the CLI with `--backend adt`.
+
+### Temporary class creation retry
 
 Starting with ABAPReach 0.18.2, if runner creation over RFC fails with
 `protocol error: RfcInvoke: An exception has occurred that was not caught. (RFC code 3)`,
@@ -1993,9 +2064,14 @@ abapreach deploy TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --simulate --ba
 abapreach deploy TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --base HASH_FROM_READ --tr DEVK900001 --conn A4H_001
 ```
 
+Read the pool on the backend you plan to deploy over. If you deploy over ADT HTTP and the SAP
+user's default language differs from `lang`, use `read TEXT` with `--backend adt` to get the file
+and hash for that language. Always pass the read hash as `--base` when the languages differ;
+without it, deploy can replace the whole pool in the other language.
+
 Edit `ZEXAMPLE_REPORT_TEXT.xml`: change, add or remove `TEXTPOOL` rows. Keep the `abapGit` envelope
-and the eight leading blanks in a selection text. Use the `HASH` from `read TEXT` as
-`HASH_FROM_READ`. The simulation prints the hash of the same live rows as `live hash`.
+and the eight leading blanks in a selection text. Use the hash from `read TEXT` as `HASH_FROM_READ`.
+The simulation prints the hash of the same live rows as `live hash`.
 
 The `abapGit` envelope wraps `asx:abap`, with one `TEXTPOOL` element per row inside `TPOOL`.
 The row fields are `ID`, `KEY`, `ENTRY` and `LENGTH`. SAP looks up `<NAME>` as for `read TEXT`;
@@ -2114,13 +2190,14 @@ The write warns on stderr, for example `W: runner POST failed: post-send outcome
 ABAPReach retires the class as for any uncertain run, without a reconciliation notice.
 
 Before retrying, run `read TEXT <NAME> <NEW_FILE>` with the same connection and owner, if specified.
-Choose a new path: `read TEXT` refuses an existing file with
+Use `--backend rfc` or `--backend adt` to match the deploy's `backend:` line. An RFC-only entry
+needs no flag. Choose a new path: `read TEXT` refuses an existing file with
 `<path> already exists; use --force to overwrite`. Using `--force` on the deployed file would
 overwrite your edits. Compare the new file with the deployed file. If another write is needed,
 edit either file and use the hash from the recovery read as the new `--base`.
 
-As with `read TEXT`, both runs need a system that allows repository changes and developer access
-for the class. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran) and
+Both deploy runs need a system that allows repository changes and developer access for the class.
+See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran) and
 [Text pool deploy](deploy-safety.md#text-pool-deploy).
 
 ### Create a text pool
@@ -2225,14 +2302,15 @@ W: runner POST failed: post-send outcome uncertain: HTTP timeout after request s
 ```
 
 SAP may still be running the create after a lost reply. Wait for it to finish, then run
-`read TEXT <NAME> <NEW_FILE>` with the same connection, owner and logon language. Use a new path
-as in [Deploy a text pool](#deploy-a-text-pool) and compare the rows with the input file. Another
+`read TEXT <NAME> <NEW_FILE>` with the same connection and owner. Match the create's `backend:`
+line with `--backend rfc` or `--backend adt`; an RFC-only entry needs no flag. Use a new path as in
+[Deploy a text pool](#deploy-a-text-pool) and compare the rows with the input file. Another
 user may have created the pool. If the rows match, use `deploy TEXT` for further changes. If no
 pool exists, the create did not take effect and you can retry. A hard kill can leave a class that
 `abapreach doctor` may list; see [Leftover reports](deploy-safety.md#leftover-reports).
 
-`create TEXT` runs once through the temporary class and follows the runner rules above, like
-`read TEXT` and `deploy TEXT`. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran).
+`create TEXT` runs once through the temporary class, under the same class rules as `deploy TEXT`.
+See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran).
 
 ### Delete a text pool
 
@@ -2333,8 +2411,11 @@ For a lost reply, `<reason>` can be `post-send outcome uncertain: reply lost`, w
 `W: runner POST failed: post-send outcome uncertain: reply lost`. HTTP 500 adds no such warning.
 
 Wait for the run to end in SAP. Run `read TEXT <NAME> <NEW_FILE>` with a new path and the same
-connection, owner and logon language. A file with no rows means the pool is gone, though another
-user may have removed it. If rows remain, run `--simulate` again and delete from the new plan.
+connection and owner. Use `--backend rfc` if the delete printed
+`NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT`; on an RFC-only
+entry no flag is needed. Otherwise use `--backend adt`. A file with no rows on that backend means
+the pool in the language used for the delete is gone, though another user may have removed it.
+If rows remain, run `--simulate` again and delete from the new plan.
 
 Each `TEXT` row runs once through the temporary class, under the runner rules above. In a batch,
 the pool runs before its owner and `--owner` applies to every `TEXT` row. The MCP delete tools still
@@ -2345,7 +2426,7 @@ refuse `TEXT`. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran
 concurrent simulations. The file errors are `plan file cannot be written: <path>: <error>` and
 `plan file cannot be read: <path>: <error>` (also for a parse error). The CLI checks the arguments
 and hash, not the plan's age. After a crash or kill during simulation, simulate again: the file
-may be old or incomplete. After a sent write, read the pool first. A kill can leave a class that
+may be old or incomplete. After a sent write, read the pool on the write backend as above. A kill can leave a class that
 `abapreach doctor` may list; see [Leftover reports](deploy-safety.md#leftover-reports).
 ADT HTTP times out after 60 seconds per request. After sending, a timeout leaves the run uncertain.
 

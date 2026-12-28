@@ -28,7 +28,7 @@ release (0.12.0, 0.13.0, ...); 1.0.0 follows when every feature below is release
 | 0.18.4 | `versions` lists the version history of a `PROG`, `FUNC`, `CLAS` or `INTF`; `read TEXT` reads a text pool; a CLI `deploy` of a DDIC object and a CLI `delete` batch of two or more DDIC or `TRAN` rows use one temporary runner class; `delete` reports `HALF_DELETED` after an OK delete and for an interface; the runner retries a disturbed write or activation up to three times, except after a retried runner creation; a `systemId` that is not upper case stops configuration loading (released) |
 | 0.19.0 | `TEXT` deploy, create and delete (CLI; MCP read, deploy and create); reading an old version and its diff (`read --version`, `--diff`; CLI); `abapreach check <dir>` checks the syntax of the ABAP files under a directory (#21); [`create TR` on the CLI](getting-started.md#create-a-transport-request) (#23; command and docs complete); a connection ID prefix per server (#29); `read` of namespaced classes (#37); [remove the remains of a half-deleted class](deploy-safety.md#remove-the-remains-of-a-half-deleted-class) (#38; CLI and MCP done) (released) |
 | 0.19.1 | `check` reads `.abap` files without an abapGit name, checks function modules and include programs under their main program or function group, and takes `--map` (#55); `delete --remains` also handles half-deleted programs and inactive-only class-pool includes (#38, #45) (released) |
-| 0.20.0 | Message classes (`MSAG`): read, deploy and where-used; `call FUNC` and `abap_call`; ABAP Test Cockpit checks with `atc` and `abap_atc` |
+| 0.20.0 | Message classes (`MSAG`): read, deploy and where-used; `call FUNC` and `abap_call`; ABAP Test Cockpit checks with `atc` and `abap_atc`; [RFC reads of `DTEL`, `DOMA`, `TABL`, `TTYP` and `TEXT`](getting-started.md#ddic-objects-and-transaction-codes) without a temporary class on SAP 758 when available |
 | later | The remaining features below, one milestone at a time |
 
 Platforms come before new features, so every feature after 0.12.0 is built and tested on
@@ -121,14 +121,14 @@ lifecycle (inactive, activate, ATC, ABAP Unit). DDIC and `TRAN` shipped in 0.16.
 | :--- | :--- | :--- |
 | Data elements (`DTEL`), domains (`DOMA`), transparent tables and structures (`TABL`), table types (`TTYP`): read, simulate, deploy, create, delete | `rfc-read`, `rfc-deploy` DDIC commands | classrun on 7.50 and 7.40 |
 | Transaction codes (`TRAN`) for report programs: read, create, delete (no deploy) | `rfc-read`, `rfc-deploy` transaction commands | classrun on 7.50 and 7.40 |
-| MCP: the DDIC and `TRAN` types; `read` of these types takes the write slot; DDIC and `TEXT` reads are refused under `mcp_write = off`, and a `TRAN` read works by data preview there and stops only if the preview is refused | MCP server (0.14.0) | stdio |
+| MCP: DDIC and `TRAN` types. These reads take the write slot; `mcp_write: off` allows [reads that do not need a temporary class](mcp.md#ddic-and-tran-types). | MCP server (0.14.0) | stdio |
 
 DDIC changes are decided like SAP activation: a change that needs SE14 conversion is refused,
 and a table that holds data is not deleted. The file size limit is 256 KiB.
 
-Each of these runs a temporary class in `$TMP`, except a `TRAN` read that the data preview answers.
-Every other operation needs a modifiable system and developer authorization. Setup and limits: [Getting started: DDIC objects and transaction codes](getting-started.md#ddic-objects-and-transaction-codes),
-[Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran), and [MCP server](mcp.md#ddic-and-tran-types).
+Writes and simulations still use a temporary class in `$TMP` and need a modifiable system and
+developer authorization. See [read routes](getting-started.md#ddic-objects-and-transaction-codes),
+[temporary class requirements](deploy-safety.md#ddic-and-tran) and [MCP policies](mcp.md#ddic-and-tran-types).
 
 Not in 0.16.0: messages (`MSAG`), text pools (`TEXT`), CDS (`DDLS`), enhancements (`ENHO`), restore
 of an old version (`rfc-deploy restore`), and the lifecycle (inactive, activate, ATC, ABAP Unit).
@@ -227,7 +227,7 @@ The limit under parallel load on the 7.40 system is in the [changelog](../CHANGE
 | Feature | Reference command | Path |
 | :--- | :--- | :--- |
 | Version history of a `PROG`, `FUNC`, `CLAS` or `INTF` (`versions`) | `rfc-read versions` | ADT |
-| Text pool read of a program, class or function group (`read TEXT`) | `rfc-deploy read TEXT` | classrun (temporary runner class) |
+| Text pool read of a program, class or function group (`read TEXT`) | `rfc-deploy read TEXT` | classrun in 0.18.4; see [current read routes](getting-started.md#ddic-objects-and-transaction-codes) |
 | One temporary runner class for a CLI `deploy` of a DDIC object and for a CLI `delete` batch of two or more DDIC or `TRAN` rows | new | classrun |
 | `runner_leftovers` in the data of an MCP call that leaves temporary runner classes | MCP server (0.14.0) | stdio |
 | `ABAPREACH_RUNNER_TRACE=1` prints, for each runner cycle, a summary of the times and counts of requests, session opens, session closes and retry pauses, and one line per distinct request (method and path); an MCP server started with the variable adds the lines to the notes of a tool result | new | classrun (temporary runner class) |

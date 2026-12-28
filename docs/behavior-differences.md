@@ -208,13 +208,11 @@ names `rfc-read versions` as the reference command, and `rfc-read version` for r
 This repository does not describe the output of those commands, so this entry states what
 ABAPReach prints and makes no field-by-field comparison.
 
-### 17. Text pool commands use a temporary class (0.18.4, 0.19.0)
+### 17. Text pool reads and writes
 
-`read TEXT <NAME> <OUT>` reads the active text pool of a program, a class or a function group in the
-logon language through a temporary runner class in `$TMP`, so it needs developer authorization
-for that class and follows the runner rules of the DDIC types. It writes the rows as XML to the
-output file and prints their hash. If more than one object has the name, `--owner PROG|CLAS|FUGR`
-picks one. In 0.19.0, `abap_read_source`, `abap_simulate`, `abap_deploy`, `abap_create_simulate`
+`read TEXT <NAME> <OUT>` writes the active text pool of a program, class or function group as XML
+and prints its hash. It can [read over RFC without a class](getting-started.md#ddic-objects-and-transaction-codes).
+If more than one object has the name, `--owner PROG|CLAS|FUGR` picks one. In 0.19.0, `abap_read_source`, `abap_simulate`, `abap_deploy`, `abap_create_simulate`
 and `abap_create` take [`TEXT`](mcp.md#text-pool-text); the MCP delete tools do not.
 In 0.19.0, `deploy TEXT <NAME> <FILE>` writes the file as the pool in the logon language.
 `create TEXT <NAME> <FILE>` writes the first pool and refuses an owner with one in that language.
@@ -225,10 +223,9 @@ Use a separate `--simulate` to see the diff before deploying. The roadmap names
 reference command for the write or the output of the reference command for the read, so this entry
 states what ABAPReach does and makes no field-by-field comparison.
 
-Deploy and create take the same routes as `read TEXT`, with no fallback from ADT HTTP to RFC once
-the first run is sent. Both backends use the same text pool steps, and offline tests cover the same
-simulation and write cases on both. Live timing and any differences between ADT HTTP, RFC-GUI and
-RFC-SDK are for the release checks.
+Deploy and create use a temporary class on either backend, with no fallback from ADT HTTP to RFC
+once the first run is sent. Use the [backend that ran the write](getting-started.md#languages-and-read-back-after-a-write)
+when reading back the pool.
 
 ### 18. `check <dir>` has a time limit over ADT HTTP only (0.19.0)
 
@@ -383,27 +380,25 @@ by validation: `--remote`, `--base` and `--force` on any create. For the DDIC ki
 
 ## DDIC and TRAN differences (0.16.0)
 
-Data elements, domains, tables, table types and transaction codes run through a temporary class
-(classrun); a `TRAN` read uses the data preview first. The lettered entries are the intentional
-differences from the reference behavior that the 0.16.0 contract settled. Operations and their footprint are in
-[Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran).
+Data elements, domains, tables, table types and transaction codes use a temporary class for
+writes and simulations. [Eligible RFC reads and `TRAN` data previews](getting-started.md#ddic-objects-and-transaction-codes)
+can skip the class. The entries below compare ABAPReach with the reference commands.
 
-- **a. Temporary class.** Read, simulate, deploy, create and delete each create, run and delete a
-  temporary class in `$TMP`, except a `TRAN` read that the data preview answers: it creates no
-  class and prints no `RUNNER:` line. Every other such result carries a `RUNNER:` line. The CLI
-  runs both runs of a deploy, and the rows of a delete batch with two or more such rows, in one
-  class (see [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran)). The reference reads
-  through one function module and touches no repository object.
+- **a. Temporary class.** A class run creates, runs and removes a class in `$TMP` and reports it
+  with a `RUNNER:` line. Reads that succeed without a class print no `RUNNER:` line. The CLI shares
+  a class across both deploy runs or across a delete batch of two or more DDIC or `TRAN` rows.
+  See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran). The reference reads through
+  one function module and touches no repository object.
 - **b. Two runs for deploy.** Run 1 prints the diff and the live hash before any write; run 2 writes
   with `--base`. The reference makes one function-module call.
 - **c. Where-used token.** A `WHERE-USED` line prints `(transparent)` for a transparent table. The
   reference prints a localized token.
 - **d. `--text` that differs from the XML.** A DDIC `create` whose `--text` differs from the description
   in the XML stops with exit 2 before any connection. The reference ignores the text.
-- **e. Preflight.** A `read` of a DDIC object, a simulate of a DDIC or `TRAN` object, and a `TRAN`
-  read that falls back to the temporary class stop with exit 2 on a system that refuses repository
-  changes (see [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran)). A `TRAN` read that
-  the data preview answers creates no class and runs there; the reference `read` runs there too.
+- **e. Preflight.** Reads and simulations that need a class stop with exit 2 if the system refuses
+  repository changes. See [Deploy safety: DDIC and TRAN](deploy-safety.md#ddic-and-tran). Reads
+  that succeed without a class skip the repository preflight; the reference `read` also runs
+  where repository changes are refused.
 - **f. Leftover runner class.** When the temporary class cannot be removed, the result carries the
   token `RUNNER_LEFTOVER` and exits 1. The text prints both delete commands if the class still
   exists, if cleanup could not check the class or its directory entry, or if only the directory
@@ -415,7 +410,7 @@ differences from the reference behavior that the 0.16.0 contract settled. Operat
   shared by one CLI command prints its report as soon as the command closes the class. The `I:`
   line that named the class was printed before the create request. The `W:` notes and the `STOP:`
   line of the command are held until the result is printed, so the report comes before them.
-- **g. Access paths.** ADT HTTP is `UNSUPPORTED` on the 7.40 system for these types: the temporary class
+- **g. Access paths.** ADT HTTP class runs are `UNSUPPORTED` on the tested 7.40 system: the temporary class
   needs a stateful session, and that system keeps none (`ADT HTTP session is stateless on this release;
   the temporary runner class needs a stateful session (use the RFC path)`). The RFC backend posts the
   classrun over `SADT_REST_RFC_ENDPOINT` on both systems.
@@ -427,17 +422,15 @@ differences from the reference behavior that the 0.16.0 contract settled. Operat
     observed on SAP_BASIS 758. SAP's `RS_DD_DELETE_OBJ` leaves those rows in place. ABAPReach
     calls that function and does not remove the rows separately.
   - `TRAN` has no `PARITY` line.
-  - `read` of a DDIC object is refused under `mcp_write = off`; a `TRAN` read works by data preview
-    there, still takes the write slot, and stops only if the preview is refused (see
-    [MCP server](mcp.md#ddic-and-tran-types)).
-  - `readOnlyHint` of `abap_read_source` is `false`, because it creates a temporary class for these
-    types, or for a `TRAN` read when its data preview is refused.
+  - Under `mcp_write: off`, these reads can run without a class but cannot fall back to one.
+    They take the write slot on either route; see [MCP server](mcp.md#ddic-and-tran-types).
+  - `abap_read_source` keeps `readOnlyHint: false` because some reads can create a temporary class.
 
 Entries that are not in the list above, decided by the maintainers:
 
 - **i.** The XML travels in the payload of the temporary class. ABAPReach passes it as payload, not as a function module parameter.
 - **ii.** Warnings (`W:`) go to stderr, as in every command since 0.11.0. Stdout carries only the result.
-- **iii.** A `read` whose live object is not active, or whose hash does not match, exits 1 (the operation
+- **iii.** A class-based `read` whose live object is not active, or whose hash does not match, exits 1 (the operation
   failed after a connection). The reference exits 2, which is a stop before anything ran.
 - **Simulate `CONVERSION` line.** The line carries one more field, `daction=`, the database action from the
   `DD_DECIDE` result for the table; an `MDF` whose `daction` is `ALT` is treated as `ALT`. Example:
@@ -1190,11 +1183,16 @@ first differing component with the file value and the active value.
 
 ## DDIC `read`
 
-`read DTEL|DOMA|TABL|TTYP <NAME> <OUT>` runs one temporary class in `$TMP` (the repository
-preflight first, the class removed at the end) and writes the XML of the active definition. The
-reference tool calls one function module and touches no repository object. Further differences:
+`read DTEL|DOMA|TABL|TTYP <NAME> <OUT>` writes the XML of the active definition. See
+[DDIC objects and transaction codes](getting-started.md#ddic-objects-and-transaction-codes) for when
+it can read over RFC without a class. ABAPReach refuses `--lines` on either route (exit 2); the
+reference has no such option.
 
-- **Status exits.** A run that ends `NOT_FOUND` or `REJECTED` is exit 1 and writes no file. reference
+A class-based read runs the repository preflight, runs one temporary class in `$TMP` and removes
+it at the end of a completed run. The reference tool calls one function module and touches no
+repository object. These differences apply to the class-based read:
+
+- **Status exits.** A run that ends `NOT_FOUND` or `REJECTED` exits 1 and writes no file. The reference
   stops with exit 2. A client hash that differs from the hash the run reported is exit 1 with no
   file (reference: exit 2).
 - **Confirmation from a new session.** The definition must have a row in the definition table and in
@@ -1202,11 +1200,9 @@ reference tool calls one function module and touches no repository object. Furth
   preview that cannot be read is a `W:` note and does not stop the read.
 - **Uncertain reply.** A lost, cut, or broken reply is exit 1 with no file and no reconciliation
   (a read changes nothing in SAP); the read is not resent.
-- **`--lines`.** reference has no such option; here it is refused for these types (exit 2).
 - **Control characters.** A row of the XML with a control character other than a tab is refused,
   because the write side refuses it, so such a file could not be deployed again.
-- **A failed XML transformation** (for example `TABL TSTCT` on one system) is `REJECTED` with the
-  error text. It was reported as `NOT_FOUND` before.
+- **A failed XML transformation** is `REJECTED` with the error text.
 
 ## Observed parity notes
 
