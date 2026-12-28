@@ -613,7 +613,7 @@ fn hold_run_guard(
 
     send()
 }
-fn merge_note(note: &mut Option<String>, extra: Option<String>) {
+pub(crate) fn merge_note(note: &mut Option<String>, extra: Option<String>) {
     let Some(extra) = extra else { return };
     if let Some(existing) = note {
         existing.push('\n');

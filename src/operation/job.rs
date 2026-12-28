@@ -9,7 +9,7 @@ use crate::backend::BackendKind;
 use crate::cli::{ObjectKind, RunKind};
 use crate::config::{Connection, scrub};
 use crate::hash::{local_source_lines, source_hash};
-use crate::operation::call::{escape_prompt, finish_call};
+use crate::operation::call::{escape_prompt, finish_call, merge_note};
 use crate::operation::locks::printable;
 use crate::operation::run::{RUN_UNKNOWN, Stop, WAIT_TEXT, check_client, column, get, preview};
 use crate::operation::run_plan::{
@@ -211,7 +211,8 @@ fn report_facts(
 /// Runs the preconditions of a `job submit`. `--simulate` reads the facts, reads the selection
 /// screen with `--param` and writes a plan file with a path; without `--simulate` the plan and the
 /// facts are checked and the job is sent. A connection with policy `write: off` asks on the
-/// terminal before it sends, and a yes sends nothing yet.
+/// terminal before it sends; after a yes the plan and the facts are read again and the job is
+/// sent.
 #[allow(clippy::too_many_arguments)]
 pub fn submit_cli(
     connection: &Connection,
@@ -372,7 +373,7 @@ fn send_submit(
         }
         None => None,
     };
-    let (hash, note) = match submit_facts(connection, step, factories) {
+    let (hash, mut note) = match submit_facts(connection, step, factories) {
         Ok(facts) => facts,
         Err(exit) => return exit,
     };
@@ -399,15 +400,45 @@ fn send_submit(
             );
         }
 
-        return with_note(
-            stop(format!(
-                "job submit on {} cannot send after a yes yet; nothing was sent",
-                connection.id
-            )),
-            note,
-        );
+        let reloaded = match plan {
+            Some(path) => {
+                let loaded = match JobPlan::load(path) {
+                    Ok(loaded) => loaded,
+                    Err(message) => return with_note(stop(printable(&message)), note),
+                };
+                if let Some(message) = loaded.argument_mismatch(&expected) {
+                    return with_note(stop(printable(&message)), note);
+                }
+                Some(loaded)
+            }
+            None => None,
+        };
+        let (live_hash, second_note) = match submit_facts(connection, step, factories) {
+            Ok(facts) => facts,
+            Err(exit) => return with_note(exit, note),
+        };
+        merge_note(&mut note, second_note);
+        if live_hash != hash {
+            return with_note(stop(printable(&plan_changed_text("source hash"))), note);
+        }
+        if let Some(loaded) = &reloaded
+            && let Some(message) = loaded.source_mismatch(&live_hash)
+        {
+            return with_note(stop(printable(&message)), note);
+        }
+
+        return send_job(connection, step, factories, note);
     }
 
+    send_job(connection, step, factories, note)
+}
+
+fn send_job(
+    connection: &Connection,
+    step: &JobStep,
+    factories: &mut dyn Factories,
+    note: Option<String>,
+) -> Exit {
     let mut api = match factories.function_api(connection) {
         Ok(api) => api,
         Err(error) => return with_note(plain_error_exit(&error.to_string()), note),

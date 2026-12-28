@@ -708,6 +708,10 @@ pub enum Command {
 #[derive(Debug, Subcommand)]
 pub enum JobCommand {
     /// Submits a report as a background job and starts it
+    #[command(
+        after_help = "On a connection with write: off the submit asks before it sends and needs a \
+                      terminal. --simulate does not ask."
+    )]
     Submit {
         kind: crate::operation::job::Kind,
         name: String,

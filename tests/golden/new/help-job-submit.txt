@@ -15,3 +15,5 @@ Options:
       --plan <PLAN>         The plan file: --simulate writes it, the submit reads it; needed when policy run is plan
       --conn <CONN>         
   -h, --help                Print help
+
+On a connection with write: off the submit asks before it sends and needs a terminal. --simulate does not ask.

@@ -55,6 +55,8 @@ const ARGUMENTS_SHA: &str = "2c9eaec1a91727e6b7302a2c29955e7af0170ef9db75beed143
 const SECRET_REJECTED: &str = "REJECTED: payload contains a configured secret";
 const INTERRUPTED: &str = "I: interrupted; the call had finished before the reply was read";
 const CLOSE_NOTE: &str = "W: session close failed: protocol error: gone";
+const CLOSE_FIRST: &str = "W: session close failed: protocol error: first";
+const CLOSE_SECOND: &str = "W: session close failed: protocol error: second";
 const DONE: &str = "W: the job, its spool request and the XMI log entry stay in SAP";
 const SEARCH: &str = concat!(
     r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core">"#,
@@ -345,6 +347,7 @@ struct Fake {
     rfc_sessions: Vec<Rc<RefCell<ScriptedTransport>>>,
     open_failure: Option<TransportError>,
     close_failure: Option<TransportError>,
+    close_failures: VecDeque<TransportError>,
     function_failure: Option<TransportError>,
     cancel: CancelFlag,
 }
@@ -383,6 +386,7 @@ impl Fake {
             rfc_sessions: Vec::new(),
             open_failure: None,
             close_failure: None,
+            close_failures: VecDeque::new(),
             function_failure: None,
             cancel,
         }
@@ -402,10 +406,15 @@ impl Factories for Fake {
         let replies = self.rfc_replies.pop_front().expect("unexpected RFC open");
         let script = Rc::new(RefCell::new(ScriptedTransport::replies(replies)));
         self.rfc_sessions.push(Rc::clone(&script));
+        let close_failure = if self.close_failures.is_empty() {
+            self.close_failure.clone()
+        } else {
+            self.close_failures.pop_front()
+        };
 
         Ok(Box::new(Shared {
             session: script,
-            close_failure: self.close_failure.clone(),
+            close_failure,
         }))
     }
 
@@ -440,6 +449,7 @@ struct FakeConfirmer {
     interactive: bool,
     answer: bool,
     prompts: RefCell<Vec<String>>,
+    action: Option<Box<dyn Fn()>>,
 }
 
 impl FakeConfirmer {
@@ -448,7 +458,14 @@ impl FakeConfirmer {
             interactive,
             answer,
             prompts: RefCell::new(Vec::new()),
+            action: None,
         }
+    }
+
+    fn with_action(mut self, action: impl Fn() + 'static) -> Self {
+        self.action = Some(Box::new(action));
+
+        self
     }
 
     fn prompts(&self) -> Vec<String> {
@@ -463,6 +480,9 @@ impl Confirmer for FakeConfirmer {
 
     fn confirm(&self, prompt: &str) -> bool {
         self.prompts.borrow_mut().push(prompt.to_owned());
+        if let Some(action) = &self.action {
+            action();
+        }
 
         self.answer
     }
@@ -1412,32 +1432,241 @@ fn the_screen_and_the_source_are_checked_before_the_job_question() {
 }
 
 #[test]
-fn a_yes_to_the_job_question_sends_nothing_yet() {
-    let api = FakeApi::with_call(Ok(None), screen_result(&[("P_A", "P")]));
+fn a_yes_reads_the_plan_and_the_facts_again_and_submits_the_job_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let good = save_job_plan(
+        &directory,
+        "good.json",
+        &job_plan("WRITEPLAN_100", &[("P_A", "1")]),
+    );
+    let first_api = FakeApi::with_call(Ok(None), screen_result(&[("P_A", "P")]));
+    let second_api = FakeApi::with_call(
+        Ok(None),
+        sequence(vec![
+            screen_result(&[("P_A", "P")]),
+            pass_reply(),
+            job_open_reply(),
+            job_add_step_reply(true),
+            pass_reply(),
+            pass_reply(),
+            pass_reply(),
+        ]),
+    );
+    let facts = || vec![client("C"), reply(SOURCE.to_owned()), trdir(Some("1"))];
+    let mut fake = Fake::with_sessions(
+        vec![facts(), facts()],
+        vec![first_api.clone(), second_api.clone()],
+    );
+    fake.close_failures = VecDeque::from([
+        TransportError::Protocol("first".to_owned()),
+        TransportError::Protocol("second".to_owned()),
+    ]);
     let confirmer = FakeConfirmer::new(true, true);
-    let (exit, fake) = run_write_off_job(
-        "WRITEOFF_100",
-        &["--param", "p_a=1"],
-        Some(api.clone()),
+    let exit = run_args_with_confirmer(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--param",
+            "p_a=1",
+            "--plan",
+            good.to_str().unwrap(),
+            "--conn",
+            "WRITEPLAN_100",
+        ],
+        &mut fake,
         &confirmer,
-        true,
-        None,
     );
 
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "SUBMITTED job ZTEST 12345678");
+    assert_eq!(
+        exit.stderr,
+        format!("{DONE}\nW: temporary variant TMPVAR1 stays in SAP\n{CLOSE_FIRST}\n{CLOSE_SECOND}")
+    );
+    assert!(
+        only_prompt(&confirmer).contains(&format!("Source hash: {SOURCE_HASH}")),
+        "{SOURCE_HASH}"
+    );
+    assert_eq!(fake.counts, [0, 2, 1, 2]);
+    assert_eq!(fake.rfc_sessions.len(), 2);
+    for session in &fake.rfc_sessions {
+        assert_eq!(session.borrow().closes, 1);
+    }
+    let first = first_api.0.borrow();
+    assert_eq!(first.calls, 1);
+    assert_eq!(first.sent[0].function, "RS_SELECTIONS_DESCRIPTION_RFC");
+    drop(first);
+    let second = second_api.0.borrow();
+    let functions: Vec<&str> = second
+        .sent
+        .iter()
+        .map(|call| call.function.as_str())
+        .collect();
+    assert_eq!(
+        functions,
+        [
+            "RS_SELECTIONS_DESCRIPTION_RFC",
+            "BAPI_XMI_LOGON",
+            "BAPI_XBP_JOB_OPEN",
+            "BAPI_XBP_JOB_ADD_ABAP_STEP",
+            "BAPI_XBP_JOB_CLOSE",
+            "BAPI_XBP_JOB_START_ASAP",
+            "BAPI_XMI_LOGOFF",
+        ]
+    );
+    assert_eq!(second.calls, 7);
+}
+
+#[test]
+fn a_change_after_the_yes_sends_no_job() {
+    let facts = || vec![client("C"), reply(SOURCE.to_owned()), trdir(Some("1"))];
+    let changed = "FUNCTION ztest.\n* changed\nENDFUNCTION.\n";
+
+    let mut fake = Fake::with_sessions(
+        vec![
+            facts(),
+            vec![client("C"), reply(changed.to_owned()), trdir(Some("1"))],
+        ],
+        Vec::new(),
+    );
+    fake.close_failures = VecDeque::from([
+        TransportError::Protocol("first".to_owned()),
+        TransportError::Protocol("second".to_owned()),
+    ]);
+    let confirmer = FakeConfirmer::new(true, true);
+    let exit = run_args_with_confirmer(
+        &["job", "submit", "PROG", "ZTEST", "--conn", "WRITEOFF_100"],
+        &mut fake,
+        &confirmer,
+    );
     assert_eq!(exit.code, 2, "{}", exit.stderr);
     assert_eq!(exit.stdout, "");
     assert_eq!(
         exit.stderr,
         format!(
-            "STOP: job submit on WRITEOFF_100 cannot send after a yes yet; nothing was sent\n\
-             {CLOSE_NOTE}"
+            "STOP: plan changed since simulate (source hash); simulate again\n\
+             {CLOSE_FIRST}\n{CLOSE_SECOND}"
         )
     );
-    only_prompt(&confirmer);
-    assert_eq!(fake.counts, [0, 1, 1, 1]);
-    let state = api.0.borrow();
-    assert_eq!(state.sent.len(), 1);
-    assert_eq!(state.sent[0].function, "RS_SELECTIONS_DESCRIPTION_RFC");
+    assert!(
+        only_prompt(&confirmer).contains(&format!("Source hash: {SOURCE_HASH}")),
+        "{SOURCE_HASH}"
+    );
+    assert_eq!(fake.counts, [0, 2, 1, 0]);
+
+    let directory = tempfile::tempdir().unwrap();
+    let good = save_job_plan(&directory, "good.json", &job_plan("WRITEPLAN_100", &[]));
+    let action_path = good.clone();
+    let confirmer = FakeConfirmer::new(true, true).with_action(move || {
+        JobPlan {
+            jobname: "OTHER".to_owned(),
+            ..job_plan("WRITEPLAN_100", &[])
+        }
+        .save(&action_path)
+        .unwrap();
+    });
+    let mut fake = Fake::with_sessions(vec![facts()], Vec::new());
+    fake.close_failures = VecDeque::from([
+        TransportError::Protocol("first".to_owned()),
+        TransportError::Protocol("second".to_owned()),
+    ]);
+    let exit = run_args_with_confirmer(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--plan",
+            good.to_str().unwrap(),
+            "--conn",
+            "WRITEPLAN_100",
+        ],
+        &mut fake,
+        &confirmer,
+    );
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!("STOP: plan does not match the arguments (jobname); simulate again\n{CLOSE_FIRST}")
+    );
+    assert!(
+        only_prompt(&confirmer).contains(&format!("Source hash: {SOURCE_HASH}")),
+        "{SOURCE_HASH}"
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 0]);
+
+    let directory = tempfile::tempdir().unwrap();
+    let good = save_job_plan(&directory, "good.json", &job_plan("WRITEPLAN_100", &[]));
+    let zeroed = JobPlan {
+        hash: "0".repeat(64),
+        ..job_plan("WRITEPLAN_100", &[])
+    };
+    let action_path = good.clone();
+    let confirmer = FakeConfirmer::new(true, true).with_action(move || {
+        zeroed.save(&action_path).unwrap();
+    });
+    let mut fake = Fake::with_sessions(vec![facts(), facts()], Vec::new());
+    fake.close_failures = VecDeque::from([
+        TransportError::Protocol("first".to_owned()),
+        TransportError::Protocol("second".to_owned()),
+    ]);
+    let exit = run_args_with_confirmer(
+        &[
+            "job",
+            "submit",
+            "PROG",
+            "ZTEST",
+            "--plan",
+            good.to_str().unwrap(),
+            "--conn",
+            "WRITEPLAN_100",
+        ],
+        &mut fake,
+        &confirmer,
+    );
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!(
+            "STOP: plan changed since simulate (source hash); simulate again\n\
+             {CLOSE_FIRST}\n{CLOSE_SECOND}"
+        )
+    );
+    assert!(
+        only_prompt(&confirmer).contains(&format!("Source hash: {SOURCE_HASH}")),
+        "{SOURCE_HASH}"
+    );
+    assert_eq!(fake.counts, [0, 2, 1, 0]);
+
+    let mut fake = Fake::with_sessions(vec![facts(), vec![client("P")]], Vec::new());
+    fake.close_failures = VecDeque::from([
+        TransportError::Protocol("first".to_owned()),
+        TransportError::Protocol("second".to_owned()),
+    ]);
+    let confirmer = FakeConfirmer::new(true, true);
+    let exit = run_args_with_confirmer(
+        &["job", "submit", "PROG", "ZTEST", "--conn", "WRITEOFF_100"],
+        &mut fake,
+        &confirmer,
+    );
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!(
+            "REJECTED: client 100 is productive (T000 CCCATEGORY P); nothing was sent\n\
+             {CLOSE_SECOND}\n{CLOSE_FIRST}"
+        )
+    );
+    assert!(
+        only_prompt(&confirmer).contains(&format!("Source hash: {SOURCE_HASH}")),
+        "{SOURCE_HASH}"
+    );
+    assert_eq!(fake.counts, [0, 2, 1, 0]);
 }
 
 #[test]
