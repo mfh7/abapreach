@@ -47,7 +47,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// File name, arguments, and whether the text is on stdout (help, version) or stderr (a STOP).
-const COMMANDS: [(&str, &[&str], bool); 37] = [
+const COMMANDS: [(&str, &[&str], bool); 38] = [
     ("help-top.txt", &["--help"], true),
     ("help-read.txt", &["read", "--help"], true),
     ("help-deploy.txt", &["deploy", "--help"], true),
@@ -73,6 +73,7 @@ const COMMANDS: [(&str, &[&str], bool); 37] = [
     ("help-job-submit.txt", &["job", "submit", "--help"], true),
     ("help-job-status.txt", &["job", "status", "--help"], true),
     ("help-job-log.txt", &["job", "log", "--help"], true),
+    ("help-job-spool.txt", &["job", "spool", "--help"], true),
     ("help-mcp.txt", &["mcp", "--help"], true),
     ("help-doctor.txt", &["doctor", "--help"], true),
     ("help-ping.txt", &["ping", "--help"], true),

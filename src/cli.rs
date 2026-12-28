@@ -761,6 +761,31 @@ pub enum JobCommand {
         #[arg(long)]
         conn: String,
     },
+
+    /// Prints the list output of one step of a background job of the logon user
+    Spool {
+        jobname: String,
+        jobcount: String,
+
+        /// The step of the job (1 to 2147483647)
+        #[arg(
+            long,
+            default_value_t = 1,
+            value_parser = clap::value_parser!(u32).range(1..=2147483647)
+        )]
+        step: u32,
+
+        /// Writes the lines to FILE instead of stdout
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+
+        /// Replaces an existing file of --out; no effect without --out
+        #[arg(long)]
+        force: bool,
+
+        #[arg(long)]
+        conn: String,
+    },
 }
 
 /// What `run` executes.

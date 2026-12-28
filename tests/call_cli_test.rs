@@ -227,6 +227,80 @@ fn job_add_step_reply(params: bool) -> CallReply {
     typed_outputs(outputs)
 }
 
+fn job_head_reply(owner: &str) -> CallReply {
+    typed_outputs(vec![
+        (
+            "JOB_HEAD".to_owned(),
+            TypedValue::Structure(vec![text("SDLUNAME", owner)]),
+        ),
+        ok_return(),
+    ])
+}
+
+fn spool_reply(lines: &[&str]) -> CallReply {
+    let rows = lines.iter().map(|line| vec![text("LINE", line)]).collect();
+    typed_outputs(vec![
+        ("SPOOL_LIST_PLAIN".to_owned(), TypedValue::Table(rows)),
+        ok_return(),
+    ])
+}
+
+fn spool_error_reply(kind: &str, id: &str, number: &str, message: &str) -> CallReply {
+    typed_outputs(vec![(
+        "RETURN".to_owned(),
+        TypedValue::Structure(vec![
+            text("TYPE", kind),
+            text("ID", id),
+            text("NUMBER", number),
+            text("MESSAGE", message),
+        ]),
+    )])
+}
+
+fn spool_setup(spool: CallReply) -> (FakeApi, Fake) {
+    let api = FakeApi::with_call(
+        Ok(None),
+        sequence(vec![
+            pass_reply(),
+            job_head_reply("USER"),
+            spool,
+            pass_reply(),
+        ]),
+    );
+    let fake = Fake::new(Some(vec![client("C")]), Some(api.clone()));
+    (api, fake)
+}
+
+fn run_spool(args: &[&str], fake: &mut Fake) -> Exit {
+    let mut all = vec!["job", "spool", "ZJOB", "12345678"];
+    all.extend_from_slice(args);
+    all.extend_from_slice(&["--conn", "DEV_100"]);
+    run_args(&all, fake)
+}
+
+fn sent_functions(api: &FakeApi) -> String {
+    api.0
+        .borrow()
+        .sent
+        .iter()
+        .map(|call| call.function.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn call_texts(call: &TypedCall) -> Vec<(&str, &str)> {
+    call.inputs
+        .iter()
+        .map(|(name, value)| {
+            let text = match value {
+                TypedValue::Text(text) => text.as_str(),
+                _ => "",
+            };
+            (name.as_str(), text)
+        })
+        .collect()
+}
+
 fn job_plan(conn: &str, params: &[(&str, &str)]) -> JobPlan {
     JobPlan {
         version: 1,
@@ -959,6 +1033,193 @@ fn job_reads_are_refused_with_run_off_or_on_a_productive_client() {
         );
         assert_eq!(fake.counts, [0, 1, 1, 1], "{action}");
     }
+}
+
+#[test]
+fn job_spool_reads_the_step_with_plain_x_and_prints_each_line() {
+    let (api, mut fake) = spool_setup(spool_reply(&["Report title", "", "a\tb"]));
+    let exit = run_spool(&[], &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "Report title\n\na?b");
+    assert_eq!(exit.stderr, "");
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert_eq!(
+        sent_functions(&api),
+        "BAPI_XMI_LOGON,BAPI_XBP_JOB_DEFINITION_GET,BAPI_XBP_JOB_SPOOLLIST_READ_20,BAPI_XMI_LOGOFF"
+    );
+    let state = api.0.borrow();
+    let call = &state.sent[2];
+    assert_eq!(
+        call_texts(call),
+        [
+            ("JOBNAME", "ZJOB"),
+            ("JOBCOUNT", "12345678"),
+            ("EXTERNAL_USER_NAME", "USER"),
+            ("STEP_NUMBER", "1"),
+            ("PLAIN", "X"),
+        ]
+    );
+    assert_eq!(call.outputs.join(","), "SPOOL_LIST_PLAIN,RETURN");
+    drop(state);
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.txt");
+    let path_text = path.to_string_lossy().into_owned();
+    let (api, mut fake) = spool_setup(spool_reply(&[]));
+    let exit = run_spool(&["--step", "2", "--out", &path_text], &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "NO SPOOL");
+    assert_eq!(exit.stderr, "");
+    assert!(!path.exists());
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    let state = api.0.borrow();
+    assert_eq!(call_texts(&state.sent[2])[3], ("STEP_NUMBER", "2"));
+    drop(state);
+
+    let mut fake = Fake::new(None, None);
+    let exit = run_spool(&["--step", "0"], &mut fake);
+    assert_eq!((exit.code, exit.stdout.as_str()), (2, ""));
+    assert_eq!(fake.counts, [0, 0, 0, 0]);
+}
+
+#[test]
+fn job_spool_writes_every_line_to_the_out_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.txt");
+    fs::write(&path, "old").unwrap();
+    let line = "a".repeat(1024);
+    let lines: Vec<&str> = (0..1025).map(|_| line.as_str()).collect();
+    let (_api, mut fake) = spool_setup(spool_reply(&lines));
+    let path_text = path.to_string_lossy().into_owned();
+    let exit = run_spool(&["--out", &path_text, "--force"], &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(
+        exit.stdout,
+        format!("SPOOL 1025 lines -> {}", path.display())
+    );
+    assert_eq!(exit.stderr, "");
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    let written = fs::read(&path).unwrap();
+    assert_eq!(written.len(), 1_050_625);
+    assert_eq!(written.last(), Some(&b'\n'));
+
+    let missing = directory.path().join("missing").join("spool.txt");
+    let missing_text = missing.to_string_lossy().into_owned();
+    let (api, mut fake) = spool_setup(spool_reply(&["line"]));
+    let exit = run_spool(&["--out", &missing_text], &mut fake);
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert!(
+        exit.stderr
+            .starts_with(&format!("ERROR: cannot write {}: ", missing.display()))
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert_eq!(
+        sent_functions(&api).split(',').next_back(),
+        Some("BAPI_XMI_LOGOFF")
+    );
+    assert!(!missing.exists());
+
+    let kept = directory.path().join("kept.txt");
+    fs::write(&kept, "keep").unwrap();
+    let kept_text = kept.to_string_lossy().into_owned();
+    let mut fake = Fake::new(None, None);
+    let exit = run_spool(&["--out", &kept_text], &mut fake);
+
+    assert_eq!((exit.code, exit.stdout.as_str()), (2, ""));
+    assert_eq!(
+        exit.stderr,
+        format!(
+            "STOP: {} already exists; use --force to overwrite",
+            kept.display()
+        )
+    );
+    assert_eq!(fake.counts, [0, 0, 0, 0]);
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "keep");
+}
+
+#[test]
+fn a_spool_over_the_limit_or_with_a_secret_prints_no_text() {
+    let line = "a".repeat(MAX_OUTPUT_BYTES);
+    let (_api, mut fake) = spool_setup(spool_reply(&[line.as_str()]));
+    let exit = run_spool(&[], &mut fake);
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stdout, line);
+    assert_eq!(exit.stderr, "");
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+
+    let over = "a".repeat(MAX_OUTPUT_BYTES + 1);
+    let (_api, mut fake) = spool_setup(spool_reply(&[over.as_str()]));
+    let exit = run_spool(&[], &mut fake);
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!(
+            "ERROR: the spool is {} bytes, over the limit of {MAX_OUTPUT_BYTES} bytes; use --out <FILE>",
+            MAX_OUTPUT_BYTES + 1
+        )
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.txt");
+    let path_text = path.to_string_lossy().into_owned();
+    for args in [vec![], vec!["--out", path_text.as_str()]] {
+        let (_api, mut fake) = spool_setup(spool_reply(&["x secret-pw y"]));
+        let exit = run_spool(&args, &mut fake);
+        assert_eq!(exit.code, 1, "{args:?}");
+        assert_eq!(exit.stdout, "", "{args:?}");
+        assert_eq!(exit.stderr, SECRET_REJECTED, "{args:?}");
+        assert_eq!(fake.counts, [0, 1, 1, 1], "{args:?}");
+        assert!(!path.exists(), "{args:?}");
+    }
+}
+
+#[test]
+fn a_refused_or_incomplete_spool_reply_prints_its_own_text() {
+    let (api, mut fake) = spool_setup(spool_error_reply("E", "XM", "001", "no spool"));
+    let exit = run_spool(&[], &mut fake);
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(exit.stderr, "REJECTED: job ZJOB 12345678: XM 001 no spool");
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert_eq!(
+        sent_functions(&api).split(',').next_back(),
+        Some("BAPI_XMI_LOGOFF")
+    );
+
+    let (_api, mut fake) = spool_setup(pass_reply());
+    let exit = run_spool(&[], &mut fake);
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "ERROR: BAPI_XBP_JOB_SPOOLLIST_READ_20: no SPOOL_LIST_PLAIN"
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+
+    let api = FakeApi::with_call(
+        Ok(None),
+        sequence(vec![pass_reply(), job_head_reply("OTHER"), pass_reply()]),
+    );
+    let mut fake = Fake::new(Some(vec![client("C")]), Some(api.clone()));
+    let exit = run_spool(&[], &mut fake);
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "REJECTED: job ZJOB 12345678 was not scheduled by USER"
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert_eq!(
+        sent_functions(&api),
+        "BAPI_XMI_LOGON,BAPI_XBP_JOB_DEFINITION_GET,BAPI_XMI_LOGOFF"
+    );
 }
 
 fn save_job_plan(directory: &tempfile::TempDir, file: &str, plan: &JobPlan) -> std::path::PathBuf {

@@ -1,0 +1,14 @@
+Prints the list output of one step of a background job of the logon user
+
+Usage: abapreach job spool [OPTIONS] --conn <CONN> <JOBNAME> <JOBCOUNT>
+
+Arguments:
+  <JOBNAME>   
+  <JOBCOUNT>  
+
+Options:
+      --step <STEP>  The step of the job (1 to 2147483647) [default: 1]
+      --out <FILE>   Writes the lines to FILE instead of stdout
+      --force        Replaces an existing file of --out; no effect without --out
+      --conn <CONN>  
+  -h, --help         Print help

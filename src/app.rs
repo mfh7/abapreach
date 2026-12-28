@@ -955,7 +955,8 @@ fn connection_id(command: &Command) -> Option<&str> {
         Command::Job { action } => match action {
             JobCommand::Submit { conn, .. }
             | JobCommand::Status { conn, .. }
-            | JobCommand::Log { conn, .. } => Some(conn),
+            | JobCommand::Log { conn, .. }
+            | JobCommand::Spool { conn, .. } => Some(conn),
         },
         Command::Mcp => None,
     }
@@ -2407,6 +2408,20 @@ fn execute(
             } => job::read_job(
                 connection,
                 job::JobRead::Log,
+                &jobname,
+                &jobcount,
+                factories,
+            ),
+            JobCommand::Spool {
+                jobname,
+                jobcount,
+                step,
+                out,
+                force,
+                ..
+            } => job::read_job(
+                connection,
+                job::JobRead::Spool { step, out, force },
                 &jobname,
                 &jobcount,
                 factories,

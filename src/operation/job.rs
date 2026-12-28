@@ -2,17 +2,20 @@
 //! the `JOBCOUNT` and leaves the XMI session open for the caller; a failed open sends
 //! `BAPI_XMI_LOGOFF` when the logon succeeded and no transport error happened. `submit` reads the
 //! selection screen when it has parameters, refuses an unknown name and takes each `KIND` from
-//! that read, then adds one ABAP step, closes the job and starts it as soon as possible. `status`
-//! and `log` check the owner by `BAPI_XBP_JOB_DEFINITION_GET`, then read the state by
-//! `BAPI_XBP_JOB_STATUS_GET` or the log by `BAPI_XBP_JOB_JOBLOG_READ`.
+//! that read, then adds one ABAP step, closes the job and starts it as soon as possible. `status`,
+//! `log` and `spool` check the owner by `BAPI_XBP_JOB_DEFINITION_GET`, then read the state by
+//! `BAPI_XBP_JOB_STATUS_GET`, the log by `BAPI_XBP_JOB_JOBLOG_READ` or the spool list of one step
+//! by `BAPI_XBP_JOB_SPOOLLIST_READ_20`.
 
 use crate::app::{Exit, Factories, append_note, end_session, stop};
 use crate::backend::BackendKind;
 use crate::cli::{ObjectKind, RunKind};
 use crate::config::{Connection, scrub};
 use crate::hash::{local_source_lines, source_hash};
+use crate::mcp_read::SECRET_REJECTED;
 use crate::operation::call::{escape_prompt, finish_call, merge_note};
 use crate::operation::locks::printable;
+use crate::operation::read_table::MAX_OUTPUT_BYTES;
 use crate::operation::run::{RUN_UNKNOWN, Stop, WAIT_TEXT, check_client, column, get, preview};
 use crate::operation::run_plan::{
     RawArgs, RunArgs, cli_gate_for, plan_changed_text, plan_mismatch_text,
@@ -23,7 +26,7 @@ use crate::transport::TransportError;
 use crate::transport::rfc::{FunctionApi, TypedCall, TypedValue};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const SELECTIONS: &str = "RS_SELECTIONS_DESCRIPTION_RFC";
 const FIELD_INFO: &str = "FIELD_INFO";
@@ -35,6 +38,8 @@ const JOB_START_ASAP: &str = "BAPI_XBP_JOB_START_ASAP";
 const JOB_DEFINITION_GET: &str = "BAPI_XBP_JOB_DEFINITION_GET";
 const JOB_STATUS_GET: &str = "BAPI_XBP_JOB_STATUS_GET";
 const JOB_JOBLOG_READ: &str = "BAPI_XBP_JOB_JOBLOG_READ";
+const JOB_SPOOLLIST_READ: &str = "BAPI_XBP_JOB_SPOOLLIST_READ_20";
+const SPOOL_LIST_PLAIN: &str = "SPOOL_LIST_PLAIN";
 const LOGOFF: &str = "BAPI_XMI_LOGOFF";
 const RETURN: &str = "RETURN";
 const XBP: &str = "XBP";
@@ -948,16 +953,146 @@ pub fn log(api: &mut dyn FunctionApi, user: &str, id: &JobId) -> Exit {
     finished(api, exit, None, true)
 }
 
-/// What `job` reads: the status or the log of a background job.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Prints or writes the spool list of one step of the job `id` of `user`. `user` must be the
+/// logon user of the same authenticated connection that `api` comes from; the function cannot
+/// check this because `FunctionApi` exposes no logon user.
+pub fn spool(
+    api: &mut dyn FunctionApi,
+    connection: &Connection,
+    user: &str,
+    id: &JobId,
+    step: u32,
+    out: Option<&Path>,
+) -> Exit {
+    if let Err(exit) = logon_or_exit(api, id) {
+        return exit;
+    }
+    if let Err(exit) = check_owner(api, user, id) {
+        return exit;
+    }
+    let mut inputs = job_inputs(user, id);
+    inputs.push(input("STEP_NUMBER", &step.to_string()));
+    inputs.push(input("PLAIN", "X"));
+    let call = TypedCall {
+        function: JOB_SPOOLLIST_READ.to_owned(),
+        inputs,
+        outputs: vec![SPOOL_LIST_PLAIN.to_owned(), RETURN.to_owned()],
+    };
+    let reply = match api.call_function_typed(&call) {
+        Ok(reply) => reply,
+        Err(error) => return plain_error_exit(&error.to_string()),
+    };
+    match returned(JOB_SPOOLLIST_READ, &reply.outputs) {
+        Reply::Pass => {}
+        Reply::Refused(why) => {
+            return finished(
+                api,
+                job_refused_exit(id, JOB_SPOOLLIST_READ, &why),
+                None,
+                true,
+            );
+        }
+        Reply::NoReturn => {
+            return finished(
+                api,
+                plain_error_exit(&format!("{JOB_SPOOLLIST_READ}: no RETURN")),
+                None,
+                true,
+            );
+        }
+    }
+    let Some(TypedValue::Table(rows)) = field(&reply.outputs, SPOOL_LIST_PLAIN) else {
+        return finished(
+            api,
+            plain_error_exit(&format!("{JOB_SPOOLLIST_READ}: no {SPOOL_LIST_PLAIN}")),
+            None,
+            true,
+        );
+    };
+    if rows.is_empty() {
+        return finished(
+            api,
+            Exit {
+                code: 0,
+                stdout: "NO SPOOL".to_owned(),
+                stderr: String::new(),
+            },
+            None,
+            true,
+        );
+    }
+    let raw_lines: Vec<&str> = rows
+        .iter()
+        .map(|row| field_text(row, "LINE").unwrap_or_default())
+        .collect();
+    if raw_lines.iter().any(|line| connection.holds_secret(line)) {
+        return finished(
+            api,
+            Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: SECRET_REJECTED.to_owned(),
+            },
+            None,
+            true,
+        );
+    }
+    let lines: Vec<String> = raw_lines.into_iter().map(printable).collect();
+    let exit = match out {
+        Some(path) => {
+            let content: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            match std::fs::write(path, content) {
+                Ok(()) => Exit {
+                    code: 0,
+                    stdout: format!("SPOOL {} lines -> {}", lines.len(), path.display()),
+                    stderr: String::new(),
+                },
+                Err(error) => Exit {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: format!("ERROR: cannot write {}: {error}", path.display()),
+                },
+            }
+        }
+        None => {
+            let text = lines.join("\n");
+            if text.len() > MAX_OUTPUT_BYTES {
+                Exit {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "ERROR: the spool is {} bytes, over the limit of {MAX_OUTPUT_BYTES} bytes; use --out <FILE>",
+                        text.len()
+                    ),
+                }
+            } else {
+                Exit {
+                    code: 0,
+                    stdout: text,
+                    stderr: String::new(),
+                }
+            }
+        }
+    };
+    finished(api, exit, None, true)
+}
+
+/// What `job` reads: the status, the log or the spool list of one step of a background job.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JobRead {
     Status,
     Log,
+    Spool {
+        step: u32,
+        out: Option<PathBuf>,
+        force: bool,
+    },
 }
 
-/// Runs the preconditions of `job status` and `job log`: the job identifier, the run policy, the
-/// RFC connection and the RFC library, then the client role on one RFC session and the read over
-/// one function layer as the logon user of the same authenticated connection.
+/// Runs the preconditions of `job status`, `job log` and `job spool`: the job identifier, the run
+/// policy, the RFC connection, the existing `--out` file check, the RFC library, then the client
+/// role on one RFC session and the read over one function layer as the logon user of the same
+/// authenticated connection.
 pub fn read_job(
     connection: &Connection,
     read: JobRead,
@@ -976,6 +1111,18 @@ pub fn read_job(
         return stop(format!(
             "job needs an RFC connection; connection {} has none",
             connection.id
+        ));
+    }
+    if let JobRead::Spool {
+        out: Some(path),
+        force: false,
+        ..
+    } = &read
+        && path.exists()
+    {
+        return stop(format!(
+            "{} already exists; use --force to overwrite",
+            path.display()
         ));
     }
     if let Err(reason) = factories.rfc_library(connection) {
@@ -999,6 +1146,14 @@ pub fn read_job(
     let exit = match read {
         JobRead::Status => status(&mut *api, &connection.user, &id),
         JobRead::Log => log(&mut *api, &connection.user, &id),
+        JobRead::Spool { step, out, .. } => spool(
+            &mut *api,
+            connection,
+            &connection.user,
+            &id,
+            step,
+            out.as_deref(),
+        ),
     };
     with_note(exit, note)
 }
