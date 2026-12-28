@@ -39,7 +39,8 @@ const READ_BACK: &str = "DELETE answered 2xx but the read back failed";
 pub(crate) const TRANSLATIONS_WARNING: &str =
     "W: translations of every message are deleted with the class";
 const WHERE_USED_CAVEAT: &str = "W: a class where-used may not list every message use";
-const NEEDS_RFC: &str = "ADT HTTP keeps no stateful session; delete needs --backend rfc";
+const NEEDS_RFC: &str =
+    "ADT HTTP keeps no stateful session; delete needs RFC: simulate the delete again";
 const NEEDS_NO_RFC: &str =
     "ADT HTTP keeps no stateful session; delete needs an RFC connection, none is configured";
 
@@ -481,48 +482,39 @@ impl DeleteBackend for MsagDelete<'_> {
             held.corrnr.is_empty(),
         ) {
             (true, true, true) => Route::Local,
-            (false, true, true) if tr.is_none() => {
-                self.pending_lines.push(REPORTED_LOCAL.to_owned());
-                Route::Local
-            }
             (true, ..) | (_, true, false) => {
                 let reason = format!(
                     "package {package} and the lock reply disagree whether the object is local"
                 );
                 return self.refuse(&mut *session, &uri, handle, reason);
             }
-            _ => {
-                let request = match choose_request(&held, tr) {
-                    Ok(Some(request)) => request,
-                    Ok(None) => {
-                        return self.refuse(
-                            &mut *session,
-                            &uri,
-                            handle,
-                            "the lock returned no transport request".to_owned(),
-                        );
-                    }
-                    Err(end) => {
-                        let exit = Exit {
-                            code: end.code,
-                            stdout: String::new(),
-                            stderr: end.stderr,
-                        };
-                        let reason = self
-                            .absorb_exit(&exit)
-                            .unwrap_or_else(|| "the message class operation failed".to_owned());
+            _ => match choose_request(&held, tr) {
+                Ok(Some(request)) => {
+                    if let Err(reason) =
+                        check_open_request(&mut *session, &request, &self.connection.user)
+                    {
                         return self.refuse(&mut *session, &uri, handle, reason);
                     }
-                };
-                if let Err(reason) =
-                    check_open_request(&mut *session, &request, &self.connection.user)
-                {
+                    self.reconcile_facts =
+                        Some((facts.backend, facts.master.clone(), Some(request.clone())));
+                    Route::Transportable(request)
+                }
+                Ok(None) => {
+                    self.pending_lines.push(REPORTED_LOCAL.to_owned());
+                    Route::Local
+                }
+                Err(end) => {
+                    let exit = Exit {
+                        code: end.code,
+                        stdout: String::new(),
+                        stderr: end.stderr,
+                    };
+                    let reason = self
+                        .absorb_exit(&exit)
+                        .unwrap_or_else(|| "the message class operation failed".to_owned());
                     return self.refuse(&mut *session, &uri, handle, reason);
                 }
-                self.reconcile_facts =
-                    Some((facts.backend, facts.master.clone(), Some(request.clone())));
-                Route::Transportable(request)
-            }
+            },
         };
         if cancel.is_set() {
             return self.refuse(&mut *session, &uri, handle, HELD.to_owned());

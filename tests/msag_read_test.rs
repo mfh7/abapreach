@@ -48,10 +48,11 @@ const NOTE_NEEDS_RFC: &str = "NOTE: ADT HTTP keeps no stateful session; deploy n
 const NOTE_NO_RFC: &str =
     "NOTE: ADT HTTP keeps no stateful session; deploy needs an RFC connection, none is configured";
 const NOTE_DELETE_NEEDS_RFC: &str =
-    "NOTE: ADT HTTP keeps no stateful session; delete needs --backend rfc";
+    "NOTE: ADT HTTP keeps no stateful session; delete needs RFC: simulate the delete again";
 const NOTE_DELETE_NO_RFC: &str =
     "NOTE: ADT HTTP keeps no stateful session; delete needs an RFC connection, none is configured";
-const DELETE_NEEDS_RFC: &str = "ADT HTTP keeps no stateful session; delete needs --backend rfc";
+const DELETE_NEEDS_RFC: &str =
+    "ADT HTTP keeps no stateful session; delete needs RFC: simulate the delete again";
 const DELETE_NEEDS_NO_RFC: &str =
     "ADT HTTP keeps no stateful session; delete needs an RFC connection, none is configured";
 const STOP_CHANGED: &str = "STOP: the message class, its translations or its long texts changed since the first read: nothing was written";
@@ -7673,6 +7674,65 @@ fn msag_delete_execute_checks_the_request_after_a_lost_delete_reply() {
 }
 
 #[test]
+fn msag_delete_execute_keeps_the_status_when_the_e071_session_fails() {
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    for close_fails in [false, true] {
+        let mut rig = make_rig("{}");
+        msag_delete_reads(&mut rig, &live, true);
+        let simulated = msag_delete_simulate(&mut rig, "ZMSG", None);
+        assert_eq!(simulated.results[0].status, DeleteStatus::SimulatedOk);
+        let plan = simulated.plan.expect("plan");
+        rig.fake.log.calls.borrow_mut().clear();
+        msag_delete_reads(&mut rig, &live, false);
+        transport_locked(
+            &mut rig,
+            &live,
+            lock_reply("h41", false, TR),
+            Some(open_request(TR, "D", "user")),
+            vec![Err(TransportError::PostSendUncertain("timeout".into()))],
+        );
+        local_back(&mut rig, Ok(Response::text(404, "")), false, None);
+        if close_fails {
+            rig.fake.adt.push_back(Ok(Box::new(Session {
+                replies: recording_steps(
+                    e070_rows(&[(TR, "")]),
+                    e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+                )
+                .into(),
+                log: rig.fake.log.clone(),
+                stateful: None,
+                cancel_on_dokil: None,
+                fail_close: true,
+                on_request: None,
+            })));
+        } else {
+            rig.fake
+                .adt
+                .push_back(Err(TransportError::PreSendConnectivity("no route".into())));
+        }
+        let report = msag_delete_execute(&mut rig, "ZMSG", None, &plan);
+        assert_eq!(report.results[0].status, DeleteStatus::DeletedReconciled);
+        assert_eq!(report.outcome.exit, 1);
+        let out = &report.outcome.stdout;
+        assert!(out.contains("DELETED (reconciled)"), "{out}");
+        let calls = logged(&rig);
+        assert_eq!(calls.iter().filter(|c| c.method == "DELETE").count(), 1);
+        if close_fails {
+            assert_eq!(out.matches("W: session close failed").count(), 1, "{out}");
+            assert!(!out.contains("not checked"), "{out}");
+        } else {
+            assert_eq!(
+                out.matches(&format!("W: request {TR} not checked ("))
+                    .count(),
+                1,
+                "{out}"
+            );
+            assert!(!out.contains("W: session close failed"), "{out}");
+        }
+    }
+}
+
+#[test]
 fn msag_delete_execute_reports_a_vanished_class_as_not_found() {
     let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
     let mut rig = make_rig("{}");
@@ -8132,6 +8192,44 @@ fn msag_delete_refuses_a_stateless_session_it_cannot_leave() {
     assert!(!out.contains("SIMULATED_OK"), "{out}");
     assert_eq!(rig.fake.log.adt.borrow().len(), 1);
     assert_eq!(rig.fake.log.calls.borrow().len(), 1);
+    no_lock_or_delete(&rig);
+}
+
+#[test]
+fn msag_delete_simulate_is_allowed_on_a_write_off_connection() {
+    let live = delete_class_reply("$TMP", "DEVUSER", "EN", &msg("001", "First"));
+    let policies = r#"{"mcp_write":"token","write":"off"}"#;
+
+    let mut rig = make_rig(policies);
+    msag_delete_reads(&mut rig, &live, true);
+    let plan = rig.dir.path().join("plan.json");
+    let plan_arg = plan.to_str().unwrap();
+    let simulate = rig.cli(&[
+        "delete",
+        "MSAG:zmsg",
+        "--simulate",
+        "--plan",
+        plan_arg,
+        "--conn",
+        "DEV_100",
+    ]);
+    assert_eq!(simulate.code, 0, "{}", simulate.stderr);
+    assert!(
+        simulate.stdout.contains("SIMULATED_OK"),
+        "{}",
+        simulate.stdout
+    );
+    no_lock_or_delete(&rig);
+
+    let mut rig = make_rig(policies);
+    msag_delete_reads(&mut rig, &live, true);
+    let result = rig.write(
+        "abap_delete_simulate",
+        json!({"conn": "DEV_100", "objects": ["MSAG:zmsg"]}),
+    );
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.structured["objects"][0]["status"], "SIMULATED_OK");
+    assert!(result.text.contains("SIMULATED_OK"), "{}", result.text);
     no_lock_or_delete(&rig);
 }
 
