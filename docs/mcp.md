@@ -417,17 +417,9 @@ returns them with their `hash`. [Deploy](getting-started.md#deploy-a-text-pool) 
 [RFC reader](getting-started.md#read-a-text-pool) if the entry has `rfc`. The MCP guards and the
 single in-flight slot work as for [DDIC reads](#ddic-and-tran-types).
 
-If the SAP user's default language differs from `lang`, always pass the read hash as `base` when
-deploying. Without it, an ADT HTTP deploy can replace the whole default-language pool with a file
-read in `lang`. If `base` is refused on ADT HTTP, run `read TEXT <NAME> <NEW_FILE> --backend adt`
-on the CLI to get the file and hash for that language.
-
 `abap_deploy` and `abap_create` run on the backend pinned by their simulation's token and identify
-it in the `backend:` line. The write does not print a fallback note. For read-back use the CLI's
-`--backend rfc` or `--backend adt` to match that line (no flag is needed on an RFC-only entry).
-When the languages differ, `abap_read_source` on an entry with RFC cannot confirm an ADT HTTP
-write: it can read the pool in `lang` instead. See
-[Languages and read-back after a write](getting-started.md#languages-and-read-back-after-a-write).
+it in the `backend:` line. The write does not print a fallback note. Reads and writes use the
+[connection's `lang`](getting-started.md#languages-and-read-back-after-a-write) on both backends.
 
 For deploy, pass `tr` only to `abap_deploy`. The `plan_token` binds the XML's SHA-256 and `owner`,
 not `tr`. Under `confirm`, the question names the owner and request before the second run writes.

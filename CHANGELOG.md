@@ -125,6 +125,15 @@ internal repository where that implementation was developed. See the
   [MCP server](docs/mcp.md#mcp_run).
 
 ### Changed
+- For DDIC, `TRAN` and `TEXT` operations that use a temporary class, ABAPReach now logs on over
+  ADT HTTP in the server entry's `lang` (default `EN`) instead of the SAP user's default language.
+  This applies to delete batches that use the class, `export --runner` and `drift --runner`.
+  Set `lang` to keep using the SAP user's default if it is not `EN`, or to choose another language.
+  If the SAP user's default differs from `lang`, ABAPReach can reject an older `--base` hash
+  (MCP `base`) or delete plan, even for a batch where only `TRAN` objects need the class. Read the
+  object again for a fresh hash or simulate the delete again. `create TR` and commands on source
+  kinds alone are unchanged.
+  See [Languages and read-back after a write](docs/getting-started.md#languages-and-read-back-after-a-write).
 - `read` and `abap_read_source` try the RFC reader first for `DTEL`, `DOMA`, `TABL`, `TTYP` and
   `TEXT` on connections with `rfc`, unless the CLI pins `--backend adt`. The reader returns active
   definitions only on SAP 758; `DTEL` also requires the master language to match `lang`. It prints
@@ -132,10 +141,8 @@ internal repository where that implementation was developed. See the
   A failed package preview warns without failing the read. An unavailable reader prints a `NOTE:`
   before using the class, or stops if `--no-write`, `write: off` or `mcp_write: off` blocks it.
   A refused RFC logon ends the read without fallback. MCP reads still take the single in-flight
-  slot and keep `readOnlyHint: false`. RFC reads use `lang`; the class over ADT HTTP uses the SAP
-  user's default language. If they differ, pass the read hash as `--base` (MCP `base`) so deploy
-  stops on a mismatch. Without it, deploy can write texts into the other language. If ADT HTTP
-  deploy refuses the hash, read again with the CLI's `--backend adt`. See [DDIC objects and transaction codes](docs/getting-started.md#ddic-objects-and-transaction-codes).
+  slot and keep `readOnlyHint: false`. The RFC reader and the class both use `lang`.
+  See [DDIC objects and transaction codes](docs/getting-started.md#ddic-objects-and-transaction-codes).
 - `check` checks an empty class include as the one comment line `*` and leaves the file on disk
   as it is. An empty main source still prints `UNCHECKED <file>: source file is empty`, and
   `deploy` still refuses an empty file. See

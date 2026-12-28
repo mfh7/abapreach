@@ -773,8 +773,7 @@ simulate with `--base`, review the diff, then deploy. After activation the file 
 active definition. The master language fields (`DTELMASTER`, `DOMMASTER`, `MASTERLANG`) do not fail
 that check when the file leaves them empty; SAP fills them, and the result carries the note
 `W: active definition differs from the file (SAP canonical); run read again before the next edit`.
-Read the object again on [the backend that wrote it](getting-started.md#languages-and-read-back-after-a-write)
-before the next edit, so the file holds the canonical form.
+Read the object again before the next edit, so the file holds the canonical form.
 
 <a name="text-pool-deploy"></a>
 

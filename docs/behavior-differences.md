@@ -224,8 +224,8 @@ reference command for the write or the output of the reference command for the r
 states what ABAPReach does and makes no field-by-field comparison.
 
 Deploy and create use a temporary class on either backend, with no fallback from ADT HTTP to RFC
-once the first run is sent. Use the [backend that ran the write](getting-started.md#languages-and-read-back-after-a-write)
-when reading back the pool.
+once the first run is sent. Both backends use the
+[connection's `lang`](getting-started.md#languages-and-read-back-after-a-write) for the pool.
 
 ### 18. `check <dir>` has a time limit over ADT HTTP only (0.19.0)
 

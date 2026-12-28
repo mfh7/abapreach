@@ -991,12 +991,10 @@ self-explanatory flags are not in it; `read MSAG` counts them. When the export w
 class, stderr has the warning
 `W: the files hold the master language only; translations, long texts and self-explanatory flags are not in them; read MSAG counts them`.
 
-DDIC texts and text pools are in the logon language. Over ADT HTTP no `sap-language` parameter is
-sent, so SAP uses the logon user's default language. Over RFC SADT the logon uses the connection's
-`lang`, which defaults to `EN`. When the export writes a DDIC object or a text pool, stderr has
-the warning `W: DDIC texts and text pools are in the logon language only`. Use the same backend
-for `export` and `drift`: the two paths can return different languages, and the files and their
-hashes then differ.
+Over ADT HTTP and RFC SADT, `export --runner` reads DDIC texts and text pools in the
+[connection's `lang`](#languages-and-read-back-after-a-write). When the export writes a DDIC
+object or a text pool, stderr has the warning
+`W: DDIC texts and text pools are in the logon language only`.
 
 Without `--backend`, the command uses ADT HTTP first when that path is configured and RFC SADT
 when ADT HTTP cannot connect; an RFC-only connection runs on RFC SADT. `--backend adt|rfc` pins
@@ -1690,15 +1688,16 @@ but nothing else is removed.
 
 **Release differences.**
 
-- **7.50.** The data preview refuses `SNAP` (`You cannot display SNAP with the standard tools`). Over
-  ADT HTTP, with an RFC backend configured and no `--backend` given, the command moves on to the RFC
-  paths (and so do the MCP tools `abap_dumps` and `abap_dump`). With `--backend adt`, or when no RFC
-  backend is configured, it stops with exit 2: `SAP does not show SNAP in the data preview of this
-  release; use --backend rfc to read it through RFC_READ_TABLE`. The RFC paths read `SNAP` through the
-  standard function module `RFC_READ_TABLE`, a field group at a time.
-  ABAPReach recognises the refusal by its English text, so the fallback needs an English logon
-  (the `lang` of the server entry, default `EN`). With another logon language the data preview
-  error is shown as it is.
+- **7.50.** The data preview refuses `SNAP`. ABAPReach recognises the refusal by its English
+  text (`You cannot display SNAP with the standard tools`). For `dump` and `dumps`, ADT HTTP logs
+  on in the SAP user's default language, while RFC uses the server entry's `lang` (default `EN`).
+  In another logon language, ABAPReach shows the preview error as SAP returned it. On the CLI,
+  use `--backend rfc` with `lang` set to `EN` if you get that error.
+  When ABAPReach recognises the refusal over ADT HTTP and RFC is configured, it tries RFC unless
+  you pinned `--backend adt`. The MCP tools `abap_dumps` and `abap_dump` also try RFC when configured.
+  With `--backend adt`, or when no RFC backend is configured, the CLI stops with exit 2:
+  `SAP does not show SNAP in the data preview of this release; use --backend rfc to read it through RFC_READ_TABLE`.
+  The RFC paths read `SNAP` through the standard function module `RFC_READ_TABLE`, a field group at a time.
 - **7.40 and 758.** The data preview reads `SNAP` directly.
 - **Dump content.** A dump is stored in the columns `FLIST` to `FLIST08` (eight columns of 200
   characters). ABAPReach reads all of them; the reference tooling reads `FLIST` to `FLIST05` only.
@@ -2061,8 +2060,8 @@ type takes on the 7.50 and 7.40 systems is in
 ### Read a text pool
 
 `read TEXT` writes the active text pool of a program, class or function group as XML and prints
-its hash. A pool contains text symbols, selection texts and list headings. The RFC reader uses
-`lang`; a class-based read uses the [language of its backend](#languages-and-read-back-after-a-write).
+its hash. A pool contains text symbols, selection texts and list headings. The RFC reader and
+class-based reads both use the [connection's `lang`](#languages-and-read-back-after-a-write).
 
 ```sh
 abapreach read TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --conn A4H_001
@@ -2085,21 +2084,16 @@ See [TEXT in MCP](mcp.md#text-pool-text) for the tools that accept it.
 
 ### Languages and read-back after a write
 
-The RFC reader uses the connection's `lang`, including for `TEXT`. It reads `DTEL` in the master
-language, which must match `lang`. The class uses `lang` over RFC SADT and the SAP user's default
-language over ADT HTTP, which sends no `sap-language`. This applies both to class reads and to deploy.
+Set `lang` in the server entry to choose the language (default `EN`). For `DTEL`, `DOMA`, `TABL`,
+`TTYP`, `TRAN` and `TEXT`, ABAPReach uses `lang` for reads through the temporary class and for
+`deploy`, `create` and `delete` where supported, including simulations. ABAPReach sends `lang`
+as `sap-language` over ADT HTTP and as the logon language over RFC SADT. The RFC reader also uses
+`lang` and can only read `DTEL` if its master language matches `lang`.
 
-If the default language differs from `lang`, always pass the read hash as `--base` on the CLI or
-`base` in MCP when deploying DDIC XML or a text pool. Without it, deploy takes the current live
-hash as the base and can write texts into the other language. In particular, a `TEXT` file read in
-`lang` can replace the whole default-language pool when deployed over ADT HTTP. If ADT HTTP deploy
-refuses the RFC read hash, read again with the CLI's `--backend adt` and use that file and hash.
-MCP reads have no backend argument.
-
-To check a write, use the backend that actually ran it: `read --backend rfc` after an RFC write
-(no flag is needed on an RFC-only entry), or `read --backend adt` after an ADT HTTP write. When
-languages differ, a read that tries RFC after an ADT HTTP write can show an unchanged or empty pool
-while the written pool exists, or still show rows after the default-language pool was deleted.
+After upgrading, if the SAP user's default language differs from `lang`, ABAPReach can reject a
+`--base` hash (MCP `base`) or delete plan from an earlier version, even for a delete batch where
+only `TRAN` objects need the class. Read the object again for a fresh hash or simulate the delete
+again for a new plan.
 
 - CLI `deploy`, `create` and their simulations print `backend: rfc` or `backend: adt`, even when
   the reply is lost. RFC is used when pinned, on an RFC-only entry, or when the command reports
@@ -2111,8 +2105,7 @@ while the written pool exists, or still show rows after the default-language poo
 - An MCP write uses the backend of its simulation, pinned by the plan token. The write does not
   print a fallback note. `abap_deploy` and `abap_create` print `backend:`; for `abap_delete`, use
   the fallback note from `abap_delete_simulate` or check whether the entry is RFC-only. MCP delete
-  does not accept `TEXT`. When an entry has RFC and the languages differ, `abap_read_source` cannot
-  confirm an ADT HTTP write; use the CLI with `--backend adt`.
+  does not accept `TEXT`.
 
 ### Temporary class creation retry
 
@@ -2139,14 +2132,9 @@ abapreach deploy TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --simulate --ba
 abapreach deploy TEXT ZEXAMPLE_REPORT ./ZEXAMPLE_REPORT_TEXT.xml --base HASH_FROM_READ --tr DEVK900001 --conn A4H_001
 ```
 
-Read the pool on the backend you plan to deploy over. If you deploy over ADT HTTP and the SAP
-user's default language differs from `lang`, use `read TEXT` with `--backend adt` to get the file
-and hash for that language. Always pass the read hash as `--base` when the languages differ;
-without it, deploy can replace the whole pool in the other language.
-
 Edit `ZEXAMPLE_REPORT_TEXT.xml`: change, add or remove `TEXTPOOL` rows. Keep the `abapGit` envelope
-and the eight leading blanks in a selection text. Use the hash from `read TEXT` as `HASH_FROM_READ`.
-The simulation prints the hash of the same live rows as `live hash`.
+and the eight leading blanks in a selection text. Pass the hash from `read TEXT` as `--base`
+(`HASH_FROM_READ` in the example). The simulation prints the hash of the same live rows as `live hash`.
 
 The `abapGit` envelope wraps `asx:abap`, with one `TEXTPOOL` element per row inside `TPOOL`.
 The row fields are `ID`, `KEY`, `ENTRY` and `LENGTH`. SAP looks up `<NAME>` as for `read TEXT`;
