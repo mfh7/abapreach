@@ -739,7 +739,7 @@ impl RemainsDelete<'_> {
     }
 }
 
-fn run_text(result: &RunResult) -> String {
+pub(crate) fn run_text(result: &RunResult) -> String {
     let stderr = result.outcome.stderr.trim();
     let stdout = result.outcome.stdout.trim();
     if !stderr.is_empty() {
