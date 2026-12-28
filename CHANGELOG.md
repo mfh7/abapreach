@@ -18,6 +18,10 @@ internal repository where that implementation was developed. See the
 ## [Unreleased]
 
 ### Added
+- `abapreach delete TR:<TRKORR>` deletes an empty, modifiable transport request owned by the
+  logon user. Simulate first to save a plan. After the delete, ABAPReach reads the request and
+  its tasks to check what is left. See
+  [Delete a transport request](docs/deploy-safety.md#delete-a-transport-request).
 - `abapreach locks [--name <NAME>]` lists the logon user's own SM12 entries in the logon client,
   over RFC only. `--name` keeps the entries whose lock argument contains the text, ignoring ASCII
   case. `NO LOCKS` and exit 0 when none match; a missing RFC connection or library is a `STOP`

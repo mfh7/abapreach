@@ -1310,8 +1310,10 @@ path; see [Deploy safety: Delete](deploy-safety.md#delete).
 To clean up a half-deleted class or program, simulate with `--remains` first. Use one kind
 (`CLAS` or `PROG`) per command, with up to 8 rows that pass the name and protected-object checks.
 Cleanup can remove inactive-only source in any package. It deletes a leftover object directory
-entry (`TADIR`) only in `$TMP` and only after the planned source cleanup succeeds. A class with
-just its directory entry is not supported. See
+entry (`TADIR`) only in `$TMP` and only after the planned source cleanup succeeds. It cannot
+remove a class that has only its directory entry left. It can also remove a complete program
+of type `SUBC` 1 in any package if it has no `TADIR` entry and no transaction code. No transport
+request records that removal. See
 [Remove leftover class or program data](deploy-safety.md#remove-leftover-class-or-program-data)
 for the checks and recovery steps.
 
@@ -1796,6 +1798,19 @@ and exits 2. The CLI checks for the missing option before sending any request, e
 `CREATE: REJECTED` and `CREATE: UNKNOWN` both exit 1. If the result is unknown or the command stops
 after sending the POST without printing a verdict, check SAP before rerunning. See
 [Deploy safety](deploy-safety.md#create-a-transport-request) for the recovery steps.
+
+## Delete a transport request
+
+To delete an empty transport request you own, simulate first. Use your request number and
+connection ID in both commands:
+
+```text
+abapreach delete TR:DEVK900001 --simulate --plan request.plan --conn DEV_100
+abapreach delete TR:DEVK900001 --plan request.plan --conn DEV_100
+```
+
+See [Deploy safety: Delete a transport request](deploy-safety.md#delete-a-transport-request)
+for the checks and what to do if the result is uncertain.
 
 ## Read a transport request log
 

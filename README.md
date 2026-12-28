@@ -81,16 +81,16 @@ What it covers today:
   program includes, function groups (create and delete only), function modules, classes
   with their local includes, interfaces, data elements, domains, tables and table types;
   create and delete transaction codes; read, deploy, create and delete text pools;
-  list version history, read and compare old versions, check a directory and create
-  transport requests.
+  list version history, read and compare old versions, check a directory, create
+  transport requests and [delete empty requests](docs/getting-started.md#delete-a-transport-request).
 - **Run and test.** List inactive objects, activate your own inactive `Z` and `Y`
   objects, run ABAP Unit, and run a class, a report or a code snippet.
 - **Explore with evidence.** Read table data, run read-only SQL with joins, search
   objects, list where an object is used, show short dumps, and ping the system.
-- **AI assistants.** The MCP server exposes the operations as tools, except `versions`,
-  `read --version`, `check`, `create TR`, `delete TEXT` and `doctor`, with writes off by
-  default and human confirmation where it matters. The read, simulate, deploy and create
-  tools take `TEXT`; the delete tools do not.
+- **AI assistants.** The MCP server offers tools with writes off by default and human
+  confirmation for deletes and code runs. It has no tool for `versions`, `read --version`,
+  `check`, `create TR`, `delete TR:`, `delete TEXT`, `doctor`, `status`, `fields`, `export`,
+  `drift` or `gate`. The read, simulate, deploy and create tools take `TEXT`.
 
 The 0.19.0 command line adds [`create TR`](docs/getting-started.md#create-a-transport-request)
 for SAP transport requests, `delete --remains` for leftover class-pool includes,
@@ -100,8 +100,7 @@ for SAP transport requests, `delete --remains` for leftover class-pool includes,
 files by their declarations or use `--map`, and `delete --remains` also handles
 [half-deleted programs](docs/deploy-safety.md#remove-the-remains-of-a-half-deleted-program).
 
-Every other feature of the earlier internal tool is scheduled for 1.0.0. Message
-classes come first, in 0.20.0; see the [roadmap](#roadmap).
+See the [roadmap](#roadmap) for changes in 0.20.0 and plans for 1.0.0.
 
 ## Quick start
 
@@ -188,7 +187,7 @@ runs over ADT HTTP only, and `locks` and `call`, which run over RFC only.
 | `export`, `drift` ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
 | `dumps`, `dump` ⁶, `ping` | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `doctor` | probes it | probes it | every configured path |
-| MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read --version`, `check`, `create TR`, `delete TEXT`, `doctor`, `status`, `fields`, `export`, `drift` |
+| MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read --version`, `check`, `create TR`, `delete TEXT`, `doctor`, `status`, `fields`, `export`, `drift`, `gate`, `delete TR:` |
 
 ¹ DDIC, `TRAN`, `TEXT` and `transport-log` operations use a runner: a temporary helper
 class ABAPReach creates in SAP in `$TMP` to run one step, then removes. `export --runner` and
@@ -414,7 +413,9 @@ group in the logon language (`TEXT`). `read --version` reads an old version, and
 compares it with the active source. `check <dir>` checks local `.abap` files without saving
 anything in SAP. `create TR` creates a transport request. `delete --remains` cleans up leftover
 class-pool includes. If a program is absent from the program directory (`TRDIR`), cleanup can
-remove inactive-only source, a `$TMP` object directory entry, or both. See the
+remove inactive-only source, a `$TMP` object directory entry, or both. In 0.20.0, it can also
+remove a complete program of type `SUBC` 1 in any package if it has no object directory entry
+(`TADIR`) and no transaction code. No transport request records that removal. See the
 [cleanup rules](docs/deploy-safety.md#remove-leftover-class-or-program-data).
 The MCP delete tools take `remains` for the same cleanup. The read, simulate, deploy and create
 tools take `TEXT`; the delete tools do not. `abap_ping` returns an error if the system ID it
@@ -423,10 +424,12 @@ receives differs from the configured one.
 In 0.20.0: own locks (`locks` and `abap_locks`), `status`, `transport-log` and
 `abap_transport_log`, `fields`, `--backend` on `read-table`, `sql`, `search` and `where-used`,
 `read --no-write`, a data-preview read of `TRAN`, package export and drift (`export`, `drift`),
-the transport gate `gate`, and `call` and `abap_call`. `gate` does not run ATC or ABAP Unit
-yet. `unlock` is not built.
-Planned for 0.20.0: message classes. Later, on the way to 1.0.0 (among others): CDS and
-enhancements; restore; ATC.
+the transport gate `gate`, `call` and `abap_call`, message class (`MSAG`) read, deploy and
+where-used, and deletion of empty transport requests (`delete TR:`). `gate` does not run ATC or
+ABAP Unit yet.
+
+Planned for 0.20.0: message class create and delete, ATC, background jobs and `unlock`.
+Later, on the way to 1.0.0 (among others): CDS, enhancements and restore.
 
 The full milestone list, with the path each feature uses, is in
 [docs/roadmap.md](docs/roadmap.md); what changed in each release is in the
@@ -449,6 +452,7 @@ abapreach create PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT <NAME> [
 abapreach create TR --text '<description>' --conn <id> (--package <pkg> | --customizing) [--simulate]
 abapreach delete TYPE:NAME... [--remains] [--simulate] [--tr <request>] [--owner PROG|CLAS|FUGR]
     --plan <FILE> --conn <SID>_<client>
+abapreach delete TR:<TRKORR> [--simulate] --plan <FILE> --conn <SID>_<client>
 abapreach check <DIR> [--map <FILE>] [--backend adt|rfc] --conn <SID>_<client>
 abapreach export --package <PACKAGE> <DIR> [--force] [--no-text] [--runner] [--backend adt|rfc]
     --conn <SID>_<client>

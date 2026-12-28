@@ -287,8 +287,8 @@ transport request records the delete. See the
 On SAP_BASIS 758, a live check verified only the ABAP steps for removing the complete program;
 it did not run the ABAPReach command. The ABAP steps remain unverified on SAP 7.50 and 7.40.
 
-Live `delete --remains` checks used test leftovers in `$TMP` on the 758 system and a local build
-of `7529de3`:
+The 0.19.1 live `delete --remains` checks used test leftovers in `$TMP` on the 758 system and a
+local build of `7529de3`:
 
 | Leftover or object | Access path | Result |
 | :--- | :--- | :--- |
@@ -399,6 +399,9 @@ differences from the reference behavior that the 0.16.0 contract settled. Operat
   - The file size limit is 256 KiB.
   - `TABL` writes cover transparent tables (`TRANSP`) and structures (`INTTAB`) only. Other table classes
     can be read; a write or delete is `REJECTED` with `TABCLASS <x> not supported`.
+  - Deleting a table type (`TTYP`) with a secondary key leaves its `DD43L` and `DD43T` rows, as
+    observed on SAP_BASIS 758. SAP's `RS_DD_DELETE_OBJ` leaves those rows in place. ABAPReach
+    calls that function and does not remove the rows separately.
   - `TRAN` has no `PARITY` line.
   - `read` of a DDIC object is refused under `mcp_write = off`; a `TRAN` read works by data preview
     there, still takes the write slot, and stops only if the preview is refused (see
@@ -1311,8 +1314,11 @@ the ADT route (`tests/delete_operation_test.rs`). Intentional differences:
   always computed locally).
 - Not ported here because the CLI grammar is not part of this operation: duplicate-object
   and `--tr` syntax are checked by the operation, option combinations by `clap`.
-- A lost delete reply is reconciled once from a new session and never retried
-  (`DELETED (reconciled)` exits 1); reference reports an unknown status and stops.
+- After a lost delete reply, ABAPReach never resends the delete. It opens a new session to
+  check a source object once, read `E070` for a transport request and its tasks, or read a DDIC
+  object or `TRAN` repeatedly until two consecutive reads agree or the wait gives up. It does
+  not check a `TEXT` row after a lost reply. `DELETED (reconciled)` exits 1; the reference
+  reports an unknown status and stops.
 - `delete --simulate` prints the guards that apply and the function-module guards that
   do not apply on the ADT route (system change option, `CCNOCLIIND`, SE06 and software
   component).

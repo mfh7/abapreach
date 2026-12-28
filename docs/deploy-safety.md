@@ -255,6 +255,62 @@ check transaction `SE09` for a request created by the logon user, or use `abapre
 and filter `AS4USER` to that user. A new process takes a fresh `E070` baseline, so it cannot tell
 whether the previous run created a request.
 
+## Delete a transport request
+
+`delete TR:<TRKORR>` is CLI only. Pass one request number: exactly 10 characters from `A-Z`
+and `0-9`, ignoring case. A second target or any of `--tr`, `--owner` and `--remains` gives
+`STOP` (exit 2).
+
+```text
+abapreach delete TR:DEVK900001 --simulate --plan request.plan --conn DEV_100
+abapreach delete TR:DEVK900001 --plan request.plan --conn DEV_100
+```
+
+Replace the example request number and connection ID with your own. ABAPReach checks these
+rules during simulation and again before sending the DELETE. A failed check gives `STOP` (exit 2):
+
+- `E070` must contain the number, and it must be a workbench or customizing request, not a task.
+- The request and all its tasks must be modifiable (`TRSTATUS` is `D`) and owned by the logon user.
+- The request may have at most 100 tasks. `E071` must have no row for the request or any of its tasks.
+- ADT discovery must list the resource for deleting requests. If it does not, the message is
+  `this system cannot delete a request over ADT`.
+
+A failed read also gives `STOP`, except for a connectivity failure: the connection could not be
+opened, or the ADT discovery GET got no answer. ABAPReach has not sent a DELETE at this point.
+For such a failure on ADT HTTP, ABAPReach falls back to RFC if configured; without it, the
+command prints `ERROR:` and exits 1.
+
+A successful simulation saves the plan and prints:
+
+```text
+DELETE TR <n> type <workbench|customizing> owner <user> target <system or -> objects 0
+TASK <n> owner <user> status D objects 0
+plan -> <file>
+```
+
+There is one `TASK` line per task. If the request fails a check when you run the second command,
+ABAPReach reports that check. If it still passes but no longer matches the plan, it reports
+`STOP: Plan changed since simulate; simulate again` (exit 2).
+
+ABAPReach takes no lock and sends a single DELETE, apart from the transport's one CSRF-token
+retry. It reads `E070` for the request and its tasks to determine the result. If the DELETE
+reply was lost, it reads from a new session without sending DELETE again. SAP also deletes the
+request's attributes (`E070A`) and documentation when it deletes the request.
+
+A connectivity failure while sending the DELETE can also fall back to RFC. If the command
+exits 1 with `ERROR: the DELETE was not sent:`, nothing was deleted. Simulate again or retry.
+
+| Result | Exit | What ABAPReach found |
+| :--- | :---: | :--- |
+| `DELETED TR <n>` | 0 | SAP replied with HTTP 2xx and the request and its tasks are gone. |
+| `DELETED (reconciled) TR <n>` | 1 | The request and its tasks are gone, but SAP's reply was not 2xx or was lost. |
+| `REJECTED TR <n>: <SAP message>` | 1 | SAP replied with a non-2xx status and the request and all its tasks are still there. |
+| `PARTIAL TR <n>: <tasks still there, or none>` | 1 | The request is still there but at least one task is gone. The line lists the remaining tasks or prints `none`. |
+| `UNKNOWN TR <n>: ...; check SE09` | 1 | The request and all its tasks remain after a 2xx or lost reply, tasks remain without the request, or the read-back failed. Check transaction `SE09` before retrying. |
+
+Ctrl-C before the DELETE sends no DELETE and exits 130. Ctrl-C during the DELETE still prints
+the result line and exits 130.
+
 ## Lost create and delete replies
 
 For object creates and deletes, a lost reply is settled by one read from a new connection.
@@ -317,6 +373,8 @@ neither is retried. ADT HTTP has no fault injection.
 
 `delete` removes objects only from a plan written by `--simulate`. Simulate reports the objects,
 their transport request and where-used references; no object is changed.
+
+The CLI has a separate procedure to [delete an empty transport request](#delete-a-transport-request).
 
 - **Confirmation.** A delete through MCP always needs a human confirmation: the typed object name
   (or `DELETE <n>` for a batch of n). In `token` and `confirm` mode alike. A client that cannot
@@ -492,15 +550,15 @@ failed. A `TADIR` row flagged `DELFLAG = X` does not count as a remnant in the r
   and `TRDIR`; for `PROG` it reads `TADIR`, `REPOSRC` and `TRDIR`. It stops at the first read failure.
   A row prints any `REMOVED` or `NOT_REMOVED` messages before its status. For example,
   `REMOVED <name>: inactive version` and `REMOVED <name>: TADIR entry` report those steps separately.
-  For an include whose `RS_DELETE_PROGRAM` call reports `sy-subrc 2`, the fallback
-  `DELETE REPORT ... STATE 'I'` decides what prints: when it succeeds, only
-  `REMOVED <include>: inactive version` is printed; when it fails too, the
-  `NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 ...` line is printed first, then the
-  `NOT_REMOVED <include>: DELETE REPORT STATE I sy-subrc ...` line. For a complete program, the
-  snippet prints one of these lines:
-  - `NOT_REMOVED <NAME>: ENQUEUE_ESRDIRE sy-subrc <n>` if the lock fails.
-  - `REMOVED <NAME>` if `RS_DELETE_PROGRAM` succeeds.
-  - `NOT_REMOVED <NAME>: RS_DELETE_PROGRAM sy-subrc <n> message <id> <number>` if the call fails.
+  - For an include whose `RS_DELETE_PROGRAM` call reports `sy-subrc 2`, the fallback
+    `DELETE REPORT ... STATE 'I'` decides what prints: when it succeeds, only
+    `REMOVED <include>: inactive version` is printed; when it fails too, the
+    `NOT_REMOVED <include>: RS_DELETE_PROGRAM sy-subrc 2 ...` line is printed first, then the
+    `NOT_REMOVED <include>: DELETE REPORT STATE I sy-subrc ...` line.
+  - For a complete program, the snippet prints one of these lines:
+    - `NOT_REMOVED <NAME>: ENQUEUE_ESRDIRE sy-subrc <n>` if the lock fails.
+    - `REMOVED <NAME>` if `RS_DELETE_PROGRAM` succeeds.
+    - `NOT_REMOVED <NAME>: RS_DELETE_PROGRAM sy-subrc <n> message <id> <number>` if the call fails.
 
   These lines do not show whether anything is left. The read after the run determines the row status.
   A lost or timed-out reply after sending the POST gives `RUN_UNKNOWN`. If the run ended
@@ -819,6 +877,8 @@ system also with `write: off`.
 | `CREATE: ACTIVE`, `CREATE_SIM: SIMULATED_OK` | 0 | created, or simulated without a write |
 | `CREATE: TR <number>`, `WILL CREATE TR` | 0 | request confirmed by read-back, or simulated without a POST |
 | `CREATE: UNKNOWN` | 1 | request outcome uncertain; check SAP before rerunning |
+| `DELETED TR <number>` | 0 | SAP replied with HTTP 2xx and the request and its tasks are gone |
+| `UNKNOWN TR <number>: ...; check SE09` | 1 | request deletion uncertain; check transaction `SE09` before retrying |
 | `INACTIVE`, `REJECTED`, `PARTIAL` | 1 | inspect the SAP state |
 | `CREATE: REJECTED`, `CREATE: PARTIAL` | 1 | inspect the SAP state; read before retrying |
 | `INCLUDE_MISSING: ...` | 1 | the class include does not exist; nothing written |
