@@ -1,7 +1,8 @@
 //! `atc`: the ABAP Test Cockpit requests and reply parsers over `/sap/bc/adt/atc`.
 
 use crate::adt::reference_text;
-use crate::operation::aunit::{AunitTarget, columns, preview};
+use crate::domain::{Outcome, Status};
+use crate::operation::aunit::{AunitTarget, clean, columns, preview};
 use crate::operation::quality::QualityError;
 use crate::transport::{Request, Response, SadtTransport, TransportError};
 use quick_xml::Reader;
@@ -368,6 +369,84 @@ pub struct Finding {
 pub struct Worklist {
     pub complete: bool,
     pub findings: Vec<Finding>,
+}
+
+/// Turns a run reply and its worklist into the lines, exit code and status of the command.
+pub fn report(reply: &RunReply, worklist: &Worklist, notes: &[String]) -> Outcome {
+    let mut lines: Vec<String> = notes.to_vec();
+    let findings = &worklist.findings;
+
+    for finding in findings {
+        lines.push(clean(&format!(
+            "{} {} {} {} {}: {}",
+            finding.priority,
+            finding.object_type,
+            finding.object_name,
+            finding.location,
+            finding.check_title,
+            finding.message_title,
+        )));
+    }
+
+    for (kind, description) in &reply.infos {
+        if kind != "FINDING_STATS" {
+            lines.push(clean(&format!("W: {kind}: {description}")));
+        }
+    }
+
+    let listed = findings.len();
+
+    match reply.stats {
+        Some([one, two, three]) => {
+            let sum = u64::from(one) + u64::from(two) + u64::from(three);
+
+            if sum != listed as u64 {
+                lines.push(clean(&format!(
+                    "W: SAP counts {sum} findings, {listed} are listed"
+                )));
+            }
+        }
+        None => lines.push(clean("W: SAP sent no finding counts")),
+    }
+    let at_limit = listed >= MAXIMUM_VERDICTS as usize;
+
+    if at_limit {
+        lines.push(clean(&format!(
+            "W: the run reached the limit of {MAXIMUM_VERDICTS} findings; the list may be cut"
+        )));
+    }
+
+    if !worklist.complete {
+        lines.push(clean(
+            "W: SAP did not mark the worklist complete; findings may be missing",
+        ));
+    }
+
+    let mut counts = [0usize; 3];
+
+    for finding in findings {
+        if (1..=3).contains(&finding.priority) {
+            counts[finding.priority as usize - 1] += 1;
+        }
+    }
+
+    lines.push(format!(
+        "ATC: {listed} findings ({} priority 1, {} priority 2, {} priority 3)",
+        counts[0], counts[1], counts[2],
+    ));
+
+    let rejected = counts[0] > 0 || at_limit || !worklist.complete;
+
+    Outcome {
+        status: Some(if rejected {
+            Status::Rejected
+        } else {
+            Status::Active
+        }),
+        exit: if rejected { 1 } else { 0 },
+        stdout: lines.join("\n"),
+        stderr: String::new(),
+    }
 }
 
 /// The findings and completeness of a worklist reply (root `worklist`).

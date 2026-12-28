@@ -1,9 +1,11 @@
 //! `atc` request builders and parsers. The customizing reply is the anonymised live probe of
 //! 2026-12-27.
 
+use abapreach::domain::Status;
 use abapreach::operation::atc::{
-    Finding, MAXIMUM_VERDICTS, customizing_request, parse_customizing, parse_run_reply,
-    parse_worklist, parse_worklist_id, run_request, worklist_read_request, worklist_request,
+    Finding, MAXIMUM_VERDICTS, RunReply, Worklist, customizing_request, parse_customizing,
+    parse_run_reply, parse_worklist, parse_worklist_id, report, run_request, worklist_read_request,
+    worklist_request,
 };
 use abapreach::operation::aunit::{AunitKind, AunitTarget};
 
@@ -372,4 +374,195 @@ fn a_run_reply_that_is_not_the_expected_one_is_an_error() {
     let mark = "</atcworklist:worklistId>";
     let end = RUN_REPLY.find(mark).unwrap() + mark.len();
     assert!(parse_run_reply(&RUN_REPLY[..end]).is_err());
+}
+
+fn finding(priority: u32) -> Finding {
+    Finding {
+        priority,
+        object_type: "CLAS".to_owned(),
+        object_name: "ZCL_PROBE".to_owned(),
+        check_title: "Check".to_owned(),
+        message_title: "Message".to_owned(),
+        location: "PROBE:3".to_owned(),
+    }
+}
+
+fn reply(infos: Vec<(String, String)>, stats: Option<[u32; 3]>) -> RunReply {
+    RunReply {
+        worklist_id: WORKLIST_ID.to_owned(),
+        infos,
+        stats,
+    }
+}
+
+#[test]
+fn findings_print_one_squeezed_line_each_and_the_count_line_is_last() {
+    let mut one = finding(1);
+    one.message_title = "Line one\nline two".to_owned();
+    one.location = "-".to_owned();
+
+    let mut two = finding(2);
+    two.check_title = "  Double\t  space  ".to_owned();
+
+    let three = finding(3);
+    let four = finding(4);
+    let worklist = Worklist {
+        complete: true,
+        findings: vec![one, two, three, four],
+    };
+    let outcome = report(
+        &reply(Vec::new(), Some([2, 1, 1])),
+        &worklist,
+        &["note one".to_owned(), "note two".to_owned()],
+    );
+
+    assert_eq!(
+        outcome.stdout,
+        concat!(
+            "note one\n",
+            "note two\n",
+            "1 CLAS ZCL_PROBE - Check: Line one line two\n",
+            "2 CLAS ZCL_PROBE PROBE:3 Double space : Message\n",
+            "3 CLAS ZCL_PROBE PROBE:3 Check: Message\n",
+            "4 CLAS ZCL_PROBE PROBE:3 Check: Message\n",
+            "ATC: 4 findings (1 priority 1, 1 priority 2, 1 priority 3)",
+        )
+    );
+    assert_eq!(outcome.stderr, "");
+    assert_eq!(outcome.exit, 1);
+    assert_eq!(outcome.status, Some(Status::Rejected));
+}
+
+#[test]
+fn the_exit_is_1_only_for_priority_1_a_cut_list_or_an_incomplete_worklist() {
+    struct Case {
+        name: &'static str,
+        complete: bool,
+        findings: Vec<Finding>,
+        stats: Option<[u32; 3]>,
+        exit: i32,
+        status: Status,
+    }
+
+    let cases = vec![
+        Case {
+            name: "no finding",
+            complete: true,
+            findings: Vec::new(),
+            stats: Some([0, 0, 0]),
+            exit: 0,
+            status: Status::Active,
+        },
+        Case {
+            name: "priority 2 and 3 only",
+            complete: true,
+            findings: vec![finding(2), finding(3)],
+            stats: Some([0, 1, 1]),
+            exit: 0,
+            status: Status::Active,
+        },
+        Case {
+            name: "priority 1",
+            complete: true,
+            findings: vec![finding(1)],
+            stats: Some([1, 0, 0]),
+            exit: 1,
+            status: Status::Rejected,
+        },
+        Case {
+            name: "limit reached",
+            complete: true,
+            findings: vec![finding(3); MAXIMUM_VERDICTS as usize],
+            stats: Some([0, 0, MAXIMUM_VERDICTS]),
+            exit: 1,
+            status: Status::Rejected,
+        },
+        Case {
+            name: "one below the limit",
+            complete: true,
+            findings: vec![finding(3); MAXIMUM_VERDICTS as usize - 1],
+            stats: Some([0, 0, MAXIMUM_VERDICTS - 1]),
+            exit: 0,
+            status: Status::Active,
+        },
+        Case {
+            name: "incomplete worklist with no finding",
+            complete: false,
+            findings: Vec::new(),
+            stats: Some([0, 0, 0]),
+            exit: 1,
+            status: Status::Rejected,
+        },
+    ];
+
+    for case in cases {
+        let worklist = Worklist {
+            complete: case.complete,
+            findings: case.findings,
+        };
+        let outcome = report(&reply(Vec::new(), case.stats), &worklist, &[]);
+
+        assert_eq!(outcome.exit, case.exit, "{}", case.name);
+        assert_eq!(outcome.status, Some(case.status), "{}", case.name);
+        assert_eq!(outcome.stderr, "", "{}", case.name);
+    }
+}
+
+#[test]
+fn finding_counts_that_differ_or_are_missing_only_warn() {
+    let worklist = Worklist {
+        complete: true,
+        findings: vec![finding(2)],
+    };
+
+    let equal = report(&reply(Vec::new(), Some([0, 1, 0])), &worklist, &[]);
+    assert!(
+        equal
+            .stdout
+            .contains("ATC: 1 findings (0 priority 1, 1 priority 2, 0 priority 3)")
+    );
+    assert!(!equal.stdout.contains("W: "));
+    assert_eq!(equal.exit, 0);
+    assert_eq!(equal.status, Some(Status::Active));
+
+    let different = report(&reply(Vec::new(), Some([1, 1, 0])), &worklist, &[]);
+    assert!(
+        different
+            .stdout
+            .contains("W: SAP counts 2 findings, 1 are listed")
+    );
+    assert_eq!(different.exit, 0);
+    assert_eq!(different.status, Some(Status::Active));
+
+    let missing = report(&reply(Vec::new(), None), &worklist, &[]);
+    assert!(missing.stdout.contains("W: SAP sent no finding counts"));
+    assert_eq!(missing.exit, 0);
+    assert_eq!(missing.status, Some(Status::Active));
+}
+
+#[test]
+fn other_run_infos_print_as_warnings() {
+    let worklist = Worklist {
+        complete: true,
+        findings: vec![finding(2)],
+    };
+    let infos = vec![
+        ("FINDING_STATS".to_owned(), "0,1,0".to_owned()),
+        ("FIRST".to_owned(), "first\ninfo".to_owned()),
+        ("SECOND".to_owned(), "second\tinfo".to_owned()),
+    ];
+    let outcome = report(&reply(infos, Some([0, 1, 0])), &worklist, &[]);
+
+    assert_eq!(
+        outcome.stdout,
+        concat!(
+            "2 CLAS ZCL_PROBE PROBE:3 Check: Message\n",
+            "W: FIRST: first info\n",
+            "W: SECOND: second info\n",
+            "ATC: 1 findings (0 priority 1, 1 priority 2, 0 priority 3)",
+        )
+    );
+    assert_eq!(outcome.stderr, "");
+    assert_eq!(outcome.exit, 0);
+    assert_eq!(outcome.status, Some(Status::Active));
 }

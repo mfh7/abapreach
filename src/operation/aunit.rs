@@ -367,7 +367,7 @@ pub fn parse_run_result(xml: &str) -> Result<RunResult, String> {
 }
 
 /// One line of printable text, cut at [`TEXT_LIMIT`] characters.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     let single: String = text
         .split_whitespace()
         .collect::<Vec<_>>()
