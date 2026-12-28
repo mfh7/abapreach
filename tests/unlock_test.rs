@@ -256,11 +256,11 @@ fn an_unlock_run_that_cannot_answer_claims_no_removal() {
         ],
     );
     let refused = "REJECTED: the classrun POST was refused: HTTP 403; the code did not run";
-    // name, stdout, stderr, exit, verdict, expected stdout, statuses, expected exit, names locks, nothing removed, rollback note
+    // name, stdout, stderr, exit, verdict, text on stderr, statuses, expected exit, names locks, nothing removed, rollback note
     #[rustfmt::skip]
     let cases = [
-        ("a refused run prints its own text and claims no row", "", refused, 1, Some(Verdict::Refused), Some(refused), ["", ""], 1, false, false, false),
-        ("a run without a verdict prints its own text and claims no row", "STOP: the snippet did not compile", "", 2, None, Some("STOP: the snippet did not compile"), ["", ""], 2, false, false, false),
+        ("a refused run keeps its text on stderr and claims no row", "", refused, 1, Some(Verdict::Refused), Some(refused), ["", ""], 1, false, false, false),
+        ("a run without a verdict keeps its text on stderr and claims no row", "", "STOP: the snippet did not compile", 2, None, Some("STOP: the snippet did not compile"), ["", ""], 2, false, false, false),
         ("an unknown run reports every row unknown", "UNLOCK 1 UNLOCKED\nUNLOCK 2 UNLOCKED", "RUN_UNKNOWN: the reply was lost; the code may have run\nW: connection reset", 1, Some(Verdict::Unknown), None, ["UNKNOWN", "UNKNOWN"], 1, true, false, true),
         ("a failed run keeps its output but every row is unknown", "UNLOCK 1 UNLOCKED\nUNLOCK 2 UNLOCKED", "RUN_FAILED: exception\nW: the work since the last COMMIT WORK was rolled back", 1, Some(Verdict::Failed), None, ["UNKNOWN", "UNKNOWN"], 1, true, false, true),
         ("a failed second read leaves every row unknown", "UNLOCK 1 UNKNOWN\nUNLOCK 2 UNKNOWN", "", 0, Some(Verdict::Ran), None, ["UNKNOWN", "UNKNOWN"], 1, true, false, false),
@@ -284,11 +284,14 @@ fn an_unlock_run_that_cannot_answer_claims_no_removal() {
         let run = outcome(&plan, &run_result(stdout, stderr, exit, verdict));
         let result = run.outcome;
         if let Some(text) = own_text {
-            assert_eq!(result.stdout, text, "{name}");
-            assert!(result.stderr.is_empty(), "{name}");
+            assert_eq!(result.stdout, "", "{name}");
+            assert_eq!(result.stderr, text, "{name}");
             assert!(run.notes.is_empty(), "{name}");
             assert!(
-                !result.stdout.contains("ZTEST_A") && !result.stdout.contains("ZTEST_B"),
+                !result.stdout.contains("ZTEST_A")
+                    && !result.stdout.contains("ZTEST_B")
+                    && !result.stderr.contains("ZTEST_A")
+                    && !result.stderr.contains("ZTEST_B"),
                 "{name}"
             );
             assert_eq!(result.exit, expected_exit, "{name}");

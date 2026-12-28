@@ -627,8 +627,8 @@ fn unlock_simulate(
 }
 
 /// One attempt of the unlock run: the plan's snippet runs once, with no run plan. A session
-/// without state leaves before anything is written and may fall back; once the POST was sent
-/// there is no fallback and no second run.
+/// without state leaves before anything is written; the run itself allows a fallback only before
+/// the POST and without a leftover class, so a sent run has no fallback and no second run.
 fn unlock_attempt(
     transport: &mut dyn SadtTransport,
     selection: &Selection,
@@ -689,14 +689,8 @@ fn unlock_attempt(
         stderr.push_str(note);
     }
 
-    // Only the session without state that the run itself found falls back; once the attempt
-    // started the run there is no fallback and no second run.
-    let (failure, fallback_allowed, detail) =
-        if result.failure == Some(Failure::CapabilityUnavailable) {
-            (result.failure, true, result.detail)
-        } else {
-            (None, false, None)
-        };
+    // The run reports whether another backend may still take it: only before the POST and
+    // without a leftover class, so a sent run has no fallback and no second run.
     let note = end_session(transport);
 
     Attempt {
@@ -706,9 +700,9 @@ fn unlock_attempt(
             stdout: run.outcome.stdout,
             stderr,
         },
-        failure,
-        fallback_allowed,
-        detail,
+        failure: result.failure,
+        fallback_allowed: result.fallback_allowed,
+        detail: result.detail,
     }
     .noted(note)
 }

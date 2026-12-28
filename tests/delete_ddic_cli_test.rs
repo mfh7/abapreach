@@ -1490,7 +1490,7 @@ fn unlock_row(gname: &str, garg: &str, gttime: &str) -> OwnLock {
     }
 }
 
-fn run_unlock(sessions: &mut Sessions, directory: &Path, rfc: bool, args: &[&str]) -> Exit {
+fn run_unlock(sessions: &mut impl Factories, directory: &Path, rfc: bool, args: &[&str]) -> Exit {
     let mut full = vec!["abapreach".to_owned(), "unlock".to_owned()];
 
     full.extend(args.iter().map(|argument| (*argument).to_owned()));
@@ -1665,4 +1665,129 @@ fn a_stateless_adt_session_runs_the_unlock_over_rfc() {
     );
     assert_eq!(sap.borrow().posts, 1, "one classrun POST");
     assert!(sessions.rfc_calls > 0, "the run went over RFC");
+}
+
+/// An ADT transport whose session opens and whose first request fails before it leaves.
+struct DeadAdtHost;
+
+impl SadtTransport for DeadAdtHost {
+    fn request(&mut self, _: Request) -> Result<Response, TransportError> {
+        Err(TransportError::PreSendConnectivity(
+            "unreachable".to_owned(),
+        ))
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        Ok(())
+    }
+}
+
+/// Factories whose ADT session opens on a dead host and whose RFC session answers from `sap`.
+struct DeadHostSessions {
+    sap: Shared,
+    adt_calls: usize,
+    rfc_calls: usize,
+    cancel: CancelFlag,
+}
+
+impl Factories for DeadHostSessions {
+    fn adt(&mut self, _: &Connection) -> Opened {
+        self.adt_calls += 1;
+
+        Ok(Box::new(DeadAdtHost))
+    }
+
+    fn rfc(&mut self, _: &Connection) -> Opened {
+        self.rfc_calls += 1;
+
+        rfc_session(&self.sap)
+    }
+
+    fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
+        panic!("an unlock probes no library")
+    }
+
+    fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> {
+        panic!("an unlock pings nothing")
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        self.cancel.clone()
+    }
+}
+
+#[test]
+fn a_dead_adt_host_runs_the_unlock_over_rfc_or_ends_with_its_cause() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("unlock.json");
+    let plan_arg = plan.display().to_string();
+    let plan_file = UnlockPlan {
+        conn: "DEV_100".to_owned(),
+        name: "ztest".to_owned(),
+        rows: vec![unlock_row("TRDIR", "ZTEST_PROG", "000000")],
+    };
+
+    plan_file.save(&plan).unwrap();
+
+    let (sap, _) = remains_sap(&[], &[], &["UNLOCK 1 UNLOCKED".to_owned()]);
+    let mut sessions = DeadHostSessions {
+        sap: sap.clone(),
+        adt_calls: 0,
+        rfc_calls: 0,
+        cancel: CancelFlag::new(),
+    };
+    let exit = run_unlock(
+        &mut sessions,
+        directory.path(),
+        true,
+        &["--name", "ztest", "--plan", &plan_arg],
+    );
+
+    assert_eq!(exit.code, 0, "{} {}", exit.stdout, exit.stderr);
+    assert_eq!(
+        exit.stdout,
+        "UNLOCKED TRDIR ZTEST_PROG mode X since 2026-12-25 00:00:00"
+    );
+    let lines: Vec<&str> = exit.stderr.lines().collect();
+    assert!(
+        lines.contains(&"NOTE: pre-send connectivity failure: unreachable"),
+        "{}",
+        exit.stderr
+    );
+    assert!(
+        lines.contains(
+            &"NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT"
+        ),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(sap.borrow().posts, 1, "one classrun POST");
+    assert_eq!(sessions.adt_calls, 1, "one ADT session");
+    assert!(sessions.rfc_calls > 0, "the run went over RFC");
+
+    let (sap, _) = remains_sap(&[], &[], &["UNLOCK 1 UNLOCKED".to_owned()]);
+    let mut sessions = DeadHostSessions {
+        sap: sap.clone(),
+        adt_calls: 0,
+        rfc_calls: 0,
+        cancel: CancelFlag::new(),
+    };
+    let exit = run_unlock(
+        &mut sessions,
+        directory.path(),
+        false,
+        &["--name", "ztest", "--plan", &plan_arg],
+    );
+
+    assert_eq!(exit.code, 1, "{} {}", exit.stdout, exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!(
+            "{WARNING}\nERROR: pre-send connectivity failure: unreachable\n\
+             NOTE: RFC SADT is not available for unlock"
+        )
+    );
+    assert_eq!(sap.borrow().posts, 0, "no classrun POST");
+    assert_eq!(sessions.rfc_calls, 0, "no RFC session");
 }

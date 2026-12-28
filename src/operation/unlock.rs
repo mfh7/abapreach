@@ -1,6 +1,5 @@
 //! The plan, snippet and per-row outcome of `unlock`: own SM12 entries that match a name.
 use crate::domain::Outcome;
-use crate::operation::delete_remains::run_text;
 use crate::operation::locks::{OwnLock, date_text, printable, time_text};
 use crate::operation::run::{RunResult, Verdict};
 use crate::operation::run_snippet::MAX_LINE;
@@ -310,8 +309,8 @@ pub fn outcome(plan: &UnlockPlan, result: &RunResult) -> UnlockRun {
             outcome: Outcome {
                 status: None,
                 exit: result.outcome.exit,
-                stdout: run_text(result),
-                stderr: String::new(),
+                stdout: result.outcome.stdout.clone(),
+                stderr: result.outcome.stderr.clone(),
             },
             notes: Vec::new(),
         };
