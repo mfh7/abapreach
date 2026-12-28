@@ -22,7 +22,9 @@ use abapreach::operation::runner::STATELESS;
 use abapreach::operation::runner_reconcile::Clock;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
-use common::runner_fake::{PostReply, Shared, World, http_session, msag_reply_with, new_sap};
+use common::runner_fake::{
+    PostReply, Shared, World, http_session, msag_reply_with, new_sap, payload_of,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -4276,6 +4278,261 @@ fn message_class_put_and_unlock_calls(rig: &Rig) -> (usize, usize) {
     (puts, unlocks)
 }
 
+fn classrun_posts(rig: &Rig) -> usize {
+    logged(rig)
+        .iter()
+        .filter(|call| call.method == "POST" && call.uri.starts_with("/sap/bc/adt/oo/classrun/"))
+        .count()
+}
+
+fn runner_leftover_rig(live: &str, updated: &str) -> (Rig, Shared) {
+    let mut lock_replies = flagged_lock_replies(live);
+    lock_replies.push(ok(updated));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(live, lock_replies);
+    sap.borrow_mut().failing_deletes = 10;
+    rig.runner_sessions(&sap, 2);
+    rig.adt_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
+    rig.runner_sessions(&sap, 4);
+
+    (rig, sap)
+}
+
+fn mcp_runner_rig(live: &str, updated: &str, failing_deletes: bool) -> (Rig, Shared) {
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.adt(ok(live));
+    rig.adt_replies(flagged_lookup(live));
+    rig.adt(ok(live));
+    rig.adt_replies(flagged_lookup(live));
+    let mut lock_replies = flagged_lock_replies(live);
+    lock_replies.push(ok(updated));
+    lock_replies.push(ok(""));
+    rig.adt_replies(lock_replies);
+    rig.adt_replies(vec![open_request(TR, "D", "user")]);
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    let sap = new_sap(true, &now, Box::new(|_| World::default()));
+    sap.borrow_mut().reply_with = Some(msag_reply_with(&["001 done"], "ACTIVE"));
+    sap.borrow_mut().failing_deletes = usize::from(failing_deletes) * 10;
+    rig.runner_sessions(&sap, 2);
+    rig.adt_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
+    rig.runner_sessions(&sap, if failing_deletes { 4 } else { 3 });
+
+    (rig, sap)
+}
+
+thread_local! {
+    static WATCHED: RefCell<Option<Shared>> = const { RefCell::new(None) };
+    static ANNOUNCED: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn note_announcement(line: &str) {
+    let held = WATCHED.with(|sap| {
+        sap.borrow()
+            .as_ref()
+            .map_or(0, |sap| sap.borrow().classes.len())
+    });
+
+    ANNOUNCED.with(|seen| seen.borrow_mut().push((held, line.to_owned())));
+}
+
+#[test]
+fn deploy_msag_writes_case_d_through_the_runner() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let xml = msag_xml("ZMSG", "EN", &[("001", "New")]);
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(&updated));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    let path = write_msag(&rig, "zmsg.msag.xml", &xml);
+    rig.runner_sessions(&sap, 2);
+    rig.adt_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
+    rig.runner_sessions(&sap, 3);
+    let exit = rig.cli(&[
+        "deploy",
+        "MSAG",
+        "ZMSG",
+        &path,
+        "--conn",
+        "DEV_100",
+        "--backend",
+        "adt",
+    ]);
+    assert_eq!(exit.code, 0, "{exit:?}");
+    let lines: Vec<&str> = exit.stdout.lines().collect();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("RUNNER: "))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    let hash_line = format!("hash {}", rendered(&updated).hash);
+    assert_eq!(&lines[lines.len() - 2..], &["ACTIVE", hash_line.as_str()]);
+    assert_eq!(sap.borrow().posts, 1);
+    let payload = payload_of(&sap.borrow().posted[0]);
+    assert!(
+        payload.lines().any(|line| line == "MSG=001=New"),
+        "{payload}"
+    );
+    assert_eq!(classrun_posts(&rig), 1);
+    assert_eq!(message_class_put_and_unlock_calls(&rig).0, 0);
+    assert!(sap.borrow().classes.is_empty());
+}
+
+#[test]
+fn msag_deploy_publishes_the_runner_leftover_through_the_announcer() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let file = parsed("E", "Text", &[("001", "New")]);
+
+    let (mut rig, sap) = runner_leftover_rig(&live, &updated);
+    let connection = connect(&rig);
+    let mut clock = NoWait;
+    WATCHED.with(|watched| *watched.borrow_mut() = Some(sap.clone()));
+    ANNOUNCED.with(|seen| seen.borrow_mut().clear());
+    let exit = deploy_with_runner(
+        &connection,
+        &mut rig.fake,
+        Some(BackendKind::AdtHttp),
+        "ZMSG",
+        &file,
+        None,
+        None,
+        note_announcement,
+        &mut clock,
+    );
+    assert_eq!(exit.code, 1, "{exit:?}");
+    assert_eq!(sap.borrow().classes.len(), 1);
+    let name = sap.borrow().classes.keys().next().unwrap().clone();
+    let announced = ANNOUNCED.with(|seen| seen.borrow().clone());
+    assert!(
+        announced.iter().any(|(held, line)| {
+            *held == 0
+                && line.starts_with(&format!("I: creating the temporary runner class {name} "))
+        }),
+        "{announced:?}"
+    );
+    assert!(
+        announced
+            .iter()
+            .any(|(_, line)| line.starts_with(&format!("RUNNER_LEFTOVER: {name}"))),
+        "{announced:?}"
+    );
+    assert!(
+        !exit.stderr.contains("RUNNER_LEFTOVER: "),
+        "{}",
+        exit.stderr
+    );
+
+    let (mut rig, sap) = runner_leftover_rig(&live, &updated);
+    let xml = msag_xml("ZMSG", "EN", &[("001", "New")]);
+    let path = write_msag(&rig, "zmsg.msag.xml", &xml);
+    let exit = rig.cli(&[
+        "deploy",
+        "MSAG",
+        "ZMSG",
+        &path,
+        "--conn",
+        "DEV_100",
+        "--backend",
+        "adt",
+    ]);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    assert_eq!(sap.borrow().classes.len(), 1);
+    assert!(
+        !exit.stderr.contains("RUNNER_LEFTOVER: "),
+        "{}",
+        exit.stderr
+    );
+
+    let (mut rig, sap) = runner_leftover_rig(&live, &updated);
+    let exit = deploy_call(&mut rig, &file, Some(BackendKind::AdtHttp), None);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    assert_eq!(sap.borrow().classes.len(), 1);
+    let name = sap.borrow().classes.keys().next().unwrap().clone();
+    assert!(
+        exit.stderr
+            .lines()
+            .any(|line| line.starts_with(&format!("RUNNER_LEFTOVER: {name}"))),
+        "{}",
+        exit.stderr
+    );
+}
+
+#[test]
+fn abap_deploy_msag_writes_case_d_through_the_runner() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let source = msag_xml("ZMSG", "EN", &[("001", "New")]);
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": source, "tr": TR,
+    });
+    let report_line =
+        "001: self-explanatory flag 1 or 2: written through a temporary class, the flag stays";
+
+    let (mut rig, sap) = mcp_runner_rig(&live, &updated, false);
+    let (simulated, deployed) = rig.simulate_then_deploy(arguments.clone(), |_| {});
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert!(simulated.text.contains(report_line), "{}", simulated.text);
+    assert!(!deployed.is_error, "{}", deployed.text);
+    assert_eq!(deployed.structured["status"], "ACTIVE");
+    assert!(deployed.text.contains(report_line), "{}", deployed.text);
+    assert_eq!(sap.borrow().posts, 1);
+    let payload = payload_of(&sap.borrow().posted[0]);
+    assert!(
+        payload.lines().any(|line| line == "MSG=001=New"),
+        "{payload}"
+    );
+    assert_eq!(classrun_posts(&rig), 1);
+    assert_eq!(message_class_put_and_unlock_calls(&rig).0, 0);
+    assert!(sap.borrow().classes.is_empty());
+
+    let (mut rig, sap) = mcp_runner_rig(&live, &updated, true);
+    let (simulated, deployed) = rig.simulate_then_deploy(arguments, |_| {});
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert!(deployed.is_error, "{}", deployed.text);
+    assert_eq!(sap.borrow().classes.len(), 1);
+    let name = sap.borrow().classes.keys().next().unwrap().clone();
+    assert_eq!(
+        deployed.structured["runner_leftover"].as_str(),
+        Some(name.as_str())
+    );
+}
+
+#[test]
+fn msag_deploy_refuses_a_case_d_text_the_runner_payload_refuses() {
+    let live = class_with_package("Old");
+    for text in ["Tab\there", "Del\u{007f}here", "Sep\u{2028}here"] {
+        let file = parsed("E", "Text", &[("001", text), ("002", "Added")]);
+        let mut lock_replies = flagged_lock_replies(&live);
+        lock_replies.push(ok(""));
+        let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+        let exit = deploy_call(&mut rig, &file, Some(BackendKind::AdtHttp), None);
+        assert_eq!(exit.code, 2, "{text:?}: {exit:?}");
+        assert!(
+            exit.stderr.lines().any(
+                |line| line == "STOP: message 001 text holds a control character or line break"
+            ),
+            "{text:?}: {}",
+            exit.stderr
+        );
+        assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1), "{text:?}");
+        assert_eq!(classrun_posts(&rig), 0, "{text:?}");
+        assert!(sap.borrow().classes.is_empty(), "{text:?}");
+    }
+}
+
 #[test]
 fn msag_deploy_writes_case_d_through_the_runner_and_sends_no_put_when_nothing_is_left() {
     let live = class_with_package("Old");
@@ -4423,27 +4680,6 @@ fn msag_deploy_puts_the_other_messages_without_the_runner_texts() {
         .filter(|call| call.method == "PUT" && call.uri.starts_with("/sap/bc/adt/messageclass/"))
         .count();
     assert_eq!(puts, 1, "{calls:?}");
-
-    let mut lock_replies = flagged_lock_replies(&live);
-    lock_replies.push(ok(""));
-    lock_replies.push(ok(&updated));
-    lock_replies.push(ok(""));
-    let (mut rig, _) = runner_deploy_rig(&live, lock_replies);
-    rig.adt_replies(proof_steps(
-        e070_rows(&[(TR, "")]),
-        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
-    ));
-    let exit = deploy_call(&mut rig, &file, Some(BackendKind::AdtHttp), None);
-    assert_eq!(exit.code, 0, "{exit:?}");
-    let calls = logged(&rig);
-    let puts: Vec<&Request> = calls
-        .iter()
-        .filter(|call| call.method == "PUT" && call.uri.starts_with("/sap/bc/adt/messageclass/"))
-        .collect();
-    assert_eq!(puts.len(), 1, "{calls:?}");
-    let body = String::from_utf8_lossy(&puts[0].body);
-    assert!(body.contains("001"), "{body}");
-    assert!(body.contains("002"), "{body}");
 }
 
 #[test]

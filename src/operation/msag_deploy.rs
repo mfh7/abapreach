@@ -18,7 +18,7 @@ use crate::operation::msag_runner::{self, MsagWrite};
 use crate::operation::msag_simulate::{Pass, first_session};
 use crate::operation::read_table::CLI_MAX_ROWS;
 use crate::operation::run_runner::unix_now;
-use crate::operation::runner_reconcile::Clock;
+use crate::operation::runner_reconcile::{Clock, SystemClock};
 use crate::operation::text::squeeze;
 use crate::operation::transport_check::{CheckError, in_list, request_rows, statement, values};
 use crate::operation::transport_request::check_open_request;
@@ -40,6 +40,7 @@ pub fn deploy(
     base: Option<&str>,
     tr: Option<&str>,
 ) -> Exit {
+    let mut clock = SystemClock::new();
     run_deploy(
         conn,
         factories,
@@ -49,7 +50,10 @@ pub fn deploy(
         base,
         tr,
         Origin::Cli,
-        None,
+        RunnerRun {
+            announce: None,
+            clock: &mut clock,
+        },
     )
 }
 
@@ -75,12 +79,15 @@ pub fn deploy_with_runner(
         base,
         tr,
         Origin::Cli,
-        Some(RunnerRun { announce, clock }),
+        RunnerRun {
+            announce: Some(announce),
+            clock,
+        },
     )
 }
 
 struct RunnerRun<'a> {
-    announce: fn(&str),
+    announce: Option<fn(&str)>,
     clock: &'a mut dyn Clock,
 }
 
@@ -104,6 +111,7 @@ pub(crate) fn deploy_mcp(
     base: Option<&str>,
     tr: Option<&str>,
 ) -> Exit {
+    let mut clock = SystemClock::new();
     run_deploy(
         conn,
         factories,
@@ -113,7 +121,10 @@ pub(crate) fn deploy_mcp(
         base,
         tr,
         Origin::Mcp,
-        None,
+        RunnerRun {
+            announce: None,
+            clock: &mut clock,
+        },
     )
 }
 
@@ -127,7 +138,7 @@ fn run_deploy(
     base: Option<&str>,
     tr: Option<&str>,
     origin: Origin,
-    runner: Option<RunnerRun<'_>>,
+    runner: RunnerRun<'_>,
 ) -> Exit {
     if let Some(tr) = tr
         && let Err(reason) = check_request(tr)
@@ -162,10 +173,7 @@ fn run_deploy(
             return exit_with(&head, report, &e.stderr, e.code);
         }
     };
-    let (announce, mut clock) = match runner {
-        Some(RunnerRun { announce, clock }) => (Some(announce), Some(clock)),
-        None => (None, None),
-    };
+    let RunnerRun { announce, clock } = runner;
     let runner_numbers = runner_numbers(&pass.findings);
     let split = crate::operation::msag_route::split(&pass.plan, &runner_numbers);
     let runner_rows = split.runner;
@@ -177,7 +185,7 @@ fn run_deploy(
     let mut package = String::new();
     let mut request: Option<String> = None;
     let _scope = cancel.hold_lock();
-    let _write = (announce.is_some() && !runner_numbers.is_empty()).then(|| cancel.hold_write());
+    let _write = (!runner_numbers.is_empty()).then(|| cancel.hold_write());
     if cancel.is_set() {
         let note = end_session(&mut *b);
         let mut end = stop(BEFORE.to_owned(), INTERRUPT_EXIT_CODE);
@@ -231,7 +239,7 @@ fn run_deploy(
 
                     return Err(end);
                 }
-                let put_plan = if announce.is_some() && !runner_numbers.is_empty() {
+                let put_plan = if !runner_numbers.is_empty() {
                     &split.put
                 } else {
                     &pass.plan
@@ -251,12 +259,7 @@ fn run_deploy(
 
                     return Err(end);
                 }
-                if let Some(announce) = announce
-                    && !runner_numbers.is_empty()
-                {
-                    let Some(clock) = clock.as_deref_mut() else {
-                        unreachable!("the announcer and the clock come together");
-                    };
+                if !runner_numbers.is_empty() {
                     package = class
                         .package
                         .as_deref()
@@ -275,8 +278,8 @@ fn run_deploy(
                         messages: &rows,
                         now: unix_now(),
                         cancel: &cancel,
-                        announce: Some(announce),
-                        clock,
+                        announce,
+                        clock: &mut *clock,
                     }) {
                         Ok(written) => written,
                         Err(reason) => {

@@ -61,6 +61,7 @@ use crate::operation::read_table::{
 use crate::operation::run::{DEFAULT_TIMEOUT_SECS, RunResult};
 use crate::operation::run_plan::{RawArgs, RunArgs};
 use crate::operation::run_runner::{DEFAULT_MAX_OUTPUT, RunCall, RunSettings, unix_now};
+use crate::operation::runner_reconcile::SystemClock;
 use crate::operation::runner_route::random_nonce;
 use crate::operation::runner_tran::{self, TranCreate, TranRead};
 use crate::operation::search::{self, Query as SearchQuery};
@@ -3246,7 +3247,7 @@ fn execute(
                         );
                     }
 
-                    return msag_deploy::deploy(
+                    return msag_deploy::deploy_with_runner(
                         connection,
                         factories,
                         backend.map(backend_kind),
@@ -3254,6 +3255,8 @@ fn execute(
                         &parsed,
                         base.as_deref(),
                         tr.as_deref(),
+                        announce_on_stderr,
+                        &mut SystemClock::new(),
                     );
                 }
                 // `deploy` parses an extension type only so that it can say why it stops.

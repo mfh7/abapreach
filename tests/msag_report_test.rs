@@ -123,7 +123,8 @@ fn cases_c_d_and_e_warn_and_case_g_prints_nothing() {
             r#"deleted 004: "Old""#.to_owned(),
             "W: 001: deleted, it has a long text: release 758 removes it, 740 keeps the rows"
                 .to_owned(),
-            "W: 002: self-explanatory flag 1 or 2: the change writes a blank flag".to_owned(),
+            "002: self-explanatory flag 1 or 2: written through a temporary class, the flag stays"
+                .to_owned(),
             "W: 004: deleted, it has a long text: release 758 removes it, 740 keeps the rows"
                 .to_owned(),
             "W: 005: added on a number with a long text: release 758 may show it or delete its header, 740 deletes it"
@@ -162,7 +163,10 @@ fn every_number_in_case_a_b_or_f_is_refused_with_its_case() {
                 .to_owned(),
         ]
     );
-    assert!(report.lines.contains(
-        &"W: 002: self-explanatory flag 1 or 2: the change writes a blank flag".to_owned()
-    ));
+    assert!(
+        report.lines.contains(
+            &"002: self-explanatory flag 1 or 2: written through a temporary class, the flag stays"
+                .to_owned()
+        )
+    );
 }

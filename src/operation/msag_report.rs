@@ -71,7 +71,7 @@ fn warning_lines(findings: &Findings, lines: &mut Vec<String>) {
         }
         if findings.runner_selfdef.contains(number) {
             lines.push(format!(
-                "W: {number}: self-explanatory flag 1 or 2: the change writes a blank flag"
+                "{number}: self-explanatory flag 1 or 2: written through a temporary class, the flag stays"
             ));
         }
         if findings.added_long_text.contains(number) {
