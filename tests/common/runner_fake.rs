@@ -403,7 +403,9 @@ impl Sap {
             .collect();
         let quoted: Vec<&str> = body.split('\'').skip(1).step_by(2).collect();
 
-        if (world.broken || (self.inactive_fails && body.contains("AS4LOCAL = 'N'")))
+        let inactive_version = body.contains("AS4LOCAL = 'N'") || body.contains("R3STATE = 'I'");
+
+        if (world.broken || (self.inactive_fails && inactive_version))
             && !matches!(table, "T000" | "TRNSPACE" | "SEOSUBCODF")
             && !body.contains(" WHERE OBJ_NAME IN ( ")
         {
@@ -486,18 +488,14 @@ impl Sap {
                     .contains_key(quoted.first().copied().unwrap_or_default()),
                 quoted.first().copied().unwrap_or_default(),
             ),
-            _ => {
-                let inactive = body.contains("AS4LOCAL = 'N'");
-
-                (
-                    if inactive {
-                        world.inactive
-                    } else {
-                        world.definition
-                    },
-                    quoted.first().copied().unwrap_or_default(),
-                )
-            }
+            _ => (
+                if inactive_version {
+                    world.inactive
+                } else {
+                    world.definition
+                },
+                quoted.first().copied().unwrap_or_default(),
+            ),
         };
         let columns: Vec<(&str, Vec<Option<&str>>)> = fields
             .iter()

@@ -138,7 +138,7 @@ fn cli(args: &[&str], directory: &Path, fake: &mut Fake) -> Exit {
 
 #[test]
 fn a_write_off_connection_refuses_every_writing_command_before_any_connection() {
-    let rows: [(&[&str], &str); 13] = [
+    let rows: [(&[&str], &str); 12] = [
         (
             &["deploy", "PROG", "ZP", "missing.abap", "--simulate"],
             "deploy",
@@ -159,7 +159,6 @@ fn a_write_off_connection_refuses_every_writing_command_before_any_connection() 
             "delete",
         ),
         (&["transport-log", "DEVK900001"], "transport-log"),
-        (&["read", "TEXT", "ZDT", "out.txt"], "read TEXT"),
         (
             &["run", "PROG", "ZP", "--simulate", "--plan", "plan.json"],
             "run PROG",

@@ -1556,8 +1556,8 @@ pub(crate) fn write_off_refusal_text(connection: &str, command: &str) -> String 
     format!("{command} is refused for {connection} (policy write: off)")
 }
 
-/// Whether `command` is the CLI `read` the RFC reader takes: a `DTEL`, `DOMA`, `TABL` or `TTYP`
-/// read on a connection with `rfc` and without `--backend adt`.
+/// Whether `command` is the CLI `read` the RFC reader takes: a `DTEL`, `DOMA`, `TABL`, `TTYP` or
+/// `TEXT` read on a connection with `rfc` and without `--backend adt`.
 fn eligible_rfc_read(command: &Command, connection: &Connection) -> bool {
     let Command::Read {
         kind: TypeArg::Runner(kind),
@@ -1572,8 +1572,8 @@ fn eligible_rfc_read(command: &Command, connection: &Connection) -> bool {
 }
 
 /// The command name a connection with `write: off` refuses, or `None` when the command sends no
-/// repository write. A CLI `read` of DTEL, DOMA, TABL or TTYP over RFC is the one exception: it
-/// reaches the reader first, and `read_ddic::read_cli` refuses it only when the reader is
+/// repository write. A CLI `read` of DTEL, DOMA, TABL, TTYP or TEXT over RFC is the one exception:
+/// it reaches the reader first, and `read_ddic::read_cli` refuses it only when the reader is
 /// unavailable. The match names every `Command` variant: a new command must be classified here to
 /// compile.
 fn write_off_refusal(command: &Command) -> Option<String> {
@@ -1665,9 +1665,9 @@ fn execute(
     }
 
     // A connection with `write: off` refuses every command that would send a repository write
-    // before any connection and before its argument rules. The CLI `read` of DTEL, DOMA, TABL or
-    // TTYP over RFC is the exception: it reaches the reader first, and `read_cli` applies the
-    // refusal only when the reader is unavailable.
+    // before any connection and before its argument rules. The CLI `read` of DTEL, DOMA, TABL,
+    // TTYP or TEXT over RFC is the exception: it reaches the reader first, and `read_cli` applies
+    // the refusal only when the reader is unavailable.
     if connection.policies.write == WritePolicy::Off
         && !eligible_rfc_read(&command, connection)
         && let Some(refused) = write_off_refusal(&command)

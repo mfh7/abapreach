@@ -346,16 +346,31 @@ fn refused(args: &[&str]) -> Exit {
 
 #[test]
 fn a_text_read_writes_the_pool_on_adt_http_and_on_rfc() {
-    for (extra, post, opens) in [
-        (&[][..], "http", (true, false)),
-        (&["--backend", "rfc"][..], "sadt", (false, true)),
+    let note = "NOTE: read TEXT over RFC is not available (more than one owner of that name); \
+                using the temporary class";
+
+    for (extra, post, opens, stderr, previews) in [
+        (
+            &["--backend", "adt"][..],
+            "http",
+            (true, false),
+            "",
+            PREVIEWS + 1,
+        ),
+        (
+            &["--backend", "rfc"][..],
+            "sadt",
+            (false, true),
+            note,
+            PREVIEWS + 4,
+        ),
     ] {
         let done = read_text("zprog", extra, pool());
         let stdout = &done.exit.stdout;
         let payloads = done.payloads();
 
         assert_eq!(done.exit.code, 0, "{post}: {}", done.exit.stderr);
-        assert_eq!(done.exit.stderr, "", "{post}");
+        assert_eq!(done.exit.stderr, stderr, "{post}");
         assert_eq!(done.file().as_deref(), Some(POOL_XML), "{post}");
         assert_eq!(payloads.len(), 1, "{post}");
         assert_eq!(
@@ -384,7 +399,7 @@ fn a_text_read_writes_the_pool_on_adt_http_and_on_rfc() {
             "{post}"
         );
         // No evidence read follows a text pool; one preview reads the package of its owner.
-        assert_eq!(done.fake.sap.borrow().previews, PREVIEWS + 1, "{post}");
+        assert_eq!(done.fake.sap.borrow().previews, previews, "{post}");
         assert_eq!(done.fake.sap.borrow().posts, 1, "{post}");
         assert_eq!(
             (done.fake.opens.0 > 0, done.fake.opens.1 > 0),
@@ -397,7 +412,7 @@ fn a_text_read_writes_the_pool_on_adt_http_and_on_rfc() {
 
 #[test]
 fn a_text_read_prints_the_package_of_the_pool_owner() {
-    let done = read_text("zprog", &["--owner", "FUGR"], pool());
+    let done = read_text("zprog", &["--owner", "FUGR", "--backend", "adt"], pool());
     assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
     assert!(
         done.exit.stdout.ends_with(&format!(
@@ -419,7 +434,7 @@ fn a_text_read_prints_the_package_of_the_pool_owner() {
 
 #[test]
 fn the_owner_is_sent_in_the_payload() {
-    let done = read_text("/UI2/ZFG", &["--owner", "FUGR"], pool());
+    let done = read_text("/UI2/ZFG", &["--owner", "FUGR", "--backend", "adt"], pool());
     let payloads = done.payloads();
 
     assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
@@ -433,7 +448,7 @@ fn the_owner_is_sent_in_the_payload() {
 fn a_pool_without_rows_is_a_result_and_not_a_missing_object() {
     let done = read_text(
         "ZEMPTY",
-        &[],
+        &["--backend", "adt"],
         reply(|nonce| ok_run(nonce, EMPTY_XML, EMPTY_HASH)),
     );
 
@@ -452,7 +467,11 @@ fn status_reply(status: &'static str, text: &'static str) -> Script {
 #[test]
 fn a_name_without_an_owner_is_not_found_with_no_file() {
     let text = "TEXT ZNOPE: no program, class or function group of that name";
-    let done = read_text("ZNOPE", &[], status_reply("NOT_FOUND", text));
+    let done = read_text(
+        "ZNOPE",
+        &["--backend", "adt"],
+        status_reply("NOT_FOUND", text),
+    );
 
     assert_eq!(done.exit.code, 1);
     assert!(
@@ -472,7 +491,11 @@ fn an_ambiguous_name_and_a_wide_row_are_rejected_with_no_file() {
         "TEXT ZBOTH names more than one owner: PROG, CLAS; give --owner",
         "XML row longer than 255 characters (row 7)",
     ] {
-        let done = read_text("ZBOTH", &[], status_reply("REJECTED", text));
+        let done = read_text(
+            "ZBOTH",
+            &["--backend", "adt"],
+            status_reply("REJECTED", text),
+        );
 
         assert_eq!(done.exit.code, 1, "{text}");
         assert!(

@@ -448,12 +448,13 @@ fn the_help_of_read_states_the_temporary_class() {
 
     assert!(
         text.contains(
-            "TEXT is read through a temporary class that the command creates in $TMP and deletes \
-             again. DTEL, DOMA, TABL and TTYP are read over RFC without it when the connection \
-             has RFC, --backend is not adt and the reader is available. They use that class when \
-             the connection has no RFC, --backend is adt or the reader is unavailable, unless \
-             --no-write or write: off refuses it. A refused RFC logon ends the read. TRAN is read \
-             by data preview and uses the class only when the preview is refused."
+            "DTEL, DOMA, TABL, TTYP and TEXT are read over RFC without a temporary class when \
+             the connection has RFC, --backend is not adt and the reader is available. They use a \
+             temporary class that the command creates in $TMP and deletes again when the \
+             connection has no RFC, --backend is adt or the reader is unavailable, unless \
+             --no-write or write: off refuses it. A refused RFC logon ends the read, and so does a \
+             failed lookup of the program of a TEXT pool. TRAN is read by data preview and uses \
+             the class only when the preview is refused."
         ),
         "{text}"
     );

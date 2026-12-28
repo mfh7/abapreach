@@ -30,7 +30,7 @@ use abapreach::hash::source_hash;
 use abapreach::mcp::{ToolHandler, ToolResult};
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{McpTools, TokenGate};
-use abapreach::operation::ddic_reader::{read_doma, read_dtel, read_tabl, read_ttyp};
+use abapreach::operation::ddic_reader::{read_doma, read_dtel, read_tabl, read_text, read_ttyp};
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::payload::Kind;
 use abapreach::operation::read_ddic::{RunnerRead, RunnerReader};
@@ -62,6 +62,7 @@ const DOMA_FUNCTION: &str = "DD_DOMA_GET";
 const TABL_FUNCTION: &str = "RS_ABAP_GET_DDIF_TABL_E";
 const DTEL_FUNCTION: &str = "SRTT_GET_REMOTE_DTEL_DEF";
 const TTYP_FUNCTION: &str = "SCI_GET_TTYP";
+const TEXT_FUNCTION: &str = "RPY_PROGRAM_READ";
 const SYSTEM_INFO_FUNCTION: &str = "RFC_SYSTEM_INFO";
 const SYSTEM_INFO_STRUCTURE: &str = "RFCSI_EXPORT";
 /// The text pool fixture of a program, its literal hash and the row debris the client rule cuts.
@@ -303,6 +304,17 @@ impl Stub {
                 ),
                 ("GOTSTATE", Export, Char, &[]),
             ],
+            TEXT_FUNCTION => &[
+                ("PROGRAM_NAME", Import, Char, &[]),
+                ("LANGUAGE", Import, Char, &[]),
+                ("ONLY_TEXTS", Import, Char, &[]),
+                (
+                    "TEXTELEMENTS",
+                    Tables,
+                    Table,
+                    &["ID", "KEY", "ENTRY", "LENGTH"],
+                ),
+            ],
             _ => return None,
         };
         let parameters = rows
@@ -400,7 +412,7 @@ impl FunctionApi for Stub {
         if let Some((_, TypedValue::Text(name))) = call.inputs.iter().find(|(name, _)| {
             matches!(
                 name.as_str(),
-                "P_NAME" | "DOMAIN_NAME" | "IV_DTEL_NAME" | "NAME"
+                "P_NAME" | "DOMAIN_NAME" | "IV_DTEL_NAME" | "NAME" | "PROGRAM_NAME"
             )
         }) {
             self.trace.asked.borrow_mut().push(name.clone());
@@ -427,7 +439,8 @@ fn rfc_fixture(kind: Kind, name: &str) -> (Vec<String>, String) {
         Kind::Tabl => read_tabl,
         Kind::Dtel => read_dtel,
         Kind::Ttyp => read_ttyp,
-        _ => unreachable!("only DTEL, DOMA, TABL and TTYP read over RFC"),
+        Kind::Text => read_text,
+        _ => unreachable!("only DTEL, DOMA, TABL, TTYP and TEXT read over RFC"),
     };
     let source = read(&mut stub, name, "EN").expect("the stub reads");
 
@@ -442,10 +455,16 @@ struct Responder {
     script: Script,
     /// The reply of the `TRNSPACE` preview, when a test wants another namespace state.
     namespace: Option<&'static str>,
+    /// Every request of the session fails with this error before it is sent.
+    fail_requests: Option<TransportError>,
 }
 
 impl SadtTransport for Responder {
     fn request(&mut self, request: Request) -> Result<Response, TransportError> {
+        if let Some(error) = &self.fail_requests {
+            return Err(error.clone());
+        }
+
         if request.method == "POST"
             && let Some(name) = request.uri.strip_prefix(CLASSRUN)
         {
@@ -490,7 +509,11 @@ struct Fake {
     cancel: CancelFlag,
     namespace: Option<&'static str>,
     /// The ADT connection cannot be opened.
-    adt_down: bool,
+    adt_failure: Option<TransportError>,
+    /// Every request of an ADT session fails with this error.
+    adt_requests_failure: Option<TransportError>,
+    /// Every request of an RFC session fails with this error.
+    rfc_requests_failure: Option<TransportError>,
     adt_opens: usize,
     rfc_opens: usize,
     /// The scripted answer of `rfc_ping`; without one `rfc_ping` panics.
@@ -506,12 +529,13 @@ struct Fake {
 }
 
 impl Fake {
-    fn wrap(&self, inner: Opened) -> Opened {
+    fn wrap(&self, inner: Opened, fail_requests: Option<TransportError>) -> Opened {
         Ok(Box::new(Responder {
             inner: inner?,
             sap: self.sap.clone(),
             script: self.script.clone(),
             namespace: self.namespace,
+            fail_requests,
         }))
     }
 }
@@ -525,18 +549,18 @@ impl Factories for Fake {
             fs::write(path, content).unwrap();
         }
 
-        if self.adt_down {
-            return Err(TransportError::PreSendConnectivity("no route".to_owned()));
+        if let Some(error) = &self.adt_failure {
+            return Err(error.clone());
         }
 
-        self.wrap(http_session(&self.sap))
+        self.wrap(http_session(&self.sap), self.adt_requests_failure.clone())
     }
 
     fn rfc(&mut self, _: &Connection) -> Opened {
         self.rfc_opens += 1;
         self.trace.events.borrow_mut().push("rfc");
 
-        self.wrap(rfc_session(&self.sap))
+        self.wrap(rfc_session(&self.sap), self.rfc_requests_failure.clone())
     }
 
     fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
@@ -647,7 +671,9 @@ struct Case {
     sap: Shared,
     script: Script,
     namespace: Option<&'static str>,
-    adt_down: bool,
+    adt_failure: Option<TransportError>,
+    adt_requests_failure: Option<TransportError>,
+    rfc_requests_failure: Option<TransportError>,
     cancel: CancelFlag,
     /// An existing file the command may not overwrite, when set.
     existing: Option<&'static str>,
@@ -700,7 +726,9 @@ impl Case {
             sap: sap(true, PRESENT),
             script,
             namespace: None,
-            adt_down: false,
+            adt_failure: None,
+            adt_requests_failure: None,
+            rfc_requests_failure: None,
             cancel: CancelFlag::new(),
             existing: None,
             ping: None,
@@ -734,7 +762,9 @@ impl Case {
             script: self.script,
             cancel: self.cancel,
             namespace: self.namespace,
-            adt_down: self.adt_down,
+            adt_failure: self.adt_failure,
+            adt_requests_failure: self.adt_requests_failure,
+            rfc_requests_failure: self.rfc_requests_failure,
             adt_opens: 0,
             rfc_opens: 0,
             ping: self.ping,
@@ -1287,6 +1317,164 @@ fn dtel_and_ttyp_reads_over_rfc_write_the_file_without_a_class() {
 }
 
 #[test]
+fn a_text_read_over_rfc_takes_the_pool_of_the_found_program_without_a_class() {
+    let (rows, _) = rfc_fixture(Kind::Text, "SAPLZPROG");
+    let xml = format!("{}\n", rows.join("\n"));
+
+    for conn in ["DEV_100", "DEV_OFF_100"] {
+        let mut case = Case::new("TEXT", "zprog", no_class());
+
+        case.conn = conn;
+        case.extra = vec!["--owner", "FUGR"];
+        case.ping = Some(Ok(()));
+
+        let done = case.go();
+
+        assert_eq!(done.exit.code, 0, "{conn}: {}", done.exit.stderr);
+        assert_eq!(
+            done.trace.asked.borrow().as_slice(),
+            ["SAPLZPROG"],
+            "{conn}"
+        );
+        assert_eq!(done.file().as_deref(), Some(xml.as_str()), "{conn}");
+        let events = done.trace.events.borrow();
+        let adt = events
+            .iter()
+            .position(|event| *event == "adt")
+            .expect("an ADT session");
+        let ping = events
+            .iter()
+            .position(|event| *event == "ping")
+            .expect("a ping");
+        assert!(adt < ping, "{conn}: {events:?}");
+        assert!(
+            done.sap
+                .borrow()
+                .previewed
+                .iter()
+                .any(|body| body.contains("OBJECT = 'FUGR' AND OBJ_NAME = 'ZPROG'")),
+            "{conn}"
+        );
+        assert_eq!((done.creates(), done.sap.borrow().posts), (0, 0), "{conn}");
+        assert_clean(&done);
+    }
+}
+
+#[test]
+fn a_text_name_without_a_pool_program_reads_through_the_class_without_an_rfc_logon() {
+    let note = "NOTE: read TEXT over RFC is not available (more than one owner of that name); \
+                using the temporary class";
+    let case = Case::new("TEXT", "ZPROG", fixture_reply(TEXT_XML, TEXT_HASH));
+
+    let done = case.go();
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert_eq!(done.exit.stderr, note);
+    assert_eq!(done.file().as_deref(), Some(TEXT_XML));
+    assert_eq!((done.creates(), done.sap.borrow().posts), (1, 1));
+    assert!(!done.trace.events.borrow().contains(&"ping"));
+    assert_clean(&done);
+
+    let mut guarded = Case::new("TEXT", "ZPROG", no_class());
+    guarded.conn = "DEV_OFF_100";
+
+    let done = guarded.go();
+    let stopped = "STOP: read TEXT is refused for DEV_OFF_100 (policy write: off)";
+
+    assert_eq!(done.exit.code, 2, "{}", done.exit.stderr);
+    assert_eq!(done.exit.stderr, format!("{note}\n{stopped}"));
+    assert!(done.file().is_none());
+    assert_eq!(done.creates(), 0);
+    assert!(!done.trace.events.borrow().contains(&"ping"));
+    assert_clean(&done);
+}
+
+#[test]
+fn a_failed_text_pool_lookup_ends_the_read() {
+    let sap = sap(true, PRESENT);
+
+    sap.borrow_mut().preview_refusal = Some(("REPOTEXT".to_owned(), 401));
+
+    let mut case = Case::new("TEXT", "ZPROG", no_class());
+    case.extra = vec!["--owner", "PROG"];
+    case.sap = sap;
+
+    let done = case.go();
+
+    assert_eq!(done.exit.code, 1, "{}", done.exit.stderr);
+    assert!(
+        done.exit.stderr.starts_with("ERROR: "),
+        "{}",
+        done.exit.stderr
+    );
+    assert!(!done.exit.stderr.contains("NOTE:"), "{}", done.exit.stderr);
+    assert_eq!(&done.trace.events.borrow()[..], ["adt"]);
+    assert!(done.file().is_none() && done.creates() == 0);
+}
+
+#[test]
+fn a_text_lookup_falls_back_to_rfc_only_when_the_adt_host_is_not_reached() {
+    let mut case = Case::new("TEXT", "ZPROG", no_class());
+
+    case.extra = vec!["--owner", "PROG"];
+    case.adt_failure = Some(TransportError::Authorization("HTTP 401".to_owned()));
+    case.ping = Some(Ok(()));
+
+    let done = case.go();
+
+    assert_eq!(done.exit.code, 1);
+    assert_eq!(done.exit.stderr, "ERROR: authorization failed: HTTP 401");
+    assert_eq!(&done.trace.events.borrow()[..], ["adt"]);
+
+    let mut case = Case::new("TEXT", "ZPROG", no_class());
+
+    case.extra = vec!["--owner", "PROG"];
+    case.adt_requests_failure = Some(TransportError::PreSendConnectivity("no route".to_owned()));
+    case.ping = Some(Ok(()));
+
+    let done = case.go();
+
+    assert_eq!(done.exit.code, 0, "{}", done.exit.stderr);
+    assert_eq!(done.trace.asked.borrow().as_slice(), ["ZPROG"]);
+    let events = done.trace.events.borrow().clone();
+    let rfc = events
+        .iter()
+        .position(|event| *event == "rfc")
+        .expect("an RFC session");
+    let ping = events
+        .iter()
+        .position(|event| *event == "ping")
+        .expect("a ping");
+
+    assert!(rfc < ping, "{events:?}");
+    assert!(
+        done.exit.stderr.contains("falling back to RFC SADT"),
+        "{}",
+        done.exit.stderr
+    );
+    assert_eq!((done.creates(), done.sap.borrow().posts), (0, 0));
+    assert_clean(&done);
+
+    let mut case = Case::new("TEXT", "ZPROG", no_class());
+
+    case.extra = vec!["--owner", "PROG", "--backend", "rfc"];
+    case.rfc_requests_failure = Some(TransportError::PreSendConnectivity("no route".to_owned()));
+    case.ping = Some(Ok(()));
+
+    let done = case.go();
+
+    assert_eq!(done.exit.code, 1);
+    assert!(
+        done.exit.stderr.starts_with("ERROR: "),
+        "{}",
+        done.exit.stderr
+    );
+    assert!(!done.trace.events.borrow().contains(&"ping"));
+    assert!(done.file().is_none() && done.creates() == 0);
+    assert_clean(&done);
+}
+
+#[test]
 fn a_dtel_of_another_master_language_reads_through_the_class_or_stops() {
     let (kind, xml, name, hash) = FIXTURES[0];
     let note = "NOTE: read DTEL over RFC is not available (the data element master language is \
@@ -1459,7 +1647,7 @@ fn a_read_with_no_write_is_refused_before_any_request() {
         .map(str::to_owned)
         .to_vec();
 
-        if kind == "DTEL" {
+        if matches!(kind, "DTEL" | "TEXT") {
             args.extend(["--backend".to_owned(), "adt".to_owned()]);
         }
 
@@ -1926,7 +2114,7 @@ fn a_connection_that_cannot_be_opened_falls_back_to_rfc_before_anything_is_writt
     let (kind, xml, name, hash) = FIXTURES[0];
     let mut case = Case::new(kind, name, fixture_reply(xml, hash));
 
-    case.adt_down = true;
+    case.adt_failure = Some(TransportError::PreSendConnectivity("no route".to_owned()));
     case.extra.clear();
     case.ping = Some(Err(TransportError::PreSendConnectivity(
         "no RFC logon in this test".to_owned(),
@@ -1954,7 +2142,7 @@ fn a_pinned_backend_does_not_fall_back() {
     let (kind, xml, name, hash) = FIXTURES[0];
     let mut case = Case::new(kind, name, fixture_reply(xml, hash));
 
-    case.adt_down = true;
+    case.adt_failure = Some(TransportError::PreSendConnectivity("no route".to_owned()));
     case.extra = vec!["--backend", "adt"];
 
     let done = case.go();
@@ -1991,6 +2179,7 @@ fn reader_opener(sap: Shared, script: Script) -> impl FnMut() -> Opened {
             sap: sap.clone(),
             script: script.clone(),
             namespace: None,
+            fail_requests: None,
         }))
     }
 }
@@ -2265,7 +2454,9 @@ fn mcp_read(
         script,
         cancel: CancelFlag::new(),
         namespace: None,
-        adt_down: false,
+        adt_failure: None,
+        adt_requests_failure: None,
+        rfc_requests_failure: None,
         adt_opens: 0,
         rfc_opens: 0,
         ping,
@@ -2380,4 +2571,25 @@ fn mcp_refused_logon_opens_nothing_more() {
     assert_eq!(result.structured["message"], error);
     assert_eq!(fake.sap.borrow().posts + fake.sap.borrow().classes.len(), 0);
     assert_eq!(&fake.trace.events.borrow()[..], ["ping"]);
+}
+
+#[test]
+fn mcp_reads_a_text_pool_over_rfc_with_mcp_write_off() {
+    let long = "ZPROG_TEXT_POOL_WITH_LONG_NM";
+    let (rows, hash) = rfc_fixture(Kind::Text, long);
+    let (result, fake) = mcp_read(MCP_OFF, true, "TEXT", long, no_class(), Some(Ok(())));
+
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.structured["source"], rows.join("\n"));
+    assert_eq!(result.structured["hash"], hash);
+    assert_eq!(fake.sap.borrow().posts + fake.sap.borrow().classes.len(), 0);
+
+    let (result, fake) = mcp_read(MCP_OFF, true, "TEXT", "ZPROG", no_class(), Some(Ok(())));
+    let note = "NOTE: read TEXT over RFC is not available (more than one owner of that name); \
+                using the temporary class";
+    let stop = "STOP: reading TEXT needs a temporary class; mcp_write is off for DEV_100";
+    let text = format!("{note}\n{stop}");
+
+    assert!(result.is_error && result.text == text && result.structured["exit"] == 2);
+    assert_eq!(fake.sap.borrow().posts + fake.sap.borrow().classes.len(), 0);
 }

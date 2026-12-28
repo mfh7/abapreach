@@ -1,7 +1,7 @@
-//! `read` of a `DTEL`, `DOMA`, `TABL`, or `TTYP`: an eligible read from the CLI or MCP uses the
-//! RFC reader of `ddic_reader` when the connection has RFC and the backend is not ADT, and falls
-//! back to the temporary runner class unless a write guard refuses the class; every other read
-//! goes through the class (M6 Task 18).
+//! `read` of a `DTEL`, `DOMA`, `TABL`, `TTYP` or `TEXT`: an eligible read from the CLI or MCP
+//! uses the RFC reader of `ddic_reader` when the connection has RFC and the backend is not ADT,
+//! and falls back to the temporary runner class unless a write guard refuses the class; every
+//! other read goes through the class (M6 Task 18).
 //!
 //! One run of the runner cycle (`runner.rs`) in mode `READ`: the class is generated from the
 //! constant DDIC template and one encoded payload that holds the object and the nonce, and the run
@@ -23,12 +23,15 @@
 //! rewritten for each following object and removed in [`RunnerReader::close`]. Each read applies
 //! the row checks of `read` and no new-session evidence, because the class stays until the close.
 
-use crate::app::{Exit, Factories, Opened, stop};
-use crate::backend::{BackendKind, Failure};
+use crate::app::{Attempt as RouteAttempt, Exit, Factories, Opened, end_session, stop};
+use crate::backend::{BackendKind, Failure, OperationKind};
 use crate::cli::Owner;
 use crate::config::Connection;
+use crate::domain::Outcome;
 use crate::hash::{normalize, source_hash};
-use crate::operation::ddic_reader::{DdicSource, RfcRead, read_from_probe};
+use crate::operation::ddic_reader::{
+    DdicSource, RfcRead, TextProgram, read_from_probe, text_program,
+};
 use crate::operation::delete_adt::Opener;
 use crate::operation::deploy::CancelFlag;
 use crate::operation::payload::{Kind, Mode, Request, encode};
@@ -118,7 +121,7 @@ pub(crate) fn mcp_write_refusal_text(kind: Kind, connection: &str) -> String {
     format!("reading {token} needs a temporary class; mcp_write is off for {connection}")
 }
 
-/// The CLI and MCP entry of a DDIC `read`: a `DTEL`, `DOMA`, `TABL` or `TTYP` read on a
+/// The CLI and MCP entry of a DDIC `read`: a `DTEL`, `DOMA`, `TABL`, `TTYP` or `TEXT` read on a
 /// connection with `rfc`, when `--backend` is not `ADT` (MCP has no backend pin), tries the RFC
 /// reader first. A guard does not stop it before the reader; when the reader answers, the read is
 /// done without a class. Every other read is today's class read.
@@ -138,9 +141,68 @@ pub(crate) fn read_cli(
         return stop(message);
     }
 
-    let probe = factories.rfc_probe(connection);
+    let (program, route_stderr) = if request.kind == Kind::Text {
+        let mut found: Option<TextProgram> = None;
+        let lookup = crate::app::route(
+            OperationKind::ReadTable,
+            explicit,
+            false,
+            connection,
+            factories,
+            |transport, _, _, _| {
+                let result = text_program(transport, &name, request.owner);
+                let note = end_session(transport);
+                let attempt = match &result {
+                    TextProgram::Program(_) | TextProgram::Unavailable(_) => RouteAttempt {
+                        outcome: Outcome {
+                            status: None,
+                            exit: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        },
+                        failure: None,
+                        fallback_allowed: false,
+                        detail: None,
+                    },
+                    TextProgram::Failed { failure, message } => {
+                        RouteAttempt::failed(message.clone(), *failure)
+                    }
+                };
+                found = Some(result);
+                attempt.noted(note)
+            },
+        );
 
-    match read_from_probe(probe, request.kind, &name, &connection.lang) {
+        if !matches!(
+            found.as_ref(),
+            Some(TextProgram::Program(_) | TextProgram::Unavailable(_))
+        ) {
+            return lookup;
+        }
+        let route_stderr = lookup.stderr;
+        let program = match found {
+            Some(TextProgram::Program(program)) => program,
+            Some(TextProgram::Unavailable(reason)) => {
+                let note = format!(
+                    "NOTE: read {} over RFC is not available ({reason}); using the temporary class",
+                    request.kind.token()
+                );
+
+                return with_route_stderr(
+                    &route_stderr,
+                    fallback_exit(connection, explicit, request, factories, fallback, note),
+                );
+            }
+            _ => unreachable!("the lookup outcome was checked above"),
+        };
+
+        (program, route_stderr)
+    } else {
+        (name.clone(), String::new())
+    };
+
+    let probe = factories.rfc_probe(connection);
+    let exit = match read_from_probe(probe, request.kind, &program, &connection.lang) {
         RfcRead::Refused(error) => Exit {
             code: 1,
             stdout: String::new(),
@@ -152,52 +214,79 @@ pub(crate) fn read_cli(
                 request.kind.token()
             );
 
-            match fallback {
-                Fallback::Class => {
-                    let mut exit = read(connection, explicit, request, factories);
-
-                    exit.stderr = if exit.stderr.is_empty() {
-                        note
-                    } else {
-                        format!("{note}\n{}", exit.stderr)
-                    };
-
-                    exit
-                }
-                Fallback::NoWrite => {
-                    let stopped = stop(format!(
-                        "read {} needs a temporary class in $TMP, which --no-write refuses",
-                        request.kind.token()
-                    ));
-
-                    Exit {
-                        stderr: format!("{note}\n{}", stopped.stderr),
-                        ..stopped
-                    }
-                }
-                Fallback::WriteOff(conn) => {
-                    let stopped = stop(crate::app::write_off_refusal_text(
-                        conn,
-                        &format!("read {}", request.kind.token()),
-                    ));
-
-                    Exit {
-                        stderr: format!("{note}\n{}", stopped.stderr),
-                        ..stopped
-                    }
-                }
-                Fallback::Off(conn) => {
-                    let stopped = stop(mcp_write_refusal_text(request.kind, conn));
-
-                    Exit {
-                        stderr: format!("{note}\n{}", stopped.stderr),
-                        ..stopped
-                    }
-                }
-            }
+            fallback_exit(connection, explicit, request, factories, fallback, note)
         }
         RfcRead::Read(source) => {
             write_rfc_read(connection, explicit, request, factories, &name, source)
+        }
+    };
+
+    with_route_stderr(&route_stderr, exit)
+}
+
+/// Puts the routed lookup stderr before the stderr of the read on every outcome.
+fn with_route_stderr(route_stderr: &str, mut exit: Exit) -> Exit {
+    if !route_stderr.is_empty() {
+        exit.stderr = if exit.stderr.is_empty() {
+            route_stderr.to_owned()
+        } else {
+            format!("{route_stderr}\n{}", exit.stderr)
+        };
+    }
+
+    exit
+}
+
+/// Where an unavailable RFC reader sends a read: the class, or the guard STOP of the flag.
+fn fallback_exit(
+    connection: &Connection,
+    explicit: Option<BackendKind>,
+    request: &DdicRead<'_>,
+    factories: &mut dyn Factories,
+    fallback: Fallback<'_>,
+    note: String,
+) -> Exit {
+    match fallback {
+        Fallback::Class => {
+            let mut exit = read(connection, explicit, request, factories);
+
+            exit.stderr = if exit.stderr.is_empty() {
+                note
+            } else {
+                format!("{note}\n{}", exit.stderr)
+            };
+
+            exit
+        }
+        Fallback::NoWrite => {
+            let stopped = stop(format!(
+                "read {} needs a temporary class in $TMP, which --no-write refuses",
+                request.kind.token()
+            ));
+
+            Exit {
+                stderr: format!("{note}\n{}", stopped.stderr),
+                ..stopped
+            }
+        }
+        Fallback::WriteOff(conn) => {
+            let stopped = stop(crate::app::write_off_refusal_text(
+                conn,
+                &format!("read {}", request.kind.token()),
+            ));
+
+            Exit {
+                stderr: format!("{note}\n{}", stopped.stderr),
+                ..stopped
+            }
+        }
+        Fallback::Off(conn) => {
+            let stopped = stop(mcp_write_refusal_text(request.kind, conn));
+
+            Exit {
+                stderr: format!("{note}\n{}", stopped.stderr),
+                ..stopped
+            }
         }
     }
 }
@@ -207,8 +296,10 @@ pub(crate) fn uses_rfc_reader(
     connection: &Connection,
     explicit: Option<BackendKind>,
 ) -> bool {
-    matches!(kind, Kind::Dtel | Kind::Doma | Kind::Tabl | Kind::Ttyp)
-        && connection.rfc.is_some()
+    matches!(
+        kind,
+        Kind::Dtel | Kind::Doma | Kind::Tabl | Kind::Ttyp | Kind::Text
+    ) && connection.rfc.is_some()
         && explicit != Some(BackendKind::AdtHttp)
 }
 
@@ -222,7 +313,14 @@ fn write_rfc_read(
     name: &str,
     source: DdicSource,
 ) -> Exit {
-    let package = rfc_package(connection, explicit, request.kind, name, factories);
+    let package = rfc_package(
+        connection,
+        explicit,
+        request.kind,
+        name,
+        request.owner,
+        factories,
+    );
 
     if !request.force && request.out.exists() {
         return Exit {
@@ -260,6 +358,7 @@ fn rfc_package(
     explicit: Option<BackendKind>,
     kind: Kind,
     name: &str,
+    owner: Option<Owner>,
     factories: &mut dyn Factories,
 ) -> PackageResult {
     let backend = match explicit {
@@ -272,7 +371,11 @@ fn rfc_package(
         BackendKind::RfcSadt => factories.rfc(connection),
     };
     let mut session = opened.map_err(|error| format!("cannot open a new session: {error}"))?;
-    let result = tadir_package(&mut *session, kind.token(), name);
+    let result = if kind == Kind::Text {
+        tadir_text_package(&mut *session, name, owner)
+    } else {
+        tadir_package(&mut *session, kind.token(), name)
+    };
     let _ = session.close();
 
     result
