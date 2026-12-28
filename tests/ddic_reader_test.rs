@@ -1,17 +1,24 @@
 //! The RFC DDIC reader: the rows and hash against the DDIC XML fixtures, the calls it sends and
 //! the reasons of an unavailable read.
 
+mod common;
+
 use abapreach::app::RfcProbe;
+use abapreach::backend::Failure;
+use abapreach::cli::Owner;
 use abapreach::operation::ddic_reader::{
-    DdicSource, RfcRead, read_doma, read_dtel, read_from_probe, read_tabl, read_ttyp,
+    DdicSource, RfcRead, TextProgram, read_doma, read_dtel, read_from_probe, read_tabl, read_text,
+    read_ttyp, text_program,
 };
 use abapreach::operation::payload::Kind;
-use abapreach::transport::TransportError;
 use abapreach::transport::rfc::{
     AbapType, Direction, FieldType, FunctionApi, FunctionCall, FunctionInfo, FunctionResult,
     TypedCall, TypedFunction, TypedParameter, TypedResult, TypedValue,
 };
+use abapreach::transport::{Request, Response, SadtTransport, TransportError};
+use common::preview;
 use serde_json::Value;
+use std::collections::VecDeque;
 
 const DOMA_JSON: &str = include_str!("fixtures/ddic_xml/doma.json");
 const DOMA_XML: &str = include_str!("fixtures/ddic_xml/doma.xml");
@@ -34,11 +41,15 @@ const DTEL_DTDOM_HASH: &str = "57587788b40288fe9e14ba5eaaa91f61937ad5ee9a3e1a9b3
 const DTEL_DTBI_JSON: &str = include_str!("fixtures/ddic_xml/dtel_dtbi.json");
 const DTEL_DTBI_XML: &str = include_str!("fixtures/ddic_xml/dtel_dtbi.xml");
 const DTEL_DTBI_HASH: &str = "a5446ec4f52c1ecc0ad2d5774664d20cb24c8fe2f2aa9ce1078e8d045286e445";
+const TEXT_JSON: &str = include_str!("fixtures/ddic_xml/text.json");
+const TEXT_XML: &str = include_str!("fixtures/ddic_xml/text.xml");
+const TEXT_HASH: &str = "e9d0e40e728edf84c58c26eb7252e7bcc21e3224d3b3bd068f2915cffb130c2b";
 
 const TABL_FUNCTION: &str = "RS_ABAP_GET_DDIF_TABL_E";
 const DOMA_FUNCTION: &str = "DD_DOMA_GET";
 const TTYP_FUNCTION: &str = "SCI_GET_TTYP";
 const DTEL_FUNCTION: &str = "SRTT_GET_REMOTE_DTEL_DEF";
+const TEXT_FUNCTION: &str = "RPY_PROGRAM_READ";
 const SYSTEM_INFO_FUNCTION: &str = "RFC_SYSTEM_INFO";
 const SYSTEM_INFO_STRUCTURE: &str = "RFCSI_EXPORT";
 
@@ -182,6 +193,21 @@ impl FakeApi {
         }
     }
 
+    fn text_description(&self) -> TypedFunction {
+        let mut parameters = vec![
+            scalar("PROGRAM_NAME", Direction::Import),
+            scalar("LANGUAGE", Direction::Import),
+            scalar("ONLY_TEXTS", Direction::Import),
+        ];
+        parameters[0].length = 40;
+        parameters.extend(self.parts.iter().map(|(parameter, _)| parameter.clone()));
+
+        TypedFunction {
+            name: TEXT_FUNCTION.to_owned(),
+            parameters,
+        }
+    }
+
     fn module_reply(&self, function: &str) -> TypedResult {
         let mut outputs: Vec<(String, TypedValue)> = self
             .parts
@@ -217,6 +243,7 @@ impl FakeApi {
                     TypedValue::Text(self.got_state.clone()),
                 ));
             }
+            TEXT_FUNCTION => {}
             other => panic!("the reader called an unexpected module {other}"),
         }
 
@@ -271,6 +298,7 @@ impl FunctionApi for FakeApi {
             DOMA_FUNCTION => Ok(Some(self.domain_description())),
             TTYP_FUNCTION => Ok(Some(self.table_type_description())),
             DTEL_FUNCTION => Ok(Some(self.data_element_description())),
+            TEXT_FUNCTION => Ok(Some(self.text_description())),
             other => panic!("the reader described an unexpected module {other}"),
         }
     }
@@ -306,6 +334,7 @@ fn abap_type(name: &str) -> AbapType {
         "NUMC" => AbapType::Numc,
         "DATE" => AbapType::Date,
         "TIME" => AbapType::Time,
+        "INT4" => AbapType::Int4,
         other => panic!("unknown fixture type {other}"),
     }
 }
@@ -386,6 +415,28 @@ fn set_field(parts: &mut [(TypedParameter, TypedValue)], part: &str, field: &str
         .iter_mut()
         .find(|(name, _)| name == field)
         .unwrap_or_else(|| panic!("{part} has no field {field}"));
+    *value = TypedValue::Text(text.to_owned());
+}
+
+/// Replaces one field of one row of a table part of a reply.
+fn set_table_field(
+    parts: &mut [(TypedParameter, TypedValue)],
+    part: &str,
+    row: usize,
+    field: &str,
+    text: &str,
+) {
+    let (_, value) = parts
+        .iter_mut()
+        .find(|(parameter, _)| parameter.name == part)
+        .unwrap_or_else(|| panic!("no part {part}"));
+    let TypedValue::Table(rows) = value else {
+        panic!("{part} is not a table");
+    };
+    let (_, value) = rows[row]
+        .iter_mut()
+        .find(|(name, _)| name == field)
+        .unwrap_or_else(|| panic!("{part} row {row} has no field {field}"));
     *value = TypedValue::Text(text.to_owned());
 }
 
@@ -857,4 +908,247 @@ fn an_unavailable_read_gives_a_reason_without_values() {
             assert_eq!(steps, expected, "{reason}");
         }
     }
+}
+
+#[test]
+fn a_text_pool_is_read_over_rfc_with_one_module_call() {
+    let probe = passed_probe(FakeApi::new(fixture(TEXT_JSON)));
+    let RfcRead::Read(source) = read_from_probe(probe, Kind::Text, "YTEST_AR47_TEXT", "EN") else {
+        panic!("the passed probe is not a read");
+    };
+
+    assert_eq!(source.rows.join("\n") + "\n", TEXT_XML);
+    assert_eq!(source.hash, TEXT_HASH);
+
+    let text = |value: &str| TypedValue::Text(value.to_owned());
+    let mut api = FakeApi::new(fixture(TEXT_JSON));
+    read_text(&mut api, "YTEST_AR47_TEXT", "EN").expect("the text pool read");
+    assert_eq!(
+        api.recorded,
+        vec![
+            Recorded::Call(TypedCall {
+                function: SYSTEM_INFO_FUNCTION.to_owned(),
+                inputs: Vec::new(),
+                outputs: vec![SYSTEM_INFO_STRUCTURE.to_owned()],
+            }),
+            Recorded::Describe(TEXT_FUNCTION.to_owned()),
+            Recorded::Call(TypedCall {
+                function: TEXT_FUNCTION.to_owned(),
+                inputs: vec![
+                    ("PROGRAM_NAME".to_owned(), text("YTEST_AR47_TEXT")),
+                    ("LANGUAGE".to_owned(), text("E")),
+                    ("ONLY_TEXTS".to_owned(), text("X")),
+                    ("TEXTELEMENTS".to_owned(), TypedValue::Table(Vec::new())),
+                ],
+                outputs: vec!["TEXTELEMENTS".to_owned()],
+            }),
+        ]
+    );
+
+    let mut parts = fixture(TEXT_JSON);
+    let (_, value) = parts
+        .iter_mut()
+        .find(|(parameter, _)| parameter.name == "TEXTELEMENTS")
+        .expect("the text elements part");
+    *value = TypedValue::Table(Vec::new());
+    let probe = passed_probe(FakeApi::new(parts));
+    let RfcRead::Read(source) = read_from_probe(probe, Kind::Text, "YTEST_AR47_TEXT", "EN") else {
+        panic!("the empty text pool is not a read");
+    };
+
+    let xml = source.rows.join("\n") + "\n";
+    assert!(xml.lines().any(|line| line == "   <TPOOL/>"), "{xml}");
+    assert!(!xml.contains("TEXTPOOL"), "{xml}");
+}
+
+#[test]
+fn an_untrusted_text_pool_read_is_unavailable() {
+    let mut api = FakeApi::new(fixture(TEXT_JSON)).with_release("740");
+    assert_eq!(
+        read_text(&mut api, "YTEST_AR47_TEXT", "EN"),
+        Err("the system release is not 758: the DDIC read is unavailable".to_owned())
+    );
+
+    let mut api = FakeApi::new(fixture(TEXT_JSON))
+        .with_call_error(TransportError::Authorization("sentinel".to_owned()));
+    assert_eq!(
+        read_text(&mut api, "YTEST_AR47_TEXT", "EN"),
+        Err("the call of RPY_PROGRAM_READ failed".to_owned())
+    );
+
+    let mut parts = fixture(TEXT_JSON);
+    set_table_field(&mut parts, "TEXTELEMENTS", 0, "ENTRY", "sentinel's_text");
+    let mut api = FakeApi::new(parts);
+    assert_eq!(
+        read_text(&mut api, "YTEST_AR47_TEXT", "EN"),
+        Err("the text pool XML: TEXTPOOL ENTRY: holds a forbidden character".to_owned())
+    );
+}
+
+#[test]
+fn the_program_of_a_text_pool_is_found_by_its_one_owner() {
+    let mut transport = PreviewTransport::new(vec![
+        row_reply("NAME", Some("ZPROG")),
+        row_reply("CLSNAME", None),
+        row_reply("AREA", None),
+    ]);
+    assert_eq!(
+        text_program(&mut transport, "ZPROG", None),
+        TextProgram::Program("ZPROG".to_owned())
+    );
+    assert_eq!(
+        transport.statements,
+        vec![
+            "SELECT NAME FROM TRDIR WHERE NAME = 'ZPROG'",
+            "SELECT CLSNAME FROM SEOCLASS WHERE CLSNAME = 'ZPROG'",
+            "SELECT AREA FROM TLIBG WHERE AREA = 'ZPROG'",
+        ]
+    );
+
+    let mut transport = PreviewTransport::new(vec![
+        row_reply("CLSNAME", Some("ZCL_DEMO")),
+        row_reply("NAME", Some("ZCL_DEMO======================CP")),
+    ]);
+    assert_eq!(
+        text_program(&mut transport, "ZCL_DEMO", Some(Owner::Clas)),
+        TextProgram::Program("ZCL_DEMO======================CP".to_owned())
+    );
+    assert_eq!(
+        transport.statements,
+        vec![
+            "SELECT CLSNAME FROM SEOCLASS WHERE CLSNAME = 'ZCL_DEMO'",
+            "SELECT NAME FROM TRDIR WHERE NAME = 'ZCL_DEMO======================CP'",
+        ]
+    );
+
+    let mut transport = PreviewTransport::new(vec![
+        row_reply("AREA", Some("/NS/GRP")),
+        row_reply("NAME", Some("/NS/SAPLGRP")),
+    ]);
+    assert_eq!(
+        text_program(&mut transport, "/NS/GRP", Some(Owner::Fugr)),
+        TextProgram::Program("/NS/SAPLGRP".to_owned())
+    );
+    assert_eq!(
+        transport.statements,
+        vec![
+            "SELECT AREA FROM TLIBG WHERE AREA = '/NS/GRP'",
+            "SELECT NAME FROM TRDIR WHERE NAME = '/NS/SAPLGRP'",
+        ]
+    );
+}
+
+#[test]
+fn a_name_without_one_owner_program_has_no_text_program() {
+    let mut transport = PreviewTransport::new(vec![
+        row_reply("NAME", None),
+        row_reply("CLSNAME", None),
+        row_reply("AREA", None),
+    ]);
+    assert_eq!(
+        text_program(&mut transport, "ZGHOST", None),
+        TextProgram::Unavailable("no program, class or function group of that name".to_owned())
+    );
+    assert_eq!(transport.statements.len(), 3);
+
+    let mut transport = PreviewTransport::new(vec![
+        row_reply("NAME", Some("ZBOTH")),
+        row_reply("CLSNAME", None),
+        row_reply("AREA", Some("ZBOTH")),
+    ]);
+    assert_eq!(
+        text_program(&mut transport, "ZBOTH", None),
+        TextProgram::Unavailable("more than one owner of that name".to_owned())
+    );
+    assert_eq!(
+        transport.statements,
+        vec![
+            "SELECT NAME FROM TRDIR WHERE NAME = 'ZBOTH'",
+            "SELECT CLSNAME FROM SEOCLASS WHERE CLSNAME = 'ZBOTH'",
+            "SELECT AREA FROM TLIBG WHERE AREA = 'ZBOTH'",
+        ]
+    );
+
+    let mut transport = PreviewTransport::new(vec![
+        row_reply("NAME", None),
+        row_reply("CLSNAME", None),
+        row_reply("AREA", Some("ZGRP")),
+        row_reply("NAME", None),
+    ]);
+    assert_eq!(
+        text_program(&mut transport, "ZGRP", None),
+        TextProgram::Unavailable("the program of the owner does not exist".to_owned())
+    );
+    assert_eq!(
+        transport.statements,
+        vec![
+            "SELECT NAME FROM TRDIR WHERE NAME = 'ZGRP'",
+            "SELECT CLSNAME FROM SEOCLASS WHERE CLSNAME = 'ZGRP'",
+            "SELECT AREA FROM TLIBG WHERE AREA = 'ZGRP'",
+            "SELECT NAME FROM TRDIR WHERE NAME = 'SAPLZGRP'",
+        ]
+    );
+}
+
+#[test]
+fn a_failed_owner_preview_says_whether_the_class_may_still_read() {
+    let mut transport = PreviewTransport::new(vec![Ok(Response::text(403, ""))]);
+    let result = text_program(&mut transport, "ZPROG", Some(Owner::Prog));
+    let TextProgram::Unavailable(message) = result else {
+        panic!("the HTTP 403 preview is not unavailable");
+    };
+    assert!(message.contains("HTTP 403"), "{message}");
+    assert_eq!(transport.statements.len(), 1);
+
+    let mut transport = PreviewTransport::new(vec![Ok(Response::text(401, ""))]);
+    let result = text_program(&mut transport, "ZPROG", Some(Owner::Prog));
+    assert!(
+        matches!(
+            result,
+            TextProgram::Failed {
+                failure: Failure::Authorization,
+                ..
+            }
+        ),
+        "the HTTP 401 preview is not an authorization failure: {result:?}"
+    );
+    assert_eq!(transport.statements.len(), 1);
+
+    let mut transport = PreviewTransport::new(Vec::new());
+    assert_eq!(
+        text_program(&mut transport, "ZPROG'X", None),
+        TextProgram::Unavailable("the object name is not valid for a data preview".to_owned())
+    );
+    assert!(transport.statements.is_empty());
+}
+
+struct PreviewTransport {
+    replies: VecDeque<Result<Response, TransportError>>,
+    statements: Vec<String>,
+}
+
+impl PreviewTransport {
+    fn new(replies: Vec<Result<Response, TransportError>>) -> Self {
+        Self {
+            replies: replies.into(),
+            statements: Vec::new(),
+        }
+    }
+}
+
+impl SadtTransport for PreviewTransport {
+    fn request(&mut self, request: Request) -> Result<Response, TransportError> {
+        self.statements
+            .push(String::from_utf8(request.body).expect("the statement is text"));
+        self.replies.pop_front().expect("no scripted preview reply")
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        Ok(())
+    }
+}
+
+fn row_reply(column: &str, value: Option<&str>) -> Result<Response, TransportError> {
+    let values: Vec<Option<&str>> = value.into_iter().map(Some).collect();
+    Ok(Response::text(200, preview(&[(column, &values)])))
 }

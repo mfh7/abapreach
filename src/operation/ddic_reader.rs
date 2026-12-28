@@ -1,16 +1,20 @@
-//! Reads a table, structure, table type, data element or domain definition over RFC, without the
-//! temporary runner class.
+//! Reads a table, structure, table type, data element, domain definition or text pool over RFC,
+//! without the temporary runner class.
 
 use crate::app::RfcProbe;
-use crate::hash::source_hash;
-use crate::operation::ddic_xml::{Part, doma_xml, dtel_xml, tabl_xml, ttyp_xml};
+use crate::backend::Failure;
+use crate::cli::Owner;
+use crate::hash::{source_hash, validate_name_within};
+use crate::operation::ddic_xml::{Part, doma_xml, dtel_xml, tabl_xml, text_xml, ttyp_xml};
 use crate::operation::language::sap_language;
 use crate::operation::payload::Kind;
-use crate::transport::TransportError;
+use crate::operation::read_table::{ReadTableError, fetch};
+use crate::operation::transport_check::sapl_program;
 use crate::transport::rfc::{
     FunctionApi, SYSTEM_INFO_FUNCTION, SYSTEM_INFO_STRUCTURE, TypedCall, TypedFunction,
     TypedParameter, TypedResult, TypedValue,
 };
+use crate::transport::{SadtTransport, TransportError};
 
 /// The standard function module that returns the definition of a table or structure.
 const TABL_FUNCTION: &str = "RS_ABAP_GET_DDIF_TABL_E";
@@ -20,6 +24,8 @@ const DOMA_FUNCTION: &str = "DD_DOMA_GET";
 const TTYP_FUNCTION: &str = "SCI_GET_TTYP";
 /// The standard function module that returns the definition of a data element.
 const DTEL_FUNCTION: &str = "SRTT_GET_REMOTE_DTEL_DEF";
+/// The standard function module that returns the text pool of a program.
+const TEXT_FUNCTION: &str = "RPY_PROGRAM_READ";
 /// The system release whose reply layout the reader knows.
 const RELEASE: &str = "758";
 /// The `RFCSI_EXPORT` field that holds the release.
@@ -35,6 +41,16 @@ const TTYP_NAME: &str = "NAME";
 const TTYP_STATE: &str = "STATE";
 /// The table type input that carries the language key.
 const TTYP_LANGU: &str = "LANGU";
+/// The text pool input that names the program whose pool is read.
+const TEXT_PROGRAM_NAME: &str = "PROGRAM_NAME";
+/// The text pool input that carries the language key.
+const TEXT_LANGUAGE: &str = "LANGUAGE";
+/// The text pool input that limits the read to the text elements.
+const TEXT_ONLY_TEXTS: &str = "ONLY_TEXTS";
+/// The value that asks the text pool module for the text elements only.
+const ONLY_TEXTS: &str = "X";
+/// The text pool table, requested empty and read back.
+const TEXTELEMENTS: &str = "TEXTELEMENTS";
 /// The table type output that reports which state of the definition was read.
 const TTYP_GOTSTATE: &str = "GOTSTATE";
 /// The table type output that holds the header of the table type.
@@ -119,9 +135,27 @@ const TTYP_OUTPUTS: [&str; 4] = [DD40V_WA, TTYP_GOTSTATE, DD42V_TAB, DD43V_TAB];
 const DTEL_INPUTS: [&str; 1] = [DTEL_NAME];
 /// Every output the data element module call asks for, in order.
 const DTEL_OUTPUTS: [&str; 3] = [ET_TADIR, EV_DD04V, EV_GOTSTATE];
+/// The inputs of the text pool module call, in order.
+const TEXT_INPUTS: [&str; 4] = [
+    TEXT_PROGRAM_NAME,
+    TEXT_LANGUAGE,
+    TEXT_ONLY_TEXTS,
+    TEXTELEMENTS,
+];
+/// Every output the text pool module call asks for, in order.
+const TEXT_OUTPUTS: [&str; 1] = [TEXTELEMENTS];
 
-/// The XML rows of a table, structure, table type, data element or domain read over RFC and their
-/// source hash.
+/// The outcome of the text pool lookup: the program that holds the pool, a name or owner without
+/// one program, or a failed preview.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TextProgram {
+    Program(String),
+    Unavailable(String),
+    Failed { failure: Failure, message: String },
+}
+
+/// The XML rows of a table, structure, table type, data element, domain or text pool read over
+/// RFC and their source hash.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DdicSource {
     pub rows: Vec<String>,
@@ -139,7 +173,8 @@ pub enum RfcRead {
 
 /// Turns one probe into a DDIC read, a refused logon, or an unavailable reason. `probe` is taken
 /// by value, so its handle is dropped when this returns. `name` goes to the reader as given and
-/// `lang` is the connection's ISO language code.
+/// `lang` is the connection's ISO language code. For `TEXT`, `name` is the program that holds the
+/// pool, not the object name.
 pub fn read_from_probe(probe: RfcProbe, kind: Kind, name: &str, lang: &str) -> RfcRead {
     let RfcProbe { ping, function } = probe;
 
@@ -170,6 +205,7 @@ pub fn read_from_probe(probe: RfcProbe, kind: Kind, name: &str, lang: &str) -> R
         Kind::Tabl => read_tabl(api.as_mut(), name, lang),
         Kind::Ttyp => read_ttyp(api.as_mut(), name, lang),
         Kind::Dtel => read_dtel(api.as_mut(), name, lang),
+        Kind::Text => read_text(api.as_mut(), name, lang),
         _ => return RfcRead::Unavailable("this DDIC type has no RFC reader".to_owned()),
     };
     match read {
@@ -280,6 +316,45 @@ pub fn read_ttyp(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<Dd
     Ok(DdicSource { rows, hash })
 }
 
+/// Reads the active text pool of the program `program` over one `FunctionApi` handle. `lang` is
+/// the connection's ISO language code. `Err` is the reason the read is unavailable; it holds no
+/// reply value.
+pub fn read_text(
+    api: &mut dyn FunctionApi,
+    program: &str,
+    lang: &str,
+) -> Result<DdicSource, String> {
+    let (key, description) = described_module(api, lang, TEXT_FUNCTION)?;
+    require_parameters(&description, TEXT_FUNCTION, &TEXT_INPUTS, &TEXT_OUTPUTS)?;
+
+    let call = TypedCall {
+        function: TEXT_FUNCTION.to_owned(),
+        inputs: vec![
+            (
+                TEXT_PROGRAM_NAME.to_owned(),
+                TypedValue::Text(program.to_owned()),
+            ),
+            (TEXT_LANGUAGE.to_owned(), TypedValue::Text(key)),
+            (
+                TEXT_ONLY_TEXTS.to_owned(),
+                TypedValue::Text(ONLY_TEXTS.to_owned()),
+            ),
+            (TEXTELEMENTS.to_owned(), TypedValue::Table(Vec::new())),
+        ],
+        outputs: TEXT_OUTPUTS
+            .iter()
+            .map(|output| (*output).to_owned())
+            .collect(),
+    };
+    let result = call_module(api, &call)?;
+
+    let textelements = part(&description, &result, TEXT_FUNCTION, TEXTELEMENTS)?;
+    let rows = text_xml(textelements).map_err(|message| format!("the text pool XML: {message}"))?;
+    let hash = source_hash(&rows);
+
+    Ok(DdicSource { rows, hash })
+}
+
 /// Reads the active definition of the domain `name` and its fixed values over one `FunctionApi`
 /// handle. `lang` is the connection's ISO language code. `Err` is the reason the read is
 /// unavailable; it holds no reply value.
@@ -324,6 +399,111 @@ pub fn read_doma(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<Dd
     let hash = source_hash(&rows);
 
     Ok(DdicSource { rows, hash })
+}
+
+/// The program that carries the text pool of `name`, found by the owner rule of the class read.
+/// The caller passes `name` upper case.
+pub fn text_program(
+    transport: &mut dyn SadtTransport,
+    name: &str,
+    owner: Option<Owner>,
+) -> TextProgram {
+    if validate_name_within(name, 40).is_err() {
+        return TextProgram::Unavailable(
+            "the object name is not valid for a data preview".to_owned(),
+        );
+    }
+
+    let mut owners = Vec::new();
+    if matches!(owner, None | Some(Owner::Prog))
+        && let Some(result) = push_owner(&mut owners, transport, "TRDIR", "NAME", name, Owner::Prog)
+    {
+        return result;
+    }
+    if matches!(owner, None | Some(Owner::Clas))
+        && name.len() <= 30
+        && let Some(result) = push_owner(
+            &mut owners,
+            transport,
+            "SEOCLASS",
+            "CLSNAME",
+            name,
+            Owner::Clas,
+        )
+    {
+        return result;
+    }
+    if matches!(owner, None | Some(Owner::Fugr))
+        && name.len() <= 26
+        && let Some(result) = push_owner(&mut owners, transport, "TLIBG", "AREA", name, Owner::Fugr)
+    {
+        return result;
+    }
+
+    match owners.as_slice() {
+        [] => {
+            TextProgram::Unavailable("no program, class or function group of that name".to_owned())
+        }
+        [Owner::Prog] => TextProgram::Program(name.to_owned()),
+        [owner] => {
+            let program = match owner {
+                Owner::Clas => format!("{name:=<30}CP"),
+                Owner::Fugr => sapl_program(name),
+                Owner::Prog => unreachable!("the program owner returned above"),
+            };
+            match owner_row(transport, "TRDIR", "NAME", &program) {
+                Ok(true) => TextProgram::Program(program),
+                Ok(false) => {
+                    TextProgram::Unavailable("the program of the owner does not exist".to_owned())
+                }
+                Err(result) => result,
+            }
+        }
+        _ => TextProgram::Unavailable("more than one owner of that name".to_owned()),
+    }
+}
+
+/// Records `kind` in `owners` when the candidate owner has a row. `Some` is the failed lookup.
+fn push_owner(
+    owners: &mut Vec<Owner>,
+    transport: &mut dyn SadtTransport,
+    entity: &str,
+    column: &str,
+    name: &str,
+    kind: Owner,
+) -> Option<TextProgram> {
+    match owner_row(transport, entity, column, name) {
+        Ok(true) => {
+            owners.push(kind);
+            None
+        }
+        Ok(false) => None,
+        Err(result) => Some(result),
+    }
+}
+
+/// Whether `entity` has a row for `name` in `column`. A rejection or validation failure is
+/// unavailable; every other failure is a failed read.
+fn owner_row(
+    transport: &mut dyn SadtTransport,
+    entity: &str,
+    column: &str,
+    name: &str,
+) -> Result<bool, TextProgram> {
+    let body = format!("SELECT {column} FROM {entity} WHERE {column} = '{name}'");
+    let data = match fetch(transport, entity, &body, 1) {
+        Ok(data) => data,
+        Err(ReadTableError::Rejected(message)) => return Err(TextProgram::Unavailable(message)),
+        Err(ReadTableError::Failed {
+            failure: Failure::Validation,
+            message,
+        }) => return Err(TextProgram::Unavailable(message)),
+        Err(ReadTableError::Failed { failure, message }) => {
+            return Err(TextProgram::Failed { failure, message });
+        }
+    };
+
+    Ok(!data.rows.is_empty())
 }
 
 /// Checks the connection language key and the system release, then describes `function`. The
@@ -484,8 +664,8 @@ fn check_masterlang(
     Ok(())
 }
 
-/// One `tabl_xml`, `doma_xml`, `ttyp_xml` or `dtel_xml` part: its parameter from the description
-/// and its value from the reply.
+/// One `tabl_xml`, `doma_xml`, `ttyp_xml`, `dtel_xml` or `text_xml` part: its parameter from the
+/// description and its value from the reply.
 fn part<'a>(
     description: &'a TypedFunction,
     result: &'a TypedResult,
