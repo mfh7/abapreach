@@ -723,13 +723,18 @@ impl DateSource for FixedDate {
 /// The factories of a test: one ADT transport scripted with `replies`.
 struct OneTransport {
     opened: VecDeque<Result<Box<dyn SadtTransport>, TransportError>>,
+    languages: Rc<RefCell<Vec<Option<String>>>>,
 }
 
 impl Factories for OneTransport {
     fn adt(
         &mut self,
-        _: &abapreach::config::Connection,
+        connection: &abapreach::config::Connection,
     ) -> Result<Box<dyn SadtTransport>, TransportError> {
+        self.languages
+            .borrow_mut()
+            .push(connection.http_language.clone());
+
         self.opened.pop_front().expect("one ADT connect")
     }
 
@@ -760,6 +765,16 @@ fn cli_command(
     simulate: bool,
     replies: Vec<Reply>,
 ) -> Exit {
+    cli_command_with_languages(customizing, tr, package, simulate, replies).0
+}
+
+fn cli_command_with_languages(
+    customizing: bool,
+    tr: Option<&str>,
+    package: Option<&str>,
+    simulate: bool,
+    replies: Vec<Reply>,
+) -> (Exit, Vec<Option<String>>) {
     let mut connection = Connection::test_insecure();
 
     connection.user = USER.to_owned();
@@ -767,12 +782,12 @@ fn cli_command(
     let opened: Result<Box<dyn SadtTransport>, TransportError> = Ok(Box::new(Shared(Rc::new(
         RefCell::new(ScriptedTransport::replies(replies)),
     ))));
-
+    let languages = Rc::new(RefCell::new(Vec::new()));
     let mut transport = OneTransport {
         opened: VecDeque::from(vec![opened]),
+        languages: languages.clone(),
     };
-
-    create_command_with(
+    let exit = create_command_with(
         &connection,
         None,
         &CreateTrCli {
@@ -784,7 +799,9 @@ fn cli_command(
         },
         &mut transport as &mut dyn Factories,
         &mut FixedDate("20261213"),
-    )
+    );
+
+    (exit, languages.borrow().clone())
 }
 
 #[test]
@@ -858,7 +875,7 @@ fn the_command_line_refuses_tr_package_and_customizing_before_any_request() {
 
 #[test]
 fn the_command_line_prints_the_verdict_and_the_reply_line() {
-    let exit = cli_command(
+    let (exit, languages) = cli_command_with_languages(
         false,
         None,
         Some("ZABAPREACH"),
@@ -876,6 +893,11 @@ fn the_command_line_prints_the_verdict_and_the_reply_line() {
     assert_eq!(
         exit.stderr,
         "reply: HTTP 200, 0 bytes, number none, Location none"
+    );
+    assert_eq!(
+        languages,
+        [None],
+        "create TR keeps the server default language"
     );
 
     let exit = cli_command(

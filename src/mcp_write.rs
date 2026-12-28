@@ -1292,11 +1292,17 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             report: None,
         };
         let exit = if batch_kinds.is_empty() {
+            let routed = if runner_rows > 0 {
+                connection.with_http_language()
+            } else {
+                connection.clone()
+            };
+
             route(
                 OperationKind::Delete,
                 explicit,
                 false,
-                &connection,
+                &routed,
                 &mut factories,
                 |transport, selection, cancel, fresh| {
                     call.attempt(transport, selection, cancel, fresh, None)

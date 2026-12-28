@@ -343,6 +343,7 @@ struct Sessions {
     adt_down: bool,
     adt_opened: Rc<Cell<usize>>,
     rfc_opened: Rc<Cell<usize>>,
+    languages: Vec<Option<String>>,
     /// The package of every TADIR row.
     package: &'static str,
 }
@@ -357,8 +358,9 @@ impl Sessions {
 }
 
 impl Factories for Sessions {
-    fn adt(&mut self, _: &Connection) -> Opened {
+    fn adt(&mut self, connection: &Connection) -> Opened {
         self.adt_opened.set(self.adt_opened.get() + 1);
+        self.languages.push(connection.http_language.clone());
 
         if self.adt_down {
             return Err(TransportError::PreSendConnectivity("no route".to_owned()));
@@ -467,6 +469,7 @@ fn lab(policies: &str, evolution: Evolution) -> Lab {
             adt_down: false,
             adt_opened: Rc::default(),
             rfc_opened: Rc::default(),
+            languages: Vec::new(),
             package: "$TMP",
         },
         secret,
@@ -1277,6 +1280,54 @@ fn a_transaction_create_under_confirm_asks_with_what_it_will_create() {
     ] {
         assert!(message.contains(fragment), "{fragment} in {message}");
     }
+}
+
+fn set_connection_language(lab: &Lab, lang: &str) {
+    let path = lab.rig.env["ABAP_CONNECTIONS"].clone();
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+
+    for server in config["servers"].as_array_mut().unwrap() {
+        if let Some(server) = server.as_object_mut() {
+            server.insert("lang".to_owned(), json!(lang));
+        }
+    }
+
+    std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
+}
+
+#[test]
+fn mcp_delete_batch_logon_language_follows_the_rows() {
+    let mut lab = lab(TOKEN, present());
+
+    set_connection_language(&lab, "DE");
+
+    for (label, objects) in [("ddic", vec!["DTEL:zdtel"]), ("tran", vec!["TRAN:ZTRAN"])] {
+        lab.sessions.languages.clear();
+
+        let result = lab.plain("abap_delete_simulate", delete(&objects));
+
+        assert_ok(&result);
+        assert!(!lab.sessions.languages.is_empty(), "{label}: no ADT open");
+        assert!(
+            lab.sessions
+                .languages
+                .iter()
+                .all(|language| language.as_deref() == Some("DE")),
+            "{label}: {:?}",
+            lab.sessions.languages
+        );
+    }
+
+    lab.sessions.languages.clear();
+    lab.sessions.sap.borrow_mut().programs_unreachable = true;
+    let _ = lab.plain("abap_delete_simulate", delete(&["PROG:ZA", "PROG:ZB"]));
+
+    assert!(!lab.sessions.languages.is_empty(), "prog: no ADT open");
+    assert!(
+        lab.sessions.languages.iter().all(Option::is_none),
+        "prog: {:?}",
+        lab.sessions.languages
+    );
 }
 
 // ---- delete ----------------------------------------------------------------------------------------------------

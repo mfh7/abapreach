@@ -2039,11 +2039,17 @@ fn execute(
             let shared = SharedFactories::new(factories);
             let pinned = backend.is_some();
 
+            let routed = if runner {
+                connection.with_http_language()
+            } else {
+                connection.clone()
+            };
+
             route(
                 OperationKind::Export,
                 backend.map(backend_kind),
                 false,
-                connection,
+                &routed,
                 &mut shared.lend(),
                 |transport, selection, cancel, fresh| {
                     if runner {
@@ -2194,11 +2200,17 @@ fn execute(
             let shared = SharedFactories::new(factories);
             let pinned = backend.is_some();
 
+            let routed = if runner {
+                connection.with_http_language()
+            } else {
+                connection.clone()
+            };
+
             route(
                 OperationKind::Drift,
                 backend.map(backend_kind),
                 false,
-                connection,
+                &routed,
                 &mut shared.lend(),
                 |transport, selection, cancel, fresh| {
                     if runner {
@@ -2468,15 +2480,36 @@ fn execute(
             plan,
             owner,
             ..
-        } => route(
-            OperationKind::Delete,
-            None,
-            false,
-            connection,
-            factories,
-            |transport, selection, cancel, fresh| {
-                if runner_cli::first_kind(&targets).is_some() {
-                    return delete_runner_attempt(
+        } => {
+            let routed = if runner_cli::first_kind(&targets).is_some() {
+                connection.with_http_language()
+            } else {
+                connection.clone()
+            };
+
+            route(
+                OperationKind::Delete,
+                None,
+                false,
+                &routed,
+                factories,
+                |transport, selection, cancel, fresh| {
+                    if runner_cli::first_kind(&targets).is_some() {
+                        return delete_runner_attempt(
+                            transport,
+                            selection,
+                            cancel,
+                            fresh,
+                            connection,
+                            &targets,
+                            tr.as_deref(),
+                            simulate,
+                            &plan,
+                            owner,
+                        );
+                    }
+
+                    delete_attempt(
                         transport,
                         selection,
                         cancel,
@@ -2486,24 +2519,11 @@ fn execute(
                         tr.as_deref(),
                         simulate,
                         &plan,
-                        owner,
-                    );
-                }
-
-                delete_attempt(
-                    transport,
-                    selection,
-                    cancel,
-                    fresh,
-                    connection,
-                    &targets,
-                    tr.as_deref(),
-                    simulate,
-                    &plan,
-                    None,
-                )
-            },
-        ),
+                        None,
+                    )
+                },
+            )
+        }
         Command::Inactive { all, backend, .. } => route(
             OperationKind::Inactive,
             backend.map(backend_kind),

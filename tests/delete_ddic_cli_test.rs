@@ -32,14 +32,16 @@ struct Sessions {
     adt_ok: usize,
     adt_calls: usize,
     rfc_calls: usize,
+    languages: Vec<Option<String>>,
     cancel: CancelFlag,
     /// The failure of an ADT open past `adt_ok`; connectivity when unset.
     adt_error: Option<TransportError>,
 }
 
 impl Factories for Sessions {
-    fn adt(&mut self, _: &Connection) -> Opened {
+    fn adt(&mut self, connection: &Connection) -> Opened {
         self.adt_calls += 1;
+        self.languages.push(connection.http_language.clone());
 
         if self.adt_calls > self.adt_ok {
             return Err(self
@@ -132,12 +134,25 @@ fn nonce_of(source: &str) -> String {
 }
 
 fn env(directory: &Path, rfc: bool) -> BTreeMap<String, String> {
+    env_with_lang(directory, rfc, None)
+}
+
+fn env_with_lang(directory: &Path, rfc: bool, lang: Option<&str>) -> BTreeMap<String, String> {
     let path = directory.join("connections.json");
-    let config = if rfc {
+    let mut config = if rfc {
         r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"},"runner_prefix":"YTEST_ABAPREACH_RUN_"}]}"#
     } else {
         r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"runner_prefix":"YTEST_ABAPREACH_RUN_"}]}"#
-    };
+    }
+    .to_owned();
+
+    if let Some(lang) = lang {
+        config = config.replacen(
+            r#""systemId":"DEV""#,
+            &format!(r#""systemId":"DEV","lang":"{lang}""#),
+            1,
+        );
+    }
 
     fs::write(&path, config).unwrap();
 
@@ -168,12 +183,22 @@ fn sap_with(gone_after_post: bool) -> Shared {
 }
 
 fn run_delete(sessions: &mut Sessions, directory: &Path, rfc: bool, args: &[&str]) -> Exit {
+    run_delete_lang(sessions, directory, rfc, args, None)
+}
+
+fn run_delete_lang(
+    sessions: &mut Sessions,
+    directory: &Path,
+    rfc: bool,
+    args: &[&str],
+    lang: Option<&str>,
+) -> Exit {
     let mut full = vec!["abapreach".to_owned(), "delete".to_owned()];
 
     full.extend(args.iter().map(|argument| (*argument).to_owned()));
     full.extend(["--conn".to_owned(), "DEV_100".to_owned()]);
 
-    run(full, env(directory, rfc), sessions)
+    run(full, env_with_lang(directory, rfc, lang), sessions)
 }
 
 /// A fake SAP that answers a transaction or DDIC `DELETE_SIM` and `DELETE` like the class would.
@@ -220,6 +245,7 @@ fn a_tran_batch_runs_through_the_router_the_plan_file_and_one_backend() {
             adt_calls: 0,
             rfc_calls: 0,
             cancel: CancelFlag::new(),
+            languages: Vec::new(),
             adt_error: None,
         };
         let args = [
@@ -298,6 +324,7 @@ fn a_tran_row_outside_the_customer_scope_stops_before_a_connection() {
         adt_calls: 0,
         rfc_calls: 0,
         cancel: CancelFlag::new(),
+        languages: Vec::new(),
         adt_error: None,
     };
     let plan = directory.path().join("plan.json");
@@ -325,6 +352,7 @@ fn a_ddic_row_with_a_name_outside_the_customer_scope_stops_before_a_connection()
         adt_calls: 0,
         rfc_calls: 0,
         cancel: CancelFlag::new(),
+        languages: Vec::new(),
         adt_error: None,
     };
     let plan = directory.path().join("plan.json");
@@ -380,6 +408,7 @@ fn a_simulate_then_a_delete_run_through_the_router_and_the_plan_file() {
         adt_calls: 0,
         rfc_calls: 0,
         cancel: CancelFlag::new(),
+        languages: Vec::new(),
         adt_error: None,
     };
     let simulated = run_delete(
@@ -409,6 +438,65 @@ fn a_simulate_then_a_delete_run_through_the_router_and_the_plan_file() {
     assert!(real.stdout.contains("DELETE: DELETED"), "{}", real.stdout);
     assert_eq!(sap.borrow().posts, 2);
     assert!(sap.borrow().classes.is_empty());
+}
+
+#[test]
+fn delete_batch_logon_language_follows_the_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let cases: [(&str, &[&str], bool); 4] = [
+        ("ddic", &["DTEL:zdtel"], true),
+        ("text", &["TEXT:zprog", "--owner", "CLAS"], true),
+        ("tran", &["TRAN:ztran"], true),
+        ("prog", &["PROG:ZA", "PROG:ZB"], false),
+    ];
+
+    for (label, rows, runner) in cases {
+        let sap = sap_with(true);
+
+        answering_tran(&sap);
+        if !runner {
+            sap.borrow_mut().programs_unreachable = true;
+        }
+
+        let mut sessions = Sessions {
+            sap: sap.clone(),
+            adt_ok: usize::MAX,
+            adt_calls: 0,
+            rfc_calls: 0,
+            languages: Vec::new(),
+            cancel: CancelFlag::new(),
+            adt_error: None,
+        };
+        let plan = directory.path().join(format!("plan-{label}.json"));
+        let plan_arg = plan.display().to_string();
+        let mut args = vec!["--simulate"];
+
+        args.extend(rows.iter().copied());
+        args.extend(["--plan", plan_arg.as_str()]);
+
+        let exit = run_delete_lang(&mut sessions, directory.path(), false, &args, Some("DE"));
+
+        assert!(!sessions.languages.is_empty(), "{label}: no ADT open");
+        if runner {
+            assert_eq!(exit.code, 0, "{label}: {} {}", exit.stdout, exit.stderr);
+        }
+        if runner {
+            assert!(
+                sessions
+                    .languages
+                    .iter()
+                    .all(|language| language.as_deref() == Some("DE")),
+                "{label}: {:?}",
+                sessions.languages
+            );
+        } else {
+            assert!(
+                sessions.languages.iter().all(Option::is_none),
+                "{label}: {:?}",
+                sessions.languages
+            );
+        }
+    }
 }
 
 fn payload_type(source: &str) -> String {
@@ -451,6 +539,7 @@ fn a_text_row_takes_the_owner_of_the_command_and_a_ddic_row_takes_none() {
         adt_calls: 0,
         rfc_calls: 0,
         cancel: CancelFlag::new(),
+        languages: Vec::new(),
         adt_error: None,
     };
     let rows = [
@@ -525,6 +614,7 @@ fn a_text_delete_under_another_owner_than_its_plan_sends_that_owner_and_the_plan
         adt_calls: 0,
         rfc_calls: 0,
         cancel: CancelFlag::new(),
+        languages: Vec::new(),
         adt_error: None,
     };
     let dir = directory.path();
@@ -575,6 +665,7 @@ fn a_first_run_that_never_left_the_process_falls_back_to_rfc() {
         adt_calls: 0,
         rfc_calls: 0,
         cancel: CancelFlag::new(),
+        languages: Vec::new(),
         adt_error: None,
     };
     let exit = run_delete(
@@ -614,6 +705,7 @@ fn an_authorization_failure_at_the_runner_start_does_not_fall_back_to_rfc() {
         adt_calls: 0,
         rfc_calls: 0,
         cancel: CancelFlag::new(),
+        languages: Vec::new(),
         adt_error: Some(TransportError::Authorization("HTTP 401".to_owned())),
     };
     let exit = run_delete(
@@ -654,6 +746,7 @@ fn a_stateless_adt_session_runs_the_tran_batch_over_rfc() {
         adt_calls: 0,
         rfc_calls: 0,
         cancel: CancelFlag::new(),
+        languages: Vec::new(),
         adt_error: None,
     };
     let exit = run_delete(
@@ -698,6 +791,7 @@ fn a_stateless_adt_session_without_rfc_keeps_the_stop() {
         adt_calls: 0,
         rfc_calls: 0,
         cancel: CancelFlag::new(),
+        languages: Vec::new(),
         adt_error: None,
     };
     let exit = run_delete(
@@ -737,6 +831,7 @@ fn a_mixed_batch_whose_runner_row_ran_is_never_replayed_over_rfc() {
         adt_calls: 0,
         rfc_calls: 0,
         cancel: CancelFlag::new(),
+        languages: Vec::new(),
         adt_error: None,
     };
     let exit = run_delete(
@@ -800,6 +895,7 @@ fn remains_sap(classes: &[&str], kept: &[&str], lines: &[String]) -> (Shared, Se
         adt_calls: 0,
         rfc_calls: 0,
         cancel: CancelFlag::new(),
+        languages: Vec::new(),
         adt_error: None,
     };
 
@@ -1442,6 +1538,7 @@ fn a_delete_without_remains_keeps_its_path_when_run_is_off() {
         adt_calls: 0,
         rfc_calls: 0,
         cancel: CancelFlag::new(),
+        languages: Vec::new(),
         adt_error: None,
     };
     let simulated = run_delete_run_off(

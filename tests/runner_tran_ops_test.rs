@@ -176,6 +176,7 @@ struct Factory {
     adt_fails: bool,
     adt_opened: usize,
     rfc_opened: usize,
+    languages: Vec<Option<String>>,
     cancel: CancelFlag,
     puts: Rc<RefCell<Vec<String>>>,
 }
@@ -187,6 +188,7 @@ impl Factory {
             adt_fails: false,
             adt_opened: 0,
             rfc_opened: 0,
+            languages: Vec::new(),
             cancel: CancelFlag::new(),
             puts: Rc::default(),
         }
@@ -194,8 +196,9 @@ impl Factory {
 }
 
 impl Factories for Factory {
-    fn adt(&mut self, _: &Connection) -> Opened {
+    fn adt(&mut self, connection: &Connection) -> Opened {
         self.adt_opened += 1;
+        self.languages.push(connection.http_language.clone());
 
         if self.adt_fails {
             return Err(TransportError::PreSendConnectivity("no route".to_owned()));
@@ -230,9 +233,14 @@ impl Factories for Factory {
 }
 
 fn connection() -> Connection {
+    connection_in("EN")
+}
+
+fn connection_in(lang: &str) -> Connection {
     let mut connection = Connection::test_insecure();
 
     connection.runner_prefix = PREFIX.to_owned();
+    connection.lang = lang.to_owned();
 
     connection
 }
@@ -1033,6 +1041,72 @@ fn a_connection_without_an_adt_endpoint_runs_on_rfc() {
     assert_eq!(exit.code, 0, "{}", exit.stderr);
     assert_eq!(factory.adt_opened, 0);
     assert!(exit.stdout.contains("reason: RFC-only connection"));
+}
+
+#[test]
+fn tran_runs_log_on_in_the_connection_language() {
+    let rig = rig(present());
+    let connection = connection_in("DE");
+    let mut factory = Factory::new(&rig);
+    let mut nonce = || NONCE.to_owned();
+    let mut clock = FakeClock {
+        now: rig.now.clone(),
+    };
+
+    rig.reply(vec![create_reply("CREATE", &[], "ACTIVE")]);
+
+    let created = create_with(
+        &connection,
+        HTTP,
+        &spec(false),
+        &mut factory,
+        &mut nonce,
+        &mut clock,
+    );
+
+    assert_eq!(created.code, 0, "{}", created.stderr);
+
+    rig.reply(vec![create_reply("CREATE_SIM", &[], "SIMULATED_OK")]);
+
+    let simulated = create_with(
+        &connection,
+        HTTP,
+        &spec(true),
+        &mut factory,
+        &mut nonce,
+        &mut clock,
+    );
+
+    assert_eq!(simulated.code, 0, "{}", simulated.stderr);
+
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("tran.txt");
+    let read = TranRead {
+        name: TCODE,
+        out: &out,
+    };
+
+    rig.reply(vec![PostReply::Output(read_ok())]);
+
+    let read_exit = read_with(
+        &connection,
+        HTTP,
+        &read,
+        &mut factory,
+        &mut nonce,
+        &mut clock,
+    );
+
+    assert_eq!(read_exit.code, 0, "{}", read_exit.stderr);
+    assert!(factory.adt_opened > 0, "no ADT session opened");
+    assert!(
+        factory
+            .languages
+            .iter()
+            .all(|language| language.as_deref() == Some("DE")),
+        "{:?}",
+        factory.languages
+    );
 }
 
 // --- an uncertain create ----------------------------------------------------------------------

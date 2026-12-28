@@ -1036,6 +1036,59 @@ fn export_command_with_runner_class_stayed_under_a_stop_exits_1() {
 }
 
 #[test]
+fn runner_export_and_drift_log_on_in_the_connection_language() {
+    const CONFIG_ADT_DE: &str = r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"lang":"DE"}]}"#;
+    let (directory, out) = temp_out();
+    let sap = runner_sap(true);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), Vec::new(), &sap);
+    let export = export_runner(
+        &["--runner", "--no-text"],
+        directory.path(),
+        &out,
+        CONFIG_ADT_DE,
+        &mut fake,
+    );
+
+    assert_eq!(export.code, 0, "{}", export.stderr);
+    assert!(
+        !fake.adt_languages.is_empty(),
+        "export --runner opened no ADT session"
+    );
+    assert!(
+        fake.adt_languages
+            .iter()
+            .all(|language| language.as_deref() == Some("DE")),
+        "{:?}",
+        fake.adt_languages
+    );
+
+    let (directory, out) = temp_out();
+    let folder = export_runner_folder(&["ZDTEL"], directory.path(), &out, CONFIG_ADT);
+    let sap = runner_sap(true);
+    let mut fake = runner_fake(dtels(&["ZDTEL"]), Vec::new(), &sap);
+    let drift = drift_command(
+        &["--runner"],
+        &folder,
+        CONFIG_ADT_DE,
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(drift.code, 0, "{}", drift.stderr);
+    assert!(
+        !fake.adt_languages.is_empty(),
+        "drift --runner opened no ADT session"
+    );
+    assert!(
+        fake.adt_languages
+            .iter()
+            .all(|language| language.as_deref() == Some("DE")),
+        "{:?}",
+        fake.adt_languages
+    );
+}
+
+#[test]
 fn drift_command_with_runner_compares_and_pulls_a_ddic_object() {
     let (directory, out) = temp_out();
     let folder = export_runner_folder(&["ZDTEL"], directory.path(), &out, CONFIG_ADT);
