@@ -437,6 +437,23 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Removes own lock entries that match a name; needs RFC for `--simulate`
+    Unlock {
+        /// The lock argument text to match, ASCII case-insensitive; must not be blank
+        #[arg(long)]
+        name: String,
+
+        /// Writes the plan file and removes nothing
+        #[arg(long)]
+        simulate: bool,
+
+        /// The plan file that `--simulate` writes
+        #[arg(long)]
+        plan: PathBuf,
+
+        #[arg(long)]
+        conn: String,
+    },
     /// Shows the inactive entry, the last change and the lock holders of one object; it reads only
     /// and cannot prove that a run has finished
     Status {

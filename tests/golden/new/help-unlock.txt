@@ -1,0 +1,10 @@
+Removes own lock entries that match a name; needs RFC for `--simulate`
+
+Usage: abapreach unlock [OPTIONS] --name <NAME> --plan <PLAN> --conn <CONN>
+
+Options:
+      --name <NAME>  The lock argument text to match, ASCII case-insensitive; must not be blank
+      --simulate     Writes the plan file and removes nothing
+      --plan <PLAN>  The plan file that `--simulate` writes
+      --conn <CONN>  
+  -h, --help         Print help

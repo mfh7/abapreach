@@ -6,7 +6,7 @@ use abapreach::mcp::{READ_TOOLS, ToolHandler, ToolResult};
 use abapreach::mcp_read::ReadTools;
 use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::locks::{ENQUEUE_READ, LockEntry, list, list_all, list_own};
-use abapreach::operation::unlock::{UnlockPlan, plan};
+use abapreach::operation::unlock::{UnlockPlan, WARNING, plan};
 use abapreach::transport::TransportError;
 use abapreach::transport::rfc::{
     FunctionApi, FunctionCall, FunctionInfo, FunctionResult, TypedCall, TypedResult, TypedValue,
@@ -444,7 +444,9 @@ fn env(directory: &Path) -> BTreeMap<String, String> {
     let config = concat!(
         r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"#,
         r#""rfc":{"ashost":"example.com","sysnr":"00"},"policies":{"run":"off"}},"#,
-        r#"{"systemId":"NORFC","host":"example.com","port":443,"clients":["100"]}]}"#,
+        r#"{"systemId":"NORFC","host":"example.com","port":443,"clients":["100"]},"#,
+        r#"{"systemId":"SIM","host":"example.com","port":443,"clients":["100"],"#,
+        r#""rfc":{"ashost":"example.com","sysnr":"00"}}]}"#,
     );
 
     fs::write(directory.join("connections.json"), config).unwrap();
@@ -458,6 +460,8 @@ fn env(directory: &Path) -> BTreeMap<String, String> {
         ("DEV_100_PASS".to_owned(), "secret-pw".to_owned()),
         ("NORFC_100_USER".to_owned(), "user".to_owned()),
         ("NORFC_100_PASS".to_owned(), "secret-pw".to_owned()),
+        ("SIM_100_USER".to_owned(), "user".to_owned()),
+        ("SIM_100_PASS".to_owned(), "secret-pw".to_owned()),
     ])
 }
 
@@ -957,4 +961,218 @@ fn an_unlock_plan_file_is_refused_when_it_does_not_fit_the_arguments_or_is_unsaf
     let empty = plan("DEV_100", "ztest", Vec::new()).unwrap().plan;
     empty.save(&path).unwrap();
     assert!(fs::read_to_string(&path).unwrap().contains("\"rows\": []"));
+}
+
+#[test]
+fn unlock_simulate_writes_the_plan_over_rfc_and_prints_the_warning() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("unlock.json");
+    let plan_arg = path.to_str().unwrap();
+
+    let api = Rc::new(RefCell::new(FakeApi::new(reply(vec![
+        own_row("TRDIR", "ZTEST_PROG", "000000"),
+        own_row("MARA", "ZOTHER", "010203"),
+    ]))));
+    let mut fake = factories(Some(Ok(api.clone())), library());
+    let exit = command(
+        &[
+            "unlock",
+            "--name",
+            "ztest",
+            "--simulate",
+            "--plan",
+            plan_arg,
+            "--conn",
+            "SIM_100",
+        ],
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0);
+    assert_eq!(
+        exit.stdout,
+        format!(
+            "TRDIR ZTEST_PROG mode X since 2026-12-25 00:00:00\nplan -> {}",
+            path.display()
+        )
+    );
+    assert_eq!(exit.stderr, WARNING);
+    let loaded = UnlockPlan::load(&path, "SIM_100", "ztest").unwrap();
+    assert_eq!(loaded.rows.len(), 1);
+    assert_eq!(loaded.rows[0].gname, "TRDIR");
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 1)
+    );
+
+    let path_b = directory.path().join("unlock-unsafe.json");
+    let plan_arg_b = path_b.to_str().unwrap();
+    let api = Rc::new(RefCell::new(FakeApi::new(reply(vec![
+        own_row("ZCTRL", "ZTEST\u{7}", "000000"),
+        own_row("TRDIR", "ZTEST_PROG", "000000"),
+    ]))));
+    let mut fake = factories(Some(Ok(api.clone())), library());
+    let exit = command(
+        &[
+            "unlock",
+            "--name",
+            "ztest",
+            "--simulate",
+            "--plan",
+            plan_arg_b,
+            "--conn",
+            "SIM_100",
+        ],
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(
+        exit.stdout,
+        format!(
+            "TRDIR ZTEST_PROG mode X since 2026-12-25 00:00:00\nplan -> {}",
+            path_b.display()
+        )
+    );
+    assert_eq!(
+        exit.stderr,
+        format!("ERROR: row ZCTRL ZTEST?: GARG is not a safe literal\n{WARNING}")
+    );
+    let loaded = UnlockPlan::load(&path_b, "SIM_100", "ztest").unwrap();
+    assert_eq!(loaded.rows.len(), 1);
+    assert_eq!(loaded.rows[0].gname, "TRDIR");
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 1)
+    );
+
+    let path_c = directory.path().join("unlock-failed.json");
+    let plan_arg_c = path_c.to_str().unwrap();
+    let error = TransportError::Authorization("bad password".to_owned());
+    let mut fake = factories(Some(Err(error.clone())), library());
+    let exit = command(
+        &[
+            "unlock",
+            "--name",
+            "ztest",
+            "--simulate",
+            "--plan",
+            plan_arg_c,
+            "--conn",
+            "SIM_100",
+        ],
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(exit.stderr, format!("ERROR: {error}"));
+    assert!(!path_c.exists());
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 1)
+    );
+}
+
+#[test]
+fn unlock_is_refused_before_any_connection_without_rfc_or_with_run_off() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("unlock.json");
+    let plan_arg = path.to_str().unwrap();
+    let api = Rc::new(RefCell::new(FakeApi::new(reply(Vec::new()))));
+    let cases: [(&[&str], &str); 4] = [
+        (
+            &["--name", "ztest", "--simulate", "--conn", "NORFC_100"],
+            "STOP: unlock needs an RFC connection; connection NORFC_100 has none",
+        ),
+        (
+            &["--name", "ztest", "--simulate", "--conn", "DEV_100"],
+            "STOP: run is off for DEV_100 (policy run)",
+        ),
+        (
+            &["--name", "ztest", "--conn", "SIM_100"],
+            "STOP: unlock can only be simulated so far",
+        ),
+        (
+            &["--name", " ", "--simulate", "--conn", "SIM_100"],
+            "STOP: unlock needs a non-blank name; it would plan every own lock",
+        ),
+    ];
+
+    for (args, expected) in cases {
+        let mut fake = factories(Some(Ok(api.clone())), library());
+        let mut full = vec!["unlock"];
+        full.extend_from_slice(args);
+        full.extend(["--plan", plan_arg]);
+        let exit = command(&full, directory.path(), &mut fake);
+
+        assert_eq!(exit.code, 2, "{args:?}");
+        assert_eq!(exit.stdout, "", "{args:?}");
+        assert_eq!(exit.stderr, expected, "{args:?}");
+        assert_eq!(
+            (
+                fake.adt_calls,
+                fake.rfc_calls,
+                fake.library_calls,
+                fake.function_calls
+            ),
+            (0, 0, 0, 0),
+            "{args:?}"
+        );
+        assert!(!path.exists(), "{args:?}");
+    }
+
+    let mut fake = factories(
+        Some(Ok(api.clone())),
+        Err("libsapnwrfc.so not found".to_owned()),
+    );
+    let exit = command(
+        &[
+            "unlock",
+            "--name",
+            "ztest",
+            "--simulate",
+            "--plan",
+            plan_arg,
+            "--conn",
+            "SIM_100",
+        ],
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 2);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        "STOP: unlock needs the SAP RFC library: libsapnwrfc.so not found"
+    );
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.rfc_calls,
+            fake.library_calls,
+            fake.function_calls
+        ),
+        (0, 0, 1, 0)
+    );
+    assert!(!path.exists());
 }

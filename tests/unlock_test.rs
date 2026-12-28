@@ -163,6 +163,22 @@ fn the_unlock_snippet_deletes_only_live_rows_that_equal_a_plan_row() {
 }
 
 #[test]
+fn the_unlock_snippet_says_unlocked_only_for_a_deleted_row_that_is_no_longer_read() {
+    let plan = planned("ztest", vec![own("TRDIR", "ZTEST_PROG", "000000")]);
+    let text = snippet(&plan).expect("snippet");
+    let block = concat!(
+        "  IF lv_passed = abap_true AND lv_still = abap_false.\n",
+        "    print( |UNLOCK { lv_row } UNLOCKED| ).\n",
+        "  ELSEIF lv_passed = abap_true.\n",
+        "    print( |UNLOCK { lv_row } STILL_LOCKED| ).\n",
+        "  ELSE.\n",
+        "    print( |UNLOCK { lv_row } GONE_OR_CHANGED| ).\n",
+        "  ENDIF.",
+    );
+    assert!(text.contains(block), "{text}");
+}
+
+#[test]
 fn each_unlock_row_reports_what_the_two_reads_saw() {
     let plan = planned(
         "ztest",

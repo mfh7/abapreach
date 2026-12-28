@@ -66,10 +66,14 @@ fn row_line(row: &OwnLock) -> String {
     let (date, time) = (date_text(&printable(&row.gtdate)), time_text(&printable(&row.gttime)));
     format!("{} {} mode {} since {date} {time}", printable(&row.gname), printable(&row.garg), printable(&row.gmode))
 }
-pub fn plan(conn: &str, name: &str, rows: Vec<OwnLock>) -> Result<UnlockResult, String> {
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err("unlock needs a non-blank name; it would plan every own lock".to_owned());
     }
+    Ok(())
+}
+pub fn plan(conn: &str, name: &str, rows: Vec<OwnLock>) -> Result<UnlockResult, String> {
+    check_name(name)?;
     let needle = name.to_ascii_lowercase();
     let mut plan = UnlockPlan {
         conn: conn.into(),

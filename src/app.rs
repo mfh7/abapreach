@@ -67,6 +67,7 @@ use crate::operation::status;
 use crate::operation::tran_preview;
 use crate::operation::transport_check::CheckError;
 use crate::operation::transport_log;
+use crate::operation::unlock;
 use crate::operation::versions::{self, VersionRead};
 use crate::operation::where_used::{self, Query as WhereUsedQuery};
 use crate::policy::{Confirmer, RunPolicy, Terminal, WritePolicy};
@@ -513,6 +514,71 @@ pub(crate) fn run_locks(
     }
 }
 
+/// `unlock --simulate`: reads the logon user's own SM12 entries over RFC, plans the matching
+/// rows and writes the plan file. It opens no ADT or RFC-SADT session.
+fn run_unlock(
+    connection: &Connection,
+    name: &str,
+    simulate: bool,
+    plan_path: &Path,
+    factories: &mut dyn Factories,
+) -> Exit {
+    if !simulate {
+        return stop("unlock can only be simulated so far");
+    }
+
+    if let Err(message) = unlock::check_name(name) {
+        return stop(message);
+    }
+
+    if connection.rfc.is_none() {
+        return stop(format!(
+            "unlock needs an RFC connection; connection {} has none",
+            connection.id
+        ));
+    }
+
+    if let Err(reason) = factories.rfc_library(connection) {
+        return stop(format!("unlock needs the SAP RFC library: {reason}"));
+    }
+
+    let mut api = match factories.function_api(connection) {
+        Ok(api) => api,
+        Err(error) => return locks_error(error),
+    };
+    let rows = match locks::list_own(&mut *api) {
+        Ok(rows) => rows,
+        Err(error) => return locks_error(error),
+    };
+    let result = match unlock::plan(&connection.id, name, rows) {
+        Ok(result) => result,
+        Err(message) => return stop(message),
+    };
+
+    if let Err(message) = result.plan.save(plan_path) {
+        return Exit {
+            code: 1,
+            stdout: String::new(),
+            stderr: format!("ERROR: {message}"),
+        };
+    }
+
+    let stdout = format!("{}\nplan -> {}", result.text, plan_path.display());
+    let mut stderr = result.errors.join("\n");
+
+    if !stderr.is_empty() {
+        stderr.push('\n');
+    }
+
+    stderr.push_str(result.warning);
+
+    Exit {
+        code: result.exit_code,
+        stdout,
+        stderr,
+    }
+}
+
 /// `status`: the lock holders, the inactive entry and the last change of one object. The object
 /// is read first through the router; the lock read runs once after it answered, over RFC whenever
 /// the connection has one.
@@ -745,6 +811,7 @@ fn connection_id(command: &Command) -> Option<&str> {
         | Command::TransportLog { conn, .. }
         | Command::Gate { conn, .. }
         | Command::Locks { conn, .. }
+        | Command::Unlock { conn, .. }
         | Command::Call { conn, .. }
         | Command::Status { conn, .. }
         | Command::Fields { conn, .. }
@@ -1420,6 +1487,7 @@ fn write_off_refusal(command: &Command) -> Option<String> {
             RunKind::Prog | RunKind::Snippet => Some(format!("run {}", kind.token())),
         },
         Command::Call { .. } | Command::Job { .. } => None,
+        Command::Unlock { .. } => Some("unlock".to_owned()),
         Command::Export { runner, .. } => runner.then(|| "export --runner".to_owned()),
         Command::Drift { runner, .. } => runner.then(|| "drift --runner".to_owned()),
         Command::Check { .. }
@@ -1452,10 +1520,12 @@ fn execute(
     options: &ExtensionOptions,
     confirmer: &dyn Confirmer,
 ) -> Exit {
-    // A `--remains` batch runs a generated snippet, so a connection with the run policy off
-    // refuses it like the run command, simulate included; the delete keeps its own plan file.
-    if let Command::Delete { remains: true, .. } = &command
-        && connection.policies.run == RunPolicy::Off
+    // A `--remains` batch and an unlock run a generated snippet, so a connection with the run
+    // policy off refuses them like the run command, simulate included; each keeps its plan file.
+    if matches!(
+        &command,
+        Command::Delete { remains: true, .. } | Command::Unlock { .. }
+    ) && connection.policies.run == RunPolicy::Off
     {
         return stop(format!("run is off for {} (policy run)", connection.id));
     }
@@ -2131,6 +2201,12 @@ fn execute(
             )
         }
         Command::Locks { name, .. } => run_locks(connection, name.as_deref(), factories, &mut None),
+        Command::Unlock {
+            name,
+            simulate,
+            plan,
+            ..
+        } => run_unlock(connection, &name, simulate, &plan, factories),
         Command::Call {
             name,
             describe,
