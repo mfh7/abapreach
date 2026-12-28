@@ -417,12 +417,12 @@ struct ObjectRun {
     reason: String,
 }
 
-/// The existence read and the run of one object. A failure of the request itself is an error;
-/// an object that does not exist, or alerts, are a result.
-fn run_object(
+/// Whether the object exists: 200 is `true` and 404 is `false`, unless the session is
+/// stateless. Any other status, a transport error or a refused logon is an error.
+pub(crate) fn object_exists(
     transport: &mut dyn SadtTransport,
     target: &AunitTarget,
-) -> Result<ObjectRun, QualityError> {
+) -> Result<bool, QualityError> {
     let mut exists = Request::get(target.uri());
 
     exists
@@ -446,13 +446,7 @@ fn run_object(
     }
 
     if response.status == 404 {
-        let reason = format!("{target} does not exist");
-
-        return Ok(ObjectRun {
-            lines: vec![format!("REJECTED: {reason}")],
-            passed: false,
-            reason,
-        });
+        return Ok(false);
     }
 
     if response.status != 200 {
@@ -460,6 +454,25 @@ fn run_object(
             "reading {target} answered HTTP {}",
             response.status
         )));
+    }
+
+    Ok(true)
+}
+
+/// The existence read and the run of one object. A failure of the request itself is an error;
+/// an object that does not exist, or alerts, are a result.
+fn run_object(
+    transport: &mut dyn SadtTransport,
+    target: &AunitTarget,
+) -> Result<ObjectRun, QualityError> {
+    if !object_exists(transport, target)? {
+        let reason = format!("{target} does not exist");
+
+        return Ok(ObjectRun {
+            lines: vec![format!("REJECTED: {reason}")],
+            passed: false,
+            reason,
+        });
     }
 
     let response = transport

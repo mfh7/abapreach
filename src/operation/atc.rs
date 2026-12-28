@@ -1,7 +1,8 @@
 //! `atc`: the ABAP Test Cockpit requests and reply parsers over `/sap/bc/adt/atc`.
 
-use crate::operation::aunit::AunitTarget;
-use crate::transport::Request;
+use crate::operation::aunit::{AunitTarget, columns, preview};
+use crate::operation::quality::QualityError;
+use crate::transport::{Request, Response, SadtTransport, TransportError};
 use quick_xml::Reader;
 use quick_xml::XmlVersion;
 use quick_xml::events::Event;
@@ -22,6 +23,72 @@ pub fn customizing_request() -> Request {
         .insert("Accept".to_owned(), CUSTOMIZING_ACCEPT.to_owned());
 
     request
+}
+
+/// The check variant to run: `given`, or the system variant of the customizing. The name is
+/// upper-cased, checked locally and proved to have a global row in `SCICHKV_HD`.
+pub fn check_variant(
+    transport: &mut dyn SadtTransport,
+    given: Option<&str>,
+) -> Result<String, QualityError> {
+    let name = match given {
+        Some(name) => name.to_owned(),
+        None => {
+            let sent = transport.request(customizing_request());
+            let body = reply_body(sent, "reading the ATC customizing")?;
+
+            parse_customizing(&body).map_err(|error| {
+                QualityError::rejected(format!("cannot read the ATC customizing: {error}"))
+            })?
+        }
+    };
+    let name = name.to_ascii_uppercase();
+
+    if name.is_empty()
+        || name.len() > 30
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_/".contains(&byte))
+    {
+        return Err(QualityError::rejected(format!(
+            "invalid ATC check variant name: {name:?}"
+        )));
+    }
+
+    let condition = format!("CHECKVNAME = '{name}' AND CIUSER = ' '");
+    let data = preview(
+        transport,
+        "SCICHKV_HD",
+        &["CHECKVNAME", "CIUSER"],
+        &condition,
+        1,
+    )?;
+    let rows = columns(&data, &["CHECKVNAME", "CIUSER"])?;
+
+    if rows.iter().any(|row| row[0] == name && row[1].is_empty()) {
+        Ok(name)
+    } else {
+        Err(QualityError::rejected(format!(
+            "the ATC check variant {name} has no global row in SCICHKV_HD; nothing was run"
+        )))
+    }
+}
+
+fn reply_body(sent: Result<Response, TransportError>, what: &str) -> Result<String, QualityError> {
+    let response = sent.map_err(|error| QualityError::from_transport(&error))?;
+
+    if let Some(error) = response.authorization_failure() {
+        return Err(QualityError::from_transport(&error));
+    }
+
+    if response.status != 200 {
+        return Err(QualityError::rejected(format!(
+            "{what} answered HTTP {}",
+            response.status
+        )));
+    }
+
+    Ok(String::from_utf8_lossy(&response.body).into_owned())
 }
 
 /// A worklist for one check variant. The variant goes into the query as it is.
