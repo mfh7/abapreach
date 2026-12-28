@@ -207,6 +207,11 @@ pub struct MsagClosed {
 }
 
 impl MsagWritten<'_> {
+    /// Lends the factories to the proofs of the caller before the class is closed.
+    pub fn factories(&mut self) -> &mut dyn Factories {
+        self.factories
+    }
+
     /// Removes the class the run kept and returns the notes and leftovers of the write and the close.
     pub fn close(self) -> MsagClosed {
         let MsagWritten {

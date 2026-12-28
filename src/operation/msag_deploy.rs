@@ -13,8 +13,11 @@ use crate::operation::msag::{check_language, open_language_session, read_message
 use crate::operation::msag_lookup::{Findings, long_text_rows, lookup};
 use crate::operation::msag_plan::{ParsedFile, Plan, plan};
 use crate::operation::msag_put::put_body;
+use crate::operation::msag_runner::{self, MsagWrite};
 use crate::operation::msag_simulate::{Pass, first_session};
 use crate::operation::read_table::CLI_MAX_ROWS;
+use crate::operation::run_runner::unix_now;
+use crate::operation::runner_reconcile::Clock;
 use crate::operation::text::squeeze;
 use crate::operation::transport_check::{CheckError, in_list, request_rows, statement, values};
 use crate::operation::transport_request::check_open_request;
@@ -36,7 +39,58 @@ pub fn deploy(
     base: Option<&str>,
     tr: Option<&str>,
 ) -> Exit {
-    run_deploy(conn, factories, backend, name, file, base, tr, Origin::Cli)
+    run_deploy(
+        conn,
+        factories,
+        backend,
+        name,
+        file,
+        base,
+        tr,
+        Origin::Cli,
+        None,
+    )
+}
+
+/// The deploy entry that writes the case (d) texts through the runner under the lock.
+#[allow(clippy::too_many_arguments)]
+pub fn deploy_with_runner(
+    conn: &Connection,
+    factories: &mut dyn Factories,
+    backend: Option<BackendKind>,
+    name: &str,
+    file: &ParsedFile,
+    base: Option<&str>,
+    tr: Option<&str>,
+    announce: fn(&str),
+    clock: &mut dyn Clock,
+) -> Exit {
+    run_deploy(
+        conn,
+        factories,
+        backend,
+        name,
+        file,
+        base,
+        tr,
+        Origin::Cli,
+        Some(RunnerRun { announce, clock }),
+    )
+}
+
+struct RunnerRun<'a> {
+    announce: fn(&str),
+    clock: &'a mut dyn Clock,
+}
+
+fn runner_numbers(findings: &Findings) -> BTreeSet<String> {
+    findings
+        .runner_selfdef
+        .iter()
+        .chain(&findings.runner_flag_true)
+        .chain(&findings.runner_long_text_without_english)
+        .cloned()
+        .collect()
 }
 
 /// The MCP deploy: [`deploy`] with the secret guard on and the MCP base text.
@@ -49,7 +103,17 @@ pub(crate) fn deploy_mcp(
     base: Option<&str>,
     tr: Option<&str>,
 ) -> Exit {
-    run_deploy(conn, factories, backend, name, file, base, tr, Origin::Mcp)
+    run_deploy(
+        conn,
+        factories,
+        backend,
+        name,
+        file,
+        base,
+        tr,
+        Origin::Mcp,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -62,6 +126,7 @@ fn run_deploy(
     base: Option<&str>,
     tr: Option<&str>,
     origin: Origin,
+    runner: Option<RunnerRun<'_>>,
 ) -> Exit {
     if let Some(tr) = tr
         && let Err(reason) = check_request(tr)
@@ -96,7 +161,22 @@ fn run_deploy(
             return exit_with(&head, report, &e.stderr, e.code);
         }
     };
+    let (announce, mut clock) = match runner {
+        Some(RunnerRun { announce, clock }) => (Some(announce), Some(clock)),
+        None => (None, None),
+    };
+    let runner_numbers = runner_numbers(&pass.findings);
+    let split = crate::operation::msag_route::split(&pass.plan, &runner_numbers);
+    let runner_rows = split.runner;
+    let rows: Vec<(&str, &str)> = runner_rows
+        .iter()
+        .map(|(number, text)| (number.as_str(), text.as_str()))
+        .collect();
+    let put_needed = split.put_needed;
+    let mut package = String::new();
+    let mut request: Option<String> = None;
     let _scope = cancel.hold_lock();
+    let _write = (announce.is_some() && !runner_numbers.is_empty()).then(|| cancel.hold_write());
     if cancel.is_set() {
         let note = end_session(&mut *b);
         let mut end = stop(BEFORE.to_owned(), INTERRUPT_EXIT_CODE);
@@ -107,7 +187,7 @@ fn run_deploy(
     let uri = format!("/sap/bc/adt/messageclass/{}", name.to_ascii_lowercase());
     let mut end = match lock(&mut *b, &uri, name) {
         Ok(lock) => {
-            let mut check = || -> Result<End, End> {
+            let mut check = || -> Result<(End, bool), End> {
                 if cancel.is_set() {
                     return Err(stop(HELD.to_owned(), INTERRUPT_EXIT_CODE));
                 }
@@ -165,6 +245,111 @@ fn run_deploy(
 
                     return Err(end);
                 }
+                if let Some(announce) = announce
+                    && !runner_numbers.is_empty()
+                {
+                    let Some(clock) = clock.as_deref_mut() else {
+                        unreachable!("the announcer and the clock come together");
+                    };
+                    package = class
+                        .package
+                        .as_deref()
+                        .filter(|package| !package.is_empty())
+                        .expect("put_body accepted the package")
+                        .to_owned();
+                    request = chosen.clone();
+                    let mut written = match msag_runner::write(MsagWrite {
+                        connection: conn,
+                        backend: pass.backend,
+                        master: &pass.master,
+                        factories,
+                        name,
+                        package: &package,
+                        tr: request.as_deref(),
+                        messages: &rows,
+                        now: unix_now(),
+                        cancel: &cancel,
+                        announce: Some(announce),
+                        clock,
+                    }) {
+                        Ok(written) => written,
+                        Err(reason) => {
+                            let mut end = stop(format!("STOP: {reason}"), 2);
+                            append_note(&mut end.stderr, close_note);
+
+                            return Err(end);
+                        }
+                    };
+                    if let Some(line) = &written.runner_line {
+                        report.push(line.clone());
+                    }
+                    let mut end = if written.outcome.is_done() && !put_needed {
+                        let transport_line = chosen.as_ref().map(|request| {
+                            if lock.corrnr.is_empty() {
+                                format!("transport request {request} (object added)")
+                            } else {
+                                format!("transport request {request}")
+                            }
+                        });
+                        if let Some(line) = transport_line {
+                            report.push(line);
+                        }
+                        let back = read_back(&mut *b, name, file, pass.backend, &pass.master);
+                        let proof = match &back {
+                            Ok(back) => Some(prove_after_put(
+                                &class,
+                                &back.class,
+                                &back.plan,
+                                &pass.plan,
+                                name,
+                                chosen.as_deref(),
+                                pass.backend,
+                                &pass.master,
+                                conn,
+                                written.factories(),
+                                &findings.long_text_rows,
+                            )),
+                            Err(_) => None,
+                        };
+                        let code = result_lines(
+                            &mut report,
+                            None,
+                            &back,
+                            &pass.live_hash,
+                            proof.as_ref(),
+                            true,
+                        );
+                        let mut end = stop(String::new(), code);
+                        append_note(&mut end.stderr, close_note);
+                        append_note(&mut end.stderr, proof.and_then(|p| p.note));
+
+                        end
+                    } else {
+                        let mut end = stop("STOP: not supported yet".to_owned(), 2);
+                        append_note(&mut end.stderr, close_note);
+
+                        end
+                    };
+                    if let Err(reason) = unlock(&mut *b, &uri, &lock.handle) {
+                        let note =
+                            format!("UNLOCK FAILED ({reason}); the lock on {name} may remain");
+                        append_note(&mut end.stderr, Some(note));
+                        end.code = 1;
+                    }
+                    let retired = written.retired;
+                    let mut notes = std::mem::take(&mut written.notes);
+                    let closed = written.close();
+                    notes.extend(closed.notes);
+                    notes.extend(closed.leftovers);
+                    for note in notes {
+                        append_note(&mut end.stderr, Some(note));
+                    }
+                    if retired || closed.left_a_class {
+                        end.code = 1;
+                    }
+
+                    return Ok((end, true));
+                }
                 let mut put_uri = format!("{uri}?lockHandle={}", encode_lock_handle(&lock.handle));
                 let transport_line = chosen.as_ref().map(|request| {
                     if lock.corrnr.is_empty() {
@@ -217,15 +402,16 @@ fn run_deploy(
                     &written.back,
                     &pass.live_hash,
                     proof.as_ref(),
+                    false,
                 );
                 let mut end = stop(String::new(), code);
                 append_note(&mut end.stderr, close_note);
                 append_note(&mut end.stderr, written.extra_note);
                 append_note(&mut end.stderr, proof.and_then(|p| p.note));
-                Ok(end)
+                Ok((end, false))
             };
-            let mut end = check().unwrap_or_else(|e| e);
-            if let Err(reason) = unlock(&mut *b, &uri, &lock.handle) {
+            let (mut end, unlocked) = check().unwrap_or_else(|e| (e, false));
+            if !unlocked && let Err(reason) = unlock(&mut *b, &uri, &lock.handle) {
                 let note = format!("UNLOCK FAILED ({reason}); the lock on {name} may remain");
                 append_note(&mut end.stderr, Some(note));
                 end.code = 1;
@@ -327,6 +513,7 @@ fn result_lines(
     back: &Result<Back, String>,
     live_hash: &str,
     proof: Option<&Proof>,
+    runner_ok: bool,
 ) -> i32 {
     match back {
         Err(reason) => {
@@ -341,7 +528,8 @@ fn result_lines(
         Ok(back) => {
             let proof = proof.expect("a readable read back has its proof");
             let differs = !proof.flags.is_empty() || !proof.long_texts.is_empty();
-            let ok = sent.is_some_and(|response| (200..300).contains(&response.status));
+            let ok =
+                runner_ok || sent.is_some_and(|response| (200..300).contains(&response.status));
             let recording = proof.recording.as_ref();
             let mut lines = Vec::new();
             let code = if back.plan == Plan::default() && !differs {
