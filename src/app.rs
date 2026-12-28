@@ -2388,6 +2388,7 @@ fn execute(
                 simulate,
                 plan.as_deref(),
                 factories,
+                confirmer,
             ),
         },
         Command::Status {

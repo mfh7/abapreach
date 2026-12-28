@@ -709,7 +709,7 @@ fn prompt_text(
     lines.push(line("Call? [y/N] "));
     scrub(lines.join("\n"), &secrets)
 }
-fn escape_prompt(text: &str) -> String {
+pub(crate) fn escape_prompt(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         if is_dropped(character) || matches!(character, '\u{2028}' | '\u{2029}') {

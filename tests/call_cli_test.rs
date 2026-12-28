@@ -684,7 +684,8 @@ fn job_submit_is_refused_before_any_connection_without_rfc_or_with_run_off() {
         (
             vec!["job", "submit", "PROG", "ZTEST", "--conn", "WRITEOFF_100"],
             false,
-            "STOP: job submit on WRITEOFF_100 cannot ask before it sends yet (policy write: off)"
+            "STOP: job submit on WRITEOFF_100 asks before it sends and needs a terminal \
+             (policy write: off)"
                 .to_owned(),
         ),
         (
@@ -699,7 +700,8 @@ fn job_submit_is_refused_before_any_connection_without_rfc_or_with_run_off() {
                 "WRITEPLAN_100",
             ],
             false,
-            "STOP: job submit on WRITEPLAN_100 cannot ask before it sends yet (policy write: off)"
+            "STOP: job submit on WRITEPLAN_100 asks before it sends and needs a terminal \
+             (policy write: off)"
                 .to_owned(),
         ),
         (
@@ -723,12 +725,14 @@ fn job_submit_is_refused_before_any_connection_without_rfc_or_with_run_off() {
         if library_error {
             fake.library = Err("libsapnwrfc.so not found".to_owned());
         }
-        let exit = run_args(&args, &mut fake);
+        let confirmer = FakeConfirmer::new(false, false);
+        let exit = run_args_with_confirmer(&args, &mut fake, &confirmer);
 
         assert_eq!((exit.code, exit.stdout.as_str()), (2, ""), "{args:?}");
         assert_eq!(exit.stderr, stderr, "{args:?}");
         assert_eq!(fake.counts[1], 0, "{args:?}");
         assert_eq!(fake.counts[3], 0, "{args:?}");
+        assert!(confirmer.prompts().is_empty(), "{args:?}");
     }
     assert!(!plan.exists());
 }
@@ -1196,6 +1200,275 @@ fn a_ctrl_c_during_a_job_submit_prints_the_interrupted_line_and_exits_130() {
         api.0.borrow().seen_leftovers,
         vec![Some(leftover.to_owned()); 6]
     );
+}
+
+fn run_write_off_job(
+    conn: &str,
+    extra: &[&str],
+    api: Option<FakeApi>,
+    confirmer: &FakeConfirmer,
+    close_failure: bool,
+    function_failure: Option<TransportError>,
+) -> (Exit, Fake) {
+    let mut fake = Fake::new(
+        Some(vec![
+            client("C"),
+            reply(SOURCE.to_owned()),
+            trdir(Some("1")),
+        ]),
+        api,
+    );
+    if close_failure {
+        fake.close_failure = Some(TransportError::Protocol("gone".to_owned()));
+    }
+    fake.function_failure = function_failure;
+    let mut command = vec!["job", "submit", "PROG", "ZTEST"];
+    command.extend_from_slice(extra);
+    command.extend(["--conn", conn]);
+    let exit = run_args_with_confirmer(&command, &mut fake, confirmer);
+
+    (exit, fake)
+}
+
+#[test]
+fn a_write_off_job_submit_shows_the_job_and_a_no_sends_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = save_job_plan(
+        &directory,
+        "plan.json",
+        &JobPlan {
+            variant: Some("V".to_owned()),
+            jobname: "Nightly job".to_owned(),
+            ..job_plan("WRITEPLAN_100", &[])
+        },
+    );
+    let confirmer = FakeConfirmer::new(true, false);
+    let extra = [
+        "--variant",
+        "v",
+        "--jobname",
+        "Nightly job",
+        "--plan",
+        plan.to_str().unwrap(),
+    ];
+    let (exit, fake) = run_write_off_job("WRITEPLAN_100", &extra, None, &confirmer, false, None);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        only_prompt(&confirmer),
+        format!(
+            "Connection: WRITEPLAN_100\nSAP system: WRITEPLAN client 100\nBackend: rfc\n\
+             Logon user: user\nReport: ZTEST\nJob name: Nightly job\nSource hash: {SOURCE_HASH}\n\
+             Variant: V\nthe report can change the system, also with write: off\nSubmit? [y/N] "
+        )
+    );
+    assert_eq!(
+        exit.stderr,
+        "REJECTED: job submit declined at the prompt; nothing was sent"
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 0]);
+
+    let api = FakeApi::with_call(Ok(None), screen_result(&[("P_A", "P"), ("P_B", "P")]));
+    let confirmer = FakeConfirmer::new(true, false);
+    let extra = ["--param", "p_b=2", "--param", "p_a=1"];
+    let (exit, fake) = run_write_off_job(
+        "WRITEOFF_100",
+        &extra,
+        Some(api.clone()),
+        &confirmer,
+        true,
+        None,
+    );
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    let prompt = only_prompt(&confirmer);
+    assert!(
+        prompt.contains("\nParameter: P_A=1\nParameter: P_B=2\n"),
+        "{prompt}"
+    );
+    assert_eq!(
+        exit.stderr,
+        format!("REJECTED: job submit declined at the prompt; nothing was sent\n{CLOSE_NOTE}")
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    let state = api.0.borrow();
+    assert_eq!(state.sent.len(), 1);
+    assert_eq!(state.sent[0].function, "RS_SELECTIONS_DESCRIPTION_RFC");
+    drop(state);
+
+    let confirmer = FakeConfirmer::new(true, false);
+    let (exit, fake) = run_write_off_job("WRITEOFF_100", &[], None, &confirmer, false, None);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert!(
+        only_prompt(&confirmer).contains("\nArguments: no arguments\n"),
+        "{}",
+        only_prompt(&confirmer)
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 0]);
+}
+
+#[test]
+fn the_screen_and_the_source_are_checked_before_the_job_question() {
+    let api = FakeApi::with_call(Ok(None), screen_result(&[("P_A", "P")]));
+    let confirmer = FakeConfirmer::new(true, true);
+    let (exit, fake) = run_write_off_job(
+        "WRITEOFF_100",
+        &["--param", "p_b=1"],
+        Some(api.clone()),
+        &confirmer,
+        true,
+        None,
+    );
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!(
+            "REJECTED: parameter P_B is not on the selection screen of report ZTEST\n{CLOSE_NOTE}"
+        )
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert_eq!(api.0.borrow().sent.len(), 1);
+    assert!(confirmer.prompts().is_empty());
+
+    let confirmer = FakeConfirmer::new(true, true);
+    let (exit, fake) = run_write_off_job(
+        "WRITEOFF_100",
+        &["--param", "p_a=1"],
+        None,
+        &confirmer,
+        true,
+        Some(TransportError::PreSendConnectivity("no route".to_owned())),
+    );
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!("ERROR: pre-send connectivity failure: no route\n{CLOSE_NOTE}")
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    assert!(confirmer.prompts().is_empty());
+
+    let api = FakeApi::with_call(
+        Ok(None),
+        CallReply::Error(TransportError::Protocol("boom".to_owned())),
+    );
+    let confirmer = FakeConfirmer::new(true, true);
+    let (exit, fake) = run_write_off_job(
+        "WRITEOFF_100",
+        &["--param", "p_a=1"],
+        Some(api.clone()),
+        &confirmer,
+        true,
+        None,
+    );
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!("REJECTED: the selection screen of report ZTEST cannot be read\n{CLOSE_NOTE}")
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    let state = api.0.borrow();
+    assert_eq!(state.sent.len(), 1);
+    assert_eq!(state.sent[0].function, "RS_SELECTIONS_DESCRIPTION_RFC");
+    drop(state);
+    assert!(confirmer.prompts().is_empty());
+
+    let directory = tempfile::tempdir().unwrap();
+    let plan = save_job_plan(
+        &directory,
+        "plan.json",
+        &JobPlan {
+            hash: "0".repeat(64),
+            ..job_plan("WRITEPLAN_100", &[("P_B", "1")])
+        },
+    );
+    let confirmer = FakeConfirmer::new(true, true);
+    let (exit, fake) = run_write_off_job(
+        "WRITEPLAN_100",
+        &["--param", "p_b=1", "--plan", plan.to_str().unwrap()],
+        None,
+        &confirmer,
+        true,
+        None,
+    );
+
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!("STOP: plan changed since simulate (source hash); simulate again\n{CLOSE_NOTE}")
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 0]);
+    assert!(confirmer.prompts().is_empty());
+}
+
+#[test]
+fn a_yes_to_the_job_question_sends_nothing_yet() {
+    let api = FakeApi::with_call(Ok(None), screen_result(&[("P_A", "P")]));
+    let confirmer = FakeConfirmer::new(true, true);
+    let (exit, fake) = run_write_off_job(
+        "WRITEOFF_100",
+        &["--param", "p_a=1"],
+        Some(api.clone()),
+        &confirmer,
+        true,
+        None,
+    );
+
+    assert_eq!(exit.code, 2, "{}", exit.stderr);
+    assert_eq!(exit.stdout, "");
+    assert_eq!(
+        exit.stderr,
+        format!(
+            "STOP: job submit on WRITEOFF_100 cannot send after a yes yet; nothing was sent\n\
+             {CLOSE_NOTE}"
+        )
+    );
+    only_prompt(&confirmer);
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
+    let state = api.0.borrow();
+    assert_eq!(state.sent.len(), 1);
+    assert_eq!(state.sent[0].function, "RS_SELECTIONS_DESCRIPTION_RFC");
+}
+
+#[test]
+fn the_job_prompt_holds_no_secret_and_shows_hidden_characters_as_escapes() {
+    let api = FakeApi::with_call(Ok(None), screen_result(&[("P_A", "P")]));
+    let confirmer = FakeConfirmer::new(true, false);
+    let value = "p_a=secret-pw\u{202e}\u{2028}";
+    let (exit, fake) = run_write_off_job(
+        "WRITEOFF_100",
+        &["--param", value],
+        Some(api),
+        &confirmer,
+        false,
+        None,
+    );
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    let prompt = only_prompt(&confirmer);
+    assert!(
+        prompt.contains("Parameter: P_A=***\\u{202e}\\u{2028}"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("secret-pw"), "{prompt}");
+    for hidden in ['\u{202e}', '\u{2028}'] {
+        assert!(!prompt.contains(hidden), "{hidden:?}: {prompt}");
+    }
+    assert_eq!(
+        exit.stderr,
+        "REJECTED: job submit declined at the prompt; nothing was sent"
+    );
+    assert_eq!(fake.counts, [0, 1, 1, 1]);
 }
 
 #[test]

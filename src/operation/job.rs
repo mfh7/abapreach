@@ -9,14 +9,14 @@ use crate::backend::BackendKind;
 use crate::cli::{ObjectKind, RunKind};
 use crate::config::{Connection, scrub};
 use crate::hash::{local_source_lines, source_hash};
-use crate::operation::call::finish_call;
+use crate::operation::call::{escape_prompt, finish_call};
 use crate::operation::locks::printable;
 use crate::operation::run::{RUN_UNKNOWN, Stop, WAIT_TEXT, check_client, column, get, preview};
 use crate::operation::run_plan::{
     RawArgs, RunArgs, cli_gate_for, plan_changed_text, plan_mismatch_text,
 };
 use crate::operation::run_runner::subc_query;
-use crate::policy::{RunPolicy, WritePolicy};
+use crate::policy::{Confirmer, RunPolicy, WritePolicy};
 use crate::transport::TransportError;
 use crate::transport::rfc::{FunctionApi, TypedCall, TypedValue};
 use clap::ValueEnum;
@@ -210,7 +210,8 @@ fn report_facts(
 
 /// Runs the preconditions of a `job submit`. `--simulate` reads the facts, reads the selection
 /// screen with `--param` and writes a plan file with a path; without `--simulate` the plan and the
-/// facts are checked and the job is sent.
+/// facts are checked and the job is sent. A connection with policy `write: off` asks on the
+/// terminal before it sends, and a yes sends nothing yet.
 #[allow(clippy::too_many_arguments)]
 pub fn submit_cli(
     connection: &Connection,
@@ -223,6 +224,7 @@ pub fn submit_cli(
     simulate: bool,
     plan: Option<&Path>,
     factories: &mut dyn Factories,
+    confirmer: &dyn Confirmer,
 ) -> Exit {
     let Kind::Prog = kind;
     let step = match job_step(name, variant, params, jobname, allow_standard) {
@@ -251,7 +253,7 @@ pub fn submit_cli(
         return stop(printable(&message));
     }
     if !simulate {
-        return send_submit(connection, &step, plan, factories);
+        return send_submit(connection, &step, plan, factories, confirmer);
     }
 
     let (hash, note) = match submit_facts(connection, &step, factories) {
@@ -298,15 +300,51 @@ pub fn submit_cli(
     )
 }
 
+/// The lines of the `write: off` job question: the connection, the report, the job name, the
+/// source hash and the arguments, each scrubbed of the connection secrets and escaped.
+pub(crate) fn prompt_lines(connection: &Connection, step: &JobStep, hash: &str) -> Vec<String> {
+    let secrets = connection.secrets();
+    let line = |text: &str| escape_prompt(&scrub(text, &secrets));
+    let mut lines = vec![
+        line(&format!("Connection: {}", connection.id)),
+        line(&format!(
+            "SAP system: {} client {}",
+            connection.system_id, connection.client
+        )),
+        line("Backend: rfc"),
+        line(&format!("Logon user: {}", connection.user)),
+        line(&format!("Report: {}", step.program)),
+        line(&format!("Job name: {}", step.jobname)),
+        line(&format!("Source hash: {hash}")),
+    ];
+    if let Some(variant) = &step.variant {
+        lines.push(line(&format!("Variant: {variant}")));
+    }
+    if step.params.is_empty() && step.variant.is_none() {
+        lines.push(line("Arguments: no arguments"));
+    } else {
+        for (name, value) in &step.params {
+            lines.push(line(&format!("Parameter: {name}={value}")));
+        }
+    }
+    lines.push(line(
+        "the report can change the system, also with write: off",
+    ));
+
+    lines
+}
+
 fn send_submit(
     connection: &Connection,
     step: &JobStep,
     plan: Option<&Path>,
     factories: &mut dyn Factories,
+    confirmer: &dyn Confirmer,
 ) -> Exit {
-    if connection.policies.write == WritePolicy::Off {
+    let asks = connection.policies.write == WritePolicy::Off;
+    if asks && !confirmer.interactive() {
         return stop(format!(
-            "job submit on {} cannot ask before it sends yet (policy write: off)",
+            "job submit on {} asks before it sends and needs a terminal (policy write: off)",
             connection.id
         ));
     }
@@ -342,6 +380,32 @@ fn send_submit(
         && let Some(message) = loaded.source_mismatch(&hash)
     {
         return with_note(stop(printable(&message)), note);
+    }
+    if asks {
+        if let Err(exit) = check_params(connection, step, factories) {
+            return with_note(exit, note);
+        }
+        let prompt = scrub(
+            format!(
+                "{}\nSubmit? [y/N] ",
+                prompt_lines(connection, step, &hash).join("\n")
+            ),
+            &connection.secrets(),
+        );
+        if !confirmer.confirm(&prompt) {
+            return with_note(
+                rejected_exit("job submit declined at the prompt; nothing was sent"),
+                note,
+            );
+        }
+
+        return with_note(
+            stop(format!(
+                "job submit on {} cannot send after a yes yet; nothing was sent",
+                connection.id
+            )),
+            note,
+        );
     }
 
     let mut api = match factories.function_api(connection) {
