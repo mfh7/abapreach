@@ -2,12 +2,13 @@
 //! 2026-12-27.
 
 use abapreach::operation::atc::{
-    MAXIMUM_VERDICTS, customizing_request, parse_customizing, parse_worklist_id, run_request,
-    worklist_read_request, worklist_request,
+    MAXIMUM_VERDICTS, customizing_request, parse_customizing, parse_run_reply, parse_worklist_id,
+    run_request, worklist_read_request, worklist_request,
 };
 use abapreach::operation::aunit::{AunitKind, AunitTarget};
 
 const CUSTOMIZING: &str = include_str!("fixtures/m7/atc-customizing.xml");
+const RUN_REPLY: &str = include_str!("fixtures/m7/atc-run.xml");
 const WORKLIST_ID: &str = "0123456789ABCDEF0123456789abcdef";
 
 fn target(kind: AunitKind, name: &str) -> AunitTarget {
@@ -118,4 +119,87 @@ fn a_customizing_reply_that_is_not_the_expected_one_is_an_error() {
     let mark = r#"<property name="systemCheckVariant" value="DEFAULT"/>"#;
     let end = CUSTOMIZING.find(mark).unwrap() + mark.len();
     assert!(parse_customizing(&CUSTOMIZING[..end]).is_err());
+}
+
+#[test]
+fn the_probed_run_reply_parses_to_id_and_stats() {
+    let reply = parse_run_reply(RUN_REPLY).unwrap();
+
+    assert_eq!(reply.worklist_id, "00000000000000000000000000000001");
+    assert_eq!(
+        reply.infos,
+        vec![("FINDING_STATS".to_owned(), "0,1,0".to_owned())]
+    );
+    assert_eq!(reply.stats, Some([0, 1, 0]));
+}
+
+#[test]
+fn a_run_reply_without_three_counts_has_no_stats() {
+    let other_type = RUN_REPLY.replace("FINDING_STATS", "OTHER");
+    let two_counts = RUN_REPLY.replace(">0,1,0<", ">0,1<");
+    let bad_count = RUN_REPLY.replace(">0,1,0<", ">0,x,0<");
+    let no_type = RUN_REPLY.replace(
+        "<atcinfo:type>FINDING_STATS</atcinfo:type><atcinfo:description>0,1,0</atcinfo:description>",
+        "<atcinfo:description>a &amp; b</atcinfo:description>",
+    );
+
+    for xml in [&other_type, &two_counts, &bad_count, &no_type] {
+        let reply = parse_run_reply(xml).unwrap();
+        assert_eq!(reply.stats, None);
+    }
+
+    let reply = parse_run_reply(&no_type).unwrap();
+    assert_eq!(reply.infos, vec![(String::new(), "a & b".to_owned())]);
+
+    let extra = |description: &str| {
+        format!(
+            r#"<atcinfo:info xmlns:atcinfo="http://www.sap.com/adt/atc/info"><atcinfo:type>FINDING_STATS</atcinfo:type><atcinfo:description>{description}</atcinfo:description></atcinfo:info>"#
+        )
+    };
+
+    let first_wins = RUN_REPLY.replace(
+        "</atcworklist:infos>",
+        &format!("{}</atcworklist:infos>", extra("1,0,0")),
+    );
+    let reply = parse_run_reply(&first_wins).unwrap();
+    assert_eq!(reply.stats, Some([0, 1, 0]));
+    assert_eq!(reply.infos.len(), 2);
+
+    let invalid_first = RUN_REPLY.replace(">0,1,0<", ">0,1<").replace(
+        "</atcworklist:infos>",
+        &format!("{}</atcworklist:infos>", extra("0,1,0")),
+    );
+    let reply = parse_run_reply(&invalid_first).unwrap();
+    assert_eq!(reply.stats, None);
+    assert_eq!(reply.infos.len(), 2);
+}
+
+#[test]
+fn a_run_reply_without_a_valid_worklist_id_is_an_error() {
+    let absent = RUN_REPLY.replace(
+        "<atcworklist:worklistId>00000000000000000000000000000001</atcworklist:worklistId>",
+        "",
+    );
+    assert!(parse_run_reply(&absent).is_err());
+
+    let short = RUN_REPLY.replace("00000000000000000000000000000001", &"0".repeat(31));
+    assert_eq!(
+        parse_run_reply(&short).unwrap_err(),
+        "not a 32 character worklist id: length 31"
+    );
+}
+
+#[test]
+fn a_run_reply_that_is_not_the_expected_one_is_an_error() {
+    let renamed = RUN_REPLY
+        .replace("<atcworklist:worklistRun ", "<atcworklist:worklistRunX ")
+        .replace("</atcworklist:worklistRun>", "</atcworklist:worklistRunX>");
+    assert!(parse_run_reply(&renamed).is_err());
+
+    let declaration = RUN_REPLY.split_once("<atcworklist:worklistRun").unwrap().0;
+    assert!(parse_run_reply(declaration).is_err());
+
+    let mark = "</atcworklist:worklistId>";
+    let end = RUN_REPLY.find(mark).unwrap() + mark.len();
+    assert!(parse_run_reply(&RUN_REPLY[..end]).is_err());
 }

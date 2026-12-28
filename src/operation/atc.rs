@@ -1,5 +1,6 @@
 //! `atc`: the ABAP Test Cockpit requests and reply parsers over `/sap/bc/adt/atc`.
 
+use crate::adt::reference_text;
 use crate::operation::aunit::{AunitTarget, columns, preview};
 use crate::operation::quality::QualityError;
 use crate::transport::{Request, Response, SadtTransport, TransportError};
@@ -162,10 +163,193 @@ pub fn parse_worklist_id(body: &str) -> Result<String, String> {
     let id = body.trim();
 
     if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        return Err(format!("not a 32 character worklist id: {id:?}"));
+        return Err(format!(
+            "not a 32 character worklist id: length {}",
+            id.len()
+        ));
     }
 
     Ok(id.to_owned())
+}
+
+/// What a finished run reply carries: the worklist id, its info entries and the finding counts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunReply {
+    pub worklist_id: String,
+    pub infos: Vec<(String, String)>,
+    pub stats: Option<[u32; 3]>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    WorklistId,
+    Type,
+    Description,
+}
+
+/// The worklist id, info entries and finding counts of a run reply (root `worklistRun`).
+pub fn parse_run_reply(xml: &str) -> Result<RunReply, String> {
+    let mut worklist_id = None;
+    let mut infos = Vec::new();
+    let mut stats = None;
+    let mut stats_decided = false;
+    let mut info: Option<(Option<String>, Option<String>)> = None;
+    let mut field = None;
+    let mut buffer = String::new();
+    let mut path: Vec<String> = Vec::new();
+
+    read_xml(xml, |event, depth| {
+        let element = match event {
+            Event::Start(element) | Event::Empty(element) => Some(element),
+            _ => None,
+        };
+
+        if let Some(element) = element {
+            let name = element.local_name().into_inner();
+            let empty = matches!(event, Event::Empty(_));
+
+            if depth == 0 {
+                if name != "worklistRun" {
+                    return Err(format!("not a run reply: root {name}"));
+                }
+
+                if !empty {
+                    path.push(name.to_owned());
+                }
+
+                return Ok(());
+            }
+
+            let parent = path.last().map(String::as_str);
+
+            match name {
+                "worklistId" if parent == Some("worklistRun") => {
+                    if empty {
+                        worklist_id = Some(String::new());
+                    } else {
+                        buffer.clear();
+                        field = Some(Field::WorklistId);
+                    }
+                }
+                "info" if parent == Some("infos") => {
+                    if empty {
+                        push_info(&mut infos, &mut stats, &mut stats_decided, (None, None));
+                    } else {
+                        info = Some((None, None));
+                    }
+                }
+                "type" if parent == Some("info") && info.is_some() => {
+                    if empty {
+                        if let Some((kind, _)) = info.as_mut() {
+                            *kind = Some(String::new());
+                        }
+                    } else {
+                        buffer.clear();
+                        field = Some(Field::Type);
+                    }
+                }
+                "description" if parent == Some("info") && info.is_some() => {
+                    if empty {
+                        if let Some((_, description)) = info.as_mut() {
+                            *description = Some(String::new());
+                        }
+                    } else {
+                        buffer.clear();
+                        field = Some(Field::Description);
+                    }
+                }
+                _ => {}
+            }
+
+            if !empty {
+                path.push(name.to_owned());
+            }
+
+            return Ok(());
+        }
+
+        match event {
+            Event::Text(chunk) if field.is_some() => {
+                buffer.push_str(&chunk.xml_content(XmlVersion::Implicit1_0));
+            }
+            Event::CData(chunk) if field.is_some() => {
+                buffer.push_str(chunk);
+            }
+            Event::GeneralRef(reference) if field.is_some() => {
+                buffer.push_str(&reference_text(reference)?);
+            }
+            Event::End(element) => {
+                match element.local_name().into_inner() {
+                    "worklistId" if field == Some(Field::WorklistId) => {
+                        worklist_id = Some(std::mem::take(&mut buffer));
+                        field = None;
+                    }
+                    "type" if field == Some(Field::Type) => {
+                        if let Some((kind, _)) = info.as_mut() {
+                            *kind = Some(std::mem::take(&mut buffer));
+                        }
+                        field = None;
+                    }
+                    "description" if field == Some(Field::Description) => {
+                        if let Some((_, description)) = info.as_mut() {
+                            *description = Some(std::mem::take(&mut buffer));
+                        }
+                        field = None;
+                    }
+                    "info" => {
+                        if let Some(current) = info.take() {
+                            push_info(&mut infos, &mut stats, &mut stats_decided, current);
+                        }
+                    }
+                    _ => {}
+                }
+
+                path.pop();
+            }
+            _ => {}
+        }
+
+        Ok(())
+    })?;
+
+    let worklist_id = worklist_id.ok_or_else(|| "the run reply has no worklistId".to_owned())?;
+
+    Ok(RunReply {
+        worklist_id: parse_worklist_id(&worklist_id)?,
+        infos,
+        stats,
+    })
+}
+
+fn push_info(
+    infos: &mut Vec<(String, String)>,
+    stats: &mut Option<[u32; 3]>,
+    stats_decided: &mut bool,
+    info: (Option<String>, Option<String>),
+) {
+    let (kind, description) = (info.0.unwrap_or_default(), info.1.unwrap_or_default());
+
+    if kind == "FINDING_STATS" && !*stats_decided {
+        *stats_decided = true;
+        *stats = finding_stats(&description);
+    }
+
+    infos.push((kind, description));
+}
+
+fn finding_stats(description: &str) -> Option<[u32; 3]> {
+    let mut parts = description.split(',');
+    let counts = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ];
+
+    if parts.next().is_some() {
+        return None;
+    }
+
+    Some(counts)
 }
 
 /// The `systemCheckVariant` value of a customizing reply.
