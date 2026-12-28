@@ -988,6 +988,117 @@ fn abap_job_submit_simulate_refuses_what_the_reads_find() {
 }
 
 #[test]
+fn abap_job_submit_sends_nothing_without_a_yes() {
+    let policy = r#"{"write":"off","mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#;
+    let facts = || vec![client("C"), reply(SOURCE.to_owned()), trdir(Some("1"))];
+    let arguments = json!({"conn": "DEV_100", "action": "submit", "name": "zreport"});
+
+    let mut rig = rig_for(policy, true);
+    let mut human = Human::blind();
+    let result = rig.call_job(&mut human, arguments.clone());
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: abap_job submit always needs a human confirmation and this client cannot answer \
+         one (it did not advertise elicitation, or its protocol is older than 2025-06-18); \
+         DEV_100 allows an MCP submit only with it"
+    );
+    assert!(human.forms.is_empty());
+    assert_eq!(rig.fake.opened, 0);
+    assert_eq!(rig.fake.apis, 0);
+
+    for (answer, reason) in [
+        (Answer::Declined, "submit not confirmed: declined"),
+        (
+            Answer::TimedOut,
+            "submit not confirmed: timed out after 300 s",
+        ),
+    ] {
+        let mut rig = rig_for(policy, true);
+        rig.fake.rfc_replies.push_back(facts());
+        let mut human = Human::answering(answer);
+        let result = rig.call_job(&mut human, arguments.clone());
+
+        assert!(result.is_error, "{reason}");
+        assert_eq!(result.text, format!("STOP: {reason}"));
+        assert_eq!(human.forms.len(), 1, "{reason}");
+        assert_eq!(human.timeouts, [Duration::from_secs(300)], "{reason}");
+        assert_eq!(rig.fake.rfc_sessions.len(), 1, "{reason}");
+        assert_eq!(rig.fake.rfc_sessions[0].borrow().calls.len(), 3, "{reason}");
+        assert_eq!(rig.fake.opened, 1, "{reason}");
+        assert_eq!(rig.fake.apis, 0, "{reason}");
+    }
+}
+
+#[test]
+fn abap_job_submit_reads_the_facts_again_after_the_yes() {
+    let policy = r#"{"write":"off","mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#;
+    let facts = || vec![client("C"), reply(SOURCE.to_owned()), trdir(Some("1"))];
+    let arguments = json!({"conn": "DEV_100", "action": "submit", "name": "zreport"});
+    let expected_form = format!(
+        "Connection: DEV_100\nSAP system: DEV client 100\nBackend: rfc\n\
+         Logon user: user\nReport: ZREPORT\nJob name: ZREPORT\n\
+         Source hash: {SOURCE_HASH}\nArguments: no arguments\n\
+         the report can change the system, also with write: off\n\
+         Type ZREPORT to confirm."
+    );
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(facts());
+    rig.fake.rfc_replies.push_back(vec![
+        client("C"),
+        reply("REPORT zreport.\n* changed\n".to_owned()),
+        trdir(Some("1")),
+    ]);
+    let mut human = Human::typing("ZREPORT");
+    let result = rig.call_job(&mut human, arguments.clone());
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: plan changed since simulate (source hash); simulate again"
+    );
+    assert_eq!(human.forms.len(), 1);
+    assert_eq!(human.forms[0].message, expected_form);
+    assert_eq!(human.forms[0].label, "Type ZREPORT to confirm");
+    assert_eq!(human.timeouts, [Duration::from_secs(300)]);
+    assert_eq!(rig.fake.rfc_sessions.len(), 2);
+    assert_eq!(rig.fake.apis, 0);
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(facts());
+    rig.fake
+        .rfc_replies
+        .push_back(vec![Ok(Response::text(401, ""))]);
+    let mut human = Human::typing("ZREPORT");
+    let result = rig.call_job(&mut human, arguments.clone());
+
+    assert!(result.is_error);
+    assert!(result.text.contains("HTTP 401"), "{}", result.text);
+    assert_eq!(human.forms.len(), 1);
+    assert_eq!(rig.fake.rfc_sessions.len(), 2);
+    assert_eq!(rig.fake.rfc_sessions[1].borrow().calls.len(), 1);
+    assert_eq!(rig.fake.apis, 0);
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(facts());
+    rig.fake.rfc_replies.push_back(facts());
+    let mut human = Human::typing("ZREPORT");
+    let result = rig.call_job(&mut human, arguments);
+
+    assert!(result.is_error);
+    assert_eq!(result.text, "STOP: abap_job submit is not available yet");
+    assert_eq!(human.forms.len(), 1);
+    assert_eq!(rig.fake.rfc_sessions.len(), 2);
+    for session in &rig.fake.rfc_sessions {
+        assert_eq!(session.borrow().calls.len(), 3);
+    }
+    assert_eq!(rig.fake.opened, 2);
+    assert_eq!(rig.fake.apis, 0);
+}
+
+#[test]
 fn abap_job_submit_refuses_what_the_form_cannot_show() {
     let policy = r#"{"write":"off","mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#;
 
@@ -1237,7 +1348,12 @@ fn abap_job_is_listed_with_the_run_tools_and_refused_before_any_connection() {
     );
 
     assert!(result.is_error);
-    assert_eq!(result.text, "STOP: abap_job submit is not available yet");
+    assert_eq!(
+        result.text,
+        "STOP: abap_job submit always needs a human confirmation and this client cannot answer \
+         one (it did not advertise elicitation, or its protocol is older than 2025-06-18); \
+         DEV_100 allows an MCP submit only with it"
+    );
     assert_eq!(rig.fake.opened, 0);
     assert_eq!(rig.fake.apis, 0);
 }

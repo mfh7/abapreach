@@ -4,19 +4,20 @@
 //!
 //! The read actions sit behind `mcp_run` (own jobs only, no allow list); `submit` also needs the
 //! exact `PROG:NAME` on `mcp_run_allow`. A submit with `simulate` reads the facts and the selection
-//! screen and sends nothing; the send waits for job i-3. The tool takes the single in-flight slot
-//! and never asks the human; a read never writes a local file (`out` and `force` are ignored).
+//! screen and sends nothing; the send waits for job i-3. The tool takes the single in-flight slot;
+//! status, log and spool never ask the human, a submit does. A read never writes a local file
+//! (`out` and `force` are ignored).
 
 use super::run::cut_output;
-use super::{MAX_SUMMARY, McpTools, WriteGate, flag, sanitize};
+use super::{MAX_SUMMARY, McpTools, WriteGate, ask_form, flag, sanitize};
 use crate::app::append_note;
 use crate::config::Connection;
-use crate::mcp::{Session, ToolResult};
+use crate::mcp::{Session, ToolHandler, ToolResult};
 use crate::mcp_read::{SECRET_REJECTED, count, optional, required};
 use crate::operation::job::{
     JobRead, JobStep, check_params, job_step, prompt_lines, read_job, simulated_exit, submit_facts,
 };
-use crate::operation::run_plan::{mcp_object_gate, mcp_switches};
+use crate::operation::run_plan::{mcp_object_gate, mcp_switches, plan_changed_text};
 use serde_json::{Map, Value, json};
 
 /// The refusal of a value that would show control or invisible characters in the confirmation.
@@ -34,7 +35,7 @@ impl<G: WriteGate> McpTools<'_, G> {
     pub(super) fn job(
         &mut self,
         arguments: &Map<String, Value>,
-        _session: &mut dyn Session,
+        session: &mut dyn Session,
     ) -> Result<ToolResult, String> {
         let mut connection = self.read.connection(arguments)?;
 
@@ -44,7 +45,7 @@ impl<G: WriteGate> McpTools<'_, G> {
 
         let action = required(arguments, "action")?;
         if action == "submit" {
-            return self.job_submit(arguments, &connection);
+            return self.job_submit(arguments, &connection, session);
         }
         let action = match action {
             "status" => Action::Status,
@@ -104,6 +105,7 @@ impl<G: WriteGate> McpTools<'_, G> {
         &mut self,
         arguments: &Map<String, Value>,
         connection: &Connection,
+        session: &mut dyn Session,
     ) -> Result<ToolResult, String> {
         if arguments
             .get("jobcount")
@@ -140,11 +142,33 @@ impl<G: WriteGate> McpTools<'_, G> {
         let simulate = flag(arguments, "simulate")?;
         check_form(connection, arguments, &step)?;
 
-        if !simulate {
-            return Err("abap_job submit is not available yet".to_owned());
+        let data = json!({"type": "JOB", "name": step.jobname});
+        if simulate {
+            let (hash, note) = match submit_facts(connection, &step, self.read.factories()) {
+                Ok(facts) => facts,
+                Err(exit) => {
+                    return Ok(self.finish(connection, &exit, None, None, data, false, None));
+                }
+            };
+            if let Err(mut exit) = check_params(connection, &step, self.read.factories()) {
+                append_note(&mut exit.stderr, note);
+                return Ok(self.finish(connection, &exit, None, None, data, false, None));
+            }
+            let mut exit = simulated_exit(connection, &step, &hash, "params");
+            append_note(&mut exit.stderr, note);
+
+            return Ok(self.finish(connection, &exit, None, None, data, false, None));
         }
 
-        let data = json!({"type": "JOB", "name": step.jobname});
+        if !session.can_elicit() {
+            return Err(format!(
+                "abap_job submit always needs a human confirmation and this client cannot answer \
+                 one (it did not advertise elicitation, or its protocol is older than \
+                 2025-06-18); {} allows an MCP submit only with it",
+                connection.id
+            ));
+        }
+
         let (hash, note) = match submit_facts(connection, &step, self.read.factories()) {
             Ok(facts) => facts,
             Err(exit) => {
@@ -155,10 +179,34 @@ impl<G: WriteGate> McpTools<'_, G> {
             append_note(&mut exit.stderr, note);
             return Ok(self.finish(connection, &exit, None, None, data, false, None));
         }
-        let mut exit = simulated_exit(connection, &step, &hash, "params");
-        append_note(&mut exit.stderr, note);
 
-        Ok(self.finish(connection, &exit, None, None, data, false, None))
+        let summary = prompt_lines(connection, &step, &hash).join("\n");
+        let cancel = session.cancel();
+        let elicit = self.limits.elicit;
+        let read = &mut self.read;
+        ask_form(
+            connection,
+            &summary,
+            &step.program,
+            elicit,
+            session,
+            &mut |name, args| read.call(name, args),
+        )
+        .map_err(|message| message.replacen("write not confirmed", "submit not confirmed", 1))?;
+
+        let _write = cancel.hold_write();
+        let (live_hash, _) = match submit_facts(connection, &step, self.read.factories()) {
+            Ok(facts) => facts,
+            Err(exit) => {
+                return Ok(self.finish(connection, &exit, None, None, data, false, None));
+            }
+        };
+
+        if live_hash != hash {
+            return Err(plan_changed_text("source hash"));
+        }
+
+        Err("abap_job submit is not available yet".to_owned())
     }
 }
 
