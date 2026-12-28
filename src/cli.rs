@@ -906,6 +906,7 @@ pub enum DeleteKind {
     Func,
     Clas,
     Intf,
+    Msag,
     Runner(Kind),
     Tr,
     Extension(ExtensionKind),

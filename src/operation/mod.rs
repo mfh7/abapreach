@@ -36,6 +36,7 @@ pub mod manifest;
 pub mod mirror;
 pub mod msag;
 pub mod msag_create;
+pub mod msag_delete;
 pub mod msag_deploy;
 pub mod msag_evidence;
 pub mod msag_lookup;

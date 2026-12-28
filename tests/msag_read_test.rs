@@ -5,15 +5,18 @@ mod common;
 
 use abapreach::adt::{MessageClass, MessageClassMessage, parse_message_class};
 use abapreach::backend::BackendKind;
+use abapreach::cli::{DeleteKind, DeleteTarget};
 use abapreach::config::{Config, ConfigPaths, Connection};
 use abapreach::mcp::{ToolHandler, ToolResult, holds_slot, tool_list};
 use abapreach::mcp_read::ReadTools;
 use abapreach::mcp_write::{
     Limits, McpTools, Operation, Ticket, TokenGate, WriteGate, confirmation_summary,
 };
+use abapreach::operation::delete::{Context, DeleteStatus, simulate as delete_simulate};
 use abapreach::operation::deploy::{CancelFlag, INTERRUPT_EXIT_CODE};
 use abapreach::operation::msag::{dokil_select, render};
 use abapreach::operation::msag_create::create as mc;
+use abapreach::operation::msag_delete::MsagDelete;
 use abapreach::operation::msag_deploy::{deploy, deploy_with_runner};
 use abapreach::operation::msag_plan::{FileMessage, ParsedFile};
 use abapreach::operation::msag_route::Outcome;
@@ -21,6 +24,7 @@ use abapreach::operation::msag_runner::{self, MsagWrite};
 use abapreach::operation::msag_simulate::simulate;
 use abapreach::operation::runner::STATELESS;
 use abapreach::operation::runner_reconcile::Clock;
+use abapreach::policy::{Confirmer, Policies};
 use abapreach::transport::http::HttpTransport;
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use abapreach::{Exit, Factories, RfcLibraryInfo, run};
@@ -6639,4 +6643,238 @@ fn msag_create_unreachable_adt_read_falls_back_to_rfc() {
     assert!(exit.stdout.contains("CREATE: ACTIVE"));
     assert_eq!(rig.fake.log.rfc.borrow().len(), 2);
     assert_eq!(message_class_posts(&rig).len(), 1);
+}
+
+struct NoConfirm;
+
+impl Confirmer for NoConfirm {
+    fn interactive(&self) -> bool {
+        false
+    }
+
+    fn confirm(&self, _prompt: &str) -> bool {
+        false
+    }
+}
+
+fn msag_delete_simulate(
+    rig: &mut Rig,
+    name: &str,
+    tr: Option<&str>,
+) -> abapreach::operation::delete::DeleteReport {
+    let connection = connect(rig);
+    let policies = Policies::default();
+    let context = Context {
+        conn: "DEV_100",
+        user: "DEVUSER",
+        policies: &policies,
+        confirmer: &NoConfirm,
+    };
+    let targets = [DeleteTarget {
+        kind: DeleteKind::Msag,
+        name: name.to_owned(),
+    }];
+    let mut backend = MsagDelete::new(&connection, None, &mut rig.fake);
+    delete_simulate(&mut backend, &context, &targets, tr).expect("simulate")
+}
+
+fn delete_class_reply(package: &str, author: &str, master: &str, messages: &str) -> String {
+    format!(
+        r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:responsible="{author}" adtcore:description="Text" adtcore:language="{master}" adtcore:masterLanguage="{master}"><adtcore:packageRef adtcore:name="{package}"/>{messages}</mc:messageClass>"#
+    )
+}
+
+fn delete_dokil_rows(rows: &[(&str, &str, &str, &str, &str)]) -> Reply {
+    let objects: Vec<Option<&str>> = rows.iter().map(|(object, ..)| Some(*object)).collect();
+    let ids: Vec<Option<&str>> = rows.iter().map(|(_, id, ..)| Some(*id)).collect();
+    let languages: Vec<Option<&str>> = rows
+        .iter()
+        .map(|(_, _, language, ..)| Some(*language))
+        .collect();
+    let states: Vec<Option<&str>> = rows
+        .iter()
+        .map(|(_, _, _, state, _)| Some(*state))
+        .collect();
+    let flags: Vec<Option<&str>> = rows.iter().map(|(_, _, _, _, flag)| Some(*flag)).collect();
+    ok(common::preview(&[
+        ("OBJECT", &objects),
+        ("ID", &ids),
+        ("LANGU", &languages),
+        ("DOKSTATE", &states),
+        ("SELFDEF", &flags),
+    ]))
+}
+
+fn delete_usage_reply() -> Reply {
+    ok(
+        r#"<usageReferences:usageReferenceResult xmlns:usageReferences="http://www.sap.com/adt/ris/usageReferences" xmlns:adtcore="http://www.sap.com/adt/core" numberOfResults="1"><usageReferences:referencedObjects><usageReferences:referencedObject uri="/a/za" isResult="true"><usageReferences:adtObject adtcore:name="ZA" adtcore:type="PROG/P"><adtcore:packageRef adtcore:name="ZP"/></usageReferences:adtObject></usageReferences:referencedObject></usageReferences:referencedObjects></usageReferences:usageReferenceResult>"#,
+    )
+}
+
+fn no_lock_or_delete(rig: &Rig) {
+    let calls = rig.fake.log.calls.borrow();
+    assert!(
+        calls.iter().all(|call| call.method != "DELETE"
+            && call.method != "PUT"
+            && !call.uri.contains("_action=LOCK")),
+        "{:?}",
+        calls
+            .iter()
+            .map(|call| (&call.method, &call.uri))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn msag_delete_simulate_lists_the_object_line_messages_long_texts_and_where_used() {
+    let mut rig = make_rig("{}");
+    let live = delete_class_reply(
+        "ZPKG",
+        "DEVUSER",
+        "DE",
+        &[msg("001", "First"), msg("002", "Second")].join(""),
+    );
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    let mut master = vec![ok(&live)];
+    master.extend(statement(
+        "DOKIL",
+        delete_dokil_rows(&[
+            ("ZMSG001", "NA", "E", "A", ""),
+            ("ZMSG002", "NA", "E", "N", ""),
+        ]),
+    ));
+    rig.adt_replies(master);
+    rig.adt_replies(vec![ok(&live), delete_usage_reply()]);
+    let report = msag_delete_simulate(&mut rig, "ZMSG", Some(TR));
+    assert_eq!(report.results[0].status, DeleteStatus::SimulatedOk);
+    let plan = report.plan.as_ref().expect("plan");
+    assert_eq!(plan.objects.len(), 1);
+    assert_eq!(plan.objects[0].0, "MSAG");
+    assert_eq!(plan.objects[0].1, "ZMSG");
+    assert_eq!(plan.objects[0].2.len(), 64);
+    let out = &report.outcome.stdout;
+    assert!(
+        out.contains("DELETE MSAG ZMSG package ZPKG author DEVUSER TR DEVK900001"),
+        "{out}"
+    );
+    assert!(out.contains("messages 2"), "{out}");
+    assert!(
+        out.contains(
+            "W: 001: deleted, it has a long text: release 758 removes it, 740 keeps the rows"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("W: 002: deleted"), "{out}");
+    assert!(
+        out.contains("W: translations of every message are deleted with the class"),
+        "{out}"
+    );
+    assert!(
+        out.contains("W: a class where-used may not list every message use"),
+        "{out}"
+    );
+    assert!(out.contains("USED-BY PROG ZA package=ZP via=ADT"), "{out}");
+    assert!(out.contains("WHERE-USED: 1"), "{out}");
+    assert!(out.contains("SIMULATED_OK"), "{out}");
+    assert_eq!(
+        rig.fake.log.adt.borrow().as_slice(),
+        &[None, None, Some("DE".to_owned()), Some("DE".to_owned())]
+    );
+    assert!(rig.fake.log.rfc.borrow().is_empty());
+    no_lock_or_delete(&rig);
+}
+
+#[test]
+fn msag_delete_simulate_refuses_case_f_without_a_plan_entry() {
+    let mut rig = make_rig("{}");
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    let mut master = vec![ok(&live)];
+    master.extend(statement(
+        "DOKIL",
+        delete_dokil_rows(&[("ZMSG001", "Z1", "E", "A", "")]),
+    ));
+    rig.adt_replies(master);
+    let report = msag_delete_simulate(&mut rig, "ZMSG", None);
+    assert_eq!(report.results[0].status, DeleteStatus::Rejected);
+    let reason = report.results[0].reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("001"), "{reason}");
+    assert!(
+        reason.contains("case (f): the delete would remove another object's documentation"),
+        "{reason}"
+    );
+    assert!(
+        report
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.objects.is_empty())
+    );
+    let out = &report.outcome.stdout;
+    assert!(
+        out.contains(
+            "ERROR: 001: case (f): the delete would remove another object's documentation"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("SIMULATED_OK"), "{out}");
+    no_lock_or_delete(&rig);
+}
+
+#[test]
+fn msag_delete_simulate_reports_a_missing_class_as_not_found() {
+    for reply in [Ok(Response::text(404, "<exc:exception/>")), ok("")] {
+        let mut rig = make_rig("{}");
+        rig.adt(reply);
+        let report = msag_delete_simulate(&mut rig, "ZMSG", None);
+        assert_eq!(report.results[0].status, DeleteStatus::NotFound);
+        assert!(report.results[0].hash.is_none());
+        assert!(
+            report
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.objects.is_empty())
+        );
+        assert!(
+            report.outcome.stdout.contains("DELETE_SIM: NOT_FOUND"),
+            "{}",
+            report.outcome.stdout
+        );
+        assert_eq!(rig.fake.log.calls.borrow().len(), 1);
+        assert_eq!(
+            rig.fake.log.calls.borrow()[0].uri,
+            "/sap/bc/adt/messageclass/zmsg"
+        );
+    }
+}
+
+#[test]
+fn msag_delete_simulate_refuses_when_the_long_texts_cannot_be_read() {
+    let mut rig = make_rig(r#"{"read_table_denied":["DOKIL"]}"#);
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    let report = msag_delete_simulate(&mut rig, "ZMSG", None);
+    assert_eq!(report.results[0].status, DeleteStatus::Rejected);
+    assert!(
+        report
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.objects.is_empty())
+    );
+    let out = &report.outcome.stdout;
+    let errors: Vec<&str> = out
+        .lines()
+        .filter(|line| line.starts_with("ERROR:"))
+        .collect();
+    assert_eq!(
+        errors,
+        vec!["ERROR: DOKIL: table DOKIL is on the read_table_denied list"]
+    );
+    assert!(!out.contains("ERROR: ERROR:"), "{out}");
+    assert!(!out.contains("ERROR: REJECTED:"), "{out}");
+    assert!(!out.contains("SIMULATED_OK"), "{out}");
+    no_lock_or_delete(&rig);
 }
