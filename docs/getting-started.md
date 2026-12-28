@@ -393,7 +393,7 @@ The command line still allows these commands with `write: off`:
 
 - `deploy --simulate MSAG`.
 - `activate --simulate`.
-- `create --simulate` of `PROG`, `FUGR`, `FUNC`, `CLAS`, `INTF` and `TR`.
+- `create --simulate` of `PROG`, `FUGR`, `FUNC`, `CLAS`, `INTF`, `TR` and `MSAG`.
 - `delete --simulate` without `--remains`, but only for rows of `PROG`, `FUGR`, `FUNC`, `CLAS`,
   `INTF` or `TR`. Rows of `DTEL`, `DOMA`, `TABL`, `TTYP`, `TRAN`, `TEXT` or an extension type are
   refused.
@@ -1474,10 +1474,18 @@ discovery. The 7.40 system has an empty HTTP discovery but still answers the sea
 abapreach where-used FUNC ZEXAMPLE_FM --max 100 --conn A4H_001
 ```
 
-`TYPE` is `PROG`, `FUNC`, `FUGR`, `CLAS`, `INTF`, `DTEL`, `DOMA`, `TABL` or `TTYP`; `--max` takes 1
-to 5000 (default 200). `MSAG` stops with `where-used of MSAG is not available in this version`, and
-`TRAN` stops with `where-used of TRAN is not supported: no ADT where-used path exists for a
-transaction`. A name of a type that goes through ADT has letters, digits and `_` only.
+`TYPE` is `PROG`, `FUNC`, `FUGR`, `CLAS`, `INTF`, `DTEL`, `DOMA`, `TABL`, `TTYP` or `MSAG`.
+`--max` takes 1 to 5000 (default 200). `TRAN` stops with
+`where-used of TRAN is not supported: no ADT where-used path exists for a transaction`.
+A name of a type that goes through ADT has letters, digits and `_` only.
+
+For message classes, use `where-used MSAG <CLASS> [--message NNN]`. The class name can have up to
+20 characters, with no namespace, and does not have to start with `Z` or `Y`. The search uses ADT
+without a cross-reference table fallback. On SAP 758, searching by class mostly finds objects that
+name the class. Use `--message` with exactly three digits, such as `007`, to search for uses of one
+message. A missing class is an error. If the class does not list that number in the logon language,
+ABAPReach prints a `W:` line and still searches. The MCP tool `abap_where_used` takes `type: MSAG`
+and the optional `message` argument.
 
 One line per using object, sorted, each once, then a count:
 
@@ -1689,10 +1697,10 @@ but nothing else is removed.
 **Release differences.**
 
 - **7.50.** The data preview refuses `SNAP`. ABAPReach recognises the refusal by its English
-  text (`You cannot display SNAP with the standard tools`). When ABAPReach recognises the refusal
-  over ADT HTTP, it tries RFC if configured, unless you pinned `--backend adt`. The MCP tools
-  `abap_dumps` and `abap_dump` also try RFC when configured. If ABAPReach recognises the refusal
-  but cannot fall back because ADT is pinned or RFC is not configured, the CLI stops with exit 2:
+  text (`You cannot display SNAP with the standard tools`). Over ADT HTTP, it then tries RFC if
+  configured, unless you pinned `--backend adt`. The MCP tools `abap_dumps` and `abap_dump` also
+  try RFC when configured. If the CLI cannot fall back because ADT is pinned or RFC is not
+  configured, it stops with exit 2:
   `SAP does not show SNAP in the data preview of this release; use --backend rfc to read it through RFC_READ_TABLE`.
   The RFC paths read `SNAP` through the standard function module `RFC_READ_TABLE`, a field group at a time.
 
@@ -1990,6 +1998,83 @@ before any connection. `run: off` does not refuse it.
 The MCP tool `abap_transport_log` takes `conn` and `tr`, is always listed, creates and removes the
 same temporary class and applies the same checks. Under `mcp_write: off` the call is refused. It
 takes the single in-flight write slot and runs without a question and without a token.
+
+## Message classes
+
+A message class (`MSAG`) groups numbered SAP messages. Read an existing class to get an editable
+abapGit XML file. To start a new class, create it empty and then deploy its messages.
+
+### Read a message class
+
+```text
+abapreach read MSAG <NAME> <OUT_FILE> [--force] [--backend adt|rfc] --conn <ID>
+```
+
+You can read SAP standard and custom message classes, except for namespaced names. Do not pass
+`--include`, `--fugr`, `--main` or `--lines`. The read opens a session in the class's master
+language and writes only that language to the XML. The last line on stdout is `hash <hex>`; save
+that value for `deploy --base`.
+
+On stderr, the `W: not in the file: ...` line counts translations, numbers that exist only in other
+languages, self-explanatory flags, long texts and numbers that are not three digits. A count can
+say `not checked`. Keep the XML for editing message texts, not as a backup of everything in the
+class. The read needs no temporary class and works with `--no-write` or `write: off`.
+
+### Deploy messages
+
+```text
+abapreach deploy MSAG <NAME> <FILE> [--simulate] [--base <hash>] [--tr <request>]
+    [--backend adt|rfc] --conn <ID>
+```
+
+Deploy accepts only names that start with `Z` or `Y`. In the XML from `read`, keep the root's
+`serializer="LCL_OBJECT_MSAG"` attribute. All message rows must use the live class's master language.
+Use three-digit numbers. The limit is 73 UTF-16 units per message text and 60 for the description.
+An added or changed text must not be empty or end with a blank. A changed description must not
+end with a blank either.
+
+Deploy treats the file as the whole class and deletes any message you leave out.
+Do not trim the file down to just the messages you want to change. Run `--simulate`
+without `--tr` and read the report before deploying. It compares the file with the live class
+without writing to SAP. It shows the changes, which translations stay or would be lost, and
+warnings about long texts. A passing plan prints `live hash <hex>` and `SIMULATED_OK`; a rejected
+plan can give `REJECTED:` lines. If there is nothing to deploy, it prints `no changes`. If the
+plan needs more SELECT statements than one SAP session allows, change fewer messages at a time
+and keep the other messages in each file.
+
+Use `--base` to require that the live hash still matches and prevent automatic backend fallback.
+If ADT HTTP cannot keep a stateful session, ABAPReach can switch to RFC if it is configured and
+you supplied neither `--backend` nor `--base`. Without that switch, a simulation can still pass
+with a note, but a deploy that needs to write stops. If you switch backends yourself, read and
+simulate again on the chosen backend.
+
+A deploy locks the class and checks it again before writing. For a transportable class, use
+`--tr` if the lock does not already name a request. If it does, any `--tr` you supply must match
+it. Do not supply `--tr` for a local class. Changes go live without an activation step, and the
+XML supplies no translations. See [Message classes in Deploy safety](deploy-safety.md#message-classes)
+for when a deploy needs a temporary class and what the read-back status means.
+
+### Create an empty message class
+
+```text
+abapreach create MSAG <NAME> --text <TEXT> --package <PACKAGE> [--tr <request>]
+    [--simulate] [--backend adt|rfc] --conn <ID>
+```
+
+Use a name that starts with `Z` or `Y` and a description of 1 to 60 UTF-16 units without a
+trailing blank. A transportable package requires `--tr`; do not pass it for a package whose name
+starts with `$`. There is no file argument. The connection's `lang` becomes the master language,
+and `deploy` adds the messages after creation.
+
+Create rejects an existing class. Use `--simulate` to check whether the class can be created
+without sending a write. If ADT HTTP cannot keep a stateful session, create and its simulation
+fall back to RFC when configured, unless you pin `--backend adt`. ABAPReach sends the create
+request once and checks the result by reading the class back. See
+[Deploy safety](deploy-safety.md#message-classes) for the result and transport checks.
+
+With [`write: off`](#refuse-writes-on-a-connection), real deploy and create are refused, but both
+simulations are allowed. For the same operations over MCP, see
+[Message classes in MCP](mcp.md#message-classes-msag).
 
 ## DDIC objects and transaction codes
 

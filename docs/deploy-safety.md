@@ -1,9 +1,9 @@
 # Deploy safety
 
 This guide describes what ABAPReach checks before and after it writes an existing `PROG`,
-`FUNC`, `CLAS` or `INTF`, and what it checks when it creates an object. The DDIC types and
-transaction codes have their own rules, in [DDIC and TRAN](#ddic-and-tran). It is not a substitute
-for reviewing your local change and your SAP transport state.
+`FUNC`, `CLAS` or `INTF`, and what it checks when it creates an object. Separate write rules apply
+to [DDIC and transaction codes](#ddic-and-tran) and [message classes](#message-classes).
+Review your local change and your SAP transport state before writing.
 
 ## Recommended sequence
 
@@ -840,6 +840,69 @@ object locked in your own transport request follows that request; an object in a
 is rejected. A transportable object needs `--tr`.
 
 **Limits.** The file size limit is 256 KiB. `TABL` writes cover transparent tables and structures only.
+
+## Message classes
+
+### Before deploy
+
+Start with [the XML from `read MSAG`](getting-started.md#read-a-message-class) and keep its hash.
+Deploy deletes any message number you leave out of the file, along with its translations.
+Changing a message text leaves its translations in place.
+
+`deploy --simulate` compares the file with the live class and reads `T100`, `T100U` and `DOKIL`
+to check translations, self-explanatory flags and long texts. It prints the proposed changes and
+warns about affected long texts. It refuses a plan that would remove another object's documentation.
+The simulation creates no temporary class and writes nothing in SAP. Use the live hash as `--base`
+to check that the class has not changed. On the CLI, `--base` also prevents a backend switch, and
+`--tr` is accepted only on the real deploy. See the [MCP rules](mcp.md#message-classes-msag) for
+how a token binds the hash, backend and request.
+
+The real deploy locks the class, reads it again and stops if the hash, plan or findings differ
+from the initial comparison. If the lock names a transport request, the deploy uses it and any
+`--tr` must match it. If there is no request on the lock for a transportable class, supply `--tr`.
+A local class refuses `--tr`.
+
+### What deploy writes and verifies
+
+Changes are live as soon as SAP writes them. There is no activation step, and ABAPReach writes no
+translated texts. One ADT PUT writes the changes, except for changed message texts whose
+self-explanatory flag or long text the PUT would damage. ABAPReach writes those texts first through
+a temporary class in `$TMP`, then sends the PUT if changes remain. The system must allow repository
+changes, and the SAP user needs developer authorization for the temporary class, as for
+[DDIC and TRAN](#ddic-and-tran). ABAPReach tries to remove the class after use and reports any
+leftover. If the temporary class does not finish its writes, ABAPReach sends no PUT.
+
+A text that needs the temporary class cannot contain a tab, `U+007F` to `U+009F`, `U+2028` or
+`U+2029`. Simulate reports such a text as `REJECTED:` and deploy stops before writing anything.
+
+After writing, ABAPReach reads the class back. If it used a transport request, it checks that SAP
+recorded the class or the changes in the request or one of its tasks. It does not retry an
+uncertain write.
+
+| Result | Meaning |
+| :--- | :--- |
+| `ACTIVE` | SAP confirmed the write and the class matches the file. Check the exit code for items ABAPReach could not verify or clean up. |
+| `ACTIVE (reconciled)` | SAP did not confirm the write, but the class matches the file. The exit code is 1. Check with `read` before retrying. |
+| `PARTIAL` | The result differs from the intended change, the transport entry is missing, or the class could not be read back. Check the report and SAP state before retrying. |
+| `REJECTED` | The plan or write was refused, or the class was read back unchanged after an unsuccessful write. |
+
+A deploy exits 0 for `no changes` or a verified `ACTIVE` with cleanup complete. An unchecked
+item, failed unlock or temporary class left in SAP gives exit 1, even when the class is active.
+
+### What create writes and verifies
+
+[`create MSAG`](getting-started.md#create-an-empty-message-class) sends one ADT POST for an empty
+class and reads the result back. It does not repeat a POST that may have reached SAP.
+
+- `CREATE: ACTIVE`: SAP confirms the create and the class matches.
+- `CREATE: PARTIAL`: The class differs from what was requested, exists after a lost reply or HTTP
+  5xx response, or could not be read back. A missing class entry in the transport request and its
+  tasks also gives this result if you supplied `--tr`.
+- `CREATE: REJECTED`: The create was rejected, for example because the class already existed.
+  ABAPReach also reports this if it does not find the class at read-back, even after a lost reply
+  or HTTP 5xx response. If the class was not found, check SAP before repeating the command.
+
+If ABAPReach cannot check the transport entry, it prints a `W:` line and exits 1.
 
 ## Run
 

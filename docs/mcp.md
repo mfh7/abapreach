@@ -211,7 +211,8 @@ Read tools (always listed):
   `TEXT` it returns XML and tries RFC first if the connection has `rfc`. `TRAN` returns six lines
   (`TRAN <tcode>`, `program=`, `dynpro=`, `cinfo=`, `text=`, `package=`) and tries data preview
   first. All six types take the single in-flight slot even when the read needs no class. See
-  [DDIC and `TRAN`](#ddic-and-tran-types). For source types that accept `lines`, it returns an
+  [DDIC and `TRAN`](#ddic-and-tran-types). `MSAG` returns [master-language XML](#message-classes-msag)
+  without creating a temporary class. For source types that accept `lines`, it returns an
   excerpt and, since 0.18.0, the `hash` of the whole source: see
   [Deploy by edits](#deploy-by-edits-and-the-hash-of-a-partial-read-0180).
 - `abap_read_table`: reads rows of one table through the ADT data preview, same as `read-table`.
@@ -240,9 +241,10 @@ Write tools (listed according to `mcp_write` and `write`; see [`write`](#write))
   A program include is addressed as `PROG` with its own name. `main` names its main program; without
   it, the single main program of the include is used. Since 0.18.0 the change is either `source` (the
   full source) or `edits` with `base` (replacements of the live source): see
-  [Deploy by edits](#deploy-by-edits-and-the-hash-of-a-partial-read-0180).
+  [Deploy by edits](#deploy-by-edits-and-the-hash-of-a-partial-read-0180). For `MSAG`, pass the
+  full XML as `source`; see [Message classes](#message-classes-msag).
 - `abap_create_simulate`, `abap_create`: simulate and create objects, as `create`. `subc` (`1` for a
-  program, the default, or `I` for an include) applies to `PROG`.
+  program, the default, or `I` for an include) applies to `PROG`. `MSAG` requires `text` and `package`.
 - `abap_delete_simulate`, `abap_delete`: simulate and delete objects, as `delete`. `objects` take
   `TYPE:NAME` with `TYPE` `PROG`, `FUGR`, `FUNC`, `CLAS`, `INTF`, `DTEL`, `DOMA`, `TABL`, `TTYP` or
   `TRAN`. Set the optional boolean `remains` to `true` to use the same rules as `delete --remains`.
@@ -431,6 +433,39 @@ For create, provide `owner` in both calls if needed; the `plan_token` binds it. 
 gives `source (the XML) is required for TEXT`. Passing `text` or `package` gives
 `--text and --package do not apply to TEXT: the owner decides`.
 
+### Message classes (`MSAG`)
+
+Pass `conn`, `type: MSAG` and `name` to the read, where-used, deploy and create tools.
+
+| Tool | Arguments and result |
+| :--- | :--- |
+| `abap_read_source` | Returns abapGit XML in `source` and its `hash`. Do not pass `include`, `fugr`, `main` or `lines`. |
+| `abap_where_used` | Searches for uses of the class. To search for one numbered message, pass `message` as a string of exactly three digits, such as `"007"`. |
+| `abap_simulate`, `abap_deploy` | Pass the XML as `source` and, if needed, `tr` in both calls. Do not pass `edits`, `base`, `include`, `fugr`, `main`, `create_include`, `lines` or `owner`. |
+| `abap_create_simulate`, `abap_create` | Pass `text`, `package` and, for a transportable package, `tr`. Do not pass `source`, `fugr`, `subc`, `prog` or `owner`. The new class is empty. |
+
+`abap_read_source` logs on in the class's master language and reports what the file omits, as
+[`read MSAG`](getting-started.md#read-a-message-class) does. The server refuses to return XML or its
+hash if the payload contains a configured secret. A read and a
+[where-used search](getting-started.md#find-where-an-object-is-used) remain available with
+`mcp_write: off` or `write: off`.
+
+Deploy follows the [CLI file and write rules](getting-started.md#deploy-messages). A simulation
+compares the entire file with the live class without writing or creating a temporary class. It
+returns no `plan_token` if there are no changes or the backend cannot deploy. When it issues a
+token, the token pins the backend and the live hash and binds `tr` along with the XML. Pass the
+token and the same arguments to `abap_deploy`. If confirmation is required, the form shows counts
+of added, changed and removed messages and says if the deploy will use a temporary class in `$TMP`.
+
+To create, first call `abap_create_simulate`, then pass the returned `plan_token` and the same
+arguments to `abap_create`. The connection's `lang` becomes the master language. Add the messages
+with `abap_deploy` after the class exists. See [Message classes in Deploy safety](deploy-safety.md#message-classes)
+for how both writes are checked and reported.
+
+With `write: off`, `abap_simulate` and `abap_create_simulate` of `MSAG` stay allowed, but
+`abap_deploy` and `abap_create` are refused. The separate `mcp_write` setting still controls whether
+the simulation tools are available.
+
 ### Deploy by edits and the hash of a partial read (0.18.0)
 
 A large object should not have to pass through the client as a full source, twice (simulate and
@@ -518,7 +553,7 @@ the operation of the command, so every guard of the command applies.
 | :--- | :--- | :--- |
 | `abap_sql` | `sql` | `conn`, `query` (required); `rows` (default 100, maximum 1000) |
 | `abap_search` | `search` | `conn`, `pattern` (required); `type`; `max` (default 50, 1 to 1000) |
-| `abap_where_used` | `where-used` | `conn`, `type`, `name` (required); `max` (default 200, 1 to 5000) |
+| `abap_where_used` | `where-used` | `conn`, `type`, `name` (required); `max` (default 200, 1 to 5000); `message` (three-digit string, `MSAG` only) |
 | `abap_dumps` | `dumps` | `conn` (required); `date` (`YYYYMMDD`); `user`; `all` (boolean); `rows` (default 20, 1 to 1000) |
 | `abap_dump` | `dump` | `conn`, `id` (required); `all` (boolean) |
 | `abap_ping` | `ping` | `conn` (required) |

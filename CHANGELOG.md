@@ -94,6 +94,14 @@ internal repository where that implementation was developed. See the
   can still run. Extension types are refused; reads of `PROG`, `FUNC`, `CLAS`, `INTF` and `MSAG`
   are unaffected. See
   [DDIC objects and transaction codes](docs/getting-started.md#ddic-objects-and-transaction-codes).
+- `read MSAG` and `abap_read_source` export message classes as abapGit XML in the master language
+  and return the file's hash. The read reports what the XML leaves out and needs no temporary class.
+- `deploy MSAG`, `abap_simulate` and `abap_deploy` compare the XML with the live message class.
+  Simulations write nothing. Deploy makes the changes live without activation and uses a temporary
+  class only for texts whose self-explanatory flag or long text a normal write would damage.
+- `create MSAG`, `abap_create_simulate` and `abap_create` support empty message classes with a
+  description and package. Use deploy to add messages. See
+  [Message classes](docs/getting-started.md#message-classes) for both write operations.
 - `where-used MSAG <CLASS>` lists the objects that use a message class, and `--message <NNN>` (3
   digits) searches for one message; the MCP tool `abap_where_used` takes `message` too. A class
   that does not exist is an error. A number that the class does not list in the logon language

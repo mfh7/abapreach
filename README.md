@@ -81,6 +81,7 @@ What it covers today:
   program includes, function groups (create and delete only), function modules, classes
   with their local includes, interfaces, data elements, domains, tables and table types;
   create and delete transaction codes; read, deploy, create and delete text pools;
+  read, deploy and create [message classes](docs/getting-started.md#message-classes);
   list version history, read and compare old versions, check a directory, create
   transport requests and [delete empty requests](docs/getting-started.md#delete-a-transport-request).
 - **Run and test.** List inactive objects, activate your own inactive `Z` and `Y`
@@ -91,7 +92,8 @@ What it covers today:
 - **AI assistants.** The MCP server offers tools with writes off by default and human
   confirmation for deletes and code runs. It has no tool for `versions`, `read --version`,
   `check`, `create TR`, `delete TR:`, `delete TEXT`, `doctor`, `unlock`, `status`, `fields`, `export`,
-  `drift` or `gate`. The read, simulate, deploy and create tools take `TEXT`.
+  `drift` or `gate`. The read, simulate, deploy and create tools take `TEXT` and
+  [`MSAG`](docs/mcp.md#message-classes-msag).
 
 The 0.19.0 command line adds [`create TR`](docs/getting-started.md#create-a-transport-request)
 for SAP transport requests, `delete --remains` for leftover class-pool includes,
@@ -170,6 +172,7 @@ runs over ADT HTTP only, and `locks`, `call`, `job` and `unlock --simulate`, whi
 | Feature | ADT HTTP | RFC | Backend selection |
 | :--- | :---: | :---: | :--- |
 | Read source (`PROG`, `FUNC`, `CLAS`, `INTF`), `versions` | ✓ | ✓ | `--backend adt\|rfc` pins it |
+| [Message classes (`MSAG`)](docs/getting-started.md#message-classes): read, deploy ¹, create, where-used | ✓ (deploy and create need a stateful session) | ✓ | `--backend adt\|rfc` pins it |
 | Read DDIC and `TRAN`, read `TEXT` ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
 | Deploy and simulate source | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
 | Deploy and simulate DDIC (`TRAN` has no deploy) ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
@@ -199,6 +202,8 @@ runs over ADT HTTP only, and `locks`, `call`, `job` and `unlock --simulate`, whi
 read. Eligible DDIC and `TEXT` reads can use RFC without a class; `read TRAN` tries data preview
 first. See [DDIC read routes](docs/getting-started.md#ddic-objects-and-transaction-codes) and
 [temporary class requirements](docs/deploy-safety.md#ddic-and-tran).
+A message class deploy uses a temporary class only for text changes that need it to preserve
+self-explanatory flags or long texts. See [Message class writes](docs/deploy-safety.md#message-classes).
 
 ² The runner needs a stateful ADT session. On the tested 7.50 and 758 systems ADT HTTP
 works; a 7.40 system that keeps no stateful session cannot run the runner over ADT HTTP,
@@ -345,9 +350,9 @@ and resends the same request once, as with any ADT HTTP request. For any other l
 ABAPReach checks SAP in the same process without resending the create POST.
 See [Deploy safety](docs/deploy-safety.md#create-a-transport-request) before rerunning.
 
-On upgrade, RFC connections with `run: plan` (the default) or `run: direct` gain `call` and `job`,
-even with `write: off`. With `write: off`, a real `call` or `job submit` asks for confirmation
-before it can change SAP. `run: off` refuses both.
+On upgrade, RFC connections with `run: plan` (the default) or `run: direct` gain `call` and `job`.
+This includes connections with `write: off`, where a real `call` or `job submit` asks for
+confirmation before it can change SAP. `run: off` refuses both.
 A successful submit leaves the job, its spool request, an XMI log entry and, with parameters, a temporary
 variant in SAP. See [Background job outcomes](docs/deploy-safety.md#background-jobs).
 
@@ -430,11 +435,12 @@ In 0.20.0: own locks (`locks` and `abap_locks`), [CLI `unlock`](docs/getting-sta
 `abap_transport_log`, `fields`, `--backend` on `read-table`, `sql`, `search` and `where-used`,
 `read --no-write`, a data-preview read of `TRAN`, [RFC reads of DDIC and `TEXT` without a class](docs/getting-started.md#ddic-objects-and-transaction-codes),
 package export and drift (`export`, `drift`),
-the transport gate `gate`, `call` and `abap_call`, `atc`, message class (`MSAG`) read, deploy and
-where-used, deletion of empty transport requests (`delete TR:`), and [background jobs](docs/getting-started.md#background-jobs)
-(`job` and [`abap_job`](docs/mcp.md#abap_job)). `gate` does not run ATC or ABAP Unit yet.
+the transport gate `gate`, `call` and `abap_call`, `atc`, message class (`MSAG`) read, create,
+deploy and where-used, deletion of empty transport requests (`delete TR:`), and
+[background jobs](docs/getting-started.md#background-jobs) (`job` and [`abap_job`](docs/mcp.md#abap_job)).
+`gate` does not run ATC or ABAP Unit yet.
 
-Planned for 0.20.0: message class create and delete.
+Planned for 0.20.0: message class delete.
 Later, on the way to 1.0.0 (among others): CDS, enhancements and restore.
 
 The full milestone list, with the path each feature uses, is in
@@ -455,6 +461,11 @@ abapreach deploy PROG|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TEXT <NAME> <FILE> [--s
 abapreach create PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|TEXT <NAME> [FILE]
     [--text '<text>'] [--package <PACKAGE>] [--subc 1|I] [--fugr <GROUP>] [--prog <REPORT>]
     [--tr <request>] [--simulate] [--owner PROG|CLAS|FUGR] [--backend adt|rfc] --conn <SID>_<client>
+abapreach read MSAG <NAME> <OUT_FILE> [--force] [--backend adt|rfc] --conn <SID>_<client>
+abapreach deploy MSAG <NAME> <FILE> [--simulate] [--base <hash>] [--tr <request>]
+    [--backend adt|rfc] --conn <SID>_<client>
+abapreach create MSAG <NAME> --text '<text>' --package <PACKAGE> [--tr <request>] [--simulate]
+    [--backend adt|rfc] --conn <SID>_<client>
 abapreach create TR --text '<description>' --conn <id> (--package <pkg> | --customizing) [--simulate]
 abapreach delete TYPE:NAME... [--remains] [--simulate] [--tr <request>] [--owner PROG|CLAS|FUGR]
     --plan <FILE> --conn <SID>_<client>
@@ -480,6 +491,8 @@ abapreach search <PATTERN> [--type <TYPE>] [--max 1-1000] [--backend adt|rfc] --
 abapreach versions PROG|FUNC|CLAS|INTF <NAME> [--include CCIMP|CCDEF|CCMAC|CCAU] [--fugr <GROUP>]
     [--backend adt|rfc] --conn <SID>_<client>
 abapreach where-used PROG|FUNC|FUGR|CLAS|INTF|DTEL|DOMA|TABL|TTYP <NAME> [--max 1-5000]
+    [--backend adt|rfc] --conn <SID>_<client>
+abapreach where-used MSAG <CLASS> [--message NNN] [--max 1-5000]
     [--backend adt|rfc] --conn <SID>_<client>
 abapreach dumps [--date <YYYYMMDD>] [--user <USER> | --all] [--rows 1-1000] [--backend adt|rfc] --conn <SID>_<client>
 abapreach dump <DATUM/UZEIT/AHOST/UNAME/MODNO> [--all] [--backend adt|rfc] --conn <SID>_<client>
@@ -507,9 +520,11 @@ must be `-` (stdout). `--backend` prevents automatic fallback. For `deploy`, `--
 except for DDIC types and `TEXT`: if RFC is configured and `--backend` is omitted, those deploys
 can still fall back to RFC before anything is written. `--include` and `--create-include` apply to
 `CLAS` only. `--main` applies to a `PROG` include only. `--subc` applies to `PROG` only. `--prog` is
-required for `TRAN` and applies to `TRAN` only. `--text` is required except for `DTEL`, `DOMA`, `TABL` and `TTYP`, whose description is in
-the XML file, and for `TEXT`, which takes none. `read TEXT` (0.18.4) reads the text pool of a
-program, class or function group; see
+required for `TRAN` and applies to `TRAN` only. `--text` is required except for `DTEL`, `DOMA`,
+`TABL` and `TTYP`, whose description is in the XML file, and for `TEXT`, which takes none.
+`create MSAG` requires both `--text` and `--package`. For `MSAG` deploy, omit `--tr` from the
+CLI simulation. See [Message classes](docs/getting-started.md#message-classes).
+`read TEXT` (0.18.4) reads the text pool of a program, class or function group; see
 [Getting started](docs/getting-started.md#ddic-objects-and-transaction-codes). `--owner` applies to
 `TEXT` only.
 `deploy TEXT` (0.19.0) writes the pool in the logon language; see
