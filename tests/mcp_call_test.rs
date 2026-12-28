@@ -710,6 +710,115 @@ fn abap_job_reads_status_log_and_spool_of_an_own_job() {
 }
 
 #[test]
+fn abap_job_submit_is_refused_without_the_allow_entry_or_rfc() {
+    let mut rig = rig_for(
+        r#"{"mcp_run":"confirm","mcp_run_allow":["CLAS:ZREPORT"]}"#,
+        true,
+    );
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({"conn": "DEV_100", "action": "submit", "name": "zreport"}),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: PROG:ZREPORT is not on mcp_run_allow of DEV_100"
+    );
+    assert_eq!(rig.fake.activity(), [0, 0, 0]);
+
+    let mut rig = rig_for(
+        r#"{"mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#,
+        false,
+    );
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({"conn": "DEV_100", "action": "submit", "name": "zreport"}),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: job needs an RFC connection; connection DEV_100 has none"
+    );
+    assert_eq!(rig.fake.activity(), [0, 0, 0]);
+
+    let mut rig = rig_for(
+        r#"{"mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#,
+        true,
+    );
+    rig.fake.library = Err("libsapnwrfc.so not found".to_owned());
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({"conn": "DEV_100", "action": "submit", "name": "zreport"}),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: job needs the SAP RFC library: libsapnwrfc.so not found"
+    );
+    assert_eq!(rig.fake.activity(), [0, 1, 0]);
+}
+
+#[test]
+fn abap_job_submit_refuses_bad_arguments() {
+    let policy = r#"{"mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#;
+
+    let mut rig = rig_for(policy, true);
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "params": {"P=X": "1"}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: parameter name must be 1-8 characters of A-Z, 0-9 and _: \"P=X\""
+    );
+    assert_eq!(rig.fake.activity(), [0, 0, 0]);
+
+    let mut rig = rig_for(policy, true);
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "variant": "ZVAR",
+            "params": {"P_X": "1"}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(result.text, "STOP: variant and params cannot be combined");
+    assert_eq!(rig.fake.activity(), [0, 0, 0]);
+
+    let mut rig = rig_for(policy, true);
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "jobcount": "12345678"
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.text,
+        "STOP: abap_job takes jobcount with action status, log or spool only"
+    );
+    assert_eq!(rig.fake.activity(), [0, 0, 0]);
+}
+
+#[test]
 fn abap_job_is_listed_with_the_run_tools_and_refused_before_any_connection() {
     let plain = tool_list_for(&["DEV_100".to_owned()]);
     let running = tool_list_running(&[], &["DEV_100".to_owned()], &[]);
@@ -726,12 +835,12 @@ fn abap_job_is_listed_with_the_run_tools_and_refused_before_any_connection() {
     assert!(description.contains("logon user"), "{description}");
     assert!(description.contains("RFC connection"), "{description}");
     assert!(description.contains("DEV_100"), "{description}");
+    assert!(description.contains("not available yet"), "{description}");
+    assert!(description.contains("PROG:NAME"), "{description}");
+    assert!(description.contains("mcp_run_allow"), "{description}");
     assert_eq!(job["annotations"]["readOnlyHint"], false);
     assert_eq!(job["annotations"]["destructiveHint"], true);
-    assert_eq!(
-        job["inputSchema"]["required"],
-        json!(["conn", "action", "jobname", "jobcount"])
-    );
+    assert_eq!(job["inputSchema"]["required"], json!(["conn", "action"]));
     let properties: Vec<&str> = job["inputSchema"]["properties"]
         .as_object()
         .unwrap()
@@ -740,11 +849,13 @@ fn abap_job_is_listed_with_the_run_tools_and_refused_before_any_connection() {
         .collect();
     assert_eq!(
         properties,
-        ["action", "conn", "jobcount", "jobname", "step"]
+        [
+            "action", "conn", "jobcount", "jobname", "name", "params", "step", "variant"
+        ]
     );
     assert_eq!(
         job["inputSchema"]["properties"]["action"]["enum"],
-        json!(["status", "log", "spool"])
+        json!(["status", "log", "spool", "submit"])
     );
     assert_eq!(job["inputSchema"]["properties"]["step"]["minimum"], 1);
     assert_eq!(
@@ -806,9 +917,23 @@ fn abap_job_is_listed_with_the_run_tools_and_refused_before_any_connection() {
     assert!(result.is_error);
     assert_eq!(
         result.text,
-        "STOP: abap_job action must be status, log or spool"
+        "STOP: abap_job action must be status, log, spool or submit"
     );
     assert_eq!(rig.fake.activity(), [0, 0, 0]);
+
+    let mut rig = rig_for(
+        r#"{"mcp_run":"confirm","mcp_run_allow":["PROG:ZREPORT"]}"#,
+        true,
+    );
+    let result = rig.call_job(
+        &mut NoSession::new(),
+        json!({"conn": "DEV_100", "action": "submit", "name": "zreport"}),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(result.text, "STOP: abap_job submit is not available yet");
+    assert_eq!(rig.fake.opened, 0);
+    assert_eq!(rig.fake.apis, 0);
 }
 
 #[test]

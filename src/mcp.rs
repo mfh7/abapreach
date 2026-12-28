@@ -1070,17 +1070,25 @@ pub fn job_tool(runnable: &[String]) -> Value {
         "abap_job",
         &format!(
             "Read the status, log or spool of one background job of the logon user only (own \
-             jobs). Needs an RFC connection. Reads only, never writes a local file. The log is \
-             cut at 1 MiB; a spool over 1 MiB is an error. The call takes the single in-flight \
-             slot. Runnable connections: {}.",
+             jobs). submit is not available yet; it needs PROG:NAME on mcp_run_allow. Needs an \
+             RFC connection. A read never writes a local file. The log is cut at 1 MiB; a spool \
+             over 1 MiB is an error. The call takes the single in-flight slot. Runnable \
+             connections: {}.",
             runnable.join(", ")
         ),
         json!({
             "conn": property("string", "Connection id, e.g. DEV_100"),
             "action": {
                 "type": "string",
-                "description": "Which part of the job to read",
-                "enum": ["status", "log", "spool"],
+                "description": "Which job operation to run",
+                "enum": ["status", "log", "spool", "submit"],
+            },
+            "name": property("string", "Report name (action submit only)"),
+            "variant": property("string", "Selection variant of the report (action submit only)"),
+            "params": {
+                "type": "object",
+                "description": "Selection screen parameters as name to value (action submit only)",
+                "additionalProperties": {"type": "string"},
             },
             "jobname": property("string", "Job name"),
             "jobcount": property("string", "Eight-digit job count"),
@@ -1091,7 +1099,7 @@ pub fn job_tool(runnable: &[String]) -> Value {
                 "maximum": 2147483647,
             },
         }),
-        &["conn", "action", "jobname", "jobcount"],
+        &["conn", "action"],
     )
 }
 
