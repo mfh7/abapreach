@@ -495,6 +495,9 @@ enum Recording {
     NotChecked(String),
 }
 const PARTIAL_HEADER: &str = "PARTIAL: the message class still differs from the file after the PUT as listed below (flag and long text lines: before -> after); check with read before retrying";
+const PARTIAL_RUNNER_HEADER: &str = "PARTIAL: the message class still differs from the file after the runner as listed below (flag and long text lines: before -> after); check with read before retrying";
+const REJECTED_RUNNER: &str =
+    "REJECTED: the message class is unchanged after the runner; check with read before retrying";
 
 fn refused_put_line(sent: Option<&Response>) -> Option<String> {
     let response = sent?;
@@ -551,11 +554,16 @@ fn result_lines(
             } else if back.plan != Plan::default() && back.hash == live_hash && !differs {
                 lines.push(match refused_put_line(sent) {
                     Some(line) => format!("REJECTED: {line}"),
+                    None if runner_ok => REJECTED_RUNNER.to_owned(),
                     None => "REJECTED: the message class is unchanged after the PUT; check with read before retrying".to_owned(),
                 });
                 1
             } else {
-                lines.push(PARTIAL_HEADER.to_owned());
+                lines.push(if runner_ok {
+                    PARTIAL_RUNNER_HEADER.to_owned()
+                } else {
+                    PARTIAL_HEADER.to_owned()
+                });
                 if let Some(line) = refused_put_line(sent) {
                     lines.push(line);
                 }

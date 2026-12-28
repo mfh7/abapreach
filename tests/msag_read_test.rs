@@ -4329,3 +4329,91 @@ fn msag_deploy_with_other_changes_sends_no_put_after_the_runner() {
     assert_eq!(unlocks, 1, "{calls:?}");
     assert!(sap.borrow().classes.is_empty());
 }
+
+#[test]
+fn msag_deploy_names_the_runner_when_it_sent_no_put() {
+    let live = class_with_package("Old");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let cases = [
+        (
+            class_with_package("Old"),
+            "REJECTED: the message class is unchanged after the runner; check with read before retrying".to_owned(),
+        ),
+        (
+            class_with_package("Other"),
+            "PARTIAL: the message class still differs from the file after the runner as listed below (flag and long text lines: before -> after); check with read before retrying\nchanged 001: \"Other\" -> \"New\"".to_owned(),
+        ),
+    ];
+    for (back, want) in cases {
+        let mut lock_replies = flagged_lock_replies(&live);
+        lock_replies.push(ok(back));
+        lock_replies.push(ok(""));
+        let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+        rig.runner_sessions(&sap, 2);
+        rig.adt_replies(long_texts(&[]));
+        rig.runner_sessions(&sap, 3);
+        let exit = runner_deploy(&mut rig, &file);
+        assert_exit(&exit, 1, "");
+        assert!(
+            exit.stdout.ends_with(&want),
+            "{}\nwant tail {want}",
+            exit.stdout
+        );
+        let calls = logged(&rig);
+        let puts = calls
+            .iter()
+            .filter(|call| {
+                call.method == "PUT" && call.uri.starts_with("/sap/bc/adt/messageclass/")
+            })
+            .count();
+        assert_eq!(puts, 0, "{calls:?}");
+    }
+}
+
+#[test]
+fn msag_deploy_exits_1_when_the_runner_class_is_not_removed() {
+    let live = class_with_package("Old");
+    let updated = class_with_package("New");
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(&updated));
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    sap.borrow_mut().failing_deletes = 10;
+    rig.runner_sessions(&sap, 2);
+    rig.adt_replies(proof_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("R3TR", "MSAG", "ZMSG")]),
+    ));
+    rig.runner_sessions(&sap, 4);
+    let exit = runner_deploy(&mut rig, &file);
+    assert_eq!(exit.code, 1, "{exit:?}");
+    let lines: Vec<&str> = exit.stdout.lines().collect();
+    let hash_line = format!("hash {}", rendered(&updated).hash);
+    assert_eq!(&lines[lines.len() - 2..], &["ACTIVE", hash_line.as_str()]);
+    assert_eq!(sap.borrow().classes.len(), 1);
+}
+
+#[test]
+fn msag_deploy_without_a_package_opens_no_runner_session() {
+    let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+    let file = parsed("E", "Text", &[("001", "New")]);
+    let mut lock_replies = flagged_lock_replies(&live);
+    lock_replies.push(ok(""));
+    let (mut rig, sap) = runner_deploy_rig(&live, lock_replies);
+    let exit = runner_deploy(&mut rig, &file);
+    assert_eq!(exit.code, 2, "{exit:?}");
+    assert!(
+        exit.stderr
+            .ends_with("STOP: message class ZMSG: the read reply names no package"),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(rig.fake.log.adt.borrow().len(), 4);
+    let posts = logged(&rig)
+        .iter()
+        .filter(|call| call.method == "POST" && call.uri.starts_with("/sap/bc/adt/oo/classrun/"))
+        .count();
+    assert_eq!(posts, 0);
+    assert!(sap.borrow().classes.is_empty());
+}
