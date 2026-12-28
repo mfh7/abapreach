@@ -1,0 +1,15 @@
+Runs the ABAP Test Cockpit (ATC) checks of one object
+
+Usage: abapreach atc [OPTIONS] --conn <CONN> <KIND> <NAME>
+
+Arguments:
+  <KIND>  [possible values: CLAS, FUGR, PROG]
+  <NAME>  
+
+Options:
+      --variant <VARIANT>  The ATC check variant; the system check variant from the ATC customizing when omitted
+      --backend <BACKEND>  [possible values: adt, rfc]
+      --conn <CONN>        
+  -h, --help               Print help
+
+Z and Y objects only. A productive client is refused. Policy `run: off` refuses the command.

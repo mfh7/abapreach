@@ -21,6 +21,7 @@ use crate::object::{
     check_read_extension, check_versions,
 };
 use crate::operation::activate::{self, ActivateInput};
+use crate::operation::atc;
 use crate::operation::aunit::{self, Scope};
 use crate::operation::call;
 use crate::operation::check;
@@ -751,6 +752,7 @@ fn connection_id(command: &Command) -> Option<&str> {
         | Command::Inactive { conn, .. }
         | Command::Activate { conn, .. }
         | Command::Aunit { conn, .. }
+        | Command::Atc { conn, .. }
         | Command::Run { conn, .. }
         | Command::Doctor { conn }
         | Command::Ping { conn, .. } => Some(conn),
@@ -1434,6 +1436,7 @@ fn write_off_refusal(command: &Command) -> Option<String> {
         | Command::Fields { .. }
         | Command::Inactive { .. }
         | Command::Aunit { .. }
+        | Command::Atc { .. }
         | Command::Mcp
         | Command::Doctor { .. }
         | Command::Ping { .. } => None,
@@ -2362,6 +2365,36 @@ fn execute(
                 factories,
                 |transport, _, _, _| {
                     let result = aunit::run(transport, &scope, &connection.client);
+
+                    quality::attempt(result, end_session(transport))
+                },
+            )
+        }
+        Command::Atc {
+            kind,
+            name,
+            variant,
+            backend,
+            ..
+        } => {
+            if connection.policies.run == RunPolicy::Off {
+                return stop(format!("atc is off for {} (policy run)", connection.id));
+            }
+
+            let scope = match Scope::parse(Some((kind, &name)), None, None) {
+                Ok(scope) => scope,
+                Err(message) => return stop(message),
+            };
+
+            route(
+                OperationKind::Atc,
+                backend.map(backend_kind),
+                false,
+                connection,
+                factories,
+                |transport, _, _, _| {
+                    let result =
+                        atc::run(transport, &scope, variant.as_deref(), &connection.client);
 
                     quality::attempt(result, end_session(transport))
                 },
@@ -3845,7 +3878,10 @@ pub(crate) fn route(
 fn probes_stateless(operation: OperationKind) -> bool {
     matches!(
         operation,
-        OperationKind::Inactive | OperationKind::Activate | OperationKind::Aunit
+        OperationKind::Inactive
+            | OperationKind::Activate
+            | OperationKind::Aunit
+            | OperationKind::Atc
     )
 }
 

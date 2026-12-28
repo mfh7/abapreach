@@ -16,6 +16,10 @@ use std::rc::Rc;
 const INACTIVE: &str = include_str!("fixtures/m7/inactive-objects-assumed.xml");
 const CLEAN: &str = include_str!("fixtures/m7/aunit-result-clean-assumed.xml");
 const FAILED: &str = include_str!("fixtures/m7/aunit-result-failed-assumed.xml");
+const ATC_CUSTOMIZING: &str = include_str!("fixtures/m7/atc-customizing.xml");
+const ATC_RUN: &str = include_str!("fixtures/m7/atc-run.xml");
+const ATC_WORKLIST: &str = include_str!("fixtures/m7/atc-worklist.xml");
+const ATC_WORKLIST_ID: &str = "00000000000000000000000000000001";
 
 type Opened = Result<Box<dyn SadtTransport>, TransportError>;
 type Reply = Result<Response, TransportError>;
@@ -129,6 +133,13 @@ fn client(category: &str) -> Reply {
 
 fn ok(body: &str) -> Reply {
     Ok(Response::text(200, body))
+}
+
+fn atc_global_row(name: &str) -> Reply {
+    Ok(Response::text(
+        200,
+        preview(&[("CHECKVNAME", &[Some(name)]), ("CIUSER", &[None])]),
+    ))
 }
 
 #[track_caller]
@@ -567,4 +578,116 @@ fn backend_pins_aunit_activate_and_inactive() {
     assert!(exit.stderr.contains("stateless"), "{}", exit.stderr);
     assert!(!exit.stdout.contains("does not exist"), "{}", exit.stdout);
     assert_eq!((fake.adt_opened, fake.rfc_opened), (1, 0));
+}
+
+// ---- atc -------------------------------------------------------------------------------------------
+
+#[test]
+fn atc_runs_one_object_through_the_router_and_prints_the_report() {
+    let expected = concat!(
+        "2 CLAS YTEST_ABAPREACH_ATC PROBE:3 Extended Program Check (SLIN): ",
+        "The line contains a BREAK-POINT statement.\n",
+        "ATC: 1 findings (0 priority 1, 1 priority 2, 0 priority 3)",
+    );
+
+    for (policy, variant, expected_variant) in [
+        ("{}", None, "DEFAULT"),
+        (r#"{"write":"off"}"#, Some("zvar"), "ZVAR"),
+    ] {
+        let mut replies = vec![client("T"), ok("<class/>")];
+
+        if variant.is_none() {
+            replies.push(ok(ATC_CUSTOMIZING));
+        }
+
+        replies.extend([
+            atc_global_row(expected_variant),
+            ok(ATC_WORKLIST_ID),
+            ok(ATC_RUN),
+            ok(ATC_WORKLIST),
+        ]);
+
+        let (sap, opened) = adt(replies);
+        let mut fake = Fake::default();
+
+        fake.adt.push_back(opened);
+
+        let mut args = vec!["atc", "CLAS", "YTEST_ABAPREACH_ATC"];
+        if let Some(variant) = variant {
+            args.extend(["--variant", variant]);
+        }
+        args.extend(["--conn", "dev_100"]);
+
+        let exit = go(&args, policy, &mut fake);
+
+        assert_eq!(exit.code, 0, "{variant:?}: {}", exit.stderr);
+        assert_eq!(exit.stdout, expected, "{variant:?}");
+        assert_eq!(exit.stderr, "", "{variant:?}");
+        assert_eq!((fake.adt_opened, fake.rfc_opened), (1, 0), "{variant:?}");
+
+        let sap = sap.borrow();
+        let customizing_reads = sap
+            .calls
+            .iter()
+            .filter(|call| call.uri == "/sap/bc/adt/atc/customizing")
+            .count();
+        let expected_reads = if variant.is_none() { 1 } else { 0 };
+
+        assert_eq!(customizing_reads, expected_reads, "{variant:?}");
+        assert!(
+            sap.calls.iter().any(|call| call.uri
+                == format!("/sap/bc/adt/atc/worklists?checkVariant={expected_variant}")),
+            "{variant:?}"
+        );
+        assert_eq!(sap.closes, 1, "{variant:?}");
+    }
+}
+
+#[test]
+fn atc_is_refused_before_any_connection_when_run_is_off_or_the_name_is_bad() {
+    assert_stops_before_connecting(
+        &["atc", "PROG", "SAPMSYST", "--conn", "dev_100"],
+        r#"{"run":"off"}"#,
+        "atc is off for DEV_100 (policy run)",
+    );
+    assert_stops_before_connecting(
+        &["atc", "PROG", "SAPMSYST", "--conn", "dev_100"],
+        "{}",
+        "only plain Z and Y objects are tested: SAPMSYST",
+    );
+}
+
+#[test]
+fn atc_leaves_a_stateless_http_session_for_rfc() {
+    let (adt, opened) = stateless(vec![client("T")]);
+    let (_, rfc) = self::adt(vec![
+        client("T"),
+        ok("<class/>"),
+        ok(ATC_CUSTOMIZING),
+        atc_global_row("DEFAULT"),
+        ok(ATC_WORKLIST_ID),
+        ok(ATC_RUN),
+        ok(ATC_WORKLIST),
+    ]);
+    let mut fake = Fake::default();
+
+    fake.adt.push_back(opened);
+    fake.rfc.push_back(rfc);
+
+    let exit = go(
+        &["atc", "CLAS", "YTEST_ABAPREACH_ATC", "--conn", "dev_100"],
+        "{}",
+        &mut fake,
+    );
+
+    assert_left_for_rfc(&exit, &fake, &adt);
+    assert!(
+        exit.stdout.ends_with(concat!(
+            "2 CLAS YTEST_ABAPREACH_ATC PROBE:3 Extended Program Check (SLIN): ",
+            "The line contains a BREAK-POINT statement.\n",
+            "ATC: 1 findings (0 priority 1, 1 priority 2, 0 priority 3)",
+        )),
+        "{}",
+        exit.stdout
+    );
 }

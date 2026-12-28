@@ -442,6 +442,7 @@ fn the_exit_is_1_only_for_priority_1_a_cut_list_or_an_incomplete_worklist() {
         stats: Option<[u32; 3]>,
         exit: i32,
         status: Status,
+        warning: Option<&'static str>,
     }
 
     let cases = vec![
@@ -452,6 +453,7 @@ fn the_exit_is_1_only_for_priority_1_a_cut_list_or_an_incomplete_worklist() {
             stats: Some([0, 0, 0]),
             exit: 0,
             status: Status::Active,
+            warning: None,
         },
         Case {
             name: "priority 2 and 3 only",
@@ -460,6 +462,7 @@ fn the_exit_is_1_only_for_priority_1_a_cut_list_or_an_incomplete_worklist() {
             stats: Some([0, 1, 1]),
             exit: 0,
             status: Status::Active,
+            warning: None,
         },
         Case {
             name: "priority 1",
@@ -468,6 +471,7 @@ fn the_exit_is_1_only_for_priority_1_a_cut_list_or_an_incomplete_worklist() {
             stats: Some([1, 0, 0]),
             exit: 1,
             status: Status::Rejected,
+            warning: None,
         },
         Case {
             name: "limit reached",
@@ -476,6 +480,7 @@ fn the_exit_is_1_only_for_priority_1_a_cut_list_or_an_incomplete_worklist() {
             stats: Some([0, 0, MAXIMUM_VERDICTS]),
             exit: 1,
             status: Status::Rejected,
+            warning: Some("W: the run reached the limit of 10000 findings; the list may be cut"),
         },
         Case {
             name: "one below the limit",
@@ -484,6 +489,7 @@ fn the_exit_is_1_only_for_priority_1_a_cut_list_or_an_incomplete_worklist() {
             stats: Some([0, 0, MAXIMUM_VERDICTS - 1]),
             exit: 0,
             status: Status::Active,
+            warning: None,
         },
         Case {
             name: "incomplete worklist with no finding",
@@ -492,6 +498,7 @@ fn the_exit_is_1_only_for_priority_1_a_cut_list_or_an_incomplete_worklist() {
             stats: Some([0, 0, 0]),
             exit: 1,
             status: Status::Rejected,
+            warning: Some("W: SAP did not mark the worklist complete; findings may be missing"),
         },
     ];
 
@@ -505,6 +512,15 @@ fn the_exit_is_1_only_for_priority_1_a_cut_list_or_an_incomplete_worklist() {
         assert_eq!(outcome.exit, case.exit, "{}", case.name);
         assert_eq!(outcome.status, Some(case.status), "{}", case.name);
         assert_eq!(outcome.stderr, "", "{}", case.name);
+
+        if let Some(warning) = case.warning {
+            assert!(
+                outcome.stdout.contains(warning),
+                "{}: {}",
+                case.name,
+                outcome.stdout
+            );
+        }
     }
 }
 

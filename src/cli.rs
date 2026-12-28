@@ -540,6 +540,25 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
+    /// Runs the ABAP Test Cockpit (ATC) checks of one object.
+    #[command(
+        after_help = "Z and Y objects only. A productive client is refused. Policy `run: off` \
+                      refuses the command."
+    )]
+    Atc {
+        kind: AunitKind,
+        name: String,
+
+        /// The ATC check variant; the system check variant from the ATC customizing when omitted.
+        #[arg(long)]
+        variant: Option<String>,
+
+        #[arg(long)]
+        backend: Option<Backend>,
+
+        #[arg(long)]
+        conn: String,
+    },
     /// Runs a class, a report or a snippet with the authorizations of the logon user.
     #[command(
         after_help = "CLAS runs a class that implements IF_OO_ADT_CLASSRUN. run is not a dry run: data the code writes stays written. --simulate only \

@@ -47,7 +47,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// File name, arguments, and whether the text is on stdout (help, version) or stderr (a STOP).
-const COMMANDS: [(&str, &[&str], bool); 33] = [
+const COMMANDS: [(&str, &[&str], bool); 34] = [
     ("help-top.txt", &["--help"], true),
     ("help-read.txt", &["read", "--help"], true),
     ("help-deploy.txt", &["deploy", "--help"], true),
@@ -66,6 +66,7 @@ const COMMANDS: [(&str, &[&str], bool); 33] = [
     ("help-fields.txt", &["fields", "--help"], true),
     ("help-delete.txt", &["delete", "--help"], true),
     ("help-run.txt", &["run", "--help"], true),
+    ("help-atc.txt", &["atc", "--help"], true),
     ("help-call.txt", &["call", "--help"], true),
     ("help-job.txt", &["job", "--help"], true),
     ("help-job-submit.txt", &["job", "submit", "--help"], true),
@@ -198,6 +199,7 @@ fn the_cli_golden_texts_name_the_new_types_the_prog_option_and_the_footprint() {
         "inactive",
         "activate",
         "aunit",
+        "atc",
         "run",
         "call",
         "job",
