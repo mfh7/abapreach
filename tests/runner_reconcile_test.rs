@@ -18,6 +18,7 @@ use abapreach::operation::runner_reconcile::{
 };
 use abapreach::operation::runner_template::OutType;
 use abapreach::runner_protocol::{Nonce, RunMode};
+use abapreach::transport::rfc::{RfcPhase, classify_rfc_error};
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use common::runner_fake::{
     Evolution, OBJECT, Opened, PostReply, Shared, Tick, World, http_session, new_sap, rfc_session,
@@ -1271,6 +1272,55 @@ fn a_5xx_and_a_broken_protocol_are_reconciled_like_a_lost_reply() {
             assert_eq!(sap.borrow().posts, 1, "never resent");
         }
     }
+}
+
+#[test]
+fn a_sent_abap_authorization_error_of_the_post_is_uncertain() {
+    let (sap, _) = setup(constant(present()));
+
+    sap.borrow_mut().post_replies = [PostReply::Error(classify_rfc_error(
+        RfcPhase::Invoke,
+        3,
+        "RfcInvoke: no authorization",
+    ))]
+    .into();
+
+    let run = cycle(Backend::Rfc, &sap, "delete DTEL", &CancelFlag::new());
+
+    assert!(
+        matches!(run.end, RunnerEnd::PostUncertain(_)),
+        "{:?}",
+        run.end
+    );
+    assert_eq!(sap.borrow().posts, 1);
+    assert!(sap.borrow().classes.is_empty());
+    assert!(
+        run.notes.iter().any(|note| {
+            note == "W: runner POST failed: authorization failed: RfcInvoke: no authorization (RFC code 3)"
+        }),
+        "{:?}",
+        run.notes
+    );
+
+    let (sap, _) = setup(constant(present()));
+
+    sap.borrow_mut().post_replies = [PostReply::Error(classify_rfc_error(
+        RfcPhase::Invoke,
+        29,
+        "RfcInvoke: no authorization",
+    ))]
+    .into();
+
+    let run = cycle(Backend::Rfc, &sap, "delete DTEL", &CancelFlag::new());
+
+    assert_eq!(
+        run.end,
+        RunnerEnd::Rejected(
+            "runner POST failed: authorization failed: RfcInvoke: no authorization (RFC code 29); the temporary runner class needs CLAS create/activate in $TMP and ADT classrun access"
+                .to_owned()
+        )
+    );
+    assert_eq!(sap.borrow().posts, 1);
 }
 
 #[test]

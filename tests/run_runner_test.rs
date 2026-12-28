@@ -1062,6 +1062,14 @@ fn over_rfc_the_post_has_no_limit_and_its_failures_have_their_own_tokens() {
             ),
             "RUN_UNKNOWN: the reply was lost; the code may have run",
         ),
+        (
+            PostReply::Error(classify_rfc_error(RfcPhase::Invoke, 3, "no authorization")),
+            "RUN_UNKNOWN: the reply was lost; the code may have run",
+        ),
+        (
+            PostReply::Error(classify_rfc_error(RfcPhase::Invoke, 29, "no authorization")),
+            "ERROR: runner POST failed: authorization failed: no authorization (RFC code 29); the temporary runner class needs CLAS create/activate in $TMP and ADT classrun access",
+        ),
     ];
 
     for (reply, token) in cases {

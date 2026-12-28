@@ -4,12 +4,14 @@ use abapreach::transport::TransportError;
 use abapreach::transport::rfc::{
     DynamicRfcApi, Env, RfcLibrary, RfcPhase, RfcSymbols, classify_rfc_error,
     connection_parameters, init_trace_environment, is_abap_runtime_failure,
+    is_sent_abap_authorization,
 };
 
 // RFC_RC values from sapnwrfc.h, kept as literals so a wrong constant in the product is caught.
 const COMMUNICATION_FAILURE: i32 = 1;
 const LOGON_FAILURE: i32 = 2;
 const ABAP_RUNTIME_FAILURE: i32 = 3;
+const ABAP_MESSAGE: i32 = 4;
 const ABAP_EXCEPTION: i32 = 5;
 const CLOSED: i32 = 6;
 const TIMEOUT: i32 = 8;
@@ -173,6 +175,34 @@ fn installed_library_resolves_every_symbol_and_reports_a_version() {
     let (major, _minor, _patch) = api.version();
 
     assert!(major >= 7, "unexpected RFC library major version {major}");
+}
+
+#[test]
+fn only_a_sent_abap_code_makes_an_authorization_error_uncertain() {
+    for code in [
+        ABAP_RUNTIME_FAILURE,
+        ABAP_MESSAGE,
+        ABAP_EXCEPTION,
+        ABAP_CLASS_EXCEPTION,
+    ] {
+        let error = classify_rfc_error(RfcPhase::Invoke, code, "no authorization");
+
+        assert!(is_sent_abap_authorization(&error), "{code}: {error:?}");
+    }
+
+    for code in [LOGON_FAILURE, AUTHORIZATION_FAILURE] {
+        let error = classify_rfc_error(RfcPhase::Invoke, code, "no authorization");
+
+        assert!(!is_sent_abap_authorization(&error), "{code}: {error:?}");
+    }
+
+    let unsent = classify_rfc_error(RfcPhase::Prepare, ABAP_EXCEPTION, "no authorization");
+    let http = TransportError::Authorization("HTTP 401".to_owned());
+    let protocol = TransportError::Protocol("x (RFC code 3)".to_owned()).after_send();
+
+    assert!(!is_sent_abap_authorization(&unsent), "{unsent:?}");
+    assert!(!is_sent_abap_authorization(&http), "{http:?}");
+    assert!(!is_sent_abap_authorization(&protocol), "{protocol:?}");
 }
 
 #[test]

@@ -358,7 +358,8 @@ pub const SNIPPET_ERROR_PREFIX: &str = "SNIPPET_ERROR: ";
 pub enum RunnerEnd {
     /// The POST was answered. The status and the body are for the protocol parser.
     Posted(Response),
-    /// The POST was sent and its reply is lost or broken: reconcile, never resend.
+    /// The POST was sent and its reply is lost, broken, or an ABAP authorization error that SAP
+    /// reported after running the class: reconcile, never resend.
     PostUncertain(TransportError),
     /// A stage before the POST failed (`runner <stage> failed: <SAP text>`); exit 1.
     Rejected(String),
@@ -2196,6 +2197,9 @@ impl<'a> Cycle<'a> {
                 RunnerEnd::Rejected(self.refused("POST", &response))
             }
             Ok(response) => RunnerEnd::Posted(response),
+            Err(error) if crate::transport::rfc::is_sent_abap_authorization(&error) => {
+                RunnerEnd::PostUncertain(error)
+            }
             Err(error) if Failure::from(&error) == Failure::Authorization => {
                 RunnerEnd::Rejected(self.with_hint("POST", &error))
             }

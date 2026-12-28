@@ -21,6 +21,7 @@ use abapreach::operation::runner_template::{
     DTEL_TEMPLATE, TRAN_TEMPLATE, TypeTemplate, template_lines,
 };
 use abapreach::policy::{Confirmer, Policies};
+use abapreach::transport::rfc::{RfcPhase, classify_rfc_error};
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use common::runner_fake::{
     Evolution, Opened, PostReply, Sap, Shared, Tick, World, http_session, new_sap, rfc_session,
@@ -2466,6 +2467,31 @@ fn a_real_delete_with_a_504_reconciles_the_row_without_reading_the_class() {
     let retired = sap.classes.keys().next().expect("the retired class");
 
     assert!(sap.previewed.iter().all(|body| !body.contains(retired)));
+}
+
+#[test]
+fn an_abap_authorization_error_of_a_ddic_delete_is_reconciled() {
+    let texts = ["DTEL:ZA", "DTEL:ZB"];
+    let plan = plan_of_rows(None, &[("DTEL", "ZA", HASH_A), ("DTEL", "ZB", HASH_B)]);
+    let del = rig(
+        gone_after_post(),
+        vec![PostReply::Error(classify_rfc_error(
+            RfcPhase::Invoke,
+            3,
+            "no authorization",
+        ))],
+    );
+    let done = reused(&del, Backend::Rfc, &texts, false, Some(&plan));
+    let (out, err) = (&done.outcome.stdout, &reported(&done));
+
+    assert_eq!(done.outcome.exit, 1, "{out} {err}");
+    assert!(out.contains("DELETED (reconciled)"), "{out}");
+    assert!(out.contains("SKIPPED DTEL ZB"), "{out}");
+    assert!(
+        err.contains("RUNNER_LEFTOVER") && err.contains("may still be in progress"),
+        "{err}"
+    );
+    assert_eq!(del.sap.borrow().posts, 1, "{out}");
 }
 
 #[test]

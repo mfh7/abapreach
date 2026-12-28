@@ -1330,6 +1330,37 @@ pub fn is_abap_runtime_failure(error: &TransportError) -> bool {
     }
 }
 
+/// Whether `error` is an authorization error that SAP itself reported for a request that was
+/// sent: one of the ABAP error codes around an `Authorization` whose text ends in that code.
+/// Such a call ran ABAP and may have written before it failed; an unsent authorization error and
+/// the RFC logon or authorization codes stay refused.
+pub fn is_sent_abap_authorization(error: &TransportError) -> bool {
+    let mut current = error;
+    let mut sent = false;
+
+    while let TransportError::Sent(inner) = current {
+        sent = true;
+        current = inner;
+    }
+
+    if !sent {
+        return false;
+    }
+
+    let TransportError::Authorization(text) = current else {
+        return false;
+    };
+
+    [
+        RFC_ABAP_RUNTIME_FAILURE,
+        RFC_ABAP_MESSAGE,
+        RFC_ABAP_EXCEPTION,
+        RFC_ABAP_CLASS_EXCEPTION,
+    ]
+    .iter()
+    .any(|code| text.ends_with(&format!("(RFC code {code})")))
+}
+
 /// Logon parameters in SDK naming; the password is only ever passed to `RfcOpenConnection`.
 /// A connection without an `rfc` block has no parameters and can never be opened.
 pub fn connection_parameters(connection: &Connection) -> Result<Vec<(String, String)>, String> {
