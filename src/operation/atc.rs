@@ -1,17 +1,22 @@
 //! `atc`: the ABAP Test Cockpit requests and reply parsers over `/sap/bc/adt/atc`.
 
 use crate::adt::reference_text;
+use crate::backend::Failure;
 use crate::domain::{Outcome, Status};
-use crate::operation::aunit::{AunitTarget, clean, columns, preview};
-use crate::operation::quality::QualityError;
+use crate::operation::aunit::{
+    AunitTarget, Scope, clean, columns, object_exists, preview, resolve_scope,
+};
+use crate::operation::quality::{QualityError, check_client};
 use crate::transport::{Request, Response, SadtTransport, TransportError};
 use quick_xml::Reader;
 use quick_xml::XmlVersion;
 use quick_xml::events::Event;
+use std::time::Duration;
 
 const ATC_URI: &str = "/sap/bc/adt/atc";
 const XML: &str = "application/xml";
 const CUSTOMIZING_ACCEPT: &str = "application/xml, application/vnd.sap.atc.customizing-v1+xml";
+const RUN_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The verdict limit of one run.
 pub const MAXIMUM_VERDICTS: u32 = 10000;
@@ -156,6 +161,83 @@ pub fn worklist_read_request(worklist_id: &str) -> Request {
     );
 
     request
+}
+
+/// Runs ATC once over `scope`: the client check, the scope, the variant, the worklist, the run
+/// and its findings.
+pub fn run(
+    transport: &mut dyn SadtTransport,
+    scope: &Scope,
+    variant: Option<&str>,
+    client: &str,
+) -> Result<Outcome, QualityError> {
+    check_client(transport, client)?;
+
+    let (targets, mut notes) = resolve_scope(transport, scope)?;
+    let mut kept = Vec::new();
+    let mut missing = Vec::new();
+
+    for target in targets {
+        if object_exists(transport, &target)? {
+            kept.push(target);
+        } else if matches!(scope, Scope::Object(_)) {
+            return Err(QualityError::rejected(format!("{target} does not exist")));
+        } else {
+            missing.push(format!("NOT-CHECKED {target}"));
+        }
+    }
+
+    notes.extend(missing);
+
+    if kept.is_empty() {
+        let mut lines = notes;
+
+        lines.push("W: no PROG, CLAS or FUGR object (Z/Y) to check".to_owned());
+
+        return Ok(Outcome {
+            status: Some(Status::Rejected),
+            exit: 1,
+            stdout: lines.join("\n"),
+            stderr: String::new(),
+        });
+    }
+
+    let variant = check_variant(transport, variant)?;
+    let sent = transport.request(worklist_request(&variant));
+    let body = reply_body(sent, "creating the ATC worklist")?;
+    let id = parse_worklist_id(&body).map_err(|error| {
+        QualityError::rejected(format!("cannot read the ATC worklist id: {error}"))
+    })?;
+    let sent = transport.request_within(run_request(&id, &kept), RUN_TIMEOUT);
+    let body = reply_body(sent, "the ATC run")?;
+    let reply = parse_run_reply(&body).map_err(|error| {
+        QualityError::rejected(format!("cannot read the ATC run reply: {error}"))
+    })?;
+
+    if reply.worklist_id != id {
+        return Err(QualityError::rejected(
+            "the ATC run answered for another worklist; its findings were not read",
+        ));
+    }
+
+    let sent = transport.request(worklist_read_request(&id));
+    let body = reply_body(sent, "reading the ATC worklist").map_err(|error| match error {
+        QualityError::Failed {
+            failure: Failure::PreSendConnectivity,
+            message,
+        } => QualityError::Failed {
+            failure: Failure::PostSendUncertain,
+            message: format!(
+                "the ATC run may have finished; its findings were not read: {message}"
+            ),
+        },
+        other => other,
+    })?;
+    let worklist = parse_worklist(&body).map_err(|error| {
+        QualityError::rejected(format!("cannot read the ATC worklist: {error}"))
+    })?;
+
+    Ok(report(&reply, &worklist, &notes))
 }
 
 /// The worklist id of a plain-text reply: 32 ASCII letters or digits, surrounding white space
