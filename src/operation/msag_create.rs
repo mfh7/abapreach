@@ -9,7 +9,7 @@ use crate::object::check_package_scope;
 use crate::operation::create::End;
 use crate::operation::deploy::{CancelFlag, INTERRUPT_EXIT_CODE, leaf_texts};
 use crate::operation::dictionary::PreviewError;
-use crate::operation::msag::read_message_class;
+use crate::operation::msag::{holds_raw_secret, read_message_class};
 use crate::operation::msag_deploy::{Recording, RecordingTarget, check_recording};
 use crate::operation::msag_put::create_body;
 use crate::operation::text::squeeze;
@@ -30,6 +30,8 @@ struct Params<'a> {
     language: &'a str,
     user: &'a str,
     policies: &'a Policies,
+    connection: &'a Connection,
+    redact_secrets: bool,
 }
 /// What a create leaves for a caller that needs more than the command line: the exit, the status
 /// of the attempt and the backend it ended on.
@@ -88,6 +90,7 @@ pub fn create(
         package,
         tr,
         simulate,
+        false,
     )
     .exit
 }
@@ -102,6 +105,7 @@ pub fn create_with_status(
     package: &str,
     tr: Option<&str>,
     simulate: bool,
+    redact_secrets: bool,
 ) -> Created {
     let name = name.to_ascii_uppercase();
     let package = package.to_ascii_uppercase();
@@ -130,6 +134,8 @@ pub fn create_with_status(
         language: &language,
         user: &conn.user,
         policies: &connection.policies,
+        connection: &connection,
+        redact_secrets,
     };
     let mut status = None;
     let mut selected = None;
@@ -358,23 +364,28 @@ fn parse_back(body: Vec<u8>) -> Result<Option<MessageClass>, String> {
         .map_err(|m| format!("the read back reply could not be read: {}", squeeze(&m)))?;
     Ok(Some(class))
 }
+fn difference(label: &str, sent: &str, got: &str, params: &Params<'_>) -> String {
+    if params.redact_secrets && holds_raw_secret(params.connection, [sent, got]) {
+        format!("{label}: differs from the one sent (value not shown)")
+    } else {
+        format!("{label}: sent {sent:?}, read back {got:?}")
+    }
+}
 fn differences(class: &MessageClass, params: &Params<'_>) -> Vec<String> {
     let language = params.language.trim().to_ascii_uppercase();
     let package = params.package.to_ascii_uppercase();
     let mut differs = Vec::new();
     if class.description != params.description {
         let (d, g) = (params.description, class.description.as_str());
-        differs.push(format!("description: sent {d:?}, read back {g:?}"));
+        differs.push(difference("description", d, g, params));
     }
     if !class.master_language.trim().eq_ignore_ascii_case(&language) {
         let g = class.master_language.as_str();
-        differs.push(format!(
-            "master language: sent {language:?}, read back {g:?}"
-        ));
+        differs.push(difference("master language", &language, g, params));
     }
     let got = class.package.as_deref().unwrap_or("");
     if !got.eq_ignore_ascii_case(&package) {
-        differs.push(format!("package: sent {package:?}, read back {got:?}"));
+        differs.push(difference("package", &package, got, params));
     }
     differs
 }

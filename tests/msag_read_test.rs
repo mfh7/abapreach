@@ -6088,6 +6088,66 @@ fn abap_create_msag_refuses_bad_arguments_before_any_connection() {
     }
 }
 #[test]
+fn abap_create_msag_refuses_a_description_that_holds_a_secret() {
+    let secret = "q\"uote";
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "text": secret, "package": "$TMP",
+    });
+
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.env.insert("DEV_100_PASS".to_owned(), secret.to_owned());
+    let simulated = rig.write("abap_create_simulate", arguments.clone());
+    assert!(simulated.is_error, "{}", simulated.text);
+    assert_eq!(simulated.text, SECRET_REJECTED);
+    assert!(rig.none_opened());
+
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.env.insert("DEV_100_PASS".to_owned(), secret.to_owned());
+    let mut execute = arguments;
+    execute["plan_token"] = json!("unknown-token");
+    let executed = rig.write("abap_create", execute);
+    assert!(executed.is_error, "{}", executed.text);
+    assert_eq!(executed.text, SECRET_REJECTED);
+    assert!(rig.none_opened());
+}
+#[test]
+fn abap_create_msag_leaves_a_secret_read_back_out_of_the_difference() {
+    let secret = "q\"uote";
+    let escaped = secret.replace('"', "\\\"");
+    let xml_escaped = "q&quot;uote";
+    let cases = [
+        ("description", class_reply(xml_escaped, "EN", "$TMP")),
+        ("master language", class_reply("Text", xml_escaped, "$TMP")),
+        ("package", class_reply("Text", "EN", xml_escaped)),
+    ];
+    for (label, reply) in cases {
+        let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+        rig.env.insert("DEV_100_PASS".to_owned(), secret.to_owned());
+        rig.adt_replies_stateful(vec![Ok(Response::text(404, ""))], Some(true));
+        rig.adt_replies_stateful(
+            vec![Ok(Response::text(404, "")), Ok(Response::text(201, ""))],
+            Some(true),
+        );
+        rig.adt(reply);
+        let arguments = json!({
+            "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "text": "Text", "package": "$TMP",
+        });
+        let (simulated, executed) = rig.simulate_then_create(arguments, |_| {});
+        assert!(!simulated.is_error, "{label}: {}", simulated.text);
+        assert!(executed.is_error, "{label}: {}", executed.text);
+        assert_eq!(executed.structured["status"], "PARTIAL", "{label}");
+        let line = format!("{label}: differs from the one sent (value not shown)");
+        assert!(executed.text.contains(&line), "{label}: {}", executed.text);
+        for value in [secret, escaped.as_str(), xml_escaped] {
+            assert!(
+                !executed.text.contains(value),
+                "{label}: {value}: {}",
+                executed.text
+            );
+        }
+    }
+}
+#[test]
 fn msag_create_command_creates_the_class() {
     let mut rig = absent_rig();
     rig.adt(created("$TMP"));
@@ -6236,6 +6296,17 @@ fn msag_create_read_back_decides_the_result() {
     assert!(
         exit.stdout.contains("master language")
             && exit.stdout.contains(r#"sent "EN", read back "DE""#)
+    );
+    let mut rig = absent_rig();
+    rig.env
+        .insert("DEV_100_PASS".to_owned(), "q\"uote".to_owned());
+    rig.adt(class_reply("q&quot;uote", "EN", "$TMP"));
+    let exit = create_call!(rig, None, "ZMSG", "Text", "$TMP", None, false);
+    assert_eq!(exit.code, 1);
+    assert!(
+        exit.stdout.contains(r#"sent "Text", read back "q\"uote""#),
+        "{}",
+        exit.stdout
     );
 }
 #[test]

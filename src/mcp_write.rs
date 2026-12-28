@@ -920,7 +920,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
     }
 
     /// `abap_create_simulate` and `abap_create` of a message class: the library create with the
-    /// argument rules of the file and a plan_token of a passed simulate whose backend can create.
+    /// argument rules of the library and a plan_token of a passed simulate whose backend can create.
     /// The create hands back the status and backend of its attempt, which the result carries.
     fn msag_create(
         &mut self,
@@ -965,6 +965,9 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         let tr = optional(arguments, "tr")?;
 
         msag_create::check(&connection, name, text, package, tr)?;
+        if msag::holds_raw_secret(&connection, [text]) {
+            return Ok(ToolResult::error(SECRET_REJECTED.to_owned()));
+        }
 
         let fields = bind([
             ("type", Some("MSAG".to_owned())),
@@ -999,6 +1002,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             package,
             tr,
             !execute,
+            true,
         );
         drop(factories);
 
@@ -1122,7 +1126,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             )?,
             // A DDIC or transaction type took the runner branch above.
             TypeArg::Runner(kind) => unreachable!("{} is handled by the runner", kind.token()),
-            TypeArg::Msag => unreachable!("the create grammar does not list MSAG"),
+            TypeArg::Msag => unreachable!("MSAG returns earlier through msag_create"),
             TypeArg::Extension(kind) => {
                 let extension = registry.extension().ok_or("no extension is registered")?;
 
@@ -1150,7 +1154,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
                 Some(match kind {
                     TypeArg::Standard(kind) => kind.token().to_owned(),
                     TypeArg::Runner(kind) => kind.token().to_owned(),
-                    TypeArg::Msag => unreachable!("the create grammar does not list MSAG"),
+                    TypeArg::Msag => unreachable!("MSAG returns earlier through msag_create"),
                     TypeArg::Extension(kind) => kind.token().to_owned(),
                 }),
             ),
@@ -1202,7 +1206,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         };
         let exit = match kind {
             TypeArg::Runner(kind) => unreachable!("{} is handled by the runner", kind.token()),
-            TypeArg::Msag => unreachable!("the create grammar does not list MSAG"),
+            TypeArg::Msag => unreachable!("MSAG returns earlier through msag_create"),
             TypeArg::Extension(kind) => {
                 // Over the extension only, never routed; the token's backend is its pin.
                 let extension = registry.extension().ok_or("no extension is registered")?;
