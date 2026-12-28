@@ -59,6 +59,8 @@ fn warning_lines(findings: &Findings, lines: &mut Vec<String>) {
     let warned: BTreeSet<&str> = findings
         .deleted_long_text
         .iter()
+        .chain(&findings.runner_flag_true)
+        .chain(&findings.runner_long_text_without_english)
         .chain(&findings.runner_selfdef)
         .chain(&findings.added_long_text)
         .map(String::as_str)
@@ -67,6 +69,16 @@ fn warning_lines(findings: &Findings, lines: &mut Vec<String>) {
         if findings.deleted_long_text.contains(number) {
             lines.push(format!(
                 "W: {number}: deleted, it has a long text: release 758 removes it, 740 keeps the rows"
+            ));
+        }
+        if findings.runner_flag_true.contains(number) {
+            lines.push(format!(
+                "{number}: case (a): written through a temporary class, long texts and the flag stay"
+            ));
+        }
+        if findings.runner_long_text_without_english.contains(number) {
+            lines.push(format!(
+                "{number}: case (b): written through a temporary class, long texts and the flag stay"
             ));
         }
         if findings.runner_selfdef.contains(number) {
@@ -83,21 +95,9 @@ fn warning_lines(findings: &Findings, lines: &mut Vec<String>) {
 }
 
 fn refused_lines(findings: &Findings, refused: &mut Vec<String>) {
-    const CHANGE: &str = "the change would delete its long texts, change it in SE91";
     let delete = "the delete would remove another object's documentation";
-    let mut rejections: Vec<(&str, char, &str)> = Vec::new();
-    for number in &findings.runner_flag_true {
-        rejections.push((number, 'a', CHANGE));
-    }
-    for number in &findings.runner_long_text_without_english {
-        rejections.push((number, 'b', CHANGE));
-    }
     for number in &findings.deleted_other_id {
-        rejections.push((number, 'f', delete));
-    }
-    rejections.sort_by(|left, right| left.0.cmp(right.0).then(left.1.cmp(&right.1)));
-    for (number, case, text) in rejections {
-        refused.push(format!("REJECTED: {number}: case ({case}): {text}"));
+        refused.push(format!("REJECTED: {number}: case (f): {delete}"));
     }
 }
 

@@ -135,7 +135,7 @@ fn cases_c_d_and_e_warn_and_case_g_prints_nothing() {
 }
 
 #[test]
-fn every_number_in_case_a_b_or_f_is_refused_with_its_case() {
+fn only_case_f_is_refused_and_cases_a_and_b_have_their_line() {
     let plan = Plan {
         description: None,
         added: Vec::new(),
@@ -153,20 +153,16 @@ fn every_number_in_case_a_b_or_f_is_refused_with_its_case() {
     assert_eq!(
         report.refused,
         vec![
-            "REJECTED: 002: case (a): the change would delete its long texts, change it in SE91"
-                .to_owned(),
-            "REJECTED: 002: case (b): the change would delete its long texts, change it in SE91"
-                .to_owned(),
             "REJECTED: 004: case (f): the delete would remove another object's documentation"
-                .to_owned(),
-            "REJECTED: 009: case (a): the change would delete its long texts, change it in SE91"
                 .to_owned(),
         ]
     );
-    assert!(
-        report.lines.contains(
-            &"002: self-explanatory flag 1 or 2: written through a temporary class, the flag stays"
-                .to_owned()
-        )
-    );
+    let expected = vec![
+        "002: case (a): written through a temporary class, long texts and the flag stay".to_owned(),
+        "002: case (b): written through a temporary class, long texts and the flag stay".to_owned(),
+        "002: self-explanatory flag 1 or 2: written through a temporary class, the flag stays"
+            .to_owned(),
+        "009: case (a): written through a temporary class, long texts and the flag stay".to_owned(),
+    ];
+    assert_eq!(&report.lines[3..], expected.as_slice());
 }

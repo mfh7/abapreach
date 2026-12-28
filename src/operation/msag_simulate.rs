@@ -13,11 +13,14 @@ use crate::operation::msag_lookup::{Findings, SESSION_STATEMENTS, lookup, statem
 use crate::operation::msag_plan::{ParsedFile, Plan, plan};
 use crate::operation::msag_report::report;
 use crate::transport::SadtTransport;
+use std::collections::BTreeSet;
 
 const NOTE_RFC_SWITCH: &str = "NOTE: ADT HTTP keeps no stateful session; using RFC SADT";
 const NOTE_NEEDS_RFC: &str = "NOTE: ADT HTTP keeps no stateful session; deploy needs --backend rfc";
 const NOTE_NO_RFC: &str =
     "NOTE: ADT HTTP keeps no stateful session; deploy needs an RFC connection, none is configured";
+const PAYLOAD_REFUSED: &str =
+    "the text holds a control character or line break, which the temporary class cannot write";
 
 /// What the checks of one simulate session give: an attempt that already finished (a refusal or
 /// an error), the report lines and exit code for the caller to print, or the signal that an
@@ -134,7 +137,8 @@ pub(crate) fn first_session(
             conn,
             factories,
             name,
-            |t, c, m, on| match check_session(t, c, name, file, base, backend, conn, origin, on) {
+            |t, c, m, on| match check_session(op, t, c, name, file, base, backend, conn, origin, on)
+            {
                 Checked::Finished(a) => a,
                 Checked::Report { lines, code, note } => output(lines, code).noted(note),
                 Checked::RerunOverRfc => {
@@ -192,6 +196,7 @@ pub(crate) fn first_session(
 /// HTTP rule, the statement limit, lookup and report.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_session(
+    op: OperationKind,
     transport: &mut dyn SadtTransport,
     class: &MessageClass,
     name: &str,
@@ -286,9 +291,13 @@ pub(crate) fn check_session(
         }
     };
     let report = report(&plan, &findings);
-    if !report.refused.is_empty() {
+    let mut refused = report.refused;
+    if op == SimulateMsag {
+        refused.extend(payload_refused_lines(&plan, &findings));
+    }
+    if !refused.is_empty() {
         let mut lines = report.lines;
-        lines.extend(report.refused);
+        lines.extend(refused);
         return Checked::Report {
             lines,
             code: 1,
@@ -302,6 +311,37 @@ pub(crate) fn check_session(
         findings,
         note,
     }
+}
+
+/// The numbers the deploy sends through the runner: cases (a), (b) and (d).
+pub(crate) fn runner_numbers(findings: &Findings) -> BTreeSet<String> {
+    findings
+        .runner_selfdef
+        .iter()
+        .chain(&findings.runner_flag_true)
+        .chain(&findings.runner_long_text_without_english)
+        .cloned()
+        .collect()
+}
+
+/// The characters the plan admits and the runner payload refuses: `payload.rs` is the source.
+fn payload_refused(character: char) -> bool {
+    character == '\t' || matches!(character, '\u{007f}'..='\u{009f}' | '\u{2028}' | '\u{2029}')
+}
+
+fn payload_refused_lines(plan: &Plan, findings: &Findings) -> Vec<String> {
+    let numbers = runner_numbers(findings);
+    let split = crate::operation::msag_route::split(plan, &numbers);
+    let refused: BTreeSet<String> = split
+        .runner
+        .into_iter()
+        .filter(|(_, text)| text.chars().any(payload_refused))
+        .map(|(number, _)| number)
+        .collect();
+    refused
+        .into_iter()
+        .map(|number| format!("REJECTED: {number}: {PAYLOAD_REFUSED}"))
+        .collect()
 }
 
 fn output(lines: Vec<String>, code: i32) -> Attempt {

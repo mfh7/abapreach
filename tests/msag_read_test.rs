@@ -608,6 +608,20 @@ fn deleted_lookup(rows: &[(&str, &str, &str, &str)]) -> Vec<Reply> {
     ));
     r
 }
+fn deleted_other_id_lookup() -> Vec<Reply> {
+    let mut r = lookup_with(false, &[]);
+    r.extend(statement(
+        "DOKIL",
+        ok(common::preview(&[
+            ("OBJECT", &[Some("ZMSG001")]),
+            ("ID", &[Some("Z1")]),
+            ("LANGU", &[Some("E")]),
+            ("DOKSTATE", &[Some("A")]),
+            ("SELFDEF", &[Some("")]),
+        ])),
+    ));
+    r
+}
 fn deploy_call(
     rig: &mut Rig,
     file: &ParsedFile,
@@ -1682,24 +1696,63 @@ fn a_simulate_without_changes_says_so_and_sends_no_select() {
 #[test]
 fn a_refused_number_is_listed_after_the_report_without_simulated_ok() {
     let mut rig = make_rig("{}");
-    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "true"));
-    let file = parsed("D", "Text", &[("001", "New")]);
-    let mut replies = Vec::new();
-    replies.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
-    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
-    replies.extend(statement("DOKIL", dokil_rows(&[("ZMSG001", "E", "A", "")])));
-    let exit = simulate_http(&mut rig, &live, &file, replies, None);
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "false"));
+    let file = parsed("D", "Text", &[]);
+    let exit = simulate_http(&mut rig, &live, &file, deleted_other_id_lookup(), None);
     assert_eq!(exit.code, 1, "{}", exit.stderr);
     assert_eq!(
         exit.stdout.lines().collect::<Vec<_>>(),
         vec![
-            r#"changed 001: "Old" -> "New""#,
-            "REJECTED: 001: case (a): the change would delete its long texts, change it in SE91",
+            r#"deleted 001: "Old""#,
+            "REJECTED: 001: case (f): the delete would remove another object's documentation",
         ]
     );
     assert!(!exit.stdout.contains("SIMULATED_OK"));
     assert!(!exit.stdout.contains(&rendered(&live).hash));
     assert!(exit.stderr.is_empty(), "{}", exit.stderr);
+    assert!(!has(&logged(&rig), "_action=LOCK"));
+}
+
+#[test]
+fn simulate_msag_refuses_a_runner_text_the_payload_refuses() {
+    for text in ["Tab\there", "Del\u{007f}here", "Sep\u{2028}here"] {
+        let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
+        let file = msag_xml("ZMSG", "EN", &[("001", text), ("002", "Add\there")]);
+        let mut rig = make_rig("{}");
+        rig.adt(ok(&live));
+        let mut replies = vec![ok(&live)];
+        replies.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
+        replies.extend(statement("T100U", t100u_rows(&[("001", "1")])));
+        replies.extend(statement("DOKIL", dokil_rows(&[])));
+        rig.adt_replies(replies);
+        let source = file.replace('\t', "&#9;");
+        let path = write_msag(&rig, "zmsg.msag.xml", &source);
+        let exit = rig.cli(&[
+            "deploy",
+            "MSAG",
+            "zmsg",
+            &path,
+            "--simulate",
+            "--conn",
+            "DEV_100",
+        ]);
+        assert_eq!(exit.code, 1, "{text:?}: {exit:?}");
+        let lines: Vec<&str> = exit.stdout.lines().collect();
+        assert!(
+            lines.contains(&"REJECTED: 001: the text holds a control character or line break, which the temporary class cannot write"),
+            "{text:?}: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.starts_with("REJECTED: 002")),
+            "{text:?}: {lines:?}"
+        );
+        assert!(
+            !exit.stdout.contains("SIMULATED_OK"),
+            "{text:?}: {}",
+            exit.stdout
+        );
+        assert!(exit.stderr.is_empty(), "{text:?}: {}", exit.stderr);
+    }
 }
 
 #[test]
@@ -2104,22 +2157,28 @@ fn abap_simulate_msag_gives_the_cli_report_and_a_plan_token() {
 #[test]
 fn abap_simulate_msag_gives_no_plan_token_when_a_deploy_cannot_follow() {
     // A refused number.
-    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "true"));
-    let file = msag_xml("ZMSG", "DE", &[("001", "New")]);
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "false"));
+    let file = msag_xml("ZMSG", "DE", &[]);
     let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
     rig.adt(ok(&live));
     let mut replies = vec![ok(&live)];
-    replies.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
-    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
-    replies.extend(statement("DOKIL", dokil_rows(&[("ZMSG001", "E", "A", "")])));
+    replies.extend(deleted_other_id_lookup());
     rig.adt_replies(replies);
     let result = rig.write(
         "abap_simulate",
         json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": file}),
     );
     assert!(result.is_error, "{}", result.text);
+    assert!(
+        result.text.contains(
+            "REJECTED: 001: case (f): the delete would remove another object's documentation"
+        ),
+        "{}",
+        result.text
+    );
     assert_eq!(result.structured["status"], "REJECTED");
     assert!(result.structured.get("plan_token").is_none());
+    assert!(!has(&logged(&rig), "_action=LOCK"));
 
     // No changes.
     let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Same", "false"));
@@ -2152,6 +2211,26 @@ fn abap_simulate_msag_gives_no_plan_token_when_a_deploy_cannot_follow() {
     assert_eq!(result.structured["status"], "SIMULATED_OK");
     assert!(result.text.contains(NOTE_NO_RFC), "{}", result.text);
     assert!(result.structured.get("plan_token").is_none());
+
+    // A runner text the payload refuses.
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "false"));
+    let source = msag_xml("ZMSG", "DE", &[("001", "Del\u{007f}here")]);
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.adt(ok(&live));
+    let mut replies = vec![ok(&live)];
+    replies.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
+    replies.extend(statement("T100U", t100u_rows(&[("001", "1")])));
+    replies.extend(statement("DOKIL", dokil_rows(&[])));
+    rig.adt_replies(replies);
+    let result = rig.write(
+        "abap_simulate",
+        json!({"conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": source}),
+    );
+    assert!(result.is_error, "{}", result.text);
+    assert!(result.text.contains("REJECTED: 001:"), "{}", result.text);
+    assert_eq!(result.structured["status"], "REJECTED");
+    assert!(result.structured.get("plan_token").is_none());
+    assert!(!has(&logged(&rig), "_action=LOCK"));
 }
 
 #[test]
@@ -2233,14 +2312,12 @@ fn a_msag_ticket_binds_the_call_and_its_confirmation_lists_the_change() {
 #[test]
 fn abap_simulate_msag_status_is_rejected_from_either_stream_and_null_without_changes() {
     // Refused number on stdout.
-    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "true"));
-    let file = msag_xml("ZMSG", "DE", &[("001", "New")]);
+    let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "false"));
+    let file = msag_xml("ZMSG", "DE", &[]);
     let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
     rig.adt(ok(&live));
     let mut replies = vec![ok(&live)];
-    replies.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
-    replies.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
-    replies.extend(statement("DOKIL", dokil_rows(&[("ZMSG001", "E", "A", "")])));
+    replies.extend(deleted_other_id_lookup());
     rig.adt_replies(replies);
     let result = rig.write(
         "abap_simulate",
@@ -2248,7 +2325,14 @@ fn abap_simulate_msag_status_is_rejected_from_either_stream_and_null_without_cha
     );
     assert!(result.is_error, "{}", result.text);
     assert_eq!(result.structured["status"], "REJECTED");
-    assert!(result.text.contains("REJECTED: 001:"), "{}", result.text);
+    assert!(
+        result.text.contains(
+            "REJECTED: 001: case (f): the delete would remove another object's documentation"
+        ),
+        "{}",
+        result.text
+    );
+    assert!(!has(&logged(&rig), "_action=LOCK"));
 
     // Plan error on stderr.
     let live = reply_xml("ZMSG", "DE", "DE", "");
@@ -3008,12 +3092,11 @@ fn msag_deploy_over_stateless_http_goes_to_rfc_and_locks_there() {
 fn msag_deploy_sends_no_lock_after_a_finished_first_session() {
     let old = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
     let same = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Same", "false"));
-    let refused_live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "true"));
+    let refused_live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
     let mut refused = vec![ok(&refused_live)];
-    refused.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
-    refused.extend(statement("T100U", empty(&["MSGNR", "SELFDEF"])));
-    refused.extend(statement("DOKIL", dokil_rows(&[("ZMSG001", "E", "A", "")])));
+    refused.extend(deleted_other_id_lookup());
     let new = parsed("E", "Text", &[("001", "New")]);
+    let deleted = parsed("E", "Text", &[]);
     let same_file = parsed("E", "Text", &[("001", "Same")]);
     let cases = [
         (
@@ -3023,7 +3106,13 @@ fn msag_deploy_sends_no_lock_after_a_finished_first_session() {
             2,
             "STOP: live changed",
         ),
-        (new, String::new(), refused, 1, "REJECTED: 001"),
+        (
+            deleted,
+            String::new(),
+            refused,
+            1,
+            "REJECTED: 001: case (f): the delete would remove another object's documentation",
+        ),
         (same_file, String::new(), vec![ok(&same)], 0, "no changes"),
     ];
     for (file, base, replies, code, fragment) in cases {
@@ -4703,6 +4792,69 @@ fn msag_deploy_writes_case_d_through_the_runner_and_sends_no_put_when_nothing_is
     assert!(sap.borrow().classes.is_empty());
     assert!(rig.fake.adt.is_empty());
     assert_eq!(rig.fake.log.closes.get(), 13);
+}
+
+#[test]
+fn msag_deploy_writes_cases_a_and_b_through_the_runner() {
+    type DokilRow = (&'static str, &'static str, &'static str, &'static str);
+    let cases: [(&str, &str, &[DokilRow], &str); 2] = [
+        (
+            "a",
+            "true",
+            &[("ZMSG001", "E", "A", "")],
+            "001: case (a): written through a temporary class, long texts and the flag stay",
+        ),
+        (
+            "b",
+            "false",
+            &[("ZMSG001", "D", "A", "")],
+            "001: case (b): written through a temporary class, long texts and the flag stay",
+        ),
+    ];
+    for (case, flag, rows, report_line) in cases {
+        let live = class_of(&[("001", "Old", flag)]);
+        let updated = class_of(&[("001", "New", flag)]);
+        let file = parsed("E", "Text", &[("001", "New")]);
+        let mut lock_replies = vec![lock_reply("h1", false, TR), ok(&live)];
+        lock_replies.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
+        lock_replies.extend(statement("T100U", t100u_rows(&[("001", "")])));
+        lock_replies.extend(statement("DOKIL", dokil_rows(rows)));
+        lock_replies.push(ok(&updated));
+        lock_replies.push(ok(""));
+        let now = Rc::new(Cell::new(Duration::ZERO));
+        let sap = new_sap(true, &now, Box::new(|_| World::default()));
+        sap.borrow_mut().reply_with = Some(msag_reply_with(&["001 done"], "ACTIVE"));
+        let mut rig = make_rig("{}");
+        rig.adt_replies(vec![ok(&live)]);
+        let mut lookup = vec![ok(&live)];
+        lookup.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
+        lookup.extend(statement("T100U", t100u_rows(&[("001", "")])));
+        lookup.extend(statement("DOKIL", dokil_rows(rows)));
+        rig.adt_replies(lookup);
+        rig.adt_replies(lock_replies);
+        rig.adt_replies(vec![open_request(TR, "D", "user")]);
+        rig.adt_replies(evidence_for_one());
+        rig.runner_sessions(&sap, 2);
+        let mut proof = long_texts(rows);
+        proof.extend(statement("E070", e070_rows(&[(TR, "")])));
+        proof.extend(statement("E071", e071_rows(&[("R3TR", "MSAG", "ZMSG")])));
+        rig.adt_replies(proof);
+        rig.adt_replies(evidence_for_one());
+        rig.runner_sessions(&sap, 3);
+        let exit = runner_deploy(&mut rig, &file);
+        assert_eq!(exit.code, 0, "{case}: {exit:?}");
+        let lines: Vec<&str> = exit.stdout.lines().collect();
+        assert!(lines.contains(&report_line), "{case}: {lines:?}");
+        assert_eq!(classrun_posts(&rig), 1, "{case}");
+        assert_eq!(message_class_put_and_unlock_calls(&rig).0, 0, "{case}");
+        let hash_line = format!("hash {}", rendered(&updated).hash);
+        assert_eq!(
+            &lines[lines.len() - 2..],
+            &["ACTIVE", hash_line.as_str()],
+            "{case}"
+        );
+        assert!(sap.borrow().classes.is_empty(), "{case}");
+    }
 }
 
 #[test]

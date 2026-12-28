@@ -16,7 +16,7 @@ use crate::operation::msag_plan::{ParsedFile, Plan, plan};
 use crate::operation::msag_put::put_body;
 use crate::operation::msag_route::{ClassState, Outcome, retired_line, runner_line, stopped_lines};
 use crate::operation::msag_runner::{self, MsagWrite};
-use crate::operation::msag_simulate::{Pass, first_session};
+use crate::operation::msag_simulate::{Pass, first_session, runner_numbers};
 use crate::operation::read_table::CLI_MAX_ROWS;
 use crate::operation::run_runner::unix_now;
 use crate::operation::runner_reconcile::{Clock, SystemClock};
@@ -58,7 +58,8 @@ pub fn deploy(
     )
 }
 
-/// The deploy entry that writes the case (d) texts through the runner under the lock.
+/// The deploy entry for a caller that supplies the announcer and the clock; like [`deploy`] and
+/// [`deploy_mcp`] it writes the runner numbers through the runner under the lock.
 #[allow(clippy::too_many_arguments)]
 pub fn deploy_with_runner(
     conn: &Connection,
@@ -90,16 +91,6 @@ pub fn deploy_with_runner(
 struct RunnerRun<'a> {
     announce: Option<fn(&str)>,
     clock: &'a mut dyn Clock,
-}
-
-fn runner_numbers(findings: &Findings) -> BTreeSet<String> {
-    findings
-        .runner_selfdef
-        .iter()
-        .chain(&findings.runner_flag_true)
-        .chain(&findings.runner_long_text_without_english)
-        .cloned()
-        .collect()
 }
 
 /// The MCP deploy: [`deploy`] with the secret guard on and the MCP base text.
