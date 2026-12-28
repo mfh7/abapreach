@@ -47,6 +47,13 @@ const NOTE_RFC_SWITCH: &str = "NOTE: ADT HTTP keeps no stateful session; using R
 const NOTE_NEEDS_RFC: &str = "NOTE: ADT HTTP keeps no stateful session; deploy needs --backend rfc";
 const NOTE_NO_RFC: &str =
     "NOTE: ADT HTTP keeps no stateful session; deploy needs an RFC connection, none is configured";
+const NOTE_DELETE_NEEDS_RFC: &str =
+    "NOTE: ADT HTTP keeps no stateful session; delete needs --backend rfc";
+const NOTE_DELETE_NO_RFC: &str =
+    "NOTE: ADT HTTP keeps no stateful session; delete needs an RFC connection, none is configured";
+const DELETE_NEEDS_RFC: &str = "ADT HTTP keeps no stateful session; delete needs --backend rfc";
+const DELETE_NEEDS_NO_RFC: &str =
+    "ADT HTTP keeps no stateful session; delete needs an RFC connection, none is configured";
 const STOP_CHANGED: &str = "STOP: the message class, its translations or its long texts changed since the first read: nothing was written";
 const CHANGED_LINE: &str = r#"changed 001: "Old" -> "New""#;
 const TR: &str = "DEVK900001";
@@ -6679,8 +6686,9 @@ impl Confirmer for NoConfirm {
     }
 }
 
-fn msag_delete_simulate(
+fn msag_delete_simulate_on(
     rig: &mut Rig,
+    backend: Option<BackendKind>,
     name: &str,
     tr: Option<&str>,
 ) -> abapreach::operation::delete::DeleteReport {
@@ -6696,8 +6704,16 @@ fn msag_delete_simulate(
         kind: DeleteKind::Msag,
         name: name.to_owned(),
     }];
-    let mut backend = MsagDelete::new(&connection, None, &mut rig.fake);
-    delete_simulate(&mut backend, &context, &targets, tr).expect("simulate")
+    let mut delete = MsagDelete::new(&connection, backend, &mut rig.fake);
+    delete_simulate(&mut delete, &context, &targets, tr).expect("simulate")
+}
+
+fn msag_delete_simulate(
+    rig: &mut Rig,
+    name: &str,
+    tr: Option<&str>,
+) -> abapreach::operation::delete::DeleteReport {
+    msag_delete_simulate_on(rig, None, name, tr)
 }
 
 fn delete_class_reply(package: &str, author: &str, master: &str, messages: &str) -> String {
@@ -7117,6 +7133,17 @@ fn msag_delete_reads(rig: &mut Rig, live: &str, usage: bool) {
     }
 }
 
+fn stateless_adt_reads(rig: &mut Rig, live: &str, usage: bool) {
+    rig.adt_replies_stateful(vec![ok(live)], Some(false));
+    rig.adt_replies(vec![ok(live)]);
+    let mut master = vec![ok(live)];
+    master.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    rig.adt_replies(master);
+    if usage {
+        rig.adt_replies(vec![ok(live), delete_usage_reply()]);
+    }
+}
+
 fn find_call(calls: &[Request], test: impl Fn(&Request) -> bool) -> usize {
     calls.iter().position(test).unwrap()
 }
@@ -7134,8 +7161,9 @@ fn msag_delete_locked(rig: &mut Rig, lock: Reply, live: &str, stateful: Option<b
     rig.adt_replies_stateful(replies, stateful);
 }
 
-fn msag_delete_execute(
+fn msag_delete_execute_on(
     rig: &mut Rig,
+    backend: Option<BackendKind>,
     name: &str,
     tr: Option<&str>,
     plan: &abapreach::operation::delete::Plan,
@@ -7152,8 +7180,17 @@ fn msag_delete_execute(
         kind: DeleteKind::Msag,
         name: name.to_owned(),
     }];
-    let mut backend = MsagDelete::new(&connection, None, &mut rig.fake);
-    delete_execute(&mut backend, &context, &targets, tr, plan).expect("execute")
+    let mut delete = MsagDelete::new(&connection, backend, &mut rig.fake);
+    delete_execute(&mut delete, &context, &targets, tr, plan).expect("execute")
+}
+
+fn msag_delete_execute(
+    rig: &mut Rig,
+    name: &str,
+    tr: Option<&str>,
+    plan: &abapreach::operation::delete::Plan,
+) -> abapreach::operation::delete::DeleteReport {
+    msag_delete_execute_on(rig, None, name, tr, plan)
 }
 
 fn msag_delete_rejected(report: &abapreach::operation::delete::DeleteReport, reason: &str) {
@@ -7563,4 +7600,153 @@ fn msag_delete_execute_cancelled_under_the_lock_sends_no_delete() {
     let (report, calls) = local_run(&live, lock_reply("h1", true, ""), tail, vec![], true);
     msag_delete_rejected(&report, "CANCELED: interrupted while the lock was held");
     assert!(has(&calls, "_action=UNLOCK") && calls.iter().all(|c| c.method != "DELETE"));
+}
+
+#[test]
+fn msag_delete_switches_to_rfc_when_adt_http_keeps_no_session() {
+    let adt_live = delete_class_reply("$TMP", "ADTUSER", "EN", &msg("001", "First"));
+    let rfc_live = delete_class_reply("$TMP", "RFCUSER", "EN", &msg("001", "First"));
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(vec![ok(&adt_live)], Some(false));
+    let mut master = vec![ok(&rfc_live)];
+    master.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    rig.rfc_replies(master);
+    rig.rfc_replies(vec![ok(&rfc_live), delete_usage_reply()]);
+
+    let report = msag_delete_simulate(&mut rig, "ZMSG", None);
+    assert_eq!(
+        report.results[0].status,
+        DeleteStatus::SimulatedOk,
+        "{}",
+        report.outcome.stdout
+    );
+    let simulate_out = &report.outcome.stdout;
+    assert!(simulate_out.contains(NOTE_RFC_SWITCH), "{simulate_out}");
+    assert!(
+        simulate_out.contains("DELETE MSAG ZMSG package $TMP author ADTUSER TR -"),
+        "{simulate_out}"
+    );
+    assert!(!simulate_out.contains("author RFCUSER"), "{simulate_out}");
+    assert!(simulate_out.contains("USED-BY PROG ZA"), "{simulate_out}");
+    assert_eq!(rig.fake.log.adt.borrow().len(), 1);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 2);
+    let plan = report.plan.clone().expect("plan");
+    let calls = logged(&rig);
+    assert_eq!(calls[0].method, "GET");
+    assert_eq!(calls[0].uri, "/sap/bc/adt/messageclass/zmsg");
+    let usage = find_call(&calls, |c| c.uri.contains("usageReferences"));
+    assert!(usage > 0, "{:?}", calls.len());
+    assert!(
+        calls
+            .iter()
+            .any(|c| String::from_utf8_lossy(&c.body).contains("FROM DOKIL"))
+    );
+
+    rig.adt_replies_stateful(vec![ok(&adt_live)], Some(false));
+    let mut master = vec![ok(&rfc_live)];
+    master.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    rig.rfc_replies(master);
+    let mut locked = vec![lock_reply("h1", true, "")];
+    locked.push(ok(&rfc_live));
+    locked.extend(statement("DOKIL", delete_dokil_rows(&[])));
+    locked.push(Ok(Response::empty(204)));
+    rig.rfc_replies(locked);
+    rig.rfc_replies(vec![Ok(Response::text(404, ""))]);
+
+    let before = logged(&rig).len();
+    let delete = msag_delete_execute(&mut rig, "ZMSG", None, &plan);
+    assert_eq!(
+        delete.results[0].status,
+        DeleteStatus::Deleted,
+        "{}",
+        delete.outcome.stdout
+    );
+    assert_eq!(delete.outcome.exit, 0, "{}", delete.outcome.stdout);
+    assert!(
+        delete.outcome.stdout.contains(NOTE_RFC_SWITCH),
+        "{}",
+        delete.outcome.stdout
+    );
+    let calls = logged(&rig);
+    let run = &calls[before..];
+    assert_eq!(run[0].method, "GET");
+    assert_eq!(run[0].uri, "/sap/bc/adt/messageclass/zmsg");
+    assert_eq!(rig.fake.log.adt.borrow().len(), 2);
+    assert_eq!(rig.fake.log.rfc.borrow().len(), 5);
+    let lock = find_call(run, |c| c.uri.contains("_action=LOCK"));
+    let delete_at = find_call(run, |c| c.method == "DELETE");
+    assert!(lock < delete_at, "{lock} {delete_at}");
+    assert!(delete_at < run.len() - 1);
+    assert_eq!(run.last().unwrap().method, "GET");
+    assert!(
+        run.iter()
+            .any(|c| String::from_utf8_lossy(&c.body).contains("FROM DOKIL"))
+    );
+
+    let mut plain = make_rig("{}");
+    msag_delete_reads(&mut plain, &adt_live, true);
+    let baseline = msag_delete_simulate(&mut plain, "ZMSG", None);
+    assert_eq!(baseline.results[0].status, DeleteStatus::SimulatedOk);
+    let baseline_hash = baseline.plan.expect("plan").objects[0].2.clone();
+    assert_eq!(plan.objects[0].2, baseline_hash);
+}
+
+#[test]
+fn msag_delete_refuses_a_stateless_session_it_cannot_leave() {
+    let live = delete_class_reply("$TMP", "ADTUSER", "EN", &msg("001", "First"));
+    for (with_rfc, backend, note, reason) in [
+        (
+            true,
+            Some(BackendKind::AdtHttp),
+            NOTE_DELETE_NEEDS_RFC,
+            DELETE_NEEDS_RFC,
+        ),
+        (false, None, NOTE_DELETE_NO_RFC, DELETE_NEEDS_NO_RFC),
+    ] {
+        let mut rig = make_rig_rfc("{}", with_rfc);
+        stateless_adt_reads(&mut rig, &live, true);
+        let report = msag_delete_simulate_on(&mut rig, backend, "ZMSG", None);
+        assert_eq!(
+            report.results[0].status,
+            DeleteStatus::SimulatedOk,
+            "{}",
+            report.outcome.stdout
+        );
+        assert!(
+            report.outcome.stdout.contains(note),
+            "{}",
+            report.outcome.stdout
+        );
+        no_lock_or_delete(&rig);
+        assert!(rig.fake.log.rfc.borrow().is_empty());
+        let plan = report.plan.clone().expect("plan");
+
+        stateless_adt_reads(&mut rig, &live, false);
+        rig.fake.log.calls.borrow_mut().clear();
+        let delete = msag_delete_execute_on(&mut rig, backend, "ZMSG", None, &plan);
+        msag_delete_rejected(&delete, reason);
+        assert!(
+            delete.outcome.stdout.contains(note),
+            "{}",
+            delete.outcome.stdout
+        );
+        no_lock_or_delete(&rig);
+        assert!(rig.fake.log.rfc.borrow().is_empty());
+    }
+
+    let mut rig = make_rig("{}");
+    rig.adt_replies_stateful(vec![ok(&live)], Some(false));
+    rig.fake
+        .rfc
+        .push_back(Err(TransportError::PreSendConnectivity(
+            "no rfc route".into(),
+        )));
+    let report = msag_delete_simulate(&mut rig, "ZMSG", None);
+    msag_delete_rejected(&report, "pre-send connectivity failure: no rfc route");
+    let out = &report.outcome.stdout;
+    assert!(out.contains(NOTE_RFC_SWITCH), "{out}");
+    assert!(!out.contains("SIMULATED_OK"), "{out}");
+    assert_eq!(rig.fake.log.adt.borrow().len(), 1);
+    assert_eq!(rig.fake.log.calls.borrow().len(), 1);
+    no_lock_or_delete(&rig);
 }

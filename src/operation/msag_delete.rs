@@ -21,6 +21,7 @@ use crate::operation::msag::{
 use crate::operation::msag_deploy::{BEFORE, HELD};
 use crate::operation::msag_deploy::{lock, unlock};
 use crate::operation::msag_lookup::{CHUNK_NUMBERS, run_select};
+use crate::operation::msag_simulate::NOTE_RFC_SWITCH;
 use crate::operation::read_table::TableData;
 use crate::operation::where_used::{self, DEFAULT_MAX, Query};
 use crate::transport::Request;
@@ -33,6 +34,9 @@ const LOCK_MAY_REMAIN: &str = "; a lock may remain on the object";
 const READ_BACK: &str = "DELETE answered 2xx but the read back failed";
 const TRANSLATIONS_WARNING: &str = "W: translations of every message are deleted with the class";
 const WHERE_USED_CAVEAT: &str = "W: a class where-used may not list every message use";
+const NEEDS_RFC: &str = "ADT HTTP keeps no stateful session; delete needs --backend rfc";
+const NEEDS_NO_RFC: &str =
+    "ADT HTTP keeps no stateful session; delete needs an RFC connection, none is configured";
 
 pub struct MsagDelete<'a> {
     connection: &'a Connection,
@@ -48,6 +52,7 @@ struct PlannedFacts {
     backend: BackendKind,
     master: String,
     author: String,
+    stateless: bool,
 }
 
 impl<'a> MsagDelete<'a> {
@@ -207,6 +212,7 @@ impl DeleteBackend for MsagDelete<'_> {
         let mut chosen = None;
         let mut author = String::new();
         let mut missing = false;
+        let mut stateless = false;
         let first = route(
             OperationKind::ReadMsag,
             self.backend,
@@ -215,6 +221,7 @@ impl DeleteBackend for MsagDelete<'_> {
             self.factories,
             |transport, selection, _, _| {
                 let read = read_message_class(transport, name);
+                stateless = transport.stateful_supported() == Some(false);
                 let note = end_session(transport);
                 match read {
                     Ok(bytes) => {
@@ -245,9 +252,24 @@ impl DeleteBackend for MsagDelete<'_> {
         if let Some(reason) = first_reason {
             return RowPlan::Rejected(reason);
         }
-        let Some(live_backend) = chosen else {
+        let Some(mut live_backend) = chosen else {
             return RowPlan::Rejected("the message class read chose no backend".to_owned());
         };
+        let mut refuse_stateless = false;
+        if live_backend == BackendKind::AdtHttp && stateless {
+            if self.backend.is_none() && self.connection.rfc.is_some() {
+                self.pending_lines.push(NOTE_RFC_SWITCH.to_owned());
+                live_backend = BackendKind::RfcSadt;
+            } else {
+                let reason = if self.connection.rfc.is_some() {
+                    NEEDS_RFC
+                } else {
+                    NEEDS_NO_RFC
+                };
+                self.pending_lines.push(format!("NOTE: {reason}"));
+                refuse_stateless = true;
+            }
+        }
         let connection = self.connection;
         let mut ready: Option<Planned> = None;
         let mut master = String::new();
@@ -280,6 +302,7 @@ impl DeleteBackend for MsagDelete<'_> {
             backend: live_backend,
             master: master.clone(),
             author,
+            stateless: refuse_stateless,
         });
         let mut lines = planned.lines;
         if !self.skip_where_used {
@@ -316,6 +339,14 @@ impl DeleteBackend for MsagDelete<'_> {
         let Some(facts) = self.planned.take() else {
             return DeleteReply::Rejected("the message class read chose no backend".to_owned());
         };
+        if facts.stateless {
+            let reason = if self.connection.rfc.is_some() {
+                NEEDS_RFC
+            } else {
+                NEEDS_NO_RFC
+            };
+            return DeleteReply::Rejected(reason.to_owned());
+        }
         self.reconcile_facts = Some((facts.backend, facts.master.clone()));
         let mut session = match open_language_session(
             facts.backend,
