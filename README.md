@@ -92,8 +92,9 @@ What it covers today:
 - **AI assistants.** The MCP server offers tools with writes off by default and human
   confirmation for deletes and code runs. It has no tool for `versions`, `read --version`,
   `check`, `create TR`, `delete TR:`, `delete TEXT`, `doctor`, `unlock`, `status`, `fields`, `export`,
-  `drift` or `gate`. The read, simulate, deploy and create tools take `TEXT` and
-  [`MSAG`](docs/mcp.md#message-classes-msag).
+  or `drift`. `abap_transport_check` runs the transport checks from `gate`; the ATC and ABAP
+  Unit sections of `gate` are CLI only. The read, simulate, deploy and create tools take `TEXT`
+  and [`MSAG`](docs/mcp.md#message-classes-msag).
 
 The 0.19.0 command line adds [`create TR`](docs/getting-started.md#create-a-transport-request)
 for SAP transport requests, `delete --remains` for leftover class-pool includes,
@@ -181,6 +182,7 @@ runs over ADT HTTP only, and `locks`, `call`, `job` and `unlock --simulate`, whi
 | `inactive`, `activate` | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
 | ABAP Unit (`aunit`) | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | ABAP Test Cockpit (`atc`) | ✓ | ✓ | `--backend adt\|rfc` pins it |
+| [Check a transport request (`gate`)](docs/getting-started.md#check-a-transport-request) | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `run CLAS` ⁵ | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `run PROG`, `run SNIPPET` ⁴ ⁵ | ✓ ² ³ | ✓ | `--backend adt\|rfc` pins it |
 | `read-table`, `sql`, `search`, `where-used` | ✓ | ✓ | `--backend adt\|rfc` pins it |
@@ -194,7 +196,7 @@ runs over ADT HTTP only, and `locks`, `call`, `job` and `unlock --simulate`, whi
 | `export`, `drift` ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
 | `dumps`, `dump` ⁶, `ping` | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | `doctor` | probes it | probes it | every configured path |
-| MCP server (`abapreach mcp`) | ✓ | ✓ | same guards; no tool for `versions`, `read --version`, `check`, `create TR`, `delete TEXT`, `doctor`, `unlock`, `status`, `fields`, `export`, `drift`, `gate`, `delete TR:` |
+| [MCP server (`abapreach mcp`)](docs/mcp.md#tools) | ✓ | ✓ | same guards; no tool for `versions`, `read --version`, `check`, `create TR`, `delete TEXT`, `doctor`, `unlock`, `status`, `fields`, `export`, `drift`, `delete TR:` or the ATC and ABAP Unit runs in `gate`. `abap_transport_check` runs the transport checks. |
 
 ¹ DDIC, `TRAN` and `TEXT` writes and their simulations, `transport-log`, and `unlock` without
 `--simulate` use a runner: a temporary helper class ABAPReach creates in SAP in `$TMP`, runs and removes.
@@ -295,7 +297,8 @@ error. ABAPReach does not fall back to another library in that case.
 ## Safety
 
 Source deploys use these guards on both backends. The plan row also covers `run`, `aunit`, `atc`,
-`call` and `job submit`; the secret guard applies to MCP deploys.
+`call`, `job submit` and the ATC and ABAP Unit runs in `gate`. The secret guard applies to MCP
+deploys.
 
 <table>
   <tr>
@@ -332,7 +335,7 @@ Source deploys use these guards on both backends. The plan row also covers `run`
   </tr>
   <tr>
     <td align="left">Plan and confirmation</td>
-    <td align="left">an unreviewed delete, run or MCP write: <code>delete</code> needs a plan file, <code>run</code>, <code>aunit</code>, <code>atc</code>, <code>call</code> and <code>job submit</code> follow the run policy, MCP writes are off by default</td>
+    <td align="left">an unreviewed delete, run or MCP write: <code>delete</code> needs a plan file, <code>run</code>, <code>aunit</code>, <code>atc</code>, the ATC and ABAP Unit runs in <code>gate</code>, <code>call</code> and <code>job submit</code> follow the run policy, MCP writes are off by default</td>
   </tr>
   <tr>
     <td align="left">Secret guard (MCP deploy)</td>
@@ -435,10 +438,11 @@ In 0.20.0: own locks (`locks` and `abap_locks`), [CLI `unlock`](docs/getting-sta
 `abap_transport_log`, `fields`, `--backend` on `read-table`, `sql`, `search` and `where-used`,
 `read --no-write`, a data-preview read of `TRAN`, [RFC reads of DDIC and `TEXT` without a class](docs/getting-started.md#ddic-objects-and-transaction-codes),
 package export and drift (`export`, `drift`),
-the transport gate `gate`, `call` and `abap_call`, `atc`, message class (`MSAG`) read, create,
-deploy and where-used, deletion of empty transport requests (`delete TR:`), and
-[background jobs](docs/getting-started.md#background-jobs) (`job` and [`abap_job`](docs/mcp.md#abap_job)).
-`gate` does not run ATC or ABAP Unit yet.
+[transport checks with ATC and ABAP Unit (`gate`)](docs/getting-started.md#check-a-transport-request),
+transport checks alone with [`abap_transport_check`](docs/mcp.md#tools), `call` and `abap_call`,
+`atc`, message class (`MSAG`) read, create, deploy and where-used, deletion of empty transport
+requests (`delete TR:`), and [background jobs](docs/getting-started.md#background-jobs)
+(`job` and [`abap_job`](docs/mcp.md#abap_job)).
 
 Planned for 0.20.0: message class delete.
 Later, on the way to 1.0.0 (among others): CDS, enhancements and restore.
@@ -507,6 +511,7 @@ abapreach locks [--name <NAME>] --conn <SID>_<client>
 abapreach unlock --name <NAME> --plan <FILE> [--simulate] --conn <ID>
 abapreach status PROG|FUNC|CLAS|INTF|DOMA|DTEL|TABL|TTYP <NAME> [--backend adt|rfc] --conn <SID>_<client>
 abapreach transport-log <TRKORR> [--backend adt|rfc] --conn <SID>_<client>
+abapreach gate <TRKORR> [--no-atc] [--no-aunit] [--variant <V>] [--backend adt|rfc] --conn <SID>_<client>
 abapreach fields <NAME> [--backend adt|rfc] --conn <SID>_<client>
 abapreach doctor --conn <SID>_<client>
 abapreach mcp

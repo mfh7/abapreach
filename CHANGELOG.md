@@ -18,6 +18,10 @@ internal repository where that implementation was developed. See the
 ## [Unreleased]
 
 ### Added
+- [`abapreach gate`](docs/getting-started.md#check-a-transport-request) checks a transport request
+  for object conflicts, table key conflicts and inactive objects, then runs ATC and ABAP Unit
+  unless skipped. It reports pass or fail without releasing the request. The MCP tool
+  [`abap_transport_check`](docs/mcp.md#tools) runs only the transport checks.
 - `abapreach delete` accepts `--backend adt|rfc`. With the flag, it never falls back to another
   backend. Pass the same value when you simulate and when you delete to use one backend for both.
 - `abapreach job submit PROG <NAME>` schedules one report over RFC and asks SAP to start it as

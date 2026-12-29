@@ -407,9 +407,10 @@ The command line still allows these commands with `write: off`:
   Only a real submit asks on the terminal. Without a terminal it stops with exit 2 before any
   SAP request. The prompt says `the report can change the system, also with write: off`.
 
-`run CLAS`, `aunit` and `atc` stay under their own policies. `run CLAS` and `aunit` run code that
-can change data. `atc` creates a check run on the SAP system. `call` asks on the terminal every time
-with `write: off`: a called module can change the system even with that setting.
+`run CLAS`, `aunit`, `atc` and the runs in [`gate`](#check-a-transport-request) follow the `run`
+policy even with `write: off`. `run CLAS` and ABAP Unit run code that can change data. ATC creates
+check runs on the SAP system. `call` asks on the terminal every time with `write: off`: a called
+module can change the system even with that setting.
 
 ADT HTTP and RFC SADT also check every ADT request. They refuse every request that is not an
 allowed read, an allowed check run (the ATC check run is one) or the run of an existing class,
@@ -1850,7 +1851,7 @@ Each alert prints `<kind> <level> <prog> <class>-><method>: <text>`, then `TESTS
 and `AUNIT: ACTIVE` (no alert) or `AUNIT: REJECTED`. The exit code is 0 only without alerts. A
 `--package` or `--tr` batch prints a block `== <TYPE> <NAME> ==` per object, `SUMMARY: <n> OK, <m> FAILED`
 and a `FAILED <TYPE> <NAME>: <reason>` line each; an error on one object counts as failed and the batch
-goes on. A batch without objects exits 1: an empty gate is not a pass.
+goes on. An `aunit` batch without objects exits 1.
 
 - Test code runs on the SAP system, so `aunit` counts as running code: the policy `run` (`off`, `plan`,
   default `plan`, or `direct`) must not be `off`, and a productive client is refused. `aunit` needs no
@@ -1903,19 +1904,81 @@ abapreach atc --tr <request> --backend rfc --conn <CONN>
   allow it, including with `write: off`. ABAPReach refuses a productive client or one whose
   role it cannot read.
 
-`inactive`, `activate`, `aunit` and `atc` take `--backend adt|rfc` like `deploy`. Without it they
-start on ADT HTTP if configured, or RFC SADT otherwise. If the first ADT HTTP reply shows a
-stateless session and RFC is configured, the command starts again over RFC before any write. It
-prints `NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT`. If the RFC
-attempt exits 0, the first diagnostic is `NOTE: ADT HTTP session is stateless on this release`;
-otherwise it keeps its `ERROR:` prefix. A command that runs over RFC prints `backend: rfc` and
-`reason: <why>` ahead of its output. With `--backend adt` or without an RFC route, `atc` can
-check an existing object on a stateless session. A 404 on such a session does not prove that an
-object is missing: instead of `does not exist`, `atc` and `aunit` give a reason with the hint
-`use --backend rfc`. `run PROG` does the same for its report when the connection has no RFC route.
+`inactive`, `activate`, `aunit`, `atc` and `gate` take `--backend adt|rfc` like `deploy`. Without
+it they start on ADT HTTP if configured, or RFC SADT otherwise. If the first ADT HTTP reply
+shows a stateless session and RFC is configured, the command starts again over RFC before any
+write. This stateless-session fallback does not apply to `gate --no-atc --no-aunit`. On fallback,
+the command prints
+`NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT`. If the RFC attempt
+exits 0, the first diagnostic is `NOTE: ADT HTTP session is stateless on this release`; otherwise
+it keeps its `ERROR:` prefix. Over RFC, these commands print `backend: rfc` and `reason: <why>`
+ahead of their output. `gate` with both skip flags does not print those lines.
+
+With `--backend adt` or without an RFC route, `atc` can check an existing object on a stateless
+session. A 404 on such a session does not prove that an object is missing. On an existence check,
+`atc`, `aunit` and the run sections of `gate` give a reason with the hint `use --backend rfc`
+instead of treating the object as missing. `run PROG` does the same for its report when the
+connection has no RFC route.
+
 `run PROG` and `run SNIPPET` choose the backend the same way; `run CLAS` needs no stateful session
 and stays on ADT HTTP. The plan file of a run records the backend its simulate used, and the run
 keeps to it.
+
+## Check a transport request
+
+Pass a transport request number as `<TRKORR>`. `gate` checks that request for object conflicts,
+table key conflicts and inactive objects. By default it follows those checks with ABAP Test
+Cockpit (ATC) and ABAP Unit in a second session on the same backend. It releases nothing.
+
+```text
+abapreach gate <TRKORR> [--no-atc] [--no-aunit] [--variant <V>] [--backend adt|rfc] --conn <ID>
+```
+
+- `--no-atc` skips ATC; `--no-aunit` skips ABAP Unit. Use both flags to run only the transport
+  checks, without running code. This works with `run: off` and in a productive client.
+- `--variant` selects the ATC check variant. The default is the system check variant. Combining
+  `--variant` with `--no-atc` stops with exit 2 before connecting.
+- `--backend` pins the command to ADT HTTP (`adt`) or RFC SADT (`rfc`). Without it, a gate with
+  either run enabled switches from stateless ADT HTTP to RFC when RFC is configured, as described
+  above. Over RFC, it prints `backend:` and `reason:` first unless both skip flags are set.
+
+With either run enabled, `run: off` stops the command before connecting, and a productive
+client causes a rejection before the transport checks (exit 1, no transport report). The run
+sections accept up to 100 `PROG`, `CLAS` or `FUGR` objects with Z or Y names. ATC checks one
+object per run. Over the limit, each enabled section prints `REJECTED:` and reports `failed`;
+neither run starts.
+
+If the request has no eligible objects, `gate` opens no run session. Its run sections are
+`skipped` and the gate can still pass. In that case `aunit --tr` and `atc --tr` exit 1. If the
+run session cannot open, `gate` keeps the transport report, prints a `REJECTED:` line in each
+enabled section, marks those sections `failed` and exits 1.
+
+### Exit codes and the `GATE:` line
+
+| Exit code | Meaning |
+| :--- | :--- |
+| 0 | The transport checks passed, and no run failed. |
+| 1 | A check or run failed, the transport checks were incomplete, or a technical error prevented a report. |
+| 2 | The command stopped, for example on `run: off` with a run enabled. No `GATE:` line. |
+
+Except on exit 2, the last line on stdout has one of these forms:
+
+```text
+GATE: PASS transport=ok atc=<section> aunit=<section> notchecked=<N>
+GATE: FAIL transport=<state> atc=<section> aunit=<section> notchecked=<N>
+GATE: FAIL transport=incomplete atc=skipped aunit=skipped
+```
+
+In a report, `<state>` is `ok`, `fail` (conflicts or inactive objects) or `incomplete`
+(the transport checks could not finish). Each `<section>` is `skipped`, `failed` (the section
+could not start), or `<n>ok/<m>failed`, where `<n>` and `<m>` count successful and failed objects.
+For `PASS`, each section must be `skipped` or report `0failed` in its count. The last form has
+no `notchecked=` field and means the command failed without producing a report.
+
+A `NOT-CHECKED` line names an entry the gate did not check. These lines do not cause failure.
+`notchecked` counts distinct `NOT-CHECKED` lines, including `NOT-CHECKED KEY` and
+`NOT-CHECKED INACTIVE`. Two lines that differ only by `R3TR` immediately after `NOT-CHECKED`
+count once.
 
 ## Create a transport request
 
@@ -2737,8 +2800,9 @@ print( |count: { lv_count }| ).
 - The connection policy `run` decides how: `plan` (the default) needs the two steps above;
   `direct` lets the CLI run without `--plan`. On the CLI, `off` refuses `run`, `aunit`, `atc`,
   `call`, all [background job commands](#background-jobs), `unlock` and `delete --remains`,
-  including simulations. See [MCP server: `mcp_run`](mcp.md#mcp_run) for the corresponding run
-  tools and their opt-in.
+  including simulations. It also refuses [`gate`](#check-a-transport-request) unless you pass
+  both `--no-atc` and `--no-aunit`. See [MCP server: `mcp_run`](mcp.md#mcp_run) for the run tools
+  and how to enable them.
 - `--timeout <seconds>` (default 600, at most 3600) bounds the run request over ADT HTTP. The
   connect timeout stays at 45 s. The RFC library has no call timeout and no cancel, so `--timeout`
   on RFC is `STOP: --timeout is not supported over RFC` and an RFC run waits until SAP answers,

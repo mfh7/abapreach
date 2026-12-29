@@ -8,10 +8,10 @@ only. The server accepts MCP protocol versions `2025-11-25`, `2025-06-18`, `2025
 Client gate status: a client gate is a compatibility test of the tools with a real AI client. The
 last client gate recorded here ran in 0.16.0, with Claude Code on the 0.16.0-rc.6 binary. It covered
 the DDIC and `TRAN` tools in `off`, `token` and `confirm` modes on macOS, and in `token` mode on
-native Windows x64 (see [Support by client](#support-by-client)). This page records no client gate
-for 0.16.1 to 0.18.4, so it claims no client result for the tools added since (`abap_inactive`,
-`abap_activate`, `abap_run`, `abap_aunit`, `abap_atc`, `abap_call`, `abap_job`, `abap_locks`,
-`abap_transport_log` and the 0.18.0 read tools).
+native Windows x64 (see [Support by client](#support-by-client)). This page records no client
+result for tools added since that test: `abap_inactive`, `abap_activate`, `abap_run`, `abap_aunit`,
+`abap_atc`, `abap_call`, `abap_job`, `abap_locks`, `abap_transport_log`, `abap_transport_check`
+and the 0.18.0 read tools.
 OpenCode, pi and Codex were not rerun for 0.16.0. Their behaviour is unchanged from the 0.14.0 gate
 and was not re-verified since.
 
@@ -52,8 +52,8 @@ The other keys of the file are omitted here. Add the server entries as described
 the CLI and needs RFC. Under `mcp_write: off`, a call to `abap_transport_log` is refused because it
 needs a temporary class. Under `off` the tool list shows `abap_read_source`, `abap_read_table`,
 `abap_inactive`, `abap_sql`, `abap_search`, `abap_where_used`, `abap_dumps`, `abap_dump`,
-`abap_ping`, `abap_locks` and `abap_transport_log` (plus `abap_run`, `abap_aunit`, `abap_atc`,
-`abap_call` and `abap_job` where [`mcp_run`](#mcp_run) allows them).
+`abap_ping`, `abap_locks`, `abap_transport_log` and `abap_transport_check` (plus `abap_run`,
+`abap_aunit`, `abap_atc`, `abap_call` and `abap_job` where [`mcp_run`](#mcp_run) allows them).
 
 - A `plan_token` is single-use and lives 15 minutes (`TOKEN_LIFETIME`). A token is also
   burned when its write is declined, times out or is cancelled.
@@ -130,7 +130,7 @@ five tools have a separate opt-in. With `mcp_write: off` you can still allow run
 
 | Key | Values | Default | Meaning |
 | :--- | :--- | :--- | :--- |
-| `run` | `off`, `plan`, `direct` | `plan` | `off` refuses `run`, `aunit`, `atc`, `call`, `job`, `unlock` and `delete --remains` on the CLI. It refuses all five run tools in MCP, whatever `mcp_run` says. In MCP, `direct` has the same effect as `plan`. |
+| `run` | `off`, `plan`, `direct` | `plan` | `off` refuses `run`, `aunit`, `atc`, `call`, `job`, `unlock` and `delete --remains` on the CLI. It also refuses `gate` unless you pass both `--no-atc` and `--no-aunit`. In MCP, `run: off` refuses all five run tools, whatever `mcp_run` says. In MCP, `direct` has the same effect as `plan`. |
 | `mcp_run` | `off`, `confirm` | `off` | `off` refuses calls to all five run tools on that connection. `confirm` permits them when `run` is not `off`, subject to the allow-list where applicable. `abap_run` that executes code, `abap_aunit`, `abap_atc`, `abap_call` that invokes the module and `abap_job` that submits a job all ask for confirmation. Simulations, `abap_call` describe and job reads do not ask. |
 | `mcp_run_allow` | list of `TYPE:NAME` | `[]` | The exact objects MCP may run, each as `CLAS:NAME`, `PROG:NAME`, `FUGR:NAME` or `FUNC:NAME` (case ignored, no patterns; a function module name has at most 30 characters). An entry covers one type: `CLAS:ZX` does not allow `PROG ZX`. A plain name without a type stops the configuration load with the form to write. `abap_run` and `abap_call` require the exact `TYPE:NAME` entry in `mcp_run_allow` for a named target. That entry allows a standard name just as it allows a custom name. `abap_job` requires the exact `PROG:NAME` for submit (including simulation), even for a standard report; job reads need no entry. `abap_aunit` and `abap_atc` need every object of the call on the list, including each object a `package` or `tr` resolves to, and accept only plain `Z` and `Y` names. A temporary runner class (the `runner_prefix` of the connection or `YCL_ABAPREACH_RUN_`) is never run, even when listed (a runner class is that prefix plus exactly eight characters of `0-9A-Z`; a class that only starts with the prefix is an ordinary class). A name is one exact object name: a blank, a pattern character (`*`, `%`, `?`, `+`) or a character outside `A-Z 0-9 _ /`, or a length over the type limit (class 30, report 40, function group 26, function module 30), stops the configuration load. A 0.19.1 or earlier binary stops at start on a configuration with a `FUNC:NAME` entry; 0.20.0 reads it. |
 | `mcp_run_snippet` | `off`, `on` | `off` | A snippet runs only with `on`; the allow-list does not replace it, because a snippet has no name. |
@@ -231,9 +231,17 @@ Read tools (always listed):
   Arguments: `conn`, `tr`. It is always listed, refused under `mcp_write: off`, and takes the
   single in-flight slot. It creates and removes a temporary class in `$TMP`, asks no question and
   needs no token. The result carries `output`, `exit`, `status` (null) and `notes`.
+- `abap_transport_check`: checks one transport request for object conflicts, table key conflicts
+  and inactive objects, as [`gate --no-atc --no-aunit`](getting-started.md#check-a-transport-request).
+  Arguments: `conn`, `tr`; there is no `backend` argument. The tool returns the report as text.
+  The structured result contains `passed` and adds `notes` when there are diagnostics. If the
+  report's last line starts with `GATE: FAIL`, the result is normal and `passed` is false.
+  A `STOP` or failed read is a tool error. The tool only reads, takes no in-flight slot and
+  works with `mcp_write: off`, `write: off` and `run: off`.
 
-Use the CLI for `versions`, `read --version`, `check`, `create TR`, `delete TR:`, `delete TEXT`,
-`doctor`, `unlock`, `status`, `fields`, `export`, `drift` and `gate`. These commands have no MCP tool.
+Use the CLI for the ATC and ABAP Unit runs in `gate` and for `versions`, `read --version`, `check`,
+`create TR`, `delete TR:`, `delete TEXT`, `doctor`, `unlock`, `status`, `fields`, `export` and
+`drift`. MCP has no tool for these operations.
 
 Write tools (listed according to `mcp_write` and `write`; see [`write`](#write)):
 

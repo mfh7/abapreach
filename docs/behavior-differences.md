@@ -363,6 +363,17 @@ object is missing. The MCP tool settles its backend before asking for confirmati
 switch afterwards.
 Matrix: not exercised.
 
+### 23. `gate` against the reference `rfc-gate` (0.20.0)
+
+- `transport=incomplete` fails the gate. The reference reports only `ok` or `fail` for transport.
+- The last line of the report adds `notchecked=`, the count of distinct `NOT-CHECKED` lines.
+- A run section with no objects reports `skipped` instead of `0ok/0failed`.
+- The key check includes whole-table entries (`R3TR TABU` without keys) from the request being
+  checked. The reference includes whole-table entries only from the other side of the comparison.
+- A technical error exits 1; the reference exits 3.
+
+Matrix: not exercised.
+
 ## `create PROG` grammar (0.15.0)
 
 The 0.15.0 grammar covers the create and delete cases of the reference test suite
