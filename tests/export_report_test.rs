@@ -1,8 +1,9 @@
-//! `export::report` without a transport and `dumps::utc_timestamp`: the printed lines of an
+//! `export_report::report` without a transport and `dumps::utc_timestamp`: the printed lines of an
 //! export, the message class warning and the UTC export time.
 
 use abapreach::operation::dumps::utc_timestamp;
-use abapreach::operation::export::{Exported, report};
+use abapreach::operation::export::Exported;
+use abapreach::operation::export_report::report;
 use abapreach::operation::manifest::{Entry, Manifest};
 use std::collections::BTreeMap;
 use std::path::PathBuf;

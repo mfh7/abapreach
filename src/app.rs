@@ -40,6 +40,7 @@ use crate::operation::doctor::Doctor;
 use crate::operation::drift;
 use crate::operation::dumps::{self, DumpQuery, ListOptions, ListQuery};
 use crate::operation::export::{self, CollectError, ExportError, MasterLogon};
+use crate::operation::export_report;
 use crate::operation::fields::{self, FieldsError};
 use crate::operation::gate;
 use crate::operation::inactive;
@@ -2212,7 +2213,7 @@ fn execute(
                             connection,
                             pinned,
                             |exported| {
-                                let report = export::report(&exported);
+                                let report = export_report::report(&exported);
 
                                 Attempt {
                                     outcome: Outcome {
@@ -2253,7 +2254,7 @@ fn execute(
                     let note = end_session(&mut session);
                     let attempt = match read {
                         Ok(exported) => {
-                            let report = export::report(&exported);
+                            let report = export_report::report(&exported);
 
                             Attempt {
                                 outcome: Outcome {
