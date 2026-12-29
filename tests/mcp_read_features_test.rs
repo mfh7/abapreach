@@ -2101,3 +2101,201 @@ fn an_unknown_connection_id_is_refused_without_quoting_it() {
 
     assert_eq!(rig.opened(), 0);
 }
+
+// ---- abap_transport_check ------------------------------------------------------------------------
+
+const GATE_TR: &str = "DEVK900001";
+const GATE_E070: &str = "TRKORR STRKORR TRFUNCTION TRSTATUS AS4USER AS4DATE";
+const GATE_E07T: &str = "LANGU AS4TEXT";
+const GATE_E071: &str = "TRKORR PGMID OBJECT OBJ_NAME";
+const GATE_K6: &str = "TRKORR OBJECT OBJNAME MASTERTYPE MASTERNAME TABKEY";
+const GATE_L5: &str = "TRKORR OBJECT OBJNAME MASTERTYPE MASTERNAME";
+const GATE_O6: &str = "TRKORR OBJNAME TABKEY AS4USER TRSTATUS STRKORR";
+const GATE_O5: &str = "TRKORR OBJ_NAME AS4USER TRSTATUS STRKORR";
+const GATE_G5: &str = "TRKORR OBJNAME AS4USER TRSTATUS STRKORR";
+
+fn gate_dd02l(table: &str) -> Reply {
+    ok(preview(&[
+        ("TABNAME", &[Some(table)]),
+        ("TABCLASS", &[Some("TRANSP")]),
+        ("VIEWCLASS", &[None]),
+    ]))
+}
+
+fn gate_sheet(columns: &str, data: &[&str]) -> Reply {
+    let names: Vec<&str> = columns.split(' ').collect();
+    let rows: Vec<Vec<&str>> = data.iter().map(|row| row.split('|').collect()).collect();
+    let cells: Vec<(&str, Vec<Option<&str>>)> = names
+        .iter()
+        .enumerate()
+        .map(|(at, name)| {
+            let values: Vec<Option<&str>> = rows.iter().map(|row| Some(row[at])).collect();
+            (*name, values)
+        })
+        .collect();
+
+    ok(preview(
+        &cells
+            .iter()
+            .map(|(name, values)| (*name, values.as_slice()))
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn gate_query(table: &str, columns: &str, data: &[&str]) -> Vec<Reply> {
+    vec![gate_dd02l(table), gate_sheet(columns, data)]
+}
+
+fn gate_key_join(table: &str, columns: &str, data: &[&str]) -> Vec<Reply> {
+    vec![
+        gate_dd02l(table),
+        gate_dd02l("E070"),
+        gate_sheet(columns, data),
+    ]
+}
+
+fn gate_request_rows(entries: &[&str], description: &str) -> Vec<Reply> {
+    let text = format!("E|{description}");
+    let mut replies = Vec::new();
+
+    replies.extend(gate_query(
+        "E070",
+        GATE_E070,
+        &["DEVK900001||K|D|USER|20240115"],
+    ));
+    replies.extend(gate_query("E07T", GATE_E07T, &[text.as_str()]));
+    replies.extend(gate_query("E071", GATE_E071, entries));
+
+    replies
+}
+
+fn gate_passing_replies(description: &str) -> Vec<Reply> {
+    let mut replies = gate_request_rows(&[], description);
+
+    replies.extend(gate_query("E071K", GATE_K6, &[]));
+    replies.extend(gate_query("E071", "TRKORR OBJ_NAME", &[]));
+    replies.extend(gate_query("E071K_STR", GATE_L5, &[]));
+
+    replies
+}
+
+fn gate_failing_replies() -> Vec<Reply> {
+    let mut replies = gate_request_rows(&[], "Request text");
+
+    replies.extend(gate_query(
+        "E071K",
+        GATE_K6,
+        &["DEVK900001|TABU|ZTABLE|TABU|ZTABLE|K1"],
+    ));
+    replies.extend(gate_query("E071", "TRKORR OBJ_NAME", &[]));
+    replies.extend(gate_query("E071K_STR", GATE_L5, &[]));
+    replies.extend(gate_key_join(
+        "E071K",
+        GATE_O6,
+        &["DEVK900010|ZTABLE|K1|OTHER|D|"],
+    ));
+    replies.extend(gate_key_join("E071", GATE_O5, &[]));
+    replies.extend(gate_key_join("E071K_STR", GATE_G5, &[]));
+
+    replies
+}
+
+/// The gate renews its HTTP session after 16 previews.
+fn gate_sessions(rig: &mut Rig, replies: Vec<Reply>) {
+    let mut replies = replies.into_iter();
+
+    loop {
+        let chunk: Vec<Reply> = replies.by_ref().take(16).collect();
+
+        if chunk.is_empty() {
+            break;
+        }
+
+        rig.session(chunk);
+    }
+}
+
+#[test]
+fn abap_transport_check_returns_a_failing_report_as_a_normal_result_with_passed_false() {
+    let mut rig = rig();
+
+    gate_sessions(&mut rig, gate_failing_replies());
+    let failing = rig.call(
+        "abap_transport_check",
+        json!({"conn": "DEV_100", "tr": GATE_TR}),
+    );
+
+    assert!(!failing.is_error, "{}", failing.text);
+    assert_eq!(failing.structured["passed"], false);
+    assert_eq!(
+        failing.text,
+        "== TRANSPORT ==\n\
+         TRANSPORT DEVK900001 K status=D owner=USER date=20240115 Request text\n\
+         CONFLICT-KEY TABU ZTABLE key=K1 in=DEVK900010 request=DEVK900010 owner=OTHER status=D\n\
+         SUMMARY: 0 objects, 0 conflicts, 1 key conflicts, 0 inactive\n\
+         GATE: FAIL transport=fail atc=skipped aunit=skipped notchecked=0"
+    );
+
+    gate_sessions(&mut rig, gate_passing_replies("Request text"));
+    let passing = rig.call(
+        "abap_transport_check",
+        json!({"conn": "DEV_100", "tr": GATE_TR}),
+    );
+
+    assert!(!passing.is_error, "{}", passing.text);
+    assert_eq!(passing.structured["passed"], true);
+    assert_eq!(
+        passing.text,
+        "== TRANSPORT ==\n\
+         TRANSPORT DEVK900001 K status=D owner=USER date=20240115 Request text\n\
+         SUMMARY: 0 objects, 0 conflicts, 0 key conflicts, 0 inactive\n\
+         GATE: PASS transport=ok atc=skipped aunit=skipped notchecked=0"
+    );
+    assert!(!passing.text.contains("backend:"), "{}", passing.text);
+
+    gate_sessions(&mut rig, gate_passing_replies(PASSWORD));
+    let secret = rig.call(
+        "abap_transport_check",
+        json!({"conn": "DEV_100", "tr": GATE_TR}),
+    );
+
+    assert!(secret.is_error);
+    assert_eq!(secret.text, SECRET_REJECTED);
+}
+
+#[test]
+fn abap_transport_check_is_a_tool_error_for_a_stop_and_for_a_failed_read() {
+    let mut unknown_rig = rig();
+
+    unknown_rig.session(gate_query("E070", GATE_E070, &[]));
+    let unknown = unknown_rig.call(
+        "abap_transport_check",
+        json!({"conn": "DEV_100", "tr": "DEVK900003"}),
+    );
+
+    assert!(unknown.is_error, "{}", unknown.text);
+    assert!(
+        unknown
+            .text
+            .contains("transport request DEVK900003 does not exist"),
+        "{}",
+        unknown.text
+    );
+
+    let mut refused_rig = rig();
+
+    refused_rig
+        .fake
+        .adt
+        .push_back(Err(TransportError::Authorization(
+            "logon refused".to_owned(),
+        )));
+
+    let refused = refused_rig.call(
+        "abap_transport_check",
+        json!({"conn": "DEV_100", "tr": GATE_TR}),
+    );
+
+    assert!(refused.is_error, "{}", refused.text);
+    assert!(refused.text.contains("logon refused"), "{}", refused.text);
+}

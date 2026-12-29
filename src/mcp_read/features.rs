@@ -1,5 +1,5 @@
 //! The MCP read tools of the 0.18.0 commands: `abap_sql`, `abap_search`, `abap_where_used`,
-//! `abap_dumps` and `abap_dump`, and `abap_ping`. Each one runs the operation of its CLI command, so every check
+//! `abap_dumps` and `abap_dump`, and `abap_ping`, plus `abap_transport_check`. Each one runs the operation of its CLI command, so every check
 //! (the grammar, `read_table_denied`, the dump owner rule, the admission of the transport) is the
 //! one of the CLI and nothing is decided here. The text is what the CLI prints; the structured
 //! result carries its fields. `abap_ping` prints the instance name in clear, like `ping`.
@@ -10,7 +10,9 @@ use super::{
     ReadTools, SECRET_REJECTED, add_notes, boolean, count, diagnostic, holds_secret, optional,
     preview_rows, required, table_result,
 };
-use crate::app::{Exit, run_dump, run_dumps, run_ping, run_search, run_sql, run_where_used};
+use crate::app::{
+    Exit, run_dump, run_dumps, run_gate, run_ping, run_search, run_sql, run_where_used,
+};
 use crate::config::Connection;
 use crate::mcp::ToolResult;
 use crate::operation::dumps::{self, Dump, DumpQuery, DumpRow, ListOptions, ListQuery};
@@ -107,6 +109,44 @@ impl ReadTools<'_> {
         let exit = run_ping(&connection, None, &mut *self.factories, &mut found);
 
         Ok(typed_result(&connection, exit, found, ping_view))
+    }
+
+    pub(super) fn transport_check(
+        &mut self,
+        arguments: &Map<String, Value>,
+    ) -> Result<ToolResult, String> {
+        let tr = required(arguments, "tr")?;
+        let connection = self.connection(arguments)?;
+        let exit = run_gate(
+            &connection,
+            tr,
+            true,
+            true,
+            None,
+            None,
+            &mut *self.factories,
+        );
+        let notes = diagnostic(&connection, &exit.stderr);
+
+        if !exit.stdout.starts_with("== TRANSPORT ==") {
+            return Ok(ToolResult::error(notes));
+        }
+
+        if holds_secret(&connection, &exit.stdout) {
+            return Ok(ToolResult::error(SECRET_REJECTED.to_owned()));
+        }
+
+        let passed = exit.code == 0;
+        let mut text = exit.stdout;
+        let mut structured = json!({"passed": passed});
+
+        add_notes(&mut text, &mut structured, &notes);
+
+        Ok(ToolResult {
+            text,
+            structured,
+            is_error: false,
+        })
     }
 }
 

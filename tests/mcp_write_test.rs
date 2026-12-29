@@ -454,7 +454,7 @@ fn write_tools_are_listed_with_the_connections_that_may_write() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
 
-    assert_eq!(names.len(), 19);
+    assert_eq!(names.len(), 20);
 
     for tool in &tools {
         let description = tool["description"].as_str().unwrap();
@@ -519,7 +519,7 @@ fn the_tool_list_offers_no_executing_tool_without_a_writable_connection() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
 
-    assert_eq!(names.len(), 11 + 4);
+    assert_eq!(names.len(), 12 + 4);
     for tool in simulate {
         assert!(names.contains(&tool), "{tool}");
     }
@@ -550,7 +550,7 @@ fn the_tool_list_offers_no_executing_tool_without_a_writable_connection() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
 
-    assert_eq!(names.len(), 19);
+    assert_eq!(names.len(), 20);
     for tool in WRITE_TOOLS {
         let listed = tools
             .iter()
@@ -570,7 +570,7 @@ fn an_all_off_configuration_lists_reads_only_and_a_write_tool_is_unknown() {
     let writable = rig.config().mcp_writable();
 
     assert!(writable.is_empty());
-    assert_eq!(tool_list_for(&writable).len(), 11);
+    assert_eq!(tool_list_for(&writable).len(), 12);
 
     let mut server = Server::new(
         McpTools::new(

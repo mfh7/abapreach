@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 /// The tools that only read, by name: the hints are checked against this list, not against the
 /// list the server derives its own behavior from.
-const READ_ONLY_TOOLS: [&str; 9] = [
+const READ_ONLY_TOOLS: [&str; 10] = [
     "abap_read_table",
     "abap_inactive",
     "abap_sql",
@@ -19,6 +19,7 @@ const READ_ONLY_TOOLS: [&str; 9] = [
     "abap_dump",
     "abap_ping",
     "abap_locks",
+    "abap_transport_check",
 ];
 /// The tools that write, by name. `abap_read_source` and `abap_transport_log` are neither: each
 /// can create a temporary class.
@@ -352,7 +353,7 @@ fn tools(write_offered: bool) -> Vec<Value> {
 }
 
 #[test]
-fn tools_list_offers_the_eleven_read_tools_when_no_server_allows_writes() {
+fn tools_list_offers_the_twelve_read_tools_when_no_server_allows_writes() {
     let names = tools(false)
         .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
@@ -372,12 +373,13 @@ fn tools_list_offers_the_eleven_read_tools_when_no_server_allows_writes() {
             "abap_ping",
             "abap_locks",
             "abap_transport_log",
+            "abap_transport_check",
         ]
     );
 }
 
 #[test]
-fn tools_list_offers_all_nineteen_contract_tools_when_a_server_allows_writes() {
+fn tools_list_offers_all_twenty_contract_tools_when_a_server_allows_writes() {
     let names = tools(true)
         .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
@@ -403,6 +405,7 @@ fn tools_list_offers_all_nineteen_contract_tools_when_a_server_allows_writes() {
             "abap_search",
             "abap_simulate",
             "abap_sql",
+            "abap_transport_check",
             "abap_transport_log",
             "abap_where_used",
         ]

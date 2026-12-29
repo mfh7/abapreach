@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 /// The tools that only read, by name: the hints are checked against this list, not against the
 /// list the server derives its own behavior from.
-const READ_ONLY_TOOLS: [&str; 9] = [
+const READ_ONLY_TOOLS: [&str; 10] = [
     "abap_read_table",
     "abap_inactive",
     "abap_sql",
@@ -44,6 +44,7 @@ const READ_ONLY_TOOLS: [&str; 9] = [
     "abap_dump",
     "abap_ping",
     "abap_locks",
+    "abap_transport_check",
 ];
 /// The tools that write, by name. `abap_read_source` and `abap_transport_log` are neither: each
 /// can create a temporary class.
@@ -2182,6 +2183,7 @@ fn the_tools_name_no_new_write_tool() {
             "abap_ping",
             "abap_locks",
             "abap_transport_log",
+            "abap_transport_check",
             "abap_simulate",
             "abap_deploy",
             "abap_create_simulate",

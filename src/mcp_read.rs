@@ -617,6 +617,7 @@ impl ToolHandler for ReadTools<'_> {
             "abap_dump" => self.dump(arguments),
             "abap_ping" => self.ping(arguments),
             "abap_locks" => self.locks(arguments),
+            "abap_transport_check" => self.transport_check(arguments),
             _ => {
                 return ToolResult::error(format!(
                     "ERROR: {name} is not available in this build yet"
