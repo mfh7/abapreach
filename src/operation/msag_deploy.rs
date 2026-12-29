@@ -152,7 +152,7 @@ fn run_deploy(
         return exit_with(&head, report, BEFORE, INTERRUPT_EXIT_CODE);
     }
     if pass.note.is_some() {
-        return exit_with(&head, report, no_stateful_session(conn), 2);
+        return exit_with(&head, report, no_stateful_session(conn, origin), 2);
     }
     let mut b = match open_language_session(pass.backend, &pass.master, conn, factories) {
         Ok(b) => b,
@@ -246,7 +246,7 @@ fn run_deploy(
                     }
                 };
                 if b.stateful_supported() == Some(false) {
-                    let mut end = stop(no_stateful_session(conn).to_owned(), 2);
+                    let mut end = stop(no_stateful_session(conn, origin).to_owned(), 2);
                     append_note(&mut end.stderr, close_note);
 
                     return Err(end);
@@ -548,9 +548,12 @@ fn run_deploy(
     append_note(&mut end.stderr, end_session(&mut *b));
     exit_with(&head, report, &end.stderr, end.code)
 }
-fn no_stateful_session(conn: &Connection) -> &'static str {
+fn no_stateful_session(conn: &Connection, origin: Origin) -> &'static str {
     if conn.rfc.is_some() {
-        "STOP: ADT HTTP keeps no stateful session; deploy needs --backend rfc"
+        match origin {
+            Origin::Cli => "STOP: ADT HTTP keeps no stateful session; deploy needs --backend rfc",
+            Origin::Mcp => "STOP: ADT HTTP keeps no stateful session; simulate again",
+        }
     } else {
         "STOP: ADT HTTP keeps no stateful session; deploy needs an RFC connection, none is configured"
     }
@@ -1320,8 +1323,11 @@ fn read_class(transport: &mut dyn SadtTransport, name: &str) -> Result<MessageCl
     }
     Err(bad(format!("adtcore:name {:?} is not {name}", class.name)))
 }
-#[rustfmt::skip]
-pub(crate) fn lock(transport: &mut dyn SadtTransport, uri: &str, name: &str) -> Result<LockInfo, End> {
+pub(crate) fn lock(
+    transport: &mut dyn SadtTransport,
+    uri: &str,
+    name: &str,
+) -> Result<LockInfo, End> {
     let mut request = Request::post(format!("{uri}?_action=LOCK&accessMode=MODIFY"), Vec::new());
     request
         .headers
@@ -1355,8 +1361,11 @@ pub(crate) fn lock(transport: &mut dyn SadtTransport, uri: &str, name: &str) -> 
         )
     })
 }
-#[rustfmt::skip]
-pub(crate) fn unlock(transport: &mut dyn SadtTransport, uri: &str, handle: &str) -> Result<(), String> {
+pub(crate) fn unlock(
+    transport: &mut dyn SadtTransport,
+    uri: &str,
+    handle: &str,
+) -> Result<(), String> {
     let path = format!(
         "{uri}?_action=UNLOCK&lockHandle={}",
         encode_lock_handle(handle)

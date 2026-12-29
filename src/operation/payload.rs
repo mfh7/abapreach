@@ -481,11 +481,7 @@ pub fn encode_msag(request: &MsagRequest<'_>) -> Result<Vec<String>, String> {
             ));
         }
 
-        if message
-            .text
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        {
+        if message.text.chars().any(refused_text_character) {
             return Err(format!(
                 "message {} text holds a control character or line break",
                 message.number
@@ -499,6 +495,11 @@ pub fn encode_msag(request: &MsagRequest<'_>) -> Result<Vec<String>, String> {
     document.push('\n');
 
     Ok(wrap(&base64(document.as_bytes())))
+}
+
+/// A control character or a Unicode line separator: neither may reach the runner payload.
+pub(crate) fn refused_text_character(character: char) -> bool {
+    character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
 }
 
 /// `NAME=VALUE` of one parameter: the name is a selection-screen name, the value fits

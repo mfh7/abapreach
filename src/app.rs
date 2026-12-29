@@ -3050,6 +3050,10 @@ fn execute(
             // one, so it arrives here and not in the runner branch below. Every object argument
             // is refused before the transport opens.
             if matches!(kind, TypeArg::Standard(CreateKind::Tr)) {
+                if let Some(message) = option_misuse(None, options, registry) {
+                    return stop(message);
+                }
+
                 if name.is_some() {
                     return stop("a name does not apply to TR: SAP numbers the request");
                 }
@@ -3092,6 +3096,10 @@ fn execute(
             let kind = match kind {
                 TypeArg::Standard(kind) => kind,
                 TypeArg::Runner(kind) => {
+                    if let Some(message) = option_misuse(None, options, registry) {
+                        return stop(message);
+                    }
+
                     let options = CreateOptions {
                         text: text.as_deref(),
                         package: package.as_deref(),

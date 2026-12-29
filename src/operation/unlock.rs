@@ -41,11 +41,18 @@ pub struct UnlockResult {
     pub exit_code: i32,
     pub warning: &'static str,
 }
-#[rustfmt::skip]
 fn row_fields(row: &OwnLock) -> [(&'static str, &str); 10] {
     [
-        ("GNAME", &row.gname), ("GARG", &row.garg), ("GMODE", &row.gmode), ("GUSR", &row.gusr), ("GUSRVB", &row.gusrvb),
-        ("GOBJ", &row.gobj), ("GCLIENT", &row.gclient), ("GUNAME", &row.guname), ("GTDATE", &row.gtdate), ("GTTIME", &row.gttime),
+        ("GNAME", &row.gname),
+        ("GARG", &row.garg),
+        ("GMODE", &row.gmode),
+        ("GUSR", &row.gusr),
+        ("GUSRVB", &row.gusrvb),
+        ("GOBJ", &row.gobj),
+        ("GCLIENT", &row.gclient),
+        ("GUNAME", &row.guname),
+        ("GTDATE", &row.gtdate),
+        ("GTTIME", &row.gttime),
     ]
 }
 fn literal_ok(field: &str, value: &str) -> bool {
@@ -60,10 +67,17 @@ fn row_refusal(row: &OwnLock) -> Option<String> {
     let name = format!("row {} {}", printable(&row.gname), printable(&row.garg));
     Some(format!("{name}: {field} is not a safe literal"))
 }
-#[rustfmt::skip]
 fn row_line(row: &OwnLock) -> String {
-    let (date, time) = (date_text(&printable(&row.gtdate)), time_text(&printable(&row.gttime)));
-    format!("{} {} mode {} since {date} {time}", printable(&row.gname), printable(&row.garg), printable(&row.gmode))
+    let (date, time) = (
+        date_text(&printable(&row.gtdate)),
+        time_text(&printable(&row.gttime)),
+    );
+    format!(
+        "{} {} mode {} since {date} {time}",
+        printable(&row.gname),
+        printable(&row.garg),
+        printable(&row.gmode)
+    )
 }
 pub(crate) fn check_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {

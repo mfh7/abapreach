@@ -1792,6 +1792,11 @@ fn simulate_msag_refuses_a_runner_text_the_payload_refuses() {
             "{text:?}: {}",
             exit.stdout
         );
+        assert!(
+            !exit.stdout.contains("live hash"),
+            "{text:?}: {}",
+            exit.stdout
+        );
         assert!(exit.stderr.is_empty(), "{text:?}: {}", exit.stderr);
     }
 }
@@ -3245,6 +3250,54 @@ fn msag_deploy_over_stateless_http_stops_before_the_lock_when_pinned_or_without_
         assert!(rig.fake.log.rfc.borrow().is_empty());
         assert!(!has(&logged(&rig), "_action=LOCK"));
     }
+}
+#[test]
+fn abap_deploy_msag_over_a_session_turned_stateless_says_to_simulate_again() {
+    let stop = "STOP: ADT HTTP keeps no stateful session; simulate again";
+    let note = "NOTE: ADT HTTP keeps no stateful session; simulate again";
+
+    let live = class_with_package("Old");
+    let file = msag_xml("ZMSG", "EN", &[("001", "New")]);
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": file,
+    });
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    simulate_replies(&mut rig, &live);
+    rig.adt(ok(&live));
+    let mut replies = vec![ok(&live)];
+    replies.extend(lookup_ok_for_one());
+    rig.adt_replies_stateful(replies, Some(false));
+    let (simulated, deployed) = rig.simulate_then_deploy(arguments, |_| {});
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert!(deployed.is_error, "{}", deployed.text);
+    assert!(deployed.text.contains(stop), "{}", deployed.text);
+    assert_eq!(deployed.structured["exit"], 2, "{}", deployed.text);
+    assert!(!deployed.text.contains("--backend"), "{}", deployed.text);
+    assert!(!has(&logged(&rig), "_action=LOCK"));
+    assert!(!logged(&rig).iter().any(|call| call.method == "PUT"));
+
+    let live = class_with_package("Old");
+    let file = msag_xml("ZMSG", "EN", &[]);
+    let arguments = json!({
+        "conn": "DEV_100", "type": "MSAG", "name": "ZMSG", "source": file,
+    });
+    let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
+    rig.adt(ok(&live));
+    let mut simulated_replies = vec![ok(&live)];
+    simulated_replies.extend(deleted_lookup(&[]));
+    rig.adt_replies(simulated_replies);
+    rig.adt(ok(&live));
+    let mut replies = vec![ok(&live)];
+    replies.extend(deleted_other_id_lookup());
+    rig.adt_replies_stateful(replies, Some(false));
+    let (simulated, deployed) = rig.simulate_then_deploy(arguments, |_| {});
+    assert!(!simulated.is_error, "{}", simulated.text);
+    assert!(deployed.is_error, "{}", deployed.text);
+    assert!(deployed.text.contains(note), "{}", deployed.text);
+    assert_eq!(deployed.structured["exit"], 1, "{}", deployed.text);
+    assert!(!deployed.text.contains("--backend"), "{}", deployed.text);
+    assert!(!has(&logged(&rig), "_action=LOCK"));
+    assert!(!logged(&rig).iter().any(|call| call.method == "PUT"));
 }
 #[test]
 fn msag_deploy_unlocks_when_the_class_changed_under_the_lock() {

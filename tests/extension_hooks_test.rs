@@ -826,6 +826,38 @@ fn an_option_of_the_type_given_with_a_standard_type_is_refused_before_any_connec
 }
 
 #[test]
+fn create_tr_refuses_an_extension_option_before_any_connection() {
+    let (registry, state) = registry();
+    let (message, fake) = stops(
+        &["create", "TR", "--text", "t", "--note", "n"],
+        "dev_100",
+        &registry,
+    );
+
+    assert_eq!(message, "STOP: --note only applies to XTEST");
+    assert_eq!(fake.opens(), (0, 0, 0, 0));
+    assert!(state.borrow().preflights.is_empty());
+}
+
+#[test]
+fn create_of_a_runner_type_refuses_an_extension_option_before_any_connection() {
+    let (registry, state) = registry();
+    let cases: [&[&str]; 3] = [
+        &["create", "TABL", "ZTAB", "--note", "n"],
+        &["create", "TRAN", "ZTRAN", "--text", "t", "--note", "n"],
+        &["create", "TEXT", "ZTEXT", "--note", "n"],
+    ];
+
+    for args in cases {
+        let (message, fake) = stops(args, "dev_100", &registry);
+
+        assert_eq!(message, "STOP: --note only applies to XTEST", "{args:?}");
+        assert_eq!(fake.opens(), (0, 0, 0, 0), "{args:?}");
+    }
+    assert!(state.borrow().preflights.is_empty());
+}
+
+#[test]
 fn an_owner_of_a_text_row_stops_the_batch_before_the_extension_dispatches() {
     let (registry, state) = registry();
     let directory = tempfile::tempdir().unwrap();
@@ -2114,6 +2146,34 @@ fn abap_create_msag_refuses_an_extension_option_before_any_connection() {
     assert_eq!(result.text, "STOP: --note only applies to XTEST");
     assert_eq!(rig.fake.opens(), (0, 0, 0, 0));
 }
+#[test]
+fn abap_create_of_a_runner_type_refuses_an_extension_option_before_any_connection() {
+    let cases = [
+        json!({"type": "TABL", "name": "ZTAB", "source": "<x/>", "note": "n1"}),
+        json!({
+            "type": "TRAN", "name": "ZTRAN", "prog": "ZREPORT", "text": "t", "note": "n1",
+        }),
+        json!({"type": "TEXT", "name": "ZTEXT", "source": "<x/>", "note": "n1"}),
+    ];
+
+    for arguments in cases {
+        for tool in ["abap_create_simulate", "abap_create"] {
+            let mut rig = rig();
+            let mut arguments = arguments.clone();
+            arguments["conn"] = json!("DEV_100");
+
+            if tool == "abap_create" {
+                arguments["plan_token"] = json!("tok");
+            }
+            let result = rig.call(tool, arguments);
+
+            assert!(result.is_error, "{tool}: {}", result.text);
+            assert_eq!(result.text, "STOP: --note only applies to XTEST", "{tool}");
+            assert_eq!(rig.fake.opens(), (0, 0, 0, 0), "{tool}");
+        }
+    }
+}
+
 #[test]
 fn the_unknown_type_texts_of_the_tools_list_the_extension_type() {
     let mut rig = rig();

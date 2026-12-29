@@ -11,10 +11,11 @@ use super::{
     DdicPreview, Deadline, McpTools, Operation, Settled, Ticket, WithCancel, WriteGate, ask, bind,
     parse, refuse_write_off,
 };
-use crate::app::{Exit, run_transport_log};
+use crate::app::{Exit, option_misuse, run_transport_log};
 use crate::cli::{CREATE_RUNNER_KINDS, DeleteKind, DeleteTarget, Owner, READ_RUNNER_KINDS, Subc};
 use crate::config::Connection;
 use crate::domain::{Origin, Status};
+use crate::extension::Registry;
 use crate::hash::source_hash;
 use crate::mcp::{Session, ToolResult};
 use crate::mcp_read::{SECRET_REJECTED, holds_secret, optional, required};
@@ -557,6 +558,15 @@ impl<G: WriteGate> McpTools<'_, G> {
         session: &mut dyn Session,
         mut deadline: Deadline,
     ) -> Result<ToolResult, String> {
+        let options = self.create_options(arguments)?;
+        let registry = self.registry;
+        let empty = Registry::new();
+        let registry = registry.unwrap_or(&empty);
+
+        if let Some(message) = option_misuse(None, &options, registry) {
+            return Err(message.to_owned());
+        }
+
         let name = required(arguments, "name")?;
         let text = optional(arguments, "text")?;
         let package = optional(arguments, "package")?;

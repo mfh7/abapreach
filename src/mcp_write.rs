@@ -474,6 +474,23 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             .collect()
     }
 
+    /// The extension options a create call gives; the type rules decide their misuse.
+    fn create_options(&self, arguments: &Map<String, Value>) -> Result<ExtensionOptions, String> {
+        let extension_kinds = self.extension_kinds(Verbs::CREATE);
+        let mut options = ExtensionOptions::new();
+
+        for option in extension_kinds
+            .iter()
+            .flat_map(|kind| kind.spec().create_options)
+        {
+            if let Some(value) = optional(arguments, option.id)? {
+                options.insert(option.id, value.to_owned());
+            }
+        }
+
+        Ok(options)
+    }
+
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
 
@@ -951,17 +968,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
         let registry = self.registry;
         let empty = Registry::new();
         let registry = registry.unwrap_or(&empty);
-        let extension_kinds = self.extension_kinds(Verbs::CREATE);
-        let mut options = ExtensionOptions::new();
-
-        for option in extension_kinds
-            .iter()
-            .flat_map(|kind| kind.spec().create_options)
-        {
-            if let Some(value) = optional(arguments, option.id)? {
-                options.insert(option.id, value.to_owned());
-            }
-        }
+        let options = self.create_options(arguments)?;
 
         if let Some(message) = option_misuse(None, &options, registry) {
             return Err(message.to_owned());
@@ -1099,16 +1106,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
             return Err("prog only applies to TRAN".to_owned());
         }
 
-        let mut options = ExtensionOptions::new();
-
-        for option in extension_kinds
-            .iter()
-            .flat_map(|kind| kind.spec().create_options)
-        {
-            if let Some(value) = optional(arguments, option.id)? {
-                options.insert(option.id, value.to_owned());
-            }
-        }
+        let options = self.create_options(arguments)?;
 
         // The MCP create has no FILE: it creates the object and writes no source. The local rules
         // are the ones of the CLI, in the same order.

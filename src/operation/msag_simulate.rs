@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 
 pub(crate) const NOTE_RFC_SWITCH: &str = "NOTE: ADT HTTP keeps no stateful session; using RFC SADT";
 const NOTE_NEEDS_RFC: &str = "NOTE: ADT HTTP keeps no stateful session; deploy needs --backend rfc";
+const NOTE_SIMULATE_AGAIN: &str = "NOTE: ADT HTTP keeps no stateful session; simulate again";
 const NOTE_NO_RFC: &str =
     "NOTE: ADT HTTP keeps no stateful session; deploy needs an RFC connection, none is configured";
 const PAYLOAD_REFUSED: &str =
@@ -263,7 +264,10 @@ pub(crate) fn check_session(
             return Checked::RerunOverRfc;
         }
         Some(if connection.rfc.is_some() {
-            NOTE_NEEDS_RFC.to_owned()
+            match origin {
+                Origin::Cli => NOTE_NEEDS_RFC.to_owned(),
+                Origin::Mcp => NOTE_SIMULATE_AGAIN.to_owned(),
+            }
         } else {
             NOTE_NO_RFC.to_owned()
         })
@@ -326,7 +330,7 @@ pub(crate) fn runner_numbers(findings: &Findings) -> BTreeSet<String> {
 
 /// The characters the plan admits and the runner payload refuses: `payload.rs` is the source.
 fn payload_refused(character: char) -> bool {
-    character == '\t' || matches!(character, '\u{007f}'..='\u{009f}' | '\u{2028}' | '\u{2029}')
+    crate::operation::payload::refused_text_character(character)
 }
 
 fn payload_refused_lines(plan: &Plan, findings: &Findings) -> Vec<String> {
