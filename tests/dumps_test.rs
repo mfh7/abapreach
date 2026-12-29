@@ -218,7 +218,7 @@ fn policies() -> Policies {
 }
 
 fn list(options: ListOptions<'_>) -> Result<ListQuery, String> {
-    ListQuery::new(&options, "farhan", TODAY, &policies())
+    ListQuery::new(&options, "devuser", TODAY, &policies())
 }
 
 fn options<'a>() -> ListOptions<'a> {
@@ -383,14 +383,14 @@ fn snap_on_the_deny_list_is_refused_before_any_connection() {
 
     denied.read_table_denied.push("SNAP".to_owned());
 
-    let message = ListQuery::new(&options(), "farhan", TODAY, &denied).unwrap_err();
+    let message = ListQuery::new(&options(), "devuser", TODAY, &denied).unwrap_err();
 
     assert!(message.contains("read_table_denied"), "{message}");
     assert!(
         DumpQuery::new(
-            "20261103/053726/apphost/FARHAN/21",
+            "20261103/053726/apphost/DEVUSER/21",
             false,
-            "farhan",
+            "devuser",
             &denied
         )
         .is_err()
@@ -401,25 +401,25 @@ fn snap_on_the_deny_list_is_refused_before_any_connection() {
 fn the_dump_of_another_user_needs_all() {
     let id = "20261103/053726/apphost/TESTUSER/21";
     let own = DumpQuery::new(
-        "20261103/053726/apphost/FARHAN/21",
+        "20261103/053726/apphost/DEVUSER/21",
         false,
-        "farhan",
+        "devuser",
         &policies(),
     );
-    let other = DumpQuery::new(id, false, "farhan", &policies()).unwrap_err();
+    let other = DumpQuery::new(id, false, "devuser", &policies()).unwrap_err();
 
     assert!(own.is_ok());
     assert!(
         other.contains("TESTUSER") && other.contains("--all"),
         "{other}"
     );
-    assert!(DumpQuery::new(id, true, "farhan", &policies()).is_ok());
-    assert!(DumpQuery::new("bogus", true, "farhan", &policies()).is_err());
+    assert!(DumpQuery::new(id, true, "devuser", &policies()).is_ok());
+    assert!(DumpQuery::new("bogus", true, "devuser", &policies()).is_err());
 }
 
 #[test]
 fn user_names_are_upper_cased_and_never_hold_a_quote() {
-    assert_eq!(user_name("u", "farhan").as_deref(), Ok("FARHAN"));
+    assert_eq!(user_name("u", "devuser").as_deref(), Ok("DEVUSER"));
     assert_eq!(user_name("u", "A-B_1.$").as_deref(), Ok("A-B_1.$"));
 
     for bad in ["", "A'B", "A B", "A\"B", "ABCDEFGHIJKLM", "Ä", "A;B", "A/B"] {
@@ -709,7 +709,7 @@ fn the_rfc_backend_reads_snap_through_rfc_read_table_when_sap_refuses_it() {
 fn the_rfc_where_lines_are_cut_at_72_characters_for_a_long_condition() {
     // The dump id condition is the longest one.
     let id = "20261103/053726/sap-application-server-host-01/TESTUSER/21";
-    let query = DumpQuery::new(id, true, "farhan", &policies()).unwrap();
+    let query = DumpQuery::new(id, true, "devuser", &policies()).unwrap();
     let mut transport = RfcTransport::new(
         FakeRfcApi::with_responses(vec![endpoint(dd02l("SNAP")), endpoint(refused())])
             .with_table_replies(vec![Err(TransportError::Protocol("stop here".to_owned()))]),

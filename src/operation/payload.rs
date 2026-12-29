@@ -407,9 +407,18 @@ pub fn encode_msag(request: &MsagRequest<'_>) -> Result<Vec<String>, String> {
     let user = logon_user(request.user)?;
     let expires = expiry(request.expires)?;
     let name = object_name(request.name, 20, true)?;
-    let language = token("master language", request.language, 1, "A-Z 0-9", |c| {
-        c.is_ascii_uppercase() || c.is_ascii_digit()
-    })?;
+    let language = request.language;
+
+    if language.is_empty()
+        || language.chars().count() > 1
+        || !language
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        return Err(format!(
+            "master language must be 1 to 1 characters of A-Z 0-9: {language:?}"
+        ));
+    }
     let package = token(
         "--package",
         request.package,

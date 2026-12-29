@@ -605,6 +605,10 @@ fn abap_call_is_listed_with_the_run_tools_and_takes_the_slot() {
     assert!(description.contains("always confirms"), "{description}");
     assert!(description.contains("every argument"), "{description}");
     assert!(description.contains("FUNC:NAME"), "{description}");
+    assert!(
+        description.contains("describe and simulate included"),
+        "{description}"
+    );
     assert!(description.contains("DEV_100"), "{description}");
     assert_eq!(call["inputSchema"]["required"], json!(["conn", "name"]));
 
@@ -1236,6 +1240,39 @@ fn abap_job_submit_cancelled_before_the_logon_sends_nothing() {
         "P_X".to_owned(),
         "P".to_owned(),
     )])])
+    .setting_cancel_on_call(human.cancel.clone());
+    rig.fake.logon.push_back(send.clone());
+    let result = rig.call_job(
+        &mut human,
+        json!({
+            "conn": "DEV_100",
+            "action": "submit",
+            "name": "zreport",
+            "params": {"P_X": "1"}
+        }),
+    );
+
+    assert!(result.is_error);
+    assert_eq!(result.text, CANCELED);
+    assert_eq!(human.forms.len(), 1);
+    assert_eq!(rig.fake.opened, 2);
+    assert_eq!(rig.fake.apis, 2);
+    let sent = send.0.borrow().sent.clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].function, "RS_SELECTIONS_DESCRIPTION_RFC");
+
+    let mut rig = rig_for(policy, true);
+    rig.fake.rfc_replies.push_back(facts());
+    rig.fake.rfc_replies.push_back(facts());
+    let check = job_api(vec![screen_result(vec![(
+        "P_X".to_owned(),
+        "P".to_owned(),
+    )])]);
+    rig.fake.logon.push_back(check);
+    let mut human = Human::typing("ZREPORT");
+    let send = job_api(vec![Err(TransportError::Protocol(
+        "screen read failed".to_owned(),
+    ))])
     .setting_cancel_on_call(human.cancel.clone());
     rig.fake.logon.push_back(send.clone());
     let result = rig.call_job(

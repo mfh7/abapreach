@@ -14,9 +14,11 @@ use super::{McpTools, Settled, WithCancel, WriteGate, ask_form, flag, refuse_wri
 use crate::app::{Attempt, append_note, end_session, route};
 use crate::backend::{BackendKind, OperationKind};
 use crate::cli::{AlvMode, RunKind};
-use crate::config::Connection;
+use crate::config::{Connection, scrub};
 use crate::mcp::{Session, ToolHandler, ToolResult};
 use crate::mcp_read::{optional, required};
+use crate::operation::deploy::known_lock_handles;
+use crate::operation::job::CANCELED_BEFORE_SEND;
 use crate::operation::run::{
     ClassFacts, DEFAULT_TIMEOUT_SECS, NO_RFC_TIMEOUT, NOT_A_DRY_RUN, RunResult, Verdict,
 };
@@ -157,7 +159,7 @@ impl<G: WriteGate> McpTools<'_, G> {
         .map_err(|message| message.replacen("write not confirmed", "run not confirmed", 1))?;
 
         if cancel.is_set() {
-            return Err("CANCELED: the request was cancelled before anything was sent".to_owned());
+            return Err(CANCELED_BEFORE_SEND.to_owned());
         }
 
         // The run repeats what the human confirmed: the backend and the facts of the simulate.
@@ -502,6 +504,18 @@ pub(super) fn cut_output(connection: &Connection, stdout: &mut String) -> Option
         return None;
     }
 
+    cut_masked(stdout, &known_lock_handles())
+}
+
+/// Masks the lock handles, then cuts `stdout` at [`MCP_MAX_OUTPUT`] bytes on a character
+/// boundary; the note says so.
+fn cut_masked(stdout: &mut String, handles: &[String]) -> Option<String> {
+    *stdout = scrub(std::mem::take(stdout), handles);
+
+    if stdout.len() <= MCP_MAX_OUTPUT {
+        return None;
+    }
+
     let mut end = MCP_MAX_OUTPUT;
 
     while !stdout.is_char_boundary(end) {
@@ -786,5 +800,27 @@ mod tests {
 
         assert_eq!(text.len(), MCP_MAX_OUTPUT - 1);
         assert_eq!(note, "W: output cut at 1048576 bytes; 2 bytes left out");
+
+        // A handle at the bound is masked to `***`, which ends exactly at the limit: text behind
+        // it is cut, and the cut text ends with the mask.
+        let handle = "LOCKHANDLE-0123456789".to_owned();
+        let prefix = "a".repeat(MCP_MAX_OUTPUT - 3);
+        let mut masked_and_cut = format!("{prefix}{handle}tail");
+        let note = cut_masked(&mut masked_and_cut, std::slice::from_ref(&handle)).unwrap();
+
+        assert_eq!(masked_and_cut.len(), MCP_MAX_OUTPUT);
+        assert!(masked_and_cut.ends_with("***"), "{masked_and_cut}");
+        assert_eq!(note, "W: output cut at 1048576 bytes; 4 bytes left out");
+
+        // With nothing behind the handle, masking alone brings the text to the limit: no cut and
+        // no note.
+        let mut masked_only = format!("{prefix}{handle}");
+
+        assert_eq!(
+            cut_masked(&mut masked_only, std::slice::from_ref(&handle)),
+            None
+        );
+        assert_eq!(masked_only.len(), MCP_MAX_OUTPUT);
+        assert!(masked_only.ends_with("***"), "{masked_only}");
     }
 }

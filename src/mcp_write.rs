@@ -37,9 +37,10 @@ use crate::operation::deploy::{
     CancelFlag, Change, DeployInput, DeployProg, DeployScope, DeploySource, NEW_INCLUDE_WARNING,
     known_lock_handles,
 };
+use crate::operation::job::CANCELED_BEFORE_SEND;
 use crate::operation::msag;
 use crate::operation::msag_create;
-use crate::operation::msag_delete::MsagDelete;
+use crate::operation::msag_delete::{MsagDelete, TRANSLATIONS_WARNING};
 use crate::operation::msag_deploy;
 use crate::operation::msag_plan;
 use crate::operation::msag_simulate;
@@ -568,7 +569,7 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
     /// The last look before anything is sent: a passed deadline or a cancellation ends the call.
     fn proceed(deadline: &Deadline, cancel: &CancelFlag, limits: Limits) -> Result<(), String> {
         if cancel.is_set() {
-            return Err("CANCELED: the request was cancelled before anything was sent".to_owned());
+            return Err(CANCELED_BEFORE_SEND.to_owned());
         }
 
         if deadline.passed() {
@@ -2027,9 +2028,7 @@ fn listing_of(report: &delete::DeleteReport) -> Vec<String> {
         .flat_map(|result| {
             std::iter::once(format!("{}:{}", result.kind.token(), result.name))
                 .chain(
-                    (result.kind == DeleteKind::Msag).then(|| {
-                        format!("  {}", crate::operation::msag_delete::TRANSLATIONS_WARNING)
-                    }),
+                    (result.kind == DeleteKind::Msag).then(|| format!("  {TRANSLATIONS_WARNING}")),
                 )
                 .chain(
                     result

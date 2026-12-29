@@ -135,6 +135,15 @@ fn the_msag_payload_refuses_a_bad_name_number_text_user_or_expiry() {
     changed.name = &name_at;
     assert!(encode_msag(&changed).is_ok());
 
+    let mut changed = request(&good);
+    changed.language = "e";
+    assert_eq!(
+        encode_msag(&changed).unwrap_err(),
+        "master language must be 1 to 1 characters of A-Z 0-9: \"e\""
+    );
+    changed.language = "E";
+    assert!(encode_msag(&changed).is_ok());
+
     let none: [MsagMessage; 0] = [];
     let short = [MsagMessage {
         number: "01",

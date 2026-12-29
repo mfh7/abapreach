@@ -1520,9 +1520,12 @@ fn abap_atc_checks_a_confirmed_package_in_one_run() {
         let first = rig.session(vec![
             ok(&preview(&[("TRKORR", &[Some("DEVK900001")])])),
             ok(&preview(&[
-                ("PGMID", &[Some("R3TR"), Some("R3TR")]),
-                ("OBJECT", &[Some("CLAS"), Some("CLAS")]),
-                ("OBJ_NAME", &[Some("ZCL_A"), Some("ZCL_B")]),
+                ("PGMID", &[Some("R3TR"), Some("R3TR"), Some("LIMU")]),
+                ("OBJECT", &[Some("CLAS"), Some("CLAS"), Some("DYNP")]),
+                (
+                    "OBJ_NAME",
+                    &[Some("ZCL_A"), Some("ZCL_B"), Some("SAPMZTEST")],
+                ),
             ])),
         ]);
         let calls = rig.session(vec![
@@ -1548,6 +1551,13 @@ fn abap_atc_checks_a_confirmed_package_in_one_run() {
         assert!(typing.2.contains("CLAS ZCL_B"), "{}", typing.2);
         assert_eq!(typing.1, 1);
         assert_eq!(result.structured["status"], "ACTIVE");
+        assert!(
+            result
+                .text
+                .contains("W: 1 request entries (other LIMU parts) are not mapped to an object"),
+            "{}",
+            result.text
+        );
 
         let resolved = first.borrow();
 

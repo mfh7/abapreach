@@ -5,6 +5,7 @@
 use crate::cli::{CREATE_RUNNER_KINDS, READ_RUNNER_KINDS, RUNNER_KINDS};
 use crate::extension::{ExtensionKind, Verbs};
 use crate::operation::deploy::CancelFlag;
+use crate::operation::job::CANCELED_BEFORE_SEND;
 use crate::operation::read_table::MCP_MAX_ROWS;
 use crate::operation::{dumps, search, where_used};
 use crate::transport::rfc::MAX_CALL_ROWS;
@@ -397,9 +398,7 @@ impl<H: ToolHandler> Server<H> {
         // A shutdown stops a write that has not begun, and the client still gets an answer.
         if !link.begin(id, write) {
             return link.cancel.is_shutdown().then(|| {
-                let refused = ToolResult::error(
-                    "CANCELED: the request was cancelled before anything was sent".to_owned(),
-                );
+                let refused = ToolResult::error(CANCELED_BEFORE_SEND.to_owned());
 
                 ok(id, refused.to_value())
             });
@@ -1032,7 +1031,7 @@ pub fn call_tool(runnable: &[String]) -> Value {
              a dry run. describe prints the parameters it takes and returns and simulate checks \
              the arguments, both call nothing. Only names on the connection's mcp_run_allow list \
              as FUNC:NAME are accepted. Without describe and simulate the user always confirms \
-             in a form that shows every argument, and the call takes the single in-flight slot. \
+             in a form that shows every argument. Every call of this tool, describe and simulate included, takes the single in-flight slot. \
              Runnable connections: {}.",
             runnable.join(", ")
         ),

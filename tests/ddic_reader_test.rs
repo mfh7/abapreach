@@ -507,25 +507,34 @@ fn an_unavailable_probe_or_read_gives_a_reason() {
     const ERROR_TEXT: &str = "sentinel_error_token";
 
     let probes = [
-        RfcProbe {
-            ping: Err(TransportError::PreSendConnectivity(ERROR_TEXT.to_owned())),
-            function: None,
-        },
-        passed_probe(FakeApi::new(fixture(DOMA_JSON)).with_release("740")),
-        passed_probe(
-            FakeApi::new(fixture(DOMA_JSON))
-                .with_call_error(TransportError::Authorization(ERROR_TEXT.to_owned())),
+        (
+            RfcProbe {
+                ping: Err(TransportError::PreSendConnectivity(ERROR_TEXT.to_owned())),
+                function: None,
+            },
+            "the RFC logon failed",
+        ),
+        (
+            passed_probe(FakeApi::new(fixture(DOMA_JSON)).with_release("740")),
+            "the system release is not 758: the DDIC read is unavailable",
+        ),
+        (
+            passed_probe(
+                FakeApi::new(fixture(DOMA_JSON))
+                    .with_call_error(TransportError::Authorization(ERROR_TEXT.to_owned())),
+            ),
+            "the call of DD_DOMA_GET failed",
         ),
     ];
 
-    for probe in probes {
+    for (probe, expected) in probes {
         let RfcRead::Unavailable(reason) =
             read_from_probe(probe, Kind::Doma, "YTEST_AR47_DOMA", "EN")
         else {
             panic!("the unavailable probe or read is not unavailable");
         };
 
-        assert!(!reason.is_empty());
+        assert_eq!(reason, expected);
         assert!(!reason.chars().any(char::is_control), "{reason}");
         assert!(!reason.contains(ERROR_TEXT), "{reason} holds {ERROR_TEXT}");
     }

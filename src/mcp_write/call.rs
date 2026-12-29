@@ -13,9 +13,13 @@ use crate::config::Connection;
 use crate::mcp::{Session, ToolHandler, ToolResult};
 use crate::mcp_read::{SECRET_REJECTED, count, required};
 use crate::operation::call::{describe, execute_call, function_name, typed_facts};
+use crate::operation::job::CANCELED_BEFORE_SEND;
 use crate::operation::run_plan::mcp_object_gate;
 use crate::transport::rfc::MAX_CALL_ROWS;
 use serde_json::{Map, Value, json};
+
+/// The rows each table of the call result keeps when `rows` is absent.
+const DEFAULT_CALL_ROWS: usize = 100;
 
 impl<G: WriteGate> McpTools<'_, G> {
     pub(super) fn call_module(
@@ -122,7 +126,7 @@ impl<G: WriteGate> McpTools<'_, G> {
         .map_err(|message| message.replacen("write not confirmed", "call not confirmed", 1))?;
 
         if cancel.is_set() {
-            return Err("CANCELED: the request was cancelled before anything was sent".to_owned());
+            return Err(CANCELED_BEFORE_SEND.to_owned());
         }
 
         let _write = cancel.hold_write();
@@ -151,9 +155,6 @@ impl<G: WriteGate> McpTools<'_, G> {
         ))
     }
 }
-
-/// The rows each table of the call result keeps when `rows` is absent.
-const DEFAULT_CALL_ROWS: usize = 100;
 
 /// The text a human confirms before a call, refused when it cannot be shown whole and safe.
 fn confirmation_text(

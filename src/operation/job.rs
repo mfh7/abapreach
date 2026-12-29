@@ -1349,7 +1349,12 @@ fn submit_with(
     } else {
         match selection_kinds(api, step) {
             Ok(kinds) => kinds,
-            Err(exit) => return SendOutcome::Sent(exit),
+            Err(exit) => {
+                if cancel.is_some_and(CancelFlag::is_set) {
+                    return SendOutcome::Cancelled;
+                }
+                return SendOutcome::Sent(exit);
+            }
         }
     };
     let user = user.to_uppercase();
