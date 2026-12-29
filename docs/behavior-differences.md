@@ -1344,7 +1344,15 @@ the ADT route (`tests/delete_operation_test.rs`). Intentional differences:
 - `delete --simulate` prints the guards that apply and the function-module guards that
   do not apply on the ADT route (system change option, `CCNOCLIIND`, SE06 and software
   component).
-- Backend fallback: when ADT HTTP fails before sending (connect, DNS, TLS) while the batch only reads, the whole batch runs again on RFC SADT and prints the usual `falling back to RFC SADT` note. This holds until the first LOCK or DELETE request is started; after that, and after a post-send, authorization, conflict or validation failure, there is no fallback. A Ctrl-C or an MCP time limit that passed ends the call instead of opening RFC. The CLI plan file records no backend (as in reference), so `delete --plan` may therefore execute on a different backend than the one that simulated, before any write; the execute re-reads and re-hashes every object, so a difference between the two routes is a `REJECTED` object, never a wrong delete. An MCP `plan_token` pins the backend it was issued for: its execute never falls back and reports that the `plan_token` pins the backend.
+- Backend fallback: without `--backend`, when ADT HTTP fails before sending (connect, DNS, TLS)
+  while the batch only reads, the whole batch runs again on RFC SADT if configured and prints
+  `falling back to RFC SADT`. This holds until the first LOCK or DELETE request starts. There is
+  no fallback after that or after a post-send, authorization, conflict or validation failure.
+  Ctrl-C or an expired MCP time limit ends the call instead of opening RFC. The CLI plan file
+  records no backend, as in the reference. Simulation and deletion can use different backends
+  unless you pass the same `--backend` to both. In an object batch, ABAPReach reads each object
+  again before deleting it. If its hash differs from the plan, the row reports `REJECTED`.
+  An MCP `plan_token` pins the backend for the delete, which never falls back.
 
 ## MCP server and `read-table` (0.14.0)
 
@@ -1355,9 +1363,10 @@ the ADT route (`tests/delete_operation_test.rs`). Intentional differences:
   elicitation. The CLI has no token.
 - `read-table` rows: CLI 1 to 5000, MCP 1 to 1000 (default 100). A value outside the range is a
   `STOP` with exit 2 on the CLI.
-- `delete`: the reference tooling deletes through `rfc-deploy`. The Rust delete runs ADT HTTP
-  first and falls back to RFC SADT only before the first LOCK; the plan file records no backend.
-  See [Deploy safety: Delete](deploy-safety.md#delete).
+- `delete`: the reference tooling deletes through `rfc-deploy`. Without `--backend`, the Rust
+  CLI tries ADT HTTP first when configured and can fall back to RFC SADT on eligible failures
+  before sending. With `--backend`, it uses only the selected backend. The plan file records no
+  backend. See [Deploy safety: Delete](deploy-safety.md#delete) for the fallback rules.
 - Parity with the reference tooling: delete parity (batch and `INTF`) passes on every path on a 7.50
   system; on a 7.40 system without the reference deploy function module the reference side cannot run, so
   delete parity is not tested there. `read-table` parity passes on both.

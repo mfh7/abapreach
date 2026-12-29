@@ -1740,13 +1740,14 @@ sent. The first line names the backend that answered. `--backend adt` and `--bac
 path (`rfc` is the SAP GUI library or the NW RFC SDK), so you can see the instance each path
 reaches. A line with no value on a path is left out.
 
-`read-table`, `sql`, `search`, `where-used`, `fields`, `status` and `transport-log` take
-`--backend adt|rfc`; a pinned backend never falls back. `delete` does not accept `--backend`. When
-both paths are configured and no backend is pinned, the commands start on ADT HTTP and move to
-RFC when ADT HTTP cannot be reached; `transport-log` also moves when the ADT HTTP session keeps
-no state. In both cases nothing has been written, and a run that was sent is never repeated. For
-`status`, `--backend` pins the object read only; the lock lines always need RFC. `doctor` probes
-every configured path.
+`read-table`, `sql`, `search`, `where-used`, `fields`, `status`, `transport-log` and `delete` take
+`--backend adt|rfc`. With the flag, the command never falls back. When both paths are configured
+and no backend is pinned, the commands start on ADT HTTP and can move to RFC when ADT HTTP cannot
+be reached. `transport-log` also moves when the ADT HTTP session keeps no state. In both cases
+nothing has been written, and a run that was sent is never repeated. See
+[Deploy safety: Delete](deploy-safety.md#delete) for the delete fallback rules. For `status`,
+`--backend` pins the object read only; the lock lines always need RFC. `doctor` probes every
+configured path.
 
 | | ADT HTTP | RFC |
 | :--- | :--- | :--- |
@@ -2188,9 +2189,10 @@ To see which backend ran a command:
   the reply is lost. RFC is used when pinned, on an RFC-only entry, or when the command reports
   `NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT` or
   `NOTE: ADT HTTP is stateless on this release; the RFC path is used`.
-- CLI `delete` has no backend flag or `backend:` line for these types. It uses RFC on an RFC-only
-  entry or if the delete itself prints `NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT`
-  (also the message for stateless ADT HTTP on delete). Otherwise it runs over ADT HTTP.
+- CLI `delete` takes `--backend adt|rfc` and prints no `backend:` line for these types. Without the
+  flag, it uses RFC on an RFC-only entry or when it prints
+  `NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT`
+  (also the note for stateless ADT HTTP). Otherwise it runs over ADT HTTP.
 - An MCP write uses the backend of its simulation, pinned by the plan token. The write does not
   print a fallback note. `abap_deploy` and `abap_create` print `backend:`; for `abap_delete`, use
   the fallback note from `abap_delete_simulate` or check whether the entry is RFC-only. MCP delete
@@ -2563,9 +2565,10 @@ For a lost reply, `<reason>` can be `post-send outcome uncertain: reply lost`, w
 `W: runner POST failed: post-send outcome uncertain: reply lost`. HTTP 500 adds no such warning.
 
 Wait for the run to end in SAP. Run `read TEXT <NAME> <NEW_FILE>` with a new path and the same
-connection and owner. Use `--backend rfc` if the delete printed
-`NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT`; on an RFC-only
-entry no flag is needed. Otherwise use `--backend adt`. A file with no rows on that backend means
+connection and owner. If you passed `--backend` to `delete`, pass the same value to `read`.
+If you omitted it, use `--backend rfc` when the delete printed
+`NOTE: ADT HTTP failed before anything was written; falling back to RFC SADT`. On an RFC-only
+entry no flag is needed; otherwise use `--backend adt`. A file with no rows on that backend means
 the pool in the language used for the delete is gone, though another user may have removed it.
 If rows remain, run `--simulate` again and delete from the new plan.
 

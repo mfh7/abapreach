@@ -177,7 +177,7 @@ runs over ADT HTTP only, and `locks`, `call`, `job` and `unlock --simulate`, whi
 | Deploy and simulate source | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
 | Deploy and simulate DDIC (`TRAN` has no deploy) ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
 | Create (including `FUGR`; DDIC and `TRAN` via runner ¹) | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
-| Delete (DDIC and `TRAN` via runner ¹) | ✓ ² | ✓ | automatic, no pin |
+| Delete (DDIC and `TRAN` via runner ¹) | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
 | `inactive`, `activate` | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
 | ABAP Unit (`aunit`) | ✓ | ✓ | `--backend adt\|rfc` pins it |
 | ABAP Test Cockpit (`atc`) | ✓ | ✓ | `--backend adt\|rfc` pins it |
@@ -468,8 +468,8 @@ abapreach create MSAG <NAME> --text '<text>' --package <PACKAGE> [--tr <request>
     [--backend adt|rfc] --conn <SID>_<client>
 abapreach create TR --text '<description>' --conn <id> (--package <pkg> | --customizing) [--simulate]
 abapreach delete TYPE:NAME... [--remains] [--simulate] [--tr <request>] [--owner PROG|CLAS|FUGR]
-    --plan <FILE> --conn <SID>_<client>
-abapreach delete TR:<TRKORR> [--simulate] --plan <FILE> --conn <SID>_<client>
+    [--backend adt|rfc] --plan <FILE> --conn <SID>_<client>
+abapreach delete TR:<TRKORR> [--simulate] [--backend adt|rfc] --plan <FILE> --conn <SID>_<client>
 abapreach check <DIR> [--map <FILE>] [--backend adt|rfc] --conn <SID>_<client>
 abapreach export --package <PACKAGE> <DIR> [--force] [--no-text] [--runner] [--backend adt|rfc]
     --conn <SID>_<client>

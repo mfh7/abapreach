@@ -281,8 +281,8 @@ rules during simulation and again before sending the DELETE. A failed check give
 
 A failed read also gives `STOP`, except for a connectivity failure: the connection could not be
 opened, or the ADT discovery GET got no answer. ABAPReach has not sent a DELETE at this point.
-For such a failure on ADT HTTP, ABAPReach falls back to RFC if configured; without it, the
-command prints `ERROR:` and exits 1.
+For such a failure on ADT HTTP, ABAPReach falls back to RFC only if RFC is configured and
+`--backend` was omitted. Otherwise the command prints `ERROR:` and exits 1.
 
 A successful simulation saves the plan and prints:
 
@@ -301,8 +301,9 @@ retry. It reads `E070` for the request and its tasks to determine the result. If
 reply was lost, it reads from a new session without sending DELETE again. SAP also deletes the
 request's attributes (`E070A`) and documentation when it deletes the request.
 
-A connectivity failure while sending the DELETE can also fall back to RFC. If the command
-exits 1 with `ERROR: the DELETE was not sent:`, nothing was deleted. Simulate again or retry.
+If a connectivity failure prevents the DELETE from being sent, ABAPReach can fall back to RFC
+only without `--backend`. If the command exits 1 with `ERROR: the DELETE was not sent:`, nothing
+was deleted. Simulate again or retry.
 
 | Result | Exit | What ABAPReach found |
 | :--- | :---: | :--- |
@@ -485,12 +486,15 @@ transaction names it.
   again. If a check fails, the row keeps its status and gets the same `W:` warning. A `TADIR` row
   flagged `DELFLAG = X` is not a remain. A delete of a transportable object leaves that row while
   its transport request is not released.
-- **Backend.** ADT HTTP runs first. When ADT fails before anything is sent (connect, DNS, TLS),
-  the batch runs again on RFC SADT with the usual note. After the first LOCK or DELETE is sent,
-  there is no fallback. An MCP `plan_token` pins its backend and never falls back. A batch that
-  mixes ADT rows with DDIC or `TRAN` rows is never replayed on the other backend once an ADT row
-  started its LOCK (even if nothing was deleted) or a DDIC or `TRAN` run started, on the CLI and on
-  MCP: a second run would repeat what the first one did and would drop the report of the batch.
+- **Backend.** On the CLI, `--backend adt|rfc` selects one backend with no fallback. If the
+  connection lacks that backend, `delete` exits 2 before logging on. Use the same flag value for
+  the simulation and the delete; the plan does not save it. Without `--backend`, ADT HTTP runs
+  first if configured. When ADT fails before anything is sent (connect, DNS, TLS), the batch runs
+  again on RFC SADT if configured. After the first LOCK or DELETE is sent, there is no fallback.
+  The MCP delete tools take no backend argument; `plan_token` pins the backend for the delete.
+  On the CLI and through MCP, ABAPReach never replays a batch that mixes ADT rows with DDIC or
+  `TRAN` rows on the other backend once an ADT row starts its LOCK (even if nothing was deleted)
+  or a DDIC or `TRAN` run starts. A second run would repeat the work and drop the batch report.
 - **Sessions (ADT HTTP, 0.15.0).** A batch logs off the stateful session after each row it deleted
   and runs the next row in a new session (`W: session close failed: <reason>` if a logoff fails). A
   row that deletes nothing keeps its session. Within a batch, programs come before their includes.

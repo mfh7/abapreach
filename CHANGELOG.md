@@ -18,6 +18,8 @@ internal repository where that implementation was developed. See the
 ## [Unreleased]
 
 ### Added
+- `abapreach delete` accepts `--backend adt|rfc`. With the flag, it never falls back to another
+  backend. Pass the same value when you simulate and when you delete to use one backend for both.
 - `abapreach job submit PROG <NAME>` schedules one report over RFC and asks SAP to start it as
   soon as possible. A successful submit leaves the job, its spool request and an XMI log entry
   in SAP, plus a temporary variant when you pass selection parameters. Use `job status`,
