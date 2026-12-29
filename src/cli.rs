@@ -408,22 +408,32 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
-    /// Runs the read-only transport gate of one request: conflicts, keys and inactive objects.
-    /// ATC and ABAP Unit are not run yet.
+    /// Runs the read-only transport gate of one request: conflicts, keys and inactive objects,
+    /// then ATC and ABAP Unit unless skipped. Policy `run: off` and a productive client refuse
+    /// the runs; both skip flags give a pure read.
     #[command(
-        after_help = "ATC and ABAP Unit are not run yet: both --no-atc and --no-aunit are required."
+        after_help = "ATC and ABAP Unit run on the same backend unless --no-atc or --no-aunit \
+                      skips them; both skip flags give a pure read. Policy `run: off` or a \
+                      productive client refuses any run, never the pure read. --variant is for \
+                      ATC only and conflicts with --no-atc."
     )]
     Gate {
         /// The transport request number, for example DEVK900001
         trkorr: String,
 
-        /// Skips ATC; ATC is not run yet, so this flag is required
+        /// Skips ATC; ATC and ABAP Unit run unless skipped, refused by `run: off` or a productive
+        /// client; both skip flags give a pure read
         #[arg(long)]
         no_atc: bool,
 
-        /// Skips ABAP Unit; ABAP Unit is not run yet, so this flag is required
+        /// Skips ABAP Unit; ATC and ABAP Unit run unless skipped, refused by `run: off` or a
+        /// productive client; both skip flags give a pure read
         #[arg(long)]
         no_aunit: bool,
+
+        /// The ATC check variant; the system check variant from the ATC customizing when omitted
+        #[arg(long, conflicts_with = "no_atc")]
+        variant: Option<String>,
 
         #[arg(long)]
         backend: Option<Backend>,

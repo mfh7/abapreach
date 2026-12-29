@@ -832,25 +832,25 @@ pub(crate) fn run_transport_log(
 /// that reads the last stdout line must see a FAIL.
 const GATE_INCOMPLETE: &str = "GATE: FAIL transport=incomplete atc=skipped aunit=skipped";
 
-/// `gate`: the transport report and its verdict. The flags that skip ATC and ABAP Unit are
-/// required while neither runs; both they and the request number are checked before any logon.
+/// `gate`: the transport report and its verdict. The request number and the run policy are
+/// checked before any logon.
 pub(crate) fn run_gate(
     connection: &Connection,
     trkorr: &str,
     no_atc: bool,
     no_aunit: bool,
+    variant: Option<&str>,
     backend: Option<BackendKind>,
     factories: &mut dyn Factories,
 ) -> Exit {
-    let missing = match (no_atc, no_aunit) {
-        (true, true) => "",
-        (false, false) => "--no-atc --no-aunit",
-        (false, true) => "--no-atc",
-        (true, false) => "--no-aunit",
+    let runs = gate::Runs {
+        atc: !no_atc,
+        aunit: !no_aunit,
     };
-    if !missing.is_empty() {
+    if (runs.atc || runs.aunit) && connection.policies.run == RunPolicy::Off {
         return stop(format!(
-            "gate cannot run ATC or ABAP Unit yet; missing {missing}"
+            "gate cannot run ATC or ABAP Unit: run is off for {} (policy run); use --no-atc --no-aunit",
+            connection.id
         ));
     }
     let number = match delete_tr::normalize_request(trkorr) {
@@ -866,33 +866,80 @@ pub(crate) fn run_gate(
         factories,
         |transport, _, _, fresh| {
             let mut open = || fresh();
-            let mut session = RenewingSession::new(transport, &mut open);
-            let read = gate::transport_gate(&mut session, &number, &connection.policies);
+            let first = {
+                let mut session = RenewingSession::new(transport, &mut open);
 
-            // A read holds no lock, so a failed session end is only a note.
-            let warnings: Vec<String> = session.warnings().to_vec();
-            let note = end_session(&mut session);
-            let attempt = match read {
-                Ok(report) => Attempt {
-                    outcome: Outcome {
-                        status: None,
-                        exit: if report.passed { 0 } else { 1 },
-                        stdout: report.text,
-                        stderr: String::new(),
-                    },
-                    failure: None,
-                    fallback_allowed: false,
-                    detail: None,
-                },
-                Err(CheckError::Stop(message)) => stop_attempt(&message),
-                Err(CheckError::Read(error)) => preview_error_attempt(error),
-                Err(CheckError::Unusable(message)) => Attempt::failed(message, Failure::Validation),
+                if !runs.atc && !runs.aunit {
+                    let read = gate::transport_gate(&mut session, &number, &connection.policies);
+                    // A read holds no lock, so a failed session end is only a note.
+                    let warnings: Vec<String> = session.warnings().to_vec();
+                    let note = end_session(&mut session);
+                    let attempt = match read {
+                        Ok(report) => gate_report_attempt(report),
+                        Err(error) => gate_transport_error(error),
+                    };
+
+                    return with_session_notes(attempt, warnings, note);
+                }
+
+                if let Err(error) = quality::check_client(&mut session, &connection.client) {
+                    let warnings: Vec<String> = session.warnings().to_vec();
+                    let note = end_session(&mut session);
+
+                    return with_session_notes(quality::attempt(Err(error), None), warnings, note);
+                }
+
+                let transport_report =
+                    match gate::transport_gate(&mut session, &number, &connection.policies) {
+                        Ok(report) => report,
+                        Err(error) => {
+                            let warnings: Vec<String> = session.warnings().to_vec();
+                            let note = end_session(&mut session);
+
+                            return with_session_notes(gate_transport_error(error), warnings, note);
+                        }
+                    };
+                let planned = gate::plan_unit(&mut session, &number, variant, runs);
+                let warnings: Vec<String> = session.warnings().to_vec();
+                let note = end_session(&mut session);
+                let plan = match planned {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        return with_session_notes(
+                            quality::attempt(Err(error), None),
+                            warnings,
+                            note,
+                        );
+                    }
+                };
+
+                if plan.targets.is_empty() {
+                    let report = gate::run_unit(&mut session, &transport_report, &plan);
+
+                    return with_session_notes(gate_report_attempt(report), warnings, note);
+                }
+
+                (transport_report, plan, warnings, note)
             };
+            let (transport_report, plan, warnings, note) = first;
 
-            warnings
-                .into_iter()
-                .fold(attempt, |attempt, line| attempt.noted(Some(line)))
-                .noted(note)
+            match open() {
+                Ok(mut second) => {
+                    let report = gate::run_unit(&mut *second, &transport_report, &plan);
+                    let second_note = end_session(&mut *second);
+                    let attempt = with_session_notes(gate_report_attempt(report), warnings, note);
+
+                    with_session_notes(attempt, Vec::new(), second_note)
+                }
+                Err(error) => {
+                    let attempt = Attempt {
+                        fallback_allowed: false,
+                        ..Attempt::failed(error.to_string(), Failure::from(&error))
+                    };
+
+                    with_session_notes(attempt, warnings, note)
+                }
+            }
         },
     );
 
@@ -904,6 +951,28 @@ pub(crate) fn run_gate(
     }
 
     exit
+}
+
+fn gate_report_attempt(report: gate::GateReport) -> Attempt {
+    Attempt {
+        outcome: Outcome {
+            status: None,
+            exit: if report.passed { 0 } else { 1 },
+            stdout: report.text,
+            stderr: String::new(),
+        },
+        failure: None,
+        fallback_allowed: false,
+        detail: None,
+    }
+}
+
+fn gate_transport_error(error: CheckError) -> Attempt {
+    match error {
+        CheckError::Stop(message) => stop_attempt(&message),
+        CheckError::Read(error) => preview_error_attempt(error),
+        CheckError::Unusable(message) => Attempt::failed(message, Failure::Validation),
+    }
 }
 
 /// The STOP of the rule a DDIC or transaction command broke; a command that passed its rules ran
@@ -2046,6 +2115,7 @@ fn execute(
             trkorr,
             no_atc,
             no_aunit,
+            variant,
             backend,
             ..
         } => run_gate(
@@ -2053,6 +2123,7 @@ fn execute(
             &trkorr,
             no_atc,
             no_aunit,
+            variant.as_deref(),
             backend.map(backend_kind),
             factories,
         ),

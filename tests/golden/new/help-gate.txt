@@ -1,4 +1,4 @@
-Runs the read-only transport gate of one request: conflicts, keys and inactive objects. ATC and ABAP Unit are not run yet
+Runs the read-only transport gate of one request: conflicts, keys and inactive objects, then ATC and ABAP Unit unless skipped. Policy `run: off` and a productive client refuse the runs; both skip flags give a pure read
 
 Usage: abapreach gate [OPTIONS] --conn <CONN> <TRKORR>
 
@@ -6,10 +6,11 @@ Arguments:
   <TRKORR>  The transport request number, for example DEVK900001
 
 Options:
-      --no-atc             Skips ATC; ATC is not run yet, so this flag is required
-      --no-aunit           Skips ABAP Unit; ABAP Unit is not run yet, so this flag is required
+      --no-atc             Skips ATC; ATC and ABAP Unit run unless skipped, refused by `run: off` or a productive client; both skip flags give a pure read
+      --no-aunit           Skips ABAP Unit; ATC and ABAP Unit run unless skipped, refused by `run: off` or a productive client; both skip flags give a pure read
+      --variant <VARIANT>  The ATC check variant; the system check variant from the ATC customizing when omitted
       --backend <BACKEND>  [possible values: adt, rfc]
       --conn <CONN>        
   -h, --help               Print help
 
-ATC and ABAP Unit are not run yet: both --no-atc and --no-aunit are required.
+ATC and ABAP Unit run on the same backend unless --no-atc or --no-aunit skips them; both skip flags give a pure read. Policy `run: off` or a productive client refuses any run, never the pure read. --variant is for ATC only and conflicts with --no-atc.

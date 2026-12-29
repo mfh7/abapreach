@@ -1,5 +1,6 @@
-//! `gate <TRKORR> --no-atc --no-aunit`: the CLI command, its verdict exits, the required skip
-//! flags, the request check, RFC fallback, final failed reads and session renewal.
+//! `gate <TRKORR>`: the CLI command, its verdict exits, its skip flags, the request check, the
+//! ATC and ABAP Unit run on a second session, RFC fallback, final failed reads and session
+//! renewal.
 
 mod common;
 
@@ -30,6 +31,7 @@ const JOIN: &str = "TRKORR PGMID OBJECT OBJ_NAME AS4USER TRSTATUS STRKORR";
 const CONFIG_OFF: &str = r#"{"policies":{"mcp_write":"off"},"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"}}]}"#;
 const CONFIG_ADT_ONLY: &str =
     r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"]}]}"#;
+const CONFIG_RUN_OFF: &str = r#"{"policies":{"run":"off"},"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"}}]}"#;
 
 struct Shared(Script);
 
@@ -190,6 +192,38 @@ fn pass_replies() -> Vec<Reply> {
     replies
 }
 
+const ATC_CUSTOMIZING: &str = include_str!("fixtures/m7/atc-customizing.xml");
+const ATC_ID: &str = "00000000000000000000000000000001";
+
+const ONE_METHOD: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<aunit:runResult xmlns:aunit="http://www.sap.com/adt/aunit" xmlns:adtcore="http://www.sap.com/adt/core">
+  <program adtcore:name="ZGATE_A">
+    <testClasses>
+      <testClass adtcore:name="LTCL_ONE">
+        <testMethods>
+          <testMethod adtcore:name="FIRST" executionTime="0" unit="s"/>
+        </testMethods>
+      </testClass>
+    </testClasses>
+  </program>
+</aunit:runResult>"#;
+
+fn client(category: &str) -> Reply {
+    ok(preview(&[("CCCATEGORY", &[Some(category)])]))
+}
+
+fn atc_run_reply(id: &str, stats: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><atcworklist:worklistRun xmlns:atcworklist="http://www.sap.com/adt/atc/worklist"><atcworklist:worklistId>{id}</atcworklist:worklistId><atcworklist:infos><atcinfo:info xmlns:atcinfo="http://www.sap.com/adt/atc/info"><atcinfo:type>FINDING_STATS</atcinfo:type><atcinfo:description>{stats}</atcinfo:description></atcinfo:info></atcworklist:infos></atcworklist:worklistRun>"#
+    )
+}
+
+fn atc_worklist(id: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><atcworklist:worklist atcworklist:id="{id}" atcworklist:objectSetIsComplete="true" xmlns:atcworklist="http://www.sap.com/adt/atc/worklist"><atcworklist:objects/></atcworklist:worklist>"#
+    )
+}
+
 /// The pass fixture with one key conflict against another open request.
 fn fail_replies() -> Vec<Reply> {
     let mut replies = request_rows(&["DEVK900001|R3TR|TABU|ZTABLE"]);
@@ -273,30 +307,205 @@ fn gate_command_prints_the_report_and_exits_by_its_verdict() {
 }
 
 #[test]
-fn gate_without_both_skip_flags_stops_before_any_logon() {
-    let cases = [
-        (
-            vec![TR],
-            "STOP: gate cannot run ATC or ABAP Unit yet; missing --no-atc --no-aunit",
-        ),
-        (
-            vec![TR, "--no-atc"],
-            "STOP: gate cannot run ATC or ABAP Unit yet; missing --no-aunit",
-        ),
-        (
-            vec![TR, "--no-aunit"],
-            "STOP: gate cannot run ATC or ABAP Unit yet; missing --no-atc",
-        ),
+fn gate_reads_on_one_session_runs_on_a_second_and_prints_every_section() {
+    let mut replies = vec![client("C")];
+    replies.extend(request_rows(&["DEVK900001|R3TR|PROG|ZGATE_A"]));
+    replies.extend(query("TADIR", "OBJ_NAME", &["ZGATE_A"]));
+    replies.extend(join(&[]));
+    replies.extend(join(&[]));
+    replies.extend(query("E071K", K6, &[]));
+    replies.extend(query("E071", "TRKORR OBJ_NAME", &[]));
+    replies.extend(query("E071K_STR", L5, &[]));
+    replies.extend(query("DWINACTIV", "OBJECT OBJ_NAME UNAME", &[]));
+    replies.extend([
+        sheet("TRKORR", &["DEVK900001"]),
+        sheet("PGMID OBJECT OBJ_NAME", &["R3TR|PROG|ZGATE_A"]),
+        sheet("NAME SUBC", &["ZGATE_A|1"]),
+    ]);
+    replies.push(ok(ATC_CUSTOMIZING));
+    replies.push(ok(preview(&[
+        ("CHECKVNAME", &[Some("DEFAULT")]),
+        ("CIUSER", &[None]),
+    ])));
+    assert_eq!(replies.len(), 28);
+    let first: Vec<Reply> = replies[..16].to_vec();
+    let second: Vec<Reply> = replies[16..].to_vec();
+    let run_replies = vec![
+        ok(""),
+        ok(ATC_ID),
+        ok(atc_run_reply(ATC_ID, "0,0,0")),
+        ok(atc_worklist(ATC_ID)),
+        ok(ONE_METHOD),
     ];
+    let mut fake = Fake::scripts(vec![Ok(first), Ok(second), Ok(run_replies)]);
+    let exit = go(&[TR], CONFIG_OFF, &mut fake);
 
-    for (rest, message) in cases {
-        let mut fake = Fake::shared_adt(Vec::new());
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stderr, "");
+    assert!(exit.stdout.contains("== TRANSPORT =="), "{}", exit.stdout);
+    assert!(exit.stdout.contains("== ATC =="), "{}", exit.stdout);
+    assert!(exit.stdout.contains("== AUNIT =="), "{}", exit.stdout);
+    assert_eq!(
+        exit.stdout.lines().last(),
+        Some("GATE: PASS transport=ok atc=1ok/0failed aunit=1ok/0failed notchecked=0")
+    );
+    assert_eq!(fake.adt_opened, 3);
+    assert_eq!(fake.rfc_opened, 0);
+
+    let last = fake.adt_sessions.len() - 1;
+    for session in &fake.adt_sessions[..last] {
+        let session = session.borrow();
+        assert!(
+            session
+                .calls
+                .iter()
+                .any(|call| call.uri.contains("/datapreview/")),
+            "a session before the run has no preview"
+        );
+        session.assert_finished();
+    }
+    let run_session = fake.adt_sessions[last].borrow();
+    assert!(
+        run_session
+            .calls
+            .iter()
+            .all(|call| !call.uri.contains("/datapreview/")),
+        "the run session sent a data preview"
+    );
+    assert!(
+        run_session
+            .calls
+            .iter()
+            .any(|call| call.uri.starts_with("/sap/bc/adt/atc/runs")),
+        "the run session sent no ATC run"
+    );
+    assert!(
+        run_session
+            .calls
+            .iter()
+            .any(|call| call.uri == "/sap/bc/adt/abapunit/testruns"),
+        "the run session sent no ABAP Unit run"
+    );
+    run_session.assert_finished();
+
+    let first_call = &fake.adt_sessions[0].borrow().calls[0];
+    assert!(
+        first_call.uri.contains("ddicEntityName=T000"),
+        "the client check is not first: {}",
+        first_call.uri
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&first_call.body),
+        "SELECT CCCATEGORY FROM T000 WHERE MANDT = '100'"
+    );
+}
+
+#[test]
+fn gate_opens_no_run_session_when_the_request_has_no_object_to_run() {
+    let mut replies = vec![client("C")];
+    replies.extend(request_rows(&["DEVK900001|R3TR|INTF|ZIF_GATE"]));
+    replies.extend(query("TADIR", "OBJ_NAME", &["ZIF_GATE"]));
+    replies.extend(join(&[]));
+    replies.extend(join(&[]));
+    replies.extend(query("E071K", K6, &[]));
+    replies.extend(query("E071", "TRKORR OBJ_NAME", &[]));
+    replies.extend(query("E071K_STR", L5, &[]));
+    replies.extend(query("DWINACTIV", "OBJECT OBJ_NAME UNAME", &[]));
+    replies.push(sheet("TRKORR", &["DEVK900001"]));
+    replies.push(sheet("PGMID OBJECT OBJ_NAME", &["R3TR|INTF|ZIF_GATE"]));
+    assert_eq!(replies.len(), 25);
+    let first: Vec<Reply> = replies[..16].to_vec();
+    let second: Vec<Reply> = replies[16..].to_vec();
+    let mut fake = Fake::scripts(vec![Ok(first), Ok(second)]);
+    let exit = go(&[TR], CONFIG_OFF, &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert!(
+        exit.stdout
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .starts_with("GATE: PASS transport=ok atc=skipped aunit=skipped"),
+        "{}",
+        exit.stdout
+    );
+    assert!(
+        exit.stdout
+            .contains("W: no PROG, CLAS or FUGR object (Z/Y) to check"),
+        "{}",
+        exit.stdout
+    );
+    assert!(
+        exit.stdout
+            .contains("W: no PROG, CLAS or FUGR object (Z/Y) to test"),
+        "{}",
+        exit.stdout
+    );
+    assert_eq!(fake.adt_opened, 2);
+    assert_eq!(fake.rfc_opened, 0);
+    for session in &fake.adt_sessions {
+        session.borrow().assert_finished();
+    }
+}
+
+#[test]
+fn gate_with_a_run_wanted_stops_under_run_off_before_any_logon() {
+    for rest in [vec![TR], vec![TR, "--no-atc"], vec![TR, "--no-aunit"]] {
+        let mut fake = Fake::scripts(Vec::new());
+        let exit = go(&rest, CONFIG_RUN_OFF, &mut fake);
+
+        assert_eq!(exit.code, 2, "{rest:?}");
+        assert_eq!(exit.stdout, "", "{rest:?}");
+        assert_eq!(
+            exit.stderr,
+            "STOP: gate cannot run ATC or ABAP Unit: run is off for DEV_100 (policy run); use --no-atc --no-aunit",
+            "{rest:?}"
+        );
+        assert_eq!((fake.adt_opened, fake.rfc_opened), (0, 0), "{rest:?}");
+    }
+}
+
+#[test]
+fn gate_with_a_run_wanted_refuses_a_productive_client_before_the_transport_reads() {
+    let mut fake = Fake::shared_adt(vec![client("P")]);
+    let exit = go(&[TR], CONFIG_OFF, &mut fake);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(exit.stdout, INCOMPLETE);
+    assert_eq!(fake.adt_opened, 1);
+    assert_eq!(fake.rfc_opened, 0);
+    assert!(
+        exit.stderr
+            .contains("REJECTED: client 100 is productive (T000 CCCATEGORY P); nothing was sent"),
+        "{}",
+        exit.stderr
+    );
+    let session = fake.adt_sessions[0].borrow();
+    assert_eq!(session.calls.len(), 1);
+    assert!(
+        session.calls[0].uri.contains("ddicEntityName=T000"),
+        "{}",
+        session.calls[0].uri
+    );
+}
+
+#[test]
+fn gate_refuses_a_variant_together_with_no_atc_before_any_logon() {
+    for rest in [
+        vec![TR, "--variant", "ZVAR", "--no-atc"],
+        vec![TR, "--variant", "ZVAR", "--no-atc", "--no-aunit"],
+    ] {
+        let mut fake = Fake::scripts(Vec::new());
         let exit = go(&rest, CONFIG_OFF, &mut fake);
 
-        assert_eq!(exit.code, 2, "{message}");
-        assert_eq!(exit.stdout, "", "{message}");
-        assert_eq!(exit.stderr, message);
-        assert_eq!((fake.adt_opened, fake.rfc_opened), (0, 0), "{message}");
+        assert_eq!(exit.code, 2, "{rest:?}");
+        assert_eq!(exit.stdout, "", "{rest:?}");
+        assert!(
+            exit.stderr.contains("cannot be used with"),
+            "{}",
+            exit.stderr
+        );
+        assert_eq!((fake.adt_opened, fake.rfc_opened), (0, 0), "{rest:?}");
     }
 }
 

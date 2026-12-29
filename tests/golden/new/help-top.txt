@@ -15,7 +15,7 @@ Commands:
   dump           Shows one short dump: error, program, include, line, user, client, short text and source
   where-used     Lists the objects that use one object, through ADT or the standard cross-reference tables
   transport-log  Shows the request and the log steps of one transport request, from the connected system only
-  gate           Runs the read-only transport gate of one request: conflicts, keys and inactive objects. ATC and ABAP Unit are not run yet
+  gate           Runs the read-only transport gate of one request: conflicts, keys and inactive objects, then ATC and ABAP Unit unless skipped. Policy `run: off` and a productive client refuse the runs; both skip flags give a pure read
   locks          Lists the logon user's own SAP lock entries (SM12); needs an RFC connection
   unlock         Removes own lock entries that match a name; needs RFC for `--simulate`
   status         Shows the inactive entry, the last change and the lock holders of one object; it reads only and cannot prove that a run has finished
