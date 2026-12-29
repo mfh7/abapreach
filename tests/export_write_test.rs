@@ -3,12 +3,14 @@
 
 mod common;
 
+use abapreach::app::RfcProbe;
 use abapreach::backend::{BackendKind, Failure};
 use abapreach::cli::Owner;
+use abapreach::operation::ddic_reader::ExportReader;
 use abapreach::operation::delete_adt::Opener;
 use abapreach::operation::export::{
     CollectError, ExportError, Exported, LanguageOpener, MasterLogon, RunnerSource, export_package,
-    export_package_with,
+    export_package_with, export_package_with_reader,
 };
 use abapreach::operation::manifest::{self, Entry, FILE, Manifest};
 use abapreach::operation::payload::Kind;
@@ -17,9 +19,11 @@ use abapreach::operation::session_renewal::RenewingSession;
 use abapreach::policy::Policies;
 use abapreach::transport::{Response, TransportError};
 use common::{ScriptedTransport, preview};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 
 type Reply = Result<Response, TransportError>;
 
@@ -112,6 +116,36 @@ fn run_with(
         &Policies::default(),
         text,
         runner,
+    )
+}
+
+fn run_with_reader(
+    transport: &mut ScriptedTransport,
+    package: &str,
+    dir: &Path,
+    reader: &mut ExportReader<'_>,
+) -> Result<Exported, ExportError> {
+    let mut open: Box<Opener<'_>> =
+        Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
+    let mut session = RenewingSession::new(transport, &mut *open);
+    let mut language: Box<LanguageOpener<'_>> =
+        Box::new(|_| Err(TransportError::Protocol("not used".to_owned())));
+    let mut logon = MasterLogon {
+        backend: BackendKind::AdtHttp,
+        language: "EN",
+        open: &mut *language,
+    };
+
+    export_package_with_reader(
+        &mut session,
+        package,
+        dir,
+        false,
+        "DEV_100",
+        "2026-01-01T00:00:00Z",
+        &mut logon,
+        &Policies::default(),
+        reader,
     )
 }
 
@@ -362,6 +396,61 @@ fn export_write_marks_text_pools_in_the_manifest() {
     );
     assert_eq!(transport.calls.len(), 5);
     transport.assert_finished();
+}
+
+#[test]
+fn export_with_a_reader_that_cannot_log_on_skips_ddic_and_probes_once() {
+    #[derive(Clone, Copy)]
+    enum Logon {
+        Refused,
+        Down,
+    }
+
+    let cases = [
+        (
+            Logon::Refused,
+            "not read over RFC without --runner (authorization failed: sentinel_denied)",
+        ),
+        (
+            Logon::Down,
+            "not read over RFC without --runner (the RFC logon failed)",
+        ),
+    ];
+
+    for (logon, reason) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut transport = package_replies(vec![tadir(&[("DTEL", "ZDTEL"), ("DOMA", "ZDOMA")])]);
+        let probes = Rc::new(Cell::new(0));
+        let probe_count = Rc::clone(&probes);
+        let mut reader = ExportReader::new("EN", move || {
+            probe_count.set(probe_count.get() + 1);
+            RfcProbe {
+                ping: Err(match logon {
+                    Logon::Refused => TransportError::Authorization("sentinel_denied".to_owned()),
+                    Logon::Down => TransportError::PreSendConnectivity("sentinel_down".to_owned()),
+                }),
+                function: None,
+            }
+        });
+
+        let exported = run_with_reader(&mut transport, "ZPKG", dir.path(), &mut reader).unwrap();
+
+        assert!(exported.passed);
+        assert!(!exported.manifest.runner);
+        assert!(!exported.manifest.text);
+        assert!(exported.manifest.objects.is_empty());
+        assert!(exported.manifest.failed.is_empty());
+        assert_eq!(
+            exported.manifest.skipped,
+            BTreeMap::from([
+                ("DOMA ZDOMA".to_owned(), reason.to_owned()),
+                ("DTEL ZDTEL".to_owned(), reason.to_owned()),
+            ])
+        );
+        assert_eq!(probes.get(), 1);
+        assert_eq!(transport.calls.len(), 4);
+        transport.assert_finished();
+    }
 }
 
 #[test]

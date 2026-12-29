@@ -278,6 +278,9 @@ fn read_listed(
             RunnerRead::Failed(reason) => {
                 live.failed.insert(key.clone(), reason);
             }
+            RunnerRead::Unavailable(reason) => {
+                live.skipped.insert(key.clone(), reason);
+            }
             RunnerRead::End(error) => return Err(CollectError::Read(error)),
         }
     }

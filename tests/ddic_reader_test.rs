@@ -7,10 +7,11 @@ use abapreach::app::RfcProbe;
 use abapreach::backend::Failure;
 use abapreach::cli::Owner;
 use abapreach::operation::ddic_reader::{
-    DdicSource, RfcRead, TextProgram, read_doma, read_dtel, read_from_probe, read_tabl, read_text,
-    read_ttyp, text_program,
+    DdicSource, ExportReader, RfcRead, TextProgram, read_doma, read_dtel, read_from_probe,
+    read_tabl, read_text, read_ttyp, text_program,
 };
 use abapreach::operation::payload::Kind;
+use abapreach::operation::read_ddic::RunnerRead;
 use abapreach::transport::rfc::{
     AbapType, Direction, FieldType, FunctionApi, FunctionCall, FunctionInfo, FunctionResult,
     TypedCall, TypedFunction, TypedParameter, TypedResult, TypedValue,
@@ -18,7 +19,9 @@ use abapreach::transport::rfc::{
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use common::preview;
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 const DOMA_JSON: &str = include_str!("fixtures/ddic_xml/doma.json");
 const DOMA_XML: &str = include_str!("fixtures/ddic_xml/doma.xml");
@@ -67,6 +70,7 @@ struct FakeApi {
     masterlang: String,
     module_missing: bool,
     call_error: Option<TransportError>,
+    calls: Option<Rc<Cell<usize>>>,
 }
 
 impl FakeApi {
@@ -79,7 +83,13 @@ impl FakeApi {
             masterlang: "E".to_owned(),
             module_missing: false,
             call_error: None,
+            calls: None,
         }
+    }
+
+    fn with_calls(mut self, calls: Rc<Cell<usize>>) -> Self {
+        self.calls = Some(calls);
+        self
     }
 
     fn with_release(mut self, release: &str) -> Self {
@@ -309,6 +319,9 @@ impl FunctionApi for FakeApi {
 
     fn call_function_typed(&mut self, call: &TypedCall) -> Result<TypedResult, TransportError> {
         self.recorded.push(Recorded::Call(call.clone()));
+        if let Some(calls) = &self.calls {
+            calls.set(calls.get() + 1);
+        }
 
         if call.function == SYSTEM_INFO_FUNCTION {
             return Ok(TypedResult {
@@ -1203,6 +1216,90 @@ fn a_failed_owner_preview_says_whether_the_class_may_still_read() {
         TextProgram::Unavailable("the object name is not valid for a data preview".to_owned())
     );
     assert!(transport.statements.is_empty());
+}
+
+#[test]
+fn export_reader_reads_two_objects_on_one_probe() {
+    let probes = Rc::new(Cell::new(0));
+    let calls = Rc::new(Cell::new(0));
+    let (probe_count, call_count) = (Rc::clone(&probes), Rc::clone(&calls));
+    let mut reader = ExportReader::new("EN", move || {
+        probe_count.set(probe_count.get() + 1);
+        passed_probe(FakeApi::new(fixture(DTEL_DTDOM_JSON)).with_calls(call_count))
+    });
+    for name in ["YTEST_AR47_DTDOM", "YTEST_AR47_DTBI"] {
+        let RunnerRead::Read { lines, hash } = reader.read(Kind::Dtel, name) else {
+            panic!("{name} is not a read");
+        };
+        assert_eq!(lines.join("\n") + "\n", DTEL_DTDOM_XML);
+        assert_eq!(hash, DTEL_DTDOM_HASH);
+    }
+    assert_eq!(probes.get(), 1);
+    assert_eq!(calls.get(), 3);
+}
+
+#[test]
+fn export_reader_stores_a_failed_release_check() {
+    let probes = Rc::new(Cell::new(0));
+    let calls = Rc::new(Cell::new(0));
+    let (probe_count, call_count) = (Rc::clone(&probes), Rc::clone(&calls));
+    let mut reader = ExportReader::new("EN", move || {
+        probe_count.set(probe_count.get() + 1);
+        passed_probe(
+            FakeApi::new(fixture(DTEL_DTDOM_JSON))
+                .with_release("740")
+                .with_calls(call_count),
+        )
+    });
+    let reason = RunnerRead::Unavailable(
+        "the system release is not 758: the DDIC read is unavailable".to_owned(),
+    );
+    assert_eq!(reader.read(Kind::Dtel, "YTEST_AR47_DTDOM"), reason);
+    assert_eq!(reader.read(Kind::Dtel, "YTEST_AR47_DTBI"), reason);
+    assert_eq!(probes.get(), 1);
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn export_reader_stores_a_failed_language_check() {
+    let probes = Rc::new(Cell::new(0));
+    let calls = Rc::new(Cell::new(0));
+    let (probe_count, call_count) = (Rc::clone(&probes), Rc::clone(&calls));
+    let mut reader = ExportReader::new("ZZ", move || {
+        probe_count.set(probe_count.get() + 1);
+        passed_probe(FakeApi::new(fixture(DTEL_DTDOM_JSON)).with_calls(call_count))
+    });
+    let reason =
+        RunnerRead::Unavailable("the connection language has no SAP language key".to_owned());
+    assert_eq!(reader.read(Kind::Dtel, "YTEST_A"), reason);
+    assert_eq!(reader.read(Kind::Dtel, "YTEST_B"), reason);
+    assert_eq!(probes.get(), 1);
+    assert_eq!(calls.get(), 0);
+}
+
+#[test]
+fn export_reader_keeps_reading_after_an_unavailable_object() {
+    let probes = Rc::new(Cell::new(0));
+    let probe_count = Rc::clone(&probes);
+    let mut reader = ExportReader::new("EN", move || {
+        probe_count.set(probe_count.get() + 1);
+        passed_probe(FakeApi::new(fixture(DOMA_JSON)))
+    });
+    assert!(matches!(
+        reader.read(Kind::Doma, "ZDOMA_A"),
+        RunnerRead::Read { .. }
+    ));
+    assert_eq!(
+        reader.read(Kind::Tabl, "ZTABL"),
+        RunnerRead::Unavailable(
+            "RS_ABAP_GET_DDIF_TABL_E: parameter P_DD02V_WA is missing".to_owned()
+        )
+    );
+    assert!(matches!(
+        reader.read(Kind::Doma, "ZDOMA_B"),
+        RunnerRead::Read { .. }
+    ));
+    assert_eq!(probes.get(), 1);
 }
 
 struct PreviewTransport {

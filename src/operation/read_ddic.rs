@@ -787,6 +787,8 @@ pub enum RunnerRead {
     Read { lines: Vec<String>, hash: String },
     /// This object could not be read; the next read runs.
     Failed(String),
+    /// The RFC reader could not read this object; the next read runs.
+    Unavailable(String),
     /// The run stopped the whole export.
     End(ReadError),
 }

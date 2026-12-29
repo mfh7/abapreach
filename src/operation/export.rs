@@ -14,6 +14,7 @@ use crate::backend::{BackendKind, Failure};
 use crate::cli::{IncludeKind, ObjectKind, Owner};
 use crate::config::Connection;
 use crate::hash::source_hash;
+use crate::operation::ddic_reader::ExportReader;
 use crate::operation::delete_adt::Opener;
 use crate::operation::deploy::{CancelFlag, WriteScope};
 use crate::operation::export_msag::{MsagRead, read_msag};
@@ -177,9 +178,36 @@ pub fn collect(
 /// each listed `PROG`, each `CLAS` and every function group name is asked after the DDIC names as
 /// `<name>.<prog|clas|fugr>.text.xml`; without a source those owners are skipped as not read
 /// (export without --runner). A refused file name is one `failed` entry without asking the source;
-/// `RunnerRead::Failed` is one `failed` entry and the next name is still read; `RunnerRead::End`
-/// stops the collection.
+/// `RunnerRead::Failed` is one `failed` entry and the next name is still read;
+/// `RunnerRead::Unavailable(reason)` is one `skipped` entry as not read over RFC without --runner
+/// with the reason, and the next name is still read; `RunnerRead::End` stops the collection.
 pub fn collect_with(
+    session: &mut RenewingSession<'_>,
+    package: &str,
+    logon: &mut MasterLogon<'_>,
+    policies: &Policies,
+    text: bool,
+    runner: Option<&mut RunnerSource<'_>>,
+) -> Result<Collected, CollectError> {
+    collect_from(session, package, logon, policies, text, runner)
+}
+
+/// `collect_with` with the RFC reader of `export_package_with_reader`: each listed `DTEL`, `DOMA`,
+/// `TABL` and `TTYP` name is asked once in listing order. It asks no text pool and has no text
+/// option until text pools come over RFC.
+pub fn collect_with_reader(
+    session: &mut RenewingSession<'_>,
+    package: &str,
+    logon: &mut MasterLogon<'_>,
+    policies: &Policies,
+    reader: &mut ExportReader<'_>,
+) -> Result<Collected, CollectError> {
+    let mut source = |kind: Kind, name: &str, _owner: Option<Owner>| reader.read(kind, name);
+    collect_from(session, package, logon, policies, false, Some(&mut source))
+}
+
+/// The shared body of `collect_with` and `collect_with_reader`.
+fn collect_from(
     session: &mut RenewingSession<'_>,
     package: &str,
     logon: &mut MasterLogon<'_>,
@@ -203,7 +231,7 @@ pub fn collect_with(
         warnings: Vec::new(),
     };
     let mut refused_languages: BTreeMap<String, String> = BTreeMap::new();
-    let has_runner = runner.is_some();
+    let has_source = runner.is_some();
 
     for failed in &listing.failed {
         collected.failed.insert(
@@ -212,7 +240,7 @@ pub fn collect_with(
         );
     }
     for (object, names) in &listing.ddic {
-        if has_runner {
+        if has_source {
             continue;
         }
         for name in names {
@@ -337,6 +365,9 @@ pub fn collect_with(
                     RunnerRead::Failed(reason) => {
                         collected.failed.insert(key, reason);
                     }
+                    RunnerRead::Unavailable(reason) => {
+                        collected.skipped.insert(key, not_read_over_rfc(&reason));
+                    }
                     RunnerRead::End(error) => return Err(CollectError::Read(error)),
                 }
             }
@@ -360,6 +391,9 @@ pub fn collect_with(
                     }
                     RunnerRead::Failed(reason) => {
                         collected.failed.insert(key, reason);
+                    }
+                    RunnerRead::Unavailable(reason) => {
+                        collected.skipped.insert(key, not_read_over_rfc(&reason));
                     }
                     RunnerRead::End(error) => return Err(CollectError::Read(error)),
                 }
@@ -409,6 +443,11 @@ fn ddic_kind(object: &str) -> Kind {
         "TTYP" => Kind::Ttyp,
         other => unreachable!("package::list gives only DDIC types: {other}"),
     }
+}
+
+/// The `skipped` reason of an object the RFC reader could not read.
+fn not_read_over_rfc(reason: &str) -> String {
+    format!("not read over RFC without --runner ({reason})")
 }
 
 /// Writes one export of `package` below `dir`: first the folder check, then the whole package read,
@@ -466,6 +505,51 @@ pub fn export_package_with(
     let has_runner = runner.is_some();
     let collected = collect_with(session, package, logon, policies, text, runner)
         .map_err(ExportError::Collect)?;
+
+    write_export(
+        folder,
+        package,
+        conn,
+        exported_at,
+        collected,
+        has_runner,
+        text && has_runner,
+    )
+}
+
+/// `export_package_with` with the RFC reader of `export_package_with_reader`: each listed `DTEL`,
+/// `DOMA`, `TABL` and `TTYP` name is read over RFC, with no text pool. The manifest keeps `format`
+/// 1, `runner` false and `text` false.
+#[allow(clippy::too_many_arguments)]
+pub fn export_package_with_reader(
+    session: &mut RenewingSession<'_>,
+    package: &str,
+    dir: &Path,
+    force: bool,
+    conn: &str,
+    exported_at: &str,
+    logon: &mut MasterLogon<'_>,
+    policies: &Policies,
+    reader: &mut ExportReader<'_>,
+) -> Result<Exported, ExportError> {
+    let folder = mirror::folder(dir, package, force).map_err(ExportError::Folder)?;
+    let collected = collect_with_reader(session, package, logon, policies, reader)
+        .map_err(ExportError::Collect)?;
+
+    write_export(folder, package, conn, exported_at, collected, false, false)
+}
+
+/// Writes the collected package below `folder` with its manifest, whose `runner` and `text` flags
+/// the caller sets.
+fn write_export(
+    folder: PathBuf,
+    package: &str,
+    conn: &str,
+    exported_at: &str,
+    collected: Collected,
+    runner: bool,
+    text: bool,
+) -> Result<Exported, ExportError> {
     let name = package::package_name(package).map_err(|error| match error {
         CheckError::Stop(message) | CheckError::Unusable(message) => ExportError::Folder(message),
         CheckError::Read(error) => {
@@ -478,8 +562,8 @@ pub fn export_package_with(
         conn: conn.to_owned(),
         package: name,
         exported_at: exported_at.to_owned(),
-        runner: has_runner,
-        text: text && has_runner,
+        runner,
+        text,
         objects: collected.objects,
         failed: collected.failed,
         skipped: collected.skipped,

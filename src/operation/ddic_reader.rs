@@ -8,6 +8,7 @@ use crate::hash::{source_hash, validate_name_within};
 use crate::operation::ddic_xml::{Part, doma_xml, dtel_xml, tabl_xml, text_xml, ttyp_xml};
 use crate::operation::language::sap_language;
 use crate::operation::payload::Kind;
+use crate::operation::read_ddic::RunnerRead;
 use crate::operation::read_table::{ReadTableError, fetch};
 use crate::operation::transport_check::sapl_program;
 use crate::transport::rfc::{
@@ -170,6 +171,86 @@ pub enum RfcRead {
     Unavailable(String),
 }
 
+/// Reads many DDIC objects over RFC with one probe and one handle. The first read runs the probe
+/// and checks the connection language and release once; a failure is kept for every later read. A
+/// read that fails leaves the next read working.
+pub struct ExportReader<'a> {
+    lang: String,
+    probe: Option<Box<dyn FnOnce() -> RfcProbe + 'a>>,
+    stopped: Option<String>,
+    key: Option<String>,
+    api: Option<Box<dyn FunctionApi>>,
+}
+
+impl<'a> ExportReader<'a> {
+    /// Builds a reader for the connection language `lang`, whose probe runs at the first read.
+    pub fn new(lang: &str, probe: impl FnOnce() -> RfcProbe + 'a) -> Self {
+        Self {
+            lang: lang.to_owned(),
+            probe: Some(Box::new(probe)),
+            stopped: None,
+            key: None,
+            api: None,
+        }
+    }
+
+    /// Reads one `DTEL`, `DOMA`, `TABL` or `TTYP` over the one handle. A stored failure answers
+    /// `Unavailable` without sending anything; a failed object leaves the next read working.
+    pub fn read(&mut self, kind: Kind, name: &str) -> RunnerRead {
+        if let Some(reason) = &self.stopped {
+            return RunnerRead::Unavailable(reason.clone());
+        }
+        if self.api.is_none()
+            && let Err(reason) = self.start()
+        {
+            self.stopped = Some(reason.clone());
+            return RunnerRead::Unavailable(reason);
+        }
+        let key = self.key.as_deref().expect("a started reader has a key");
+        let api = self
+            .api
+            .as_deref_mut()
+            .expect("a started reader has a handle");
+        match read_described(api, kind, name, key) {
+            Ok(source) => RunnerRead::Read {
+                lines: source.rows,
+                hash: source.hash,
+            },
+            Err(reason) => RunnerRead::Unavailable(reason),
+        }
+    }
+
+    /// Runs the probe once, then checks the connection language key and release. `Err` is the
+    /// reason every read answers.
+    fn start(&mut self) -> Result<(), String> {
+        let probe = self.probe.take().expect("the probe runs once");
+        let RfcProbe { ping, function } = probe();
+        if let Err(error) = ping {
+            return Err(logon_reason(error, "the RFC logon failed"));
+        }
+        let Some(function) = function else {
+            return Err("the RFC logon returned no function handle".to_owned());
+        };
+        let mut api = function
+            .map_err(|error| logon_reason(error, "the RFC function handle could not be opened"))?;
+        let key = sap_language(&self.lang)
+            .ok_or_else(|| "the connection language has no SAP language key".to_owned())?;
+        check_release(api.as_mut())?;
+        self.key = Some(key.to_string());
+        self.api = Some(api);
+        Ok(())
+    }
+}
+
+/// A refused logon gives its error text; any other failure gives `fallback`.
+fn logon_reason(error: TransportError, fallback: &str) -> String {
+    if matches!(error, TransportError::Authorization(_)) {
+        error.to_string()
+    } else {
+        fallback.to_owned()
+    }
+}
+
 /// Turns one probe into a DDIC read, a refused logon, or an unavailable reason. `probe` is taken
 /// by value, so its handle is dropped when this returns. `name` goes to the reader as given and
 /// `lang` is the connection's ISO language code. For `TEXT`, `name` is the program that holds the
@@ -218,6 +299,17 @@ pub fn read_from_probe(probe: RfcProbe, kind: Kind, name: &str, lang: &str) -> R
 /// holds no reply value.
 pub fn read_tabl(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<DdicSource, String> {
     let (key, description) = described_module(api, lang, TABL_FUNCTION)?;
+    read_tabl_prepared(api, name, key, description)
+}
+
+/// Reads the active table or structure through a described `TABL_FUNCTION` module and its
+/// connection language `key`.
+fn read_tabl_prepared(
+    api: &mut dyn FunctionApi,
+    name: &str,
+    key: String,
+    description: TypedFunction,
+) -> Result<DdicSource, String> {
     require_parameters(&description, TABL_FUNCTION, &TABL_INPUTS, &TABL_OUTPUTS)?;
 
     let call = TypedCall {
@@ -257,6 +349,17 @@ pub fn read_tabl(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<Dd
 /// master language is unavailable.
 pub fn read_dtel(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<DdicSource, String> {
     let (key, description) = described_module(api, lang, DTEL_FUNCTION)?;
+    read_dtel_prepared(api, name, key, description)
+}
+
+/// Reads the active data element through a described `DTEL_FUNCTION` module and its connection
+/// language `key`.
+fn read_dtel_prepared(
+    api: &mut dyn FunctionApi,
+    name: &str,
+    key: String,
+    description: TypedFunction,
+) -> Result<DdicSource, String> {
     require_parameters(&description, DTEL_FUNCTION, &DTEL_INPUTS, &DTEL_OUTPUTS)?;
 
     let call = TypedCall {
@@ -285,6 +388,17 @@ pub fn read_dtel(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<Dd
 /// reply value.
 pub fn read_ttyp(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<DdicSource, String> {
     let (key, description) = described_module(api, lang, TTYP_FUNCTION)?;
+    read_ttyp_prepared(api, name, key, description)
+}
+
+/// Reads the active table type through a described `TTYP_FUNCTION` module and its connection
+/// language `key`.
+fn read_ttyp_prepared(
+    api: &mut dyn FunctionApi,
+    name: &str,
+    key: String,
+    description: TypedFunction,
+) -> Result<DdicSource, String> {
     require_parameters(&description, TTYP_FUNCTION, &TTYP_INPUTS, &TTYP_OUTPUTS)?;
 
     let call = TypedCall {
@@ -359,6 +473,17 @@ pub fn read_text(
 /// unavailable; it holds no reply value.
 pub fn read_doma(api: &mut dyn FunctionApi, name: &str, lang: &str) -> Result<DdicSource, String> {
     let (key, description) = described_module(api, lang, DOMA_FUNCTION)?;
+    read_doma_prepared(api, name, key, description)
+}
+
+/// Reads the active domain through a described `DOMA_FUNCTION` module and its connection
+/// language `key`.
+fn read_doma_prepared(
+    api: &mut dyn FunctionApi,
+    name: &str,
+    key: String,
+    description: TypedFunction,
+) -> Result<DdicSource, String> {
     require_parameters(&description, DOMA_FUNCTION, &DOMA_INPUTS, &DOMA_OUTPUTS)?;
 
     let call = TypedCall {
@@ -527,6 +652,26 @@ fn preview_rows(
     Ok(!data.rows.is_empty())
 }
 
+/// Reads `kind` through one described module on a connection whose language key and release the
+/// caller already checked.
+fn read_described(
+    api: &mut dyn FunctionApi,
+    kind: Kind,
+    name: &str,
+    key: &str,
+) -> Result<DdicSource, String> {
+    type Read = fn(&mut dyn FunctionApi, &str, String, TypedFunction) -> Result<DdicSource, String>;
+    let (function, read): (&str, Read) = match kind {
+        Kind::Doma => (DOMA_FUNCTION, read_doma_prepared),
+        Kind::Tabl => (TABL_FUNCTION, read_tabl_prepared),
+        Kind::Ttyp => (TTYP_FUNCTION, read_ttyp_prepared),
+        Kind::Dtel => (DTEL_FUNCTION, read_dtel_prepared),
+        _ => return Err("this DDIC type has no RFC reader".to_owned()),
+    };
+    let description = describe(api, function)?;
+    read(api, name, key.to_owned(), description)
+}
+
 /// Checks the connection language key and the system release, then describes `function`. The
 /// returned key is the SAP language key of the module call.
 fn described_module(
@@ -540,12 +685,14 @@ fn described_module(
 
     check_release(api)?;
 
-    let description = api
-        .describe_function_types(function)
-        .map_err(|_| format!("the description of {function} failed"))?
-        .ok_or_else(|| format!("function module {function} is missing"))?;
+    Ok((key.to_string(), describe(api, function)?))
+}
 
-    Ok((key.to_string(), description))
+/// Describes `function`; a failed description or a missing module is a reason without values.
+fn describe(api: &mut dyn FunctionApi, function: &str) -> Result<TypedFunction, String> {
+    api.describe_function_types(function)
+        .map_err(|_| format!("the description of {function} failed"))?
+        .ok_or_else(|| format!("function module {function} is missing"))
 }
 
 /// Calls one described module. Every failure, an authorization refusal included, is unavailable
