@@ -6,10 +6,11 @@ Arguments:
   <TYPE:NAME>...  `MSAG` rows take a command of their own, with no other type
 
 Options:
-      --simulate       For DTEL, DOMA, TABL, TTYP, TRAN and TEXT a simulate still creates and deletes a temporary class in $TMP
-      --tr <TR>        
-      --plan <PLAN>    
-      --owner <OWNER>  `TEXT` rows only: the owner of each pool when several objects share a name [possible values: PROG, CLAS, FUGR]
-      --remains        `CLAS` and `PROG` rows only, one kind per command: removes the remains of a half-deleted class or program, including a program that has no object directory entry
-      --conn <CONN>    
-  -h, --help           Print help
+      --simulate           For DTEL, DOMA, TABL, TTYP, TRAN and TEXT a simulate still creates and deletes a temporary class in $TMP
+      --tr <TR>            
+      --plan <PLAN>        
+      --owner <OWNER>      `TEXT` rows only: the owner of each pool when several objects share a name [possible values: PROG, CLAS, FUGR]
+      --remains            `CLAS` and `PROG` rows only, one kind per command: removes the remains of a half-deleted class or program, including a program that has no object directory entry
+      --backend <BACKEND>  [possible values: adt, rfc]
+      --conn <CONN>        
+  -h, --help               Print help

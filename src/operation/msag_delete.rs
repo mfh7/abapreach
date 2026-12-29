@@ -39,8 +39,7 @@ const READ_BACK: &str = "DELETE answered 2xx but the read back failed";
 pub(crate) const TRANSLATIONS_WARNING: &str =
     "W: translations of every message are deleted with the class";
 const WHERE_USED_CAVEAT: &str = "W: a class where-used may not list every message use";
-const NEEDS_RFC: &str =
-    "ADT HTTP keeps no stateful session; delete needs RFC: simulate the delete again";
+const NEEDS_RFC: &str = "ADT HTTP keeps no stateful session; delete needs RFC: simulate the delete again (command line: with --backend rfc)";
 const NEEDS_NO_RFC: &str =
     "ADT HTTP keeps no stateful session; delete needs an RFC connection, none is configured";
 

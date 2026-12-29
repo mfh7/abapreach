@@ -502,6 +502,9 @@ pub enum Command {
         remains: bool,
 
         #[arg(long)]
+        backend: Option<Backend>,
+
+        #[arg(long)]
         conn: String,
     },
     /// Lists the inactive objects of the logon user, one `<ADT type> <name> <user>` line each.

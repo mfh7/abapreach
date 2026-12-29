@@ -47,12 +47,10 @@ const NOTE_RFC_SWITCH: &str = "NOTE: ADT HTTP keeps no stateful session; using R
 const NOTE_NEEDS_RFC: &str = "NOTE: ADT HTTP keeps no stateful session; deploy needs --backend rfc";
 const NOTE_NO_RFC: &str =
     "NOTE: ADT HTTP keeps no stateful session; deploy needs an RFC connection, none is configured";
-const NOTE_DELETE_NEEDS_RFC: &str =
-    "NOTE: ADT HTTP keeps no stateful session; delete needs RFC: simulate the delete again";
+const NOTE_DELETE_NEEDS_RFC: &str = "NOTE: ADT HTTP keeps no stateful session; delete needs RFC: simulate the delete again (command line: with --backend rfc)";
 const NOTE_DELETE_NO_RFC: &str =
     "NOTE: ADT HTTP keeps no stateful session; delete needs an RFC connection, none is configured";
-const DELETE_NEEDS_RFC: &str =
-    "ADT HTTP keeps no stateful session; delete needs RFC: simulate the delete again";
+const DELETE_NEEDS_RFC: &str = "ADT HTTP keeps no stateful session; delete needs RFC: simulate the delete again (command line: with --backend rfc)";
 const DELETE_NEEDS_NO_RFC: &str =
     "ADT HTTP keeps no stateful session; delete needs an RFC connection, none is configured";
 const STOP_CHANGED: &str = "STOP: the message class, its translations or its long texts changed since the first read: nothing was written";

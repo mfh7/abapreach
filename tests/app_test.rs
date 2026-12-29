@@ -3787,6 +3787,91 @@ fn read_commands_without_backend_still_fall_back_after_a_pre_send_failure() {
     }
 }
 
+// ---- pinned --backend of delete ----------------------------------------------------------------
+
+/// The five delete routes that take `--backend`, with the arguments each one needs.
+const PINNED_DELETE_COMMANDS: [(&str, &[&str]); 5] = [
+    ("PROG", &["delete", "PROG:ZTEST_DEL", "--simulate"]),
+    ("DTEL", &["delete", "DTEL:ZTEST_DTEL", "--simulate"]),
+    (
+        "CLAS --remains",
+        &["delete", "CLAS:ZCL_TEST", "--remains", "--simulate"],
+    ),
+    ("TR", &["delete", "TR:DEVK900001", "--simulate"]),
+    ("MSAG", &["delete", "MSAG:ZMSG", "--simulate"]),
+];
+
+/// Runs one delete command with `extra` appended and a plan file in a fresh directory.
+fn pinned_delete(extra: &[&str], args: &[&str], conn: &str, fake: &mut Fake) -> Exit {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let plan = plan.to_str().unwrap();
+    let mut full = vec!["abapreach"];
+
+    full.extend_from_slice(args);
+    full.extend_from_slice(&["--plan", plan]);
+    full.extend_from_slice(extra);
+    full.extend_from_slice(&["--conn", conn]);
+    go(&full, directory.path(), fake)
+}
+
+#[test]
+fn delete_pinned_to_rfc_opens_only_rfc_on_every_route() {
+    for (route, args) in PINNED_DELETE_COMMANDS {
+        let mut fake = Fake::default();
+
+        fake.rfc.push_back(Err(TransportError::PreSendConnectivity(
+            "no route".to_owned(),
+        )));
+
+        let exit = pinned_delete(&["--backend", "rfc"], args, "dev_100", &mut fake);
+
+        assert_eq!((fake.adt_opened, fake.rfc_opened), (0, 1), "{route}");
+        assert_eq!(exit.code, 1, "{route}: {} {}", exit.stdout, exit.stderr);
+    }
+}
+
+#[test]
+fn delete_pinned_to_adt_never_falls_back_on_any_route() {
+    for (route, args) in PINNED_DELETE_COMMANDS {
+        let mut fake = Fake::default();
+
+        fake.adt.push_back(Err(TransportError::PreSendConnectivity(
+            "no route".to_owned(),
+        )));
+
+        let exit = pinned_delete(&["--backend", "adt"], args, "dev_100", &mut fake);
+        let output = format!("{}{}", exit.stdout, exit.stderr);
+
+        assert_eq!((fake.adt_opened, fake.rfc_opened), (1, 0), "{route}");
+        assert!(
+            output.contains(
+                "cannot fall back after pre-send connectivity: --backend pins the backend"
+            ),
+            "{route}: {output}"
+        );
+    }
+}
+
+#[test]
+fn delete_pinned_to_a_missing_backend_stops_before_any_logon() {
+    for (route, args) in [
+        ("PROG", &["delete", "PROG:ZTEST_DEL", "--simulate"][..]),
+        ("MSAG", &["delete", "MSAG:ZMSG", "--simulate"][..]),
+    ] {
+        let mut fake = Fake::default();
+
+        let exit = pinned_delete(&["--backend", "adt"], args, "qas_100", &mut fake);
+
+        assert_eq!(exit.code, 2, "{route}: {} {}", exit.stdout, exit.stderr);
+        assert_eq!(
+            exit.stderr, "STOP: ADT HTTP is not available for delete",
+            "{route}"
+        );
+        assert_eq!((fake.adt_opened, fake.rfc_opened), (0, 0), "{route}");
+    }
+}
+
 // ---- delete ----------------------------------------------------------------------------------
 
 const DELETE_PROG: &str = "/sap/bc/adt/programs/programs/ztest_del";

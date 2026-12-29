@@ -1726,6 +1726,79 @@ fn a_delete_pinned_to_adt_does_not_fall_back_when_adt_does_not_open() {
 }
 
 #[test]
+fn an_extension_delete_gets_the_backend_of_the_command_line() {
+    let (registry, state) = registry();
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let mut fake = Fake::default();
+    let exit = cli(
+        &[
+            "delete",
+            "XTEST:YTEST_XT1",
+            "--simulate",
+            "--backend",
+            "rfc",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--conn",
+            "dev_100",
+        ],
+        directory.path(),
+        &mut fake,
+        &registry,
+    );
+
+    assert_eq!(exit.code, 0, "{} {}", exit.stdout, exit.stderr);
+    assert_eq!(state.borrow().preflights, ["delete Some(Rfc)"]);
+    assert_eq!(state.borrow().pins, [Some(Backend::Rfc)]);
+    assert_eq!(fake.opens(), (0, 0, 0, 0));
+}
+
+#[test]
+fn a_mixed_delete_pinned_against_its_plan_stops_before_the_first_object() {
+    let (registry, state) = registry();
+    let directory = tempfile::tempdir().unwrap();
+    let plan = directory.path().join("plan.json");
+    let mut fake = Fake::default();
+
+    fake.adt.push_back(scripted(prog_facts()));
+
+    let simulated = mixed(directory.path(), &plan, true, &mut fake, &registry);
+
+    assert_eq!(
+        simulated.code, 0,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+
+    fake.rfc.push_back(scripted(Vec::new()));
+
+    let exit = cli(
+        &[
+            "delete",
+            "PROG:ZTEST_DEL",
+            "XTEST:YTEST_XT1",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--backend",
+            "rfc",
+            "--conn",
+            "dev_100",
+        ],
+        directory.path(),
+        &mut fake,
+        &registry,
+    );
+
+    assert_eq!(exit.code, 2, "{} {}", exit.stdout, exit.stderr);
+    assert_eq!(
+        exit.stderr,
+        "STOP: plan backend for PROG ZTEST_DEL is adt, this run would use rfc (SADT); simulate again"
+    );
+    assert!(state.borrow().deleted.is_empty());
+}
+
+#[test]
 fn a_mixed_plan_without_a_recorded_backend_stops_before_the_first_object() {
     let (registry, state) = registry();
     let directory = tempfile::tempdir().unwrap();

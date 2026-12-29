@@ -1692,6 +1692,7 @@ fn execute(
         plan,
         owner,
         remains,
+        backend,
         ..
     } = &command
         && targets.iter().any(|target| target.kind == DeleteKind::Tr)
@@ -1714,7 +1715,7 @@ fn execute(
         };
         return route(
             OperationKind::Delete,
-            None,
+            backend.map(backend_kind),
             false,
             connection,
             factories,
@@ -1751,12 +1752,13 @@ fn execute(
         tr,
         plan,
         remains: true,
+        backend,
         ..
     } = &command
     {
         return route(
             OperationKind::Delete,
-            None,
+            backend.map(backend_kind),
             false,
             connection,
             factories,
@@ -1784,6 +1786,7 @@ fn execute(
         tr,
         plan,
         remains: false,
+        backend,
         ..
     } = &command
         && targets.iter().all(|target| target.kind == DeleteKind::Msag)
@@ -1795,6 +1798,7 @@ fn execute(
             tr.as_deref(),
             *simulate,
             plan,
+            backend.map(backend_kind),
         );
     }
 
@@ -1805,9 +1809,10 @@ fn execute(
         simulate,
         tr,
         plan,
+        backend,
         ..
     } = &command
-        && let Some(refusal) = extension_delete_refusal(targets, registry, connection)
+        && let Some(refusal) = extension_delete_refusal(targets, registry, connection, *backend)
     {
         return match refusal {
             Ok(()) => {
@@ -1821,6 +1826,7 @@ fn execute(
                     *simulate,
                     tr.as_deref(),
                     plan,
+                    *backend,
                     connection,
                     factories,
                     registry,
@@ -2477,6 +2483,7 @@ fn execute(
             tr,
             plan,
             owner,
+            backend,
             ..
         } => {
             let routed = if runner_cli::first_kind(&targets).is_some() {
@@ -2487,7 +2494,7 @@ fn execute(
 
             route(
                 OperationKind::Delete,
-                None,
+                backend.map(backend_kind),
                 false,
                 &routed,
                 factories,
@@ -3445,7 +3452,14 @@ fn delete_msag_attempt(
     tr: Option<&str>,
     simulate: bool,
     plan: &Path,
+    backend: Option<BackendKind>,
 ) -> Exit {
+    let router = Router::new(connection.adt.is_some(), connection.rfc.is_some());
+
+    if let Err(message) = router.select(OperationKind::Delete, backend, false, Failure::Initial) {
+        return stop(message);
+    }
+
     let cancel = factories.cancel();
     let context = Context {
         conn: &connection.id,
@@ -3453,7 +3467,7 @@ fn delete_msag_attempt(
         policies: &connection.policies,
         confirmer: &Terminal,
     };
-    let mut backend = MsagDelete::new(connection, None, factories);
+    let mut backend = MsagDelete::new(connection, backend, factories);
     let mut outcome = {
         let _write = (!simulate).then(|| cancel.hold_write());
 
@@ -3806,6 +3820,7 @@ fn extension_delete_refusal(
     targets: &[DeleteTarget],
     registry: &Registry,
     connection: &Connection,
+    backend: Option<Backend>,
 ) -> Option<Result<(), String>> {
     let kinds = extension_kinds(targets);
 
@@ -3818,9 +3833,9 @@ fn extension_delete_refusal(
     };
 
     Some(
-        kinds
-            .into_iter()
-            .try_for_each(|kind| extension.preflight(ExtensionOp::Delete, kind, connection, None)),
+        kinds.into_iter().try_for_each(|kind| {
+            extension.preflight(ExtensionOp::Delete, kind, connection, backend)
+        }),
     )
 }
 
@@ -3943,11 +3958,13 @@ fn create_with_extension(
 /// objects over the ADT backend the router picks, and the plan records the backend of every
 /// object. A real delete is pinned to the backend its plan names, so nothing falls back between
 /// simulate and delete.
+#[allow(clippy::too_many_arguments)]
 fn delete_with_extension(
     targets: &[DeleteTarget],
     simulate: bool,
     tr: Option<&str>,
     plan: &Path,
+    pin: Option<Backend>,
     connection: &Connection,
     factories: &mut dyn Factories,
     registry: &Registry,
@@ -3966,7 +3983,7 @@ fn delete_with_extension(
     let run = RunContext {
         connection,
         cancel: &cancel,
-        pin: None,
+        pin,
         factories: &shared,
     };
     let mut backend = match extension.delete_backend(run) {
@@ -4003,11 +4020,12 @@ fn delete_with_extension(
 
     // shortcut: a plan that names no backend leaves the router free; the batch then stops at the
     // plan check, before its first object, when the backend it picks is not the recorded one.
-    let pin = if simulate {
+    let plan_pin = if simulate {
         None
     } else {
         delete::load_plan(plan).ok().as_ref().and_then(adt_pin)
     };
+    let pin = pin.map(backend_kind).or(plan_pin);
 
     route(
         OperationKind::Delete,
