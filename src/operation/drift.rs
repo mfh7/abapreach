@@ -3,18 +3,21 @@
 //! file and its hash to the manifest. The statuses are `OK`, `SAP`, `LOCAL`, `BOTH`, `NEW-SAP`,
 //! `MISSING-SAP`, `MISSING-LOCAL`, `ERROR`, `UNCHECKED` and `PULLED`. `load` reads the manifest of
 //! one export folder, and `compare` reads the package live and hashes every file the manifest
-//! names. Only `compare` and `compare_with_runner` send requests; no function here runs a command.
+//! names. Only `compare`, `compare_with_runner` and `compare_with_reader` send requests; no
+//! function here runs a command.
 
-use crate::backend::BackendKind;
+use crate::backend::{BackendKind, Failure};
 use crate::cli::Owner;
 use crate::config::Connection;
 use crate::hash::{local_source_lines, source_hash};
+use crate::operation::ddic_reader::ExportReader;
 use crate::operation::delete_adt::Opener;
 use crate::operation::deploy::CancelFlag;
 use crate::operation::export::{self, CollectError, Collected, MasterLogon, RunnerSource};
 use crate::operation::manifest::{self, Entry, Manifest};
 use crate::operation::mirror;
 use crate::operation::payload::Kind;
+use crate::operation::read::ReadError;
 use crate::operation::read_ddic::RunnerRead;
 use crate::operation::session_renewal::RenewingSession;
 use crate::operation::transport_check::printable;
@@ -192,6 +195,40 @@ pub fn compare(
     Ok(compared(folder, manifest, live))
 }
 
+/// `compare` with the RFC `reader` for the listed `DTEL`, `DOMA`, `TABL`, `TTYP` and `TEXT`
+/// entries of `manifest.objects`, once each in key order; new objects, skipped entries and a pool
+/// whose owner is gone are not read. `Read` moves the key to `live.objects` under the manifest file
+/// name and adds the bytes to `live.files`; `Failed` goes to `live.failed`; `Unavailable` keeps the
+/// key in `live.skipped`; `End` gives `CollectError::Read` and no rows. A text pool asks `session`
+/// for its owner program, and a failed session open after that lookup ends the compare.
+pub fn compare_with_reader(
+    session: &mut RenewingSession<'_>,
+    folder: &Path,
+    manifest: Manifest,
+    logon: &mut MasterLogon<'_>,
+    policies: &Policies,
+    reader: &mut ExportReader<'_>,
+) -> Result<Compared, CollectError> {
+    let live = collect_live(session, &manifest, logon, policies)?;
+    let mut source = |kind: Kind, name: &str, owner: Option<Owner>| match kind {
+        Kind::Text => {
+            let result = reader.read_text_of(session, name, owner);
+            if let Some(error) = session.failed_open() {
+                return RunnerRead::End(ReadError {
+                    failure: Failure::from(error),
+                    message: error.to_string(),
+                    stop: false,
+                });
+            }
+            result
+        }
+        _ => reader.read(kind, name),
+    };
+    let live = read_listed(&mut source, &manifest, live)?;
+
+    Ok(compared(folder, manifest, live))
+}
+
 /// One compare run with the runner reader: its result, the `W:` lines of `close`, class left, signal.
 #[derive(Debug)]
 pub struct RunnerCompare {
@@ -236,7 +273,7 @@ pub fn compare_with_runner<'a>(
     }
 }
 
-/// The live side both compare functions start from: `export::collect_with` with no runner source
+/// The live side the compare functions start from: `export::collect_with` with no runner source
 /// and `text` true, so each listed pool owner is a `skipped` key; a listed `TEXT` key not in
 /// `manifest.objects` is dropped, so no text pool becomes `NEW-SAP`.
 fn collect_live(
@@ -253,8 +290,9 @@ fn collect_live(
     Ok(live)
 }
 
-/// Reads the listed `manifest.objects` runner entries once each in key order; skipped, unlisted
-/// and other-type entries stay. `Read` moves the key to `live.objects`, `Failed` to `live.failed`.
+/// Reads the listed `manifest.objects` entries once each in key order through `source`; skipped,
+/// unlisted and other-type entries stay. `Read` moves the key to `live.objects`, `Failed` to
+/// `live.failed`.
 fn read_listed(
     source: &mut RunnerSource<'_>,
     manifest: &Manifest,
@@ -288,7 +326,8 @@ fn read_listed(
     Ok(live)
 }
 
-/// What a manifest key asks the runner: kind, name and, for a text pool, owner; `None` otherwise.
+/// What a manifest key asks a live source: kind, name and, for a text pool, owner; `None`
+/// otherwise.
 fn runner_target(key: &str) -> Option<(Kind, String, Option<Owner>)> {
     let mut words = key.split_whitespace();
     let kind = match words.next()? {

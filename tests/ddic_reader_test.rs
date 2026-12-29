@@ -4,23 +4,32 @@
 mod common;
 
 use abapreach::app::RfcProbe;
-use abapreach::backend::Failure;
+use abapreach::backend::{BackendKind, Failure};
 use abapreach::cli::Owner;
+use abapreach::hash::{local_source_lines, source_hash};
 use abapreach::operation::ddic_reader::{
     DdicSource, ExportReader, RfcRead, TextProgram, read_doma, read_dtel, read_from_probe,
     read_tabl, read_text, read_ttyp, text_program,
 };
+use abapreach::operation::delete_adt::Opener;
+use abapreach::operation::drift::{Compared, Status, compare_with_reader, report};
+use abapreach::operation::export::{CollectError, LanguageOpener, MasterLogon};
+use abapreach::operation::manifest::{Entry, Manifest};
 use abapreach::operation::payload::Kind;
 use abapreach::operation::read_ddic::RunnerRead;
+use abapreach::operation::session_renewal::RenewingSession;
+use abapreach::policy::Policies;
 use abapreach::transport::rfc::{
     AbapType, Direction, FieldType, FunctionApi, FunctionCall, FunctionInfo, FunctionResult,
     TypedCall, TypedFunction, TypedParameter, TypedResult, TypedValue,
 };
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
-use common::preview;
+use common::{ScriptedTransport, preview};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::path::Path;
 use std::rc::Rc;
 
 const DOMA_JSON: &str = include_str!("fixtures/ddic_xml/doma.json");
@@ -1424,4 +1433,259 @@ impl SadtTransport for PreviewTransport {
 fn row_reply(column: &str, value: Option<&str>) -> Result<Response, TransportError> {
     let values: Vec<Option<&str>> = value.into_iter().map(Some).collect();
     Ok(Response::text(200, preview(&[(column, &values)])))
+}
+
+type Reply = Result<Response, TransportError>;
+
+fn ok(body: impl AsRef<str>) -> Reply {
+    Ok(Response::text(200, body.as_ref()))
+}
+
+fn dd02l(table: &str) -> Reply {
+    ok(preview(&[
+        ("TABNAME", &[Some(table)]),
+        ("TABCLASS", &[Some("TRANSP")]),
+        ("VIEWCLASS", &[None]),
+    ]))
+}
+
+fn package_replies(tail: Vec<Reply>) -> ScriptedTransport {
+    let mut replies = vec![
+        dd02l("TDEVC"),
+        ok(preview(&[
+            ("DEVCLASS", &[Some("ZPKG")]),
+            ("PARENTCL", &[Some("")]),
+        ])),
+        dd02l("TADIR"),
+    ];
+    replies.extend(tail);
+    ScriptedTransport::replies(replies)
+}
+
+fn tadir(rows: &[(&str, &str)]) -> Reply {
+    let objects: Vec<Option<&str>> = rows.iter().map(|row| Some(row.0)).collect();
+    let names: Vec<Option<&str>> = rows.iter().map(|row| Some(row.1)).collect();
+    ok(preview(&[("OBJECT", &objects), ("OBJ_NAME", &names)]))
+}
+
+fn drift_manifest(objects: BTreeMap<String, Entry>) -> Manifest {
+    Manifest {
+        format: 1,
+        conn: "DEV_100".to_owned(),
+        package: "ZPKG".to_owned(),
+        exported_at: "2026-01-01T00:00:00Z".to_owned(),
+        runner: false,
+        text: true,
+        objects,
+        failed: BTreeMap::new(),
+        skipped: BTreeMap::new(),
+    }
+}
+
+fn drift_entry(file: &str, hash: &str) -> Entry {
+    Entry {
+        file: file.to_owned(),
+        hash: hash.to_owned(),
+    }
+}
+
+fn run_compare_with_reader(
+    transport: &mut ScriptedTransport,
+    folder: &Path,
+    manifest: Manifest,
+    reader: &mut ExportReader<'_>,
+) -> Result<Compared, CollectError> {
+    let mut open: Box<Opener<'_>> =
+        Box::new(|| Err(TransportError::Protocol("not used".to_owned())));
+    let mut session = RenewingSession::new(transport, &mut *open);
+    let mut language: Box<LanguageOpener<'_>> =
+        Box::new(|_| Err(TransportError::Protocol("not used".to_owned())));
+    let mut logon = MasterLogon {
+        backend: BackendKind::AdtHttp,
+        language: "EN",
+        open: &mut *language,
+    };
+
+    compare_with_reader(
+        &mut session,
+        folder,
+        manifest,
+        &mut logon,
+        &Policies::default(),
+        reader,
+    )
+}
+
+fn drift_status(compared: &Compared, key: &str) -> Status {
+    compared
+        .rows
+        .iter()
+        .find(|row| row.key == key)
+        .unwrap_or_else(|| panic!("no row for {key}"))
+        .status
+}
+
+#[test]
+fn drift_with_a_reader_compares_listed_ddic_and_text_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("zpkg");
+    fs::create_dir(&folder).unwrap();
+    let old = "OLD\n";
+    fs::write(folder.join("zdtel.dtel.xml"), old).unwrap();
+    fs::write(folder.join("zprog.prog.text.xml"), TEXT_XML).unwrap();
+    let manifest = drift_manifest(BTreeMap::from([
+        (
+            "DTEL ZDTEL".to_owned(),
+            drift_entry("zdtel.dtel.xml", &source_hash(&local_source_lines(old))),
+        ),
+        (
+            "TEXT ZPROG PROG".to_owned(),
+            drift_entry("zprog.prog.text.xml", TEXT_HASH),
+        ),
+    ]));
+    let probes = Rc::new(Cell::new(0));
+    let probe_count = Rc::clone(&probes);
+    let mut parts = fixture(DTEL_DTDOM_JSON);
+    parts.extend(fixture(TEXT_JSON));
+    let mut reader = ExportReader::new("EN", move || {
+        probe_count.set(probe_count.get() + 1);
+        passed_probe(FakeApi::new(parts))
+    });
+    let mut transport = package_replies(vec![
+        tadir(&[("DTEL", "ZDTEL"), ("PROG", "ZNEVER"), ("PROG", "ZPROG")]),
+        ok("REPORT znever.\n"),
+        ok("REPORT zprog.\n"),
+        row_reply("NAME", Some("ZPROG")),
+        row_reply("PROGNAME", None),
+    ]);
+
+    let compared = run_compare_with_reader(&mut transport, &folder, manifest, &mut reader).unwrap();
+
+    assert_eq!(probes.get(), 1);
+    assert_eq!(drift_status(&compared, "DTEL ZDTEL"), Status::Sap);
+    assert!(compared.live.files.contains(&(
+        "zdtel.dtel.xml".to_owned(),
+        DTEL_DTDOM_XML.as_bytes().to_vec(),
+    )));
+    assert_eq!(drift_status(&compared, "TEXT ZPROG PROG"), Status::Ok);
+    assert!(
+        compared
+            .rows
+            .iter()
+            .all(|row| row.key != "TEXT ZNEVER PROG")
+    );
+    transport.assert_finished();
+}
+
+#[test]
+fn drift_with_a_reader_that_cannot_log_on_leaves_entries_unchecked() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("zpkg");
+    fs::create_dir(&folder).unwrap();
+    let old_dtel = "OLD\n";
+    let old_text = "OLD POOL\n";
+    fs::write(folder.join("zdtel.dtel.xml"), old_dtel).unwrap();
+    fs::write(folder.join("zprog.prog.text.xml"), old_text).unwrap();
+    let manifest = drift_manifest(BTreeMap::from([
+        (
+            "DTEL ZDTEL".to_owned(),
+            drift_entry(
+                "zdtel.dtel.xml",
+                &source_hash(&local_source_lines(old_dtel)),
+            ),
+        ),
+        (
+            "TEXT ZPROG PROG".to_owned(),
+            drift_entry(
+                "zprog.prog.text.xml",
+                &source_hash(&local_source_lines(old_text)),
+            ),
+        ),
+    ]));
+    let probes = Rc::new(Cell::new(0));
+    let probe_count = Rc::clone(&probes);
+    let mut reader = ExportReader::new("EN", move || {
+        probe_count.set(probe_count.get() + 1);
+        RfcProbe {
+            ping: Err(TransportError::Authorization("refused logon".to_owned())),
+            function: None,
+        }
+    });
+    let mut transport = package_replies(vec![
+        tadir(&[("DTEL", "ZDTEL"), ("PROG", "ZPROG")]),
+        ok("REPORT zprog.\n"),
+    ]);
+
+    let compared = run_compare_with_reader(&mut transport, &folder, manifest, &mut reader).unwrap();
+
+    assert_eq!(probes.get(), 1);
+    assert_eq!(drift_status(&compared, "DTEL ZDTEL"), Status::Unchecked);
+    assert_eq!(
+        drift_status(&compared, "TEXT ZPROG PROG"),
+        Status::Unchecked
+    );
+    assert_eq!(transport.calls.len(), 5);
+    let report = report(
+        &compared.manifest,
+        &compared.rows,
+        &compared.live.other,
+        compared.live.groups,
+    );
+    assert!(!report.passed);
+    transport.assert_finished();
+}
+
+#[test]
+fn drift_with_a_reader_text_lookup_failure_is_an_error_row_or_ends_the_compare() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("zpkg");
+    fs::create_dir(&folder).unwrap();
+    let old_text = "OLD POOL\n";
+    fs::write(folder.join("zprog.prog.text.xml"), old_text).unwrap();
+    let manifest = || {
+        drift_manifest(BTreeMap::from([(
+            "TEXT ZPROG PROG".to_owned(),
+            drift_entry(
+                "zprog.prog.text.xml",
+                &source_hash(&local_source_lines(old_text)),
+            ),
+        )]))
+    };
+
+    let mut transport = package_replies(vec![
+        tadir(&[("PROG", "ZPROG")]),
+        ok("REPORT zprog.\n"),
+        Ok(Response::text(409, "")),
+    ]);
+    let mut reader = ExportReader::new("EN", || passed_probe(FakeApi::new(fixture(TEXT_JSON))));
+    let compared =
+        run_compare_with_reader(&mut transport, &folder, manifest(), &mut reader).unwrap();
+    let row = compared
+        .rows
+        .iter()
+        .find(|row| row.key == "TEXT ZPROG PROG")
+        .expect("the text row");
+    assert_eq!(row.status, Status::Error);
+    assert!(
+        row.detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("HTTP 409")),
+        "{:?}",
+        row.detail
+    );
+    transport.assert_finished();
+
+    let mut transport = package_replies(vec![
+        tadir(&[("PROG", "ZPROG")]),
+        ok("REPORT zprog.\n"),
+        Ok(Response::text(401, "")),
+    ]);
+    let mut reader = ExportReader::new("EN", || passed_probe(FakeApi::new(fixture(TEXT_JSON))));
+    let error = run_compare_with_reader(&mut transport, &folder, manifest(), &mut reader)
+        .expect_err("the HTTP 401 lookup ends the compare");
+    assert!(
+        matches!(&error, CollectError::Read(read) if read.failure == Failure::Authorization),
+        "{error:?}"
+    );
+    transport.assert_finished();
 }
