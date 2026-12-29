@@ -4356,6 +4356,95 @@ fn a_lost_delete_reply_is_reconciled_once_and_the_batch_exits_1() {
     assert_eq!((fake.adt_opened, fake.rfc_opened), (3, 0));
 }
 
+struct InterruptAt {
+    inner: ScriptedTransport,
+    cancel: CancelFlag,
+    actions: Vec<InterruptAction>,
+    get: bool,
+    close: bool,
+}
+
+impl SadtTransport for InterruptAt {
+    fn request(
+        &mut self,
+        request: abapreach::transport::Request,
+    ) -> Result<Response, TransportError> {
+        if self.get && request.method == "GET" {
+            self.actions.push(self.cancel.on_interrupt());
+        }
+
+        self.inner.request(request)
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        if self.close {
+            self.actions.push(self.cancel.on_interrupt());
+        }
+
+        self.inner.close()
+    }
+}
+
+#[test]
+fn ctrl_c_after_a_lost_cli_delete_reply_prints_the_status_and_exits_130() {
+    for at_close in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let plan = directory.path().join("plan.json");
+        let plan = plan.to_str().unwrap();
+        let mut fake = Fake::default();
+
+        fake.adt.push_back(scripted(delete_facts()));
+        assert_eq!(
+            go(&delete_args(plan, true), directory.path(), &mut fake).code,
+            0
+        );
+
+        let mut replies = delete_facts();
+
+        replies.push(Ok(Response::text(200, DELETE_LOCK)));
+        replies.push(Err(TransportError::PostSendUncertain(
+            "reply lost".to_owned(),
+        )));
+        replies.extend(common::no_remains().map(|body| Ok(Response::text(200, body))));
+
+        let (batch_cell, batch_opened) = shared(InterruptAt {
+            inner: ScriptedTransport::replies(replies),
+            cancel: fake.cancel.clone(),
+            actions: Vec::new(),
+            get: false,
+            close: at_close,
+        });
+        let (fresh_cell, fresh_opened) = shared(InterruptAt {
+            inner: ScriptedTransport::replies(vec![Ok(Response::text(404, "<exc/>"))]),
+            cancel: fake.cancel.clone(),
+            actions: Vec::new(),
+            get: !at_close,
+            close: false,
+        });
+
+        fake.adt.push_back(batch_opened);
+        fake.adt.push_back(fresh_opened);
+
+        let exit = go(&delete_args(plan, false), directory.path(), &mut fake);
+        let mut actions = batch_cell.borrow().actions.clone();
+
+        actions.extend(fresh_cell.borrow().actions.iter().copied());
+
+        assert_eq!(
+            exit.code, 130,
+            "at_close={at_close}: {} {}",
+            exit.stdout, exit.stderr
+        );
+        assert_eq!(actions, [InterruptAction::Deferred], "at_close={at_close}");
+        assert!(
+            exit.stdout.contains("DELETED (reconciled)"),
+            "at_close={at_close}: {}",
+            exit.stdout
+        );
+        assert_eq!((fake.adt_opened, fake.rfc_opened), (3, 0));
+    }
+}
+
 #[test]
 fn delete_on_a_session_without_state_falls_back_to_rfc_before_anything_is_sent() {
     struct Stateless;

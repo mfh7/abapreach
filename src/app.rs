@@ -3539,6 +3539,7 @@ fn delete_attempt(
         .noted(note);
     }
 
+    let _write = (!simulate).then(|| cancel.hold_write());
     let context = Context {
         conn: &connection.id,
         user: &connection.user,
@@ -3576,13 +3577,14 @@ fn delete_attempt(
 
         (outcome, backend.unsent_failure(), backend.close_note())
     };
-    if !simulate && cancel.is_set() {
-        outcome.exit = 130;
-    }
 
     // The batch is over and the lock, if any, is reported by the outcome; a failed
     // session end is only a note.
     let note = end_session(transport);
+
+    if !simulate && cancel.is_set() {
+        outcome.exit = 130;
+    }
 
     // A read that never left the process and no delete request sent: the plan file of a batch
     // without an extension row pins no backend, so RFC may run the whole batch, unless Ctrl-C came
