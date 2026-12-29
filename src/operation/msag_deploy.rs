@@ -312,13 +312,7 @@ fn run_deploy(
 
                         end
                     } else if !(written.outcome.is_done() && put_needed) {
-                        let transport_line = chosen.as_ref().map(|request| {
-                            if lock.corrnr.is_empty() {
-                                format!("transport request {request} (object added)")
-                            } else {
-                                format!("transport request {request}")
-                            }
-                        });
+                        let transport_line = transport_line(chosen.as_deref(), &lock);
                         if let Some(line) = transport_line {
                             report.push(line);
                         }
@@ -353,57 +347,45 @@ fn run_deploy(
                             );
                             apply_evidence(proof, &before, after);
                         }
-                        let stopped_info = match &written.outcome {
+                        let stopped = match &written.outcome {
                             Outcome::Unfinished {
                                 done,
                                 not_done,
                                 reason,
-                            } => Some((reason.clone(), done.clone(), not_done.clone())),
+                            } => Some(Stopped {
+                                reason: reason.as_str(),
+                                done,
+                                not_done,
+                                retired: written.retired,
+                            }),
                             _ => None,
                         };
-                        let stopped =
-                            stopped_info
-                                .as_ref()
-                                .map(|(reason, done, not_done)| Stopped {
-                                    reason: reason.as_str(),
-                                    done,
-                                    not_done,
-                                    retired: written.retired,
-                                });
-                        let code = result_lines_for(
-                            &mut report,
-                            None,
-                            &back,
-                            &pass.live_hash,
-                            proof.as_ref(),
-                            stopped.is_none(),
-                            stopped.is_none(),
-                            stopped.as_ref(),
-                        );
+                        let code = match stopped.as_ref() {
+                            Some(stopped) => stopped_lines_for(
+                                &mut report,
+                                &back,
+                                &pass.live_hash,
+                                proof.as_ref(),
+                                stopped,
+                            ),
+                            None => result_lines_for(
+                                &mut report,
+                                None,
+                                &back,
+                                &pass.live_hash,
+                                proof.as_ref(),
+                                true,
+                                true,
+                            ),
+                        };
                         let mut end = stop(String::new(), code);
                         append_note(&mut end.stderr, close_note);
                         append_note(&mut end.stderr, proof.and_then(|p| p.note));
 
                         end
-                    } else if written.outcome.is_done() {
-                        let transport_line = chosen.as_ref().map(|request| {
-                            if lock.corrnr.is_empty() {
-                                format!("transport request {request} (object added)")
-                            } else {
-                                format!("transport request {request}")
-                            }
-                        });
-                        let mut put_uri =
-                            format!("{uri}?lockHandle={}", encode_lock_handle(&lock.handle));
-                        if let Some(request) = chosen.as_deref() {
-                            put_uri.push_str(&format!("&corrNr={request}"));
-                        }
-                        let mut put = Request::put(put_uri, body.into_bytes());
-                        put.headers.insert(
-                            "Content-Type".to_owned(),
-                            "application/vnd.sap.adt.mc.messageclass+xml".to_owned(),
-                        );
-                        put.headers.insert("Accept".to_owned(), "*/*".to_owned());
+                    } else {
+                        let transport_line = transport_line(chosen.as_deref(), &lock);
+                        let put = put_request(&uri, &lock, chosen.as_deref(), body.into_bytes());
                         let (put_written, put_error) = match send_and_read_back(
                             &mut *b,
                             conn,
@@ -415,27 +397,13 @@ fn run_deploy(
                         ) {
                             Ok(written) => (written, None),
                             Err(error) => {
-                                let mut extra_note = None;
-                                let back = match open_language_session(
-                                    pass.backend,
-                                    &pass.master,
+                                let (back, extra_note) = read_back_in_new_session(
                                     conn,
                                     written.factories(),
-                                ) {
-                                    Ok(mut c) => {
-                                        let back = read_back(
-                                            &mut *c,
-                                            name,
-                                            file,
-                                            pass.backend,
-                                            &pass.master,
-                                        );
-                                        extra_note = end_session(&mut *c);
-
-                                        back
-                                    }
-                                    Err(error) => Err(error.to_string()),
-                                };
+                                    &pass,
+                                    name,
+                                    file,
+                                );
 
                                 (
                                     Written {
@@ -500,8 +468,6 @@ fn run_deploy(
                         append_note(&mut end.stderr, proof.and_then(|p| p.note));
 
                         end
-                    } else {
-                        unreachable!("every outcome is handled above")
                     };
                     if let Err(reason) = unlock(&mut *b, &uri, &lock.handle) {
                         let note =
@@ -523,23 +489,8 @@ fn run_deploy(
 
                     return Ok((end, true));
                 }
-                let mut put_uri = format!("{uri}?lockHandle={}", encode_lock_handle(&lock.handle));
-                let transport_line = chosen.as_ref().map(|request| {
-                    if lock.corrnr.is_empty() {
-                        format!("transport request {request} (object added)")
-                    } else {
-                        format!("transport request {request}")
-                    }
-                });
-                if let Some(request) = chosen.as_deref() {
-                    put_uri.push_str(&format!("&corrNr={request}"));
-                }
-                let mut put = Request::put(put_uri, body.into_bytes());
-                put.headers.insert(
-                    "Content-Type".to_owned(),
-                    "application/vnd.sap.adt.mc.messageclass+xml".to_owned(),
-                );
-                put.headers.insert("Accept".to_owned(), "*/*".to_owned());
+                let transport_line = transport_line(chosen.as_deref(), &lock);
+                let put = put_request(&uri, &lock, chosen.as_deref(), body.into_bytes());
                 let written =
                     match send_and_read_back(&mut *b, conn, factories, name, file, &pass, put) {
                         Ok(written) => written,
@@ -635,18 +586,12 @@ fn send_and_read_back(
         Err(error) if error.was_sent() => None,
         Err(error) => return Err(error),
     };
-    let mut extra_note = None;
-    let back = match &sent {
-        Some(_) => read_back(transport, name, file, pass.backend, &pass.master),
-        None => match open_language_session(pass.backend, &pass.master, conn, factories) {
-            Ok(mut c) => {
-                let back = read_back(&mut *c, name, file, pass.backend, &pass.master);
-                extra_note = end_session(&mut *c);
-
-                back
-            }
-            Err(error) => Err(error.to_string()),
-        },
+    let (back, extra_note) = match &sent {
+        Some(_) => (
+            read_back(transport, name, file, pass.backend, &pass.master),
+            None,
+        ),
+        None => read_back_in_new_session(conn, factories, pass, name, file),
     };
 
     Ok(Written {
@@ -654,6 +599,49 @@ fn send_and_read_back(
         back,
         extra_note,
     })
+}
+
+fn transport_line(request: Option<&str>, lock: &LockInfo) -> Option<String> {
+    request.map(|request| {
+        if lock.corrnr.is_empty() {
+            format!("transport request {request} (object added)")
+        } else {
+            format!("transport request {request}")
+        }
+    })
+}
+
+fn put_request(uri: &str, lock: &LockInfo, request: Option<&str>, body: Vec<u8>) -> Request {
+    let mut put_uri = format!("{uri}?lockHandle={}", encode_lock_handle(&lock.handle));
+    if let Some(request) = request {
+        put_uri.push_str(&format!("&corrNr={request}"));
+    }
+    let mut put = Request::put(put_uri, body);
+    put.headers.insert(
+        "Content-Type".to_owned(),
+        "application/vnd.sap.adt.mc.messageclass+xml".to_owned(),
+    );
+    put.headers.insert("Accept".to_owned(), "*/*".to_owned());
+
+    put
+}
+
+fn read_back_in_new_session(
+    conn: &Connection,
+    factories: &mut dyn Factories,
+    pass: &Pass,
+    name: &str,
+    file: &ParsedFile,
+) -> (Result<Back, String>, Option<String>) {
+    match open_language_session(pass.backend, &pass.master, conn, factories) {
+        Ok(mut c) => {
+            let back = read_back(&mut *c, name, file, pass.backend, &pass.master);
+            let note = end_session(&mut *c);
+
+            (back, note)
+        }
+        Err(error) => (Err(error.to_string()), None),
+    }
 }
 struct Proof {
     flags: Vec<String>,
@@ -735,7 +723,6 @@ fn result_lines(
         proof,
         confirmed,
         runner_header,
-        None,
     )
 }
 
@@ -748,19 +735,13 @@ fn result_lines_for(
     proof: Option<&Proof>,
     confirmed: bool,
     runner_header: bool,
-    stopped: Option<&Stopped<'_>>,
 ) -> i32 {
     match back {
         Err(reason) => {
             report.push(format!(
                 "PARTIAL: outcome unknown, the message class cannot be read back ({reason}); check with read before retrying"
             ));
-            if let Some(stopped) = stopped {
-                report.push(runner_line(stopped.done, stopped.not_done));
-                if let Some(line) = retired_line(stopped.retired) {
-                    report.push(line);
-                }
-            } else if let Some(line) = refused_put_line(sent) {
+            if let Some(line) = refused_put_line(sent) {
                 report.push(line);
             }
             1
@@ -770,10 +751,6 @@ fn result_lines_for(
             let differs = !proof.flags.is_empty()
                 || !proof.long_texts.is_empty()
                 || !proof.documents.is_empty();
-            if let Some(stopped) = stopped {
-                stopped_result_lines(report, back, live_hash, proof, stopped);
-                return 1;
-            }
             let ok =
                 confirmed || sent.is_some_and(|response| (200..300).contains(&response.status));
             let recording = proof.recording.as_ref();
@@ -840,13 +817,27 @@ fn result_lines_for(
     }
 }
 
-fn stopped_result_lines(
+fn stopped_lines_for(
     report: &mut Vec<String>,
-    back: &Back,
+    back: &Result<Back, String>,
     live_hash: &str,
-    proof: &Proof,
+    proof: Option<&Proof>,
     stopped: &Stopped<'_>,
-) {
+) -> i32 {
+    let back = match back {
+        Ok(back) => back,
+        Err(reason) => {
+            report.push(format!(
+                "PARTIAL: outcome unknown, the message class cannot be read back ({reason}); check with read before retrying"
+            ));
+            report.push(runner_line(stopped.done, stopped.not_done));
+            if let Some(line) = retired_line(stopped.retired) {
+                report.push(line);
+            }
+            return 1;
+        }
+    };
+    let proof = proof.expect("a readable read back has its proof");
     let differs =
         !proof.flags.is_empty() || !proof.long_texts.is_empty() || !proof.documents.is_empty();
     let state = if back.plan == Plan::default() && !differs {
@@ -894,6 +885,7 @@ fn stopped_result_lines(
         lines.push(line.clone());
     }
     report.extend(lines);
+    1
 }
 #[allow(clippy::too_many_arguments)]
 fn prove_after_put(
