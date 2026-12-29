@@ -2147,10 +2147,7 @@ fn execute(
                             },
                         );
 
-                        return warnings
-                            .into_iter()
-                            .fold(attempt, |attempt, line| attempt.noted(Some(line)))
-                            .noted(note);
+                        return with_session_notes(attempt, warnings, note);
                     }
 
                     let mut open = || fresh();
@@ -2189,26 +2186,10 @@ fn execute(
                                 detail: None,
                             }
                         }
-                        Err(ExportError::Folder(message)) => stop_attempt(&message),
-                        Err(ExportError::Collect(CollectError::List(error))) => match error {
-                            CheckError::Stop(message) => stop_attempt(&message),
-                            CheckError::Read(error) => preview_error_attempt(error),
-                            CheckError::Unusable(message) => {
-                                Attempt::failed(message, Failure::Validation)
-                            }
-                        },
-                        Err(ExportError::Collect(CollectError::Read(error))) => {
-                            Attempt::failed(error.message, error.failure)
-                        }
-                        Err(ExportError::Write(message)) => {
-                            Attempt::failed(message, Failure::Validation)
-                        }
+                        Err(error) => export_error_attempt(error),
                     };
 
-                    warnings
-                        .into_iter()
-                        .fold(attempt, |attempt, line| attempt.noted(Some(line)))
-                        .noted(note)
+                    with_session_notes(attempt, warnings, note)
                 },
             )
         }
@@ -2312,10 +2293,7 @@ fn execute(
                             },
                         );
 
-                        return warnings
-                            .into_iter()
-                            .fold(attempt, |attempt, line| attempt.noted(Some(line)))
-                            .noted(note);
+                        return with_session_notes(attempt, warnings, note);
                     }
 
                     let mut open = || fresh();
@@ -2357,22 +2335,10 @@ fn execute(
                                 detail: None,
                             }
                         }
-                        Err(CollectError::List(error)) => match error {
-                            CheckError::Stop(message) => stop_attempt(&message),
-                            CheckError::Read(error) => preview_error_attempt(error),
-                            CheckError::Unusable(message) => {
-                                Attempt::failed(message, Failure::Validation)
-                            }
-                        },
-                        Err(CollectError::Read(error)) => {
-                            Attempt::failed(error.message, error.failure)
-                        }
+                        Err(error) => export_error_attempt(ExportError::Collect(error)),
                     };
 
-                    warnings
-                        .into_iter()
-                        .fold(attempt, |attempt, line| attempt.noted(Some(line)))
-                        .noted(note)
+                    with_session_notes(attempt, warnings, note)
                 },
             )
         }
@@ -4066,6 +4032,31 @@ fn delete_with_extension(
     )
 }
 
+/// Maps the error of an export or drift run to its attempt. A read stopped by a local rule keeps
+/// its failure class here; the stateless retry of a stopped read belongs to the runner path.
+fn export_error_attempt(error: ExportError) -> Attempt {
+    match error {
+        ExportError::Folder(message) => stop_attempt(&message),
+        ExportError::Collect(CollectError::List(error)) => match error {
+            CheckError::Stop(message) => stop_attempt(&message),
+            CheckError::Read(error) => preview_error_attempt(error),
+            CheckError::Unusable(message) => Attempt::failed(message, Failure::Validation),
+        },
+        ExportError::Collect(CollectError::Read(error)) => {
+            Attempt::failed(error.message, error.failure)
+        }
+        ExportError::Write(message) => Attempt::failed(message, Failure::Validation),
+    }
+}
+
+/// Adds the session warnings and then the close note to an attempt, in that order.
+fn with_session_notes(attempt: Attempt, warnings: Vec<String>, note: Option<String>) -> Attempt {
+    warnings
+        .into_iter()
+        .fold(attempt, |attempt, line| attempt.noted(Some(line)))
+        .noted(note)
+}
+
 /// One attempt of a command that reads through the runner reader (`export --runner` and
 /// `drift --runner`): the outcome built from a returned value or the failure mapping, then the
 /// fallback gates, the `W:` notes of the reader and the exit order (130 after a signal, else 1
@@ -4082,12 +4073,6 @@ fn runner_attempt<T>(
 ) -> Attempt {
     let mut attempt = match result {
         Ok(value) => finish(value),
-        Err(ExportError::Folder(message)) => stop_attempt(&message),
-        Err(ExportError::Collect(CollectError::List(error))) => match error {
-            CheckError::Stop(message) => stop_attempt(&message),
-            CheckError::Read(error) => preview_error_attempt(error),
-            CheckError::Unusable(message) => Attempt::failed(message, Failure::Validation),
-        },
         Err(ExportError::Collect(CollectError::Read(error))) if error.stop => {
             let stateless = error.failure == Failure::CapabilityUnavailable
                 && !pinned
@@ -4103,10 +4088,7 @@ fn runner_attempt<T>(
                 stop_attempt(&error.message)
             }
         }
-        Err(ExportError::Collect(CollectError::Read(error))) => {
-            Attempt::failed(error.message, error.failure)
-        }
-        Err(ExportError::Write(message)) => Attempt::failed(message, Failure::Validation),
+        Err(error) => export_error_attempt(error),
     };
     // A stayed class or a signal blocks the RFC fallback of a pre-send failure.
     if attempt.failure == Some(Failure::PreSendConnectivity) && (class_left || interrupted) {
@@ -4373,9 +4355,12 @@ fn as_note(block: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{RealFactories, StatelessGate, runner_exit};
+    use super::{RealFactories, StatelessGate, export_error_attempt, runner_exit};
+    use crate::backend::Failure;
     use crate::config::Connection;
+    use crate::operation::export::{CollectError, ExportError};
     use crate::operation::quality;
+    use crate::operation::read::ReadError;
     use crate::policy::{Policies, WritePolicy};
     use crate::transport::rfc::FakeRfcApi;
     use crate::transport::{Request, Response, SadtTransport, TransportError};
@@ -4517,6 +4502,26 @@ mod tests {
         assert_eq!(gate.request(Request::get("/a")), Err(refused()));
         assert!(gate.tripped);
         assert_eq!(probe.sent, 1);
+    }
+
+    #[test]
+    fn export_and_drift_without_the_runner_keep_a_stop_read_error_as_error() {
+        // Both commands wrap a stopped read the same way before this mapping runs.
+        let error = ExportError::Collect(CollectError::Read(ReadError {
+            failure: Failure::CapabilityUnavailable,
+            message: "runner-only retry".to_owned(),
+            stop: true,
+        }));
+        let attempt = export_error_attempt(error);
+
+        assert_eq!(attempt.outcome.exit, 1);
+        assert!(
+            attempt.outcome.stderr.starts_with("ERROR: "),
+            "{}",
+            attempt.outcome.stderr
+        );
+        assert_eq!(attempt.failure, Some(Failure::CapabilityUnavailable));
+        assert!(!attempt.fallback_allowed);
     }
 
     #[test]
