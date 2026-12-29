@@ -1340,8 +1340,9 @@ the ADT route (`tests/delete_operation_test.rs`). Intentional differences:
 - A real delete reads each object again and compares its plan hash itself, because there
   is no function module to do it. A changed object is `REJECTED` with "Plan changed since
   simulate; simulate again", and the batch continues.
-- `foreign_inactive` applies to delete (`reject` by default; `ask` prompts on a terminal
-  and counts as `reject` under MCP). reference has no such guard for delete.
+- `foreign_inactive` applies to source deletes (`reject` by default; `ask` prompts on a terminal
+  and counts as `reject` under MCP). `MSAG` rows have no inactive-version check. The reference
+  tooling has no such guard for delete.
 - Not ported because there is no function-module call on the ADT route: the batch list
   (`IT_SOURCE`) sent to the function module, and the "empty plan hash" case (a hash is
   always computed locally).
@@ -1364,6 +1365,13 @@ the ADT route (`tests/delete_operation_test.rs`). Intentional differences:
   unless you pass the same `--backend` to both. In an object batch, ABAPReach reads each object
   again before deleting it. If its hash differs from the plan, the row reports `REJECTED`.
   An MCP `plan_token` pins the backend for the delete, which never falls back.
+- For [message classes (`MSAG`)](deploy-safety.md#what-delete-writes-and-verifies), the plan hash
+  covers the master-language XML, package, author, request and long-text rows. It excludes
+  translations and where-used results. After a lost reply or HTTP 5xx, ABAPReach checks for the
+  class once in a new session without resending the DELETE. If a transportable class is gone,
+  it checks the request too. Missing entries or a failed request check add a `W:` line to the
+  reconciled result. Without `--backend`, if ADT HTTP cannot keep a stateful session, ABAPReach
+  switches to configured RFC and prints a `NOTE:` before attempting the delete.
 
 ## MCP server and `read-table` (0.14.0)
 

@@ -81,7 +81,7 @@ What it covers today:
   program includes, function groups (create and delete only), function modules, classes
   with their local includes, interfaces, data elements, domains, tables and table types;
   create and delete transaction codes; read, deploy, create and delete text pools;
-  read, deploy and create [message classes](docs/getting-started.md#message-classes);
+  read, deploy, create and delete [message classes](docs/getting-started.md#message-classes);
   list version history, read and compare old versions, check a directory, create
   transport requests and [delete empty requests](docs/getting-started.md#delete-a-transport-request).
 - **Run and test.** List inactive objects, activate your own inactive `Z` and `Y`
@@ -94,7 +94,7 @@ What it covers today:
   `check`, `create TR`, `delete TR:`, `delete TEXT`, `doctor`, `unlock`, `status`, `fields`, `export`,
   or `drift`. `abap_transport_check` runs the transport checks from `gate`; the ATC and ABAP
   Unit sections of `gate` are CLI only. The read, simulate, deploy and create tools take `TEXT`
-  and [`MSAG`](docs/mcp.md#message-classes-msag).
+  and [`MSAG`](docs/mcp.md#message-classes-msag); the delete tools also take `MSAG`.
 
 The 0.19.0 command line adds [`create TR`](docs/getting-started.md#create-a-transport-request)
 for SAP transport requests, `delete --remains` for leftover class-pool includes,
@@ -173,7 +173,7 @@ runs over ADT HTTP only, and `locks`, `call`, `job` and `unlock --simulate`, whi
 | Feature | ADT HTTP | RFC | Backend selection |
 | :--- | :---: | :---: | :--- |
 | Read source (`PROG`, `FUNC`, `CLAS`, `INTF`), `versions` | ✓ | ✓ | `--backend adt\|rfc` pins it |
-| [Message classes (`MSAG`)](docs/getting-started.md#message-classes): read, deploy ¹, create, where-used | ✓ (deploy and create need a stateful session) | ✓ | `--backend adt\|rfc` pins it |
+| [Message classes (`MSAG`)](docs/getting-started.md#message-classes): read, deploy ¹, create, delete, where-used | ✓ (deploy, create and delete need a stateful session) | ✓ | `--backend adt\|rfc` pins it |
 | Read DDIC and `TRAN`, read `TEXT` ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
 | Deploy and simulate source | ✓ ³ | ✓ | `--backend adt\|rfc` pins it |
 | Deploy and simulate DDIC (`TRAN` has no deploy) ¹ | ✓ ² | ✓ | `--backend adt\|rfc` pins it |
@@ -383,6 +383,14 @@ reports the real result (for example `ACTIVE`, exit code 0).
     <td align="center">0</td>
   </tr>
   <tr>
+    <td align="left"><code>DELETED</code> for all <code>MSAG</code> rows, with transport recording verified for any transportable class</td>
+    <td align="center">0</td>
+  </tr>
+  <tr>
+    <td align="left"><code>DELETED</code> for <code>MSAG</code> with a <code>W:</code> line that the request could not be checked</td>
+    <td align="center">1</td>
+  </tr>
+  <tr>
     <td align="left"><code>INACTIVE</code>, <code>REJECTED</code>, <code>PARTIAL</code>, <code>ACTIVE (reconciled)</code>, <code>CREATE: REJECTED</code>, <code>CREATE: PARTIAL</code>, <code>DELETED (reconciled)</code>, <code>HALF_DELETED</code>, <code>ERROR</code> of <code>call</code> or <code>job</code></td>
     <td align="center">1</td>
   </tr>
@@ -440,16 +448,14 @@ In 0.20.0: own locks (`locks` and `abap_locks`), [CLI `unlock`](docs/getting-sta
 package export and drift (`export`, `drift`),
 [transport checks with ATC and ABAP Unit (`gate`)](docs/getting-started.md#check-a-transport-request),
 transport checks alone with [`abap_transport_check`](docs/mcp.md#tools), `call` and `abap_call`,
-`atc`, message class (`MSAG`) read, create, deploy and where-used, deletion of empty transport
-requests (`delete TR:`), and [background jobs](docs/getting-started.md#background-jobs)
+`atc`, message class (`MSAG`) read, create, deploy, delete and where-used, deletion of empty
+transport requests (`delete TR:`), and [background jobs](docs/getting-started.md#background-jobs)
 (`job` and [`abap_job`](docs/mcp.md#abap_job)).
 
-Planned for 0.20.0: message class delete.
 Later, on the way to 1.0.0 (among others): CDS, enhancements and restore.
 
-The full milestone list, with the path each feature uses, is in
-[docs/roadmap.md](docs/roadmap.md); what changed in each release is in the
-[Changelog](CHANGELOG.md).
+See the [roadmap](docs/roadmap.md) for feature coverage and the [changelog](CHANGELOG.md)
+for release details.
 
 ## Command reference
 
@@ -472,6 +478,8 @@ abapreach create MSAG <NAME> --text '<text>' --package <PACKAGE> [--tr <request>
     [--backend adt|rfc] --conn <SID>_<client>
 abapreach create TR --text '<description>' --conn <id> (--package <pkg> | --customizing) [--simulate]
 abapreach delete TYPE:NAME... [--remains] [--simulate] [--tr <request>] [--owner PROG|CLAS|FUGR]
+    [--backend adt|rfc] --plan <FILE> --conn <SID>_<client>
+abapreach delete MSAG:<NAME>... [--simulate] [--tr <request>]
     [--backend adt|rfc] --plan <FILE> --conn <SID>_<client>
 abapreach delete TR:<TRKORR> [--simulate] [--backend adt|rfc] --plan <FILE> --conn <SID>_<client>
 abapreach check <DIR> [--map <FILE>] [--backend adt|rfc] --conn <SID>_<client>
@@ -529,6 +537,8 @@ required for `TRAN` and applies to `TRAN` only. `--text` is required except for 
 `TABL` and `TTYP`, whose description is in the XML file, and for `TEXT`, which takes none.
 `create MSAG` requires both `--text` and `--package`. For `MSAG` deploy, omit `--tr` from the
 CLI simulation. See [Message classes](docs/getting-started.md#message-classes).
+A batch that deletes `MSAG` can contain only message classes; see
+[Delete a message class](docs/getting-started.md#delete-a-message-class).
 `read TEXT` (0.18.4) reads the text pool of a program, class or function group; see
 [Getting started](docs/getting-started.md#ddic-objects-and-transaction-codes). `--owner` applies to
 `TEXT` only.

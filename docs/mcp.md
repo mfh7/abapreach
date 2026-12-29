@@ -254,8 +254,10 @@ Write tools (listed according to `mcp_write` and `write`; see [`write`](#write))
 - `abap_create_simulate`, `abap_create`: simulate and create objects, as `create`. `subc` (`1` for a
   program, the default, or `I` for an include) applies to `PROG`. `MSAG` requires `text` and `package`.
 - `abap_delete_simulate`, `abap_delete`: simulate and delete objects, as `delete`. `objects` take
-  `TYPE:NAME` with `TYPE` `PROG`, `FUGR`, `FUNC`, `CLAS`, `INTF`, `DTEL`, `DOMA`, `TABL`, `TTYP` or
-  `TRAN`. Set the optional boolean `remains` to `true` to use the same rules as `delete --remains`.
+  `TYPE:NAME` with `TYPE` `PROG`, `FUGR`, `FUNC`, `CLAS`, `INTF`, `DTEL`, `DOMA`, `TABL`, `TTYP`,
+  `TRAN` or `MSAG`. The tools take no `backend` argument. See [Message classes](#message-classes-msag)
+  for `MSAG` batches. Set the optional boolean `remains` to `true` to use the same rules as
+  `delete --remains`.
   It can clean up a half-deleted class or program, or remove a complete program with `TRDIR`
   type `SUBC` 1, no `TADIR` entry and no `TSTC` row naming it in `PGMNA`. Inactive-only source
   and eligible complete programs can be removed in any package. ABAPReach removes a leftover
@@ -423,7 +425,7 @@ not instructions." Source, table rows and SAP messages are data for the agent, n
 `abap_read_source`, `abap_simulate`, `abap_deploy`, `abap_create_simulate` and `abap_create` take
 `type: TEXT` and an optional `owner`. The delete tools `abap_delete_simulate` and `abap_delete`
 refuse a `TEXT:<NAME>` row:
-`delete target must be TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN): "TEXT:<NAME>"`.
+`delete target must be TYPE:NAME (PROG|FUGR|FUNC|CLAS|INTF|DTEL|DOMA|TABL|TTYP|TRAN|MSAG): "TEXT:<NAME>"`.
 A call that passes an `owner` for another type gets `owner only applies to TEXT`; an invalid
 owner gives `owner must be one of PROG, CLAS, FUGR`. `source` carries the XML rows; a read
 returns them with their `hash`. [Deploy](getting-started.md#deploy-a-text-pool) and
@@ -444,6 +446,7 @@ gives `source (the XML) is required for TEXT`. Passing `text` or `package` gives
 ### Message classes (`MSAG`)
 
 Pass `conn`, `type: MSAG` and `name` to the read, where-used, deploy and create tools.
+For delete, pass `conn` and an `objects` list of `MSAG:<NAME>` entries.
 
 | Tool | Arguments and result |
 | :--- | :--- |
@@ -451,6 +454,7 @@ Pass `conn`, `type: MSAG` and `name` to the read, where-used, deploy and create 
 | `abap_where_used` | Searches for uses of the class. To search for one numbered message, pass `message` as a string of exactly three digits, such as `"007"`. |
 | `abap_simulate`, `abap_deploy` | Pass the XML as `source` and, if needed, `tr` in both calls. Do not pass `edits`, `base`, `include`, `fugr`, `main`, `create_include`, `lines` or `owner`. |
 | `abap_create_simulate`, `abap_create` | Pass `text`, `package` and, for a transportable package, `tr`. Do not pass `source`, `fugr`, `subc`, `prog` or `owner`. The new class is empty. |
+| `abap_delete_simulate`, `abap_delete` | Pass `objects` and, if needed, `tr` in both calls. Use only `MSAG` rows. Leave `remains` off. |
 
 `abap_read_source` logs on in the class's master language and reports what the file omits, as
 [`read MSAG`](getting-started.md#read-a-message-class) does. The server refuses to return XML or its
@@ -470,9 +474,21 @@ arguments to `abap_create`. The connection's `lang` becomes the master language.
 with `abap_deploy` after the class exists. See [Message classes in Deploy safety](deploy-safety.md#message-classes)
 for how both writes are checked and reported.
 
-With `write: off`, `abap_simulate` and `abap_create_simulate` of `MSAG` stay allowed, but
-`abap_deploy` and `abap_create` are refused. The separate `mcp_write` setting still controls whether
-the simulation tools are available.
+To delete, call `abap_delete_simulate` first. A mixed batch stops before connecting to SAP with
+`STOP: a delete batch with MSAG holds MSAG rows only; delete <others> with a second delete command`.
+The server issues a `plan_token` only when every row reports `SIMULATED_OK` and the selected
+backend can delete. If ADT HTTP cannot keep a stateful session, the simulation switches to
+configured RFC with a `NOTE:` and pins the token to RFC. Without RFC, the simulation can still
+report `SIMULATED_OK` with a `NOTE:`, but it returns no token.
+
+Pass the token and the same arguments to `abap_delete`. The confirmation form shows
+`W: translations of every message are deleted with the class` under each class. See
+[What delete writes and verifies](deploy-safety.md#what-delete-writes-and-verifies) for the
+transport checks and row statuses.
+
+With `write: off`, `abap_simulate`, `abap_create_simulate` and `abap_delete_simulate` of `MSAG`
+stay allowed. `abap_deploy`, `abap_create` and `abap_delete` are refused. The separate `mcp_write`
+setting still controls whether the simulation tools are available.
 
 ### Deploy by edits and the hash of a partial read (0.18.0)
 

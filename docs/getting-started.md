@@ -395,8 +395,8 @@ The command line still allows these commands with `write: off`:
 - `activate --simulate`.
 - `create --simulate` of `PROG`, `FUGR`, `FUNC`, `CLAS`, `INTF`, `TR` and `MSAG`.
 - `delete --simulate` without `--remains`, but only for rows of `PROG`, `FUGR`, `FUNC`, `CLAS`,
-  `INTF` or `TR`. Rows of `DTEL`, `DOMA`, `TABL`, `TTYP`, `TRAN`, `TEXT` or an extension type are
-  refused.
+  `INTF`, `TR` or `MSAG`. Rows of `DTEL`, `DOMA`, `TABL`, `TTYP`, `TRAN`, `TEXT` or an extension type
+  are refused.
 - Reads of other types, including `TRAN` by data preview, and [RFC reads of `DTEL`, `DOMA`,
   `TABL`, `TTYP` and `TEXT`](#ddic-objects-and-transaction-codes). None can fall back to a class
   with `write: off`.
@@ -1325,8 +1325,9 @@ abapreach delete --simulate PROG:ZEXAMPLE --plan delete.plan --conn A4H_001
 abapreach delete PROG:ZEXAMPLE --plan delete.plan --conn A4H_001
 ```
 
-Add `--tr TRKORR` when the object is transportable. Delete has a reconciliation and recovery
-path; see [Deploy safety: Delete](deploy-safety.md#delete).
+For source objects, use `--tr TRKORR` if the object is transportable and the lock does not name a
+request. See [Deploy safety: Delete](deploy-safety.md#delete) for recovery and
+[Delete a message class](#delete-a-message-class) for `MSAG`.
 
 To clean up a half-deleted class or program, simulate with `--remains` first. Use one kind
 (`CLAS` or `PROG`) per command, with up to 8 rows that pass the name and protected-object checks.
@@ -1961,7 +1962,7 @@ enabled section, marks those sections `failed` and exits 1.
 | 1 | A check or run failed, the transport checks were incomplete, or a technical error prevented a report. |
 | 2 | The command stopped, for example on `run: off` with a run enabled. No `GATE:` line. |
 
-Except on exit 2, the last line on stdout has one of these forms:
+Except on exit 2 or after an interrupt (exit 130), the last line on stdout has one of these forms:
 
 ```text
 GATE: PASS transport=ok atc=<section> aunit=<section> notchecked=<N>
@@ -2136,8 +2137,36 @@ fall back to RFC when configured, unless you pin `--backend adt`. ABAPReach send
 request once and checks the result by reading the class back. See
 [Deploy safety](deploy-safety.md#message-classes) for the result and transport checks.
 
-With [`write: off`](#refuse-writes-on-a-connection), real deploy and create are refused, but both
-simulations are allowed. For the same operations over MCP, see
+### Delete a message class
+
+```text
+abapreach delete MSAG:<NAME>... [--simulate] [--tr <request>] [--backend adt|rfc] --plan <FILE> --conn <ID>
+```
+
+Use names that start with `Z` or `Y` and have at most 20 characters. You can delete several
+message classes in one batch. ABAPReach reads each in its own master language. Do not mix `MSAG`
+with other types. A mixed batch stops before connecting:
+
+```text
+STOP: a delete batch with MSAG holds MSAG rows only; delete <others> with a second delete command
+```
+
+Run with `--simulate` first. It reads SAP without creating a temporary class and saves a local
+plan. Review the message count, translation and long-text warnings, and where-used results before
+running the same command without `--simulate`. A delete takes effect immediately. It removes the
+translations of every message, and ABAPReach cannot restore the class.
+
+For a transportable class, use `--tr` if the SAP lock does not name a request. If it names one,
+any `--tr` you supply must match it. For the local-package rules, what goes into the plan, and
+how to read the result, see [What delete writes and verifies](deploy-safety.md#what-delete-writes-and-verifies).
+
+`--backend adt|rfc` pins the backend with no fallback. Use the same value for both commands.
+Without `--backend`, if ADT HTTP cannot keep a stateful session, ABAPReach switches to configured
+RFC and prints a `NOTE:`. If ADT is pinned or RFC is not configured, an otherwise passing
+simulation still reports `SIMULATED_OK` with a `NOTE:`, but the delete is `REJECTED`.
+
+With [`write: off`](#refuse-writes-on-a-connection), deploy, create and delete are refused, but all
+three simulations are allowed. For the same operations over MCP, see
 [Message classes in MCP](mcp.md#message-classes-msag).
 
 ## DDIC objects and transaction codes
@@ -2858,7 +2887,7 @@ report <REPORT>` for every `--param`; a screen that cannot be read gives `REJECT
 screen of report <REPORT> cannot be read`, and a run without parameters is not affected. The live
 cases do not cover which grid is captured when a report shows more than one. An HTTP 500 body marks a
 runtime error (`RUN_FAILED`) when it matches the text `runtime error`, `short dump` or `ST22`, or the
-short text of a known dump (a report that sends a screen: `Screen output without connection to user`
+English short text of a known dump (a report that sends a screen: `Screen output without connection to user`
 on the 7.50 system, or on the ADT page of the 758 system
 `Sending of dynpro <program> <screen> not possible: No window system type specified`; seen live with
 an English logon language); any other 500 counts as `RUN_UNKNOWN`.

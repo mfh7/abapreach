@@ -28,7 +28,7 @@ release (0.12.0, 0.13.0, ...); 1.0.0 follows when every feature below is release
 | 0.18.4 | `versions` lists the version history of a `PROG`, `FUNC`, `CLAS` or `INTF`; `read TEXT` reads a text pool; a CLI `deploy` of a DDIC object and a CLI `delete` batch of two or more DDIC or `TRAN` rows use one temporary runner class; `delete` reports `HALF_DELETED` after an OK delete and for an interface; the runner retries a disturbed write or activation up to three times, except after a retried runner creation; a `systemId` that is not upper case stops configuration loading (released) |
 | 0.19.0 | `TEXT` deploy, create and delete (CLI; MCP read, deploy and create); reading an old version and its diff (`read --version`, `--diff`; CLI); `abapreach check <dir>` checks the syntax of the ABAP files under a directory (#21); [`create TR` on the CLI](getting-started.md#create-a-transport-request) (#23; command and docs complete); a connection ID prefix per server (#29); `read` of namespaced classes (#37); [remove the remains of a half-deleted class](deploy-safety.md#remove-the-remains-of-a-half-deleted-class) (#38; CLI and MCP done) (released) |
 | 0.19.1 | `check` reads `.abap` files without an abapGit name, checks function modules and include programs under their main program or function group, and takes `--map` (#55); `delete --remains` also handles half-deleted programs and inactive-only class-pool includes (#38, #45) (released) |
-| 0.20.0 | [Message classes (`MSAG`)](getting-started.md#message-classes): read, create, deploy and where-used; `call FUNC` and `abap_call`; ABAP Test Cockpit checks with `atc` and `abap_atc`; [transport checks with `gate`](getting-started.md#check-a-transport-request) and [`abap_transport_check`](mcp.md#tools); [RFC reads of `DTEL`, `DOMA`, `TABL`, `TTYP` and `TEXT`](getting-started.md#ddic-objects-and-transaction-codes) without a temporary class on SAP 758 when available; [remove your own SM12 locks](getting-started.md#remove-your-own-locks) with `unlock`; [background jobs](getting-started.md#background-jobs) with `job` and [`abap_job`](mcp.md#abap_job) |
+| 0.20.0 | [Message classes (`MSAG`)](getting-started.md#message-classes): read, create, deploy, delete and where-used; `call FUNC` and `abap_call`; ABAP Test Cockpit checks with `atc` and `abap_atc`; [transport checks with `gate`](getting-started.md#check-a-transport-request) and [`abap_transport_check`](mcp.md#tools); [RFC reads of `DTEL`, `DOMA`, `TABL`, `TTYP` and `TEXT`](getting-started.md#ddic-objects-and-transaction-codes) without a temporary class on SAP 758 when available; [remove your own SM12 locks](getting-started.md#remove-your-own-locks) with `unlock`; [background jobs](getting-started.md#background-jobs) with `job` and [`abap_job`](mcp.md#abap_job) |
 | later | The remaining features below, one milestone at a time |
 
 Platforms come before new features, so every feature after 0.12.0 is built and tested on
@@ -190,9 +190,9 @@ The ordinary build is unchanged; the other changes of 0.17.1 are in tests and co
 All of them are read-only and use standard SAP paths. `sql` keeps the `read-table` policies (denied
 tables, row limits) and fails closed on views: a view is read only when its base tables are all
 allowed. `read-table` has the same check, and a dictionary refusal there is now `STOP` with exit 2.
-In MCP, every deploy is refused when the live source holds a configured secret. Message class
-delete is planned for 0.20.0. The behavior, the limits per release and the differences from the
-earlier tooling are in [Getting started](getting-started.md), [MCP server](mcp.md),
+In MCP, every deploy is refused when the live source holds a configured secret. The behavior,
+the limits per release and the differences from the earlier tooling are in
+[Getting started](getting-started.md), [MCP server](mcp.md),
 [Behavior differences](behavior-differences.md) and the [changelog](../CHANGELOG.md).
 
 ## Shipped in 0.18.1
@@ -251,7 +251,6 @@ reading an old version, and deploy, create or delete of `TEXT`. The behavior and
 | Feature | Reference command | Path |
 | :--- | :--- | :--- |
 | Text pool deploy (in 0.19.0, with create and delete; the read of a text pool shipped in 0.18.4) | `TEXT` | ADT? |
-| Message class delete (planned for 0.20.0) | `MSAG` | ADT? |
 | CDS views | `DDLS` | ADT? |
 | Enhancement implementations | `ENHO` | ADT? |
 

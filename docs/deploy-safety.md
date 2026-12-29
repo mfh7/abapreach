@@ -382,6 +382,10 @@ A create reports `PARTIAL: reconciliation incomplete; ...` and a delete reports 
 `W:` lines, both with exit 1. See [Create a text pool](getting-started.md#create-a-text-pool) and
 [Delete a text pool](getting-started.md#delete-a-text-pool).
 
+For a message class (`MSAG`), see [What delete writes and verifies](#what-delete-writes-and-verifies).
+It checks once from a new session after a lost reply and also checks the transport request if the
+class is gone and was transportable.
+
 Read the object before any retry.
 
 ## Transport requests and failed activation
@@ -427,7 +431,8 @@ neither is retried. ADT HTTP has no fault injection.
 ## Delete
 
 `delete` removes objects only from a plan written by `--simulate`. Simulate reports the objects,
-their transport request and where-used references; no object is changed.
+their transport request and where-used references; no object is changed. For `MSAG`-specific
+simulation, backend and read-back rules, see [What delete writes and verifies](#what-delete-writes-and-verifies).
 
 The CLI has a separate procedure to [delete an empty transport request](#delete-a-transport-request).
 
@@ -439,6 +444,10 @@ transaction names it.
 - **Confirmation.** A delete through MCP always needs a human confirmation: the typed object name
   (or `DELETE <n>` for a batch of n). In `token` and `confirm` mode alike. A client that cannot
   answer the form is refused. See [MCP server](mcp.md#mcp_write).
+- **Ctrl-C at the inactive-version prompt.** For source objects, if `foreign_inactive = ask`
+  prompts during a CLI delete, Ctrl-C takes effect after you answer. ABAPReach does not delete
+  the object: it reports `SKIPPED` if you answer `y` or `yes`, or `REJECTED` otherwise. The rest of
+  the batch is `SKIPPED` and the command exits 130.
 - **Reconciliation.** After an uncertain delete of a source object, ABAPReach checks its status
   once from a new session. For a `FUNC`, it first looks up the module's function group in the
   batch's session and skips the new-session check if the search returns no reference or fails.
@@ -498,11 +507,12 @@ transaction names it.
 - **Sessions (ADT HTTP, 0.15.0).** A batch logs off the stateful session after each row it deleted
   and runs the next row in a new session (`W: session close failed: <reason>` if a logoff fails). A
   row that deletes nothing keeps its session. Within a batch, programs come before their includes.
-- **Transport request.** An object in your own request follows that request. An explicit `--tr`
-  that differs from the request of the lock is rejected. An object locked in another user's
-  request is rejected. A transportable object without a request is rejected unless `--tr` names a
-  modifiable workbench request of yours (0.16.1). Transport-request checks run at execute time,
-  because simulate does not lock the object.
+- **Transport request.** A source object in your own request follows that request. An explicit
+  `--tr` that differs from the request of the lock is rejected. A source object locked in another
+  user's request is rejected. A transportable source object without a request is rejected unless
+  `--tr` names a modifiable workbench request of yours (0.16.1). For `MSAG`, the request must be
+  a modifiable workbench request that you own or in which you own a modifiable task.
+  Transport-request checks run at execute time, because simulate does not lock the object.
 - **Where-used of a program (0.15.0).** The simulate of a `PROG` lists the programs that include it,
   then the transactions that start it as `WHERE-USED TRAN <tcode>` (over ADT HTTP and over RFC SADT).
 - **Rollback.** There is no automatic rollback and no restore step in this release. A deleted
@@ -908,6 +918,70 @@ class and reads the result back. It does not repeat a POST that may have reached
 
 If ABAPReach cannot check the transport entry, it prints a `W:` line and exits 1.
 
+### What delete writes and verifies
+
+[`delete MSAG:<NAME>`](getting-started.md#delete-a-message-class) takes effect immediately, with no
+activation or restore step. The CLI and MCP accept several message classes in one batch, but stop
+before connecting if any row is of another type.
+
+A simulation reads each class in its master language without creating a temporary class. The CLI
+saves the plan to `--plan <FILE>`. For each class, the report shows the package, author, request and
+message count. It includes `W: translations of every message are deleted with the class` and this
+line for each message with a long text:
+
+```text
+W: <number>: deleted, it has a long text: release 758 removes it, 740 keeps the rows
+```
+
+If a message number carries another object's documentation, ABAPReach rejects the whole row and
+removes nothing. An unreadable long-text table also rejects the row. A missing class is `NOT_FOUND`.
+The class where-used report includes `W: a class where-used may not list every message use`.
+`WHERE-USED: unavailable (...)` does not reject the row. The delete does not repeat the search.
+
+The plan hash covers the master-language XML, package, author, request and long-text rows. It
+excludes translations and where-used results. During the delete, ABAPReach locks the class and
+reads it again. If the hash has changed, it rejects the row before sending the DELETE.
+
+A simulation ignores `--tr` for packages whose names start with `$` and prints a `W:` line.
+For other packages, a simulation without `--tr` says that the lock will decide the request at
+execution. During the delete:
+
+- For a `$` package, SAP must confirm a local lock with no request. ABAPReach ignores `--tr`.
+- For another package, if SAP reports a local lock with no request, omit `--tr` or the row is
+  `REJECTED`. Without `--tr`, ABAPReach prints `W: SAP reports the object as local; no transport request records the delete`.
+  If the package and lock reply otherwise disagree about whether the object is local, ABAPReach
+  rejects the row.
+- For a transportable class, ABAPReach uses the request from the lock, or `--tr` if the lock names
+  none. A different `--tr`, or no request from either, is `REJECTED`. Before sending the DELETE,
+  ABAPReach checks that the request is a modifiable workbench request that you own or in which you
+  own a modifiable task.
+
+After an HTTP 2xx reply, ABAPReach reads the class in a new session. If it is gone and was
+transportable, ABAPReach also checks the request. A delete counts as recorded if the request or
+its tasks contain `R3TR MSAG <CLASS>` or together contain `LIMU MESS` entries for every message in
+the class. An empty class requires `R3TR MSAG <CLASS>`. The check shows that the entries are present;
+entries from earlier edits count too, so it does not prove that this delete added them.
+
+| Row status | When | CLI exit for the batch |
+| :--- | :--- | :---: |
+| `DELETED` | The class is gone and, if transportable, the request records the delete. | 0 if every row succeeds |
+| `DELETED` with a `W:` line about the request | The class is gone, but ABAPReach could not check the request. | 1 |
+| `DELETED (reconciled)` | ABAPReach sent the DELETE and got no reply or HTTP 5xx, and a new session finds the class gone. | 1 |
+| `PARTIAL` | The class is still there, the read-back failed, or the request does not record the delete. | 1 |
+| `NOT_FOUND`, `REJECTED` | The class was not found or the row was refused. | 1 |
+
+If the request lacks entries, the row gives one of these reasons:
+
+```text
+not recorded in the request <request> (neither R3TR MSAG <CLASS> nor LIMU MESS for <numbers>); check the request before releasing it
+not recorded in the request <request> (no R3TR MSAG <CLASS>); check the request before releasing it
+```
+
+After `DELETED (reconciled)` for a transportable class, a missing entry or a failed request check
+adds a `W:` line without changing the status. ABAPReach never resends the DELETE. `PARTIAL`,
+`DELETED (reconciled)` and `DELETED` with an unchecked request stop the batch; later rows are
+`SKIPPED`. `REJECTED` and `NOT_FOUND` do not stop the batch. Ctrl-C during a CLI delete exits 130.
+
 ## Run
 
 `run` is not a dry run. A class that `run CLAS` executes, a report that `run PROG` submits and a
@@ -1125,6 +1199,7 @@ far the run has got:
 | `CREATE: REJECTED`, `CREATE: PARTIAL` | 1 | inspect the SAP state; read before retrying |
 | `INCLUDE_MISSING: ...` | 1 | the class include does not exist; nothing written |
 | `NOT_FOUND: PROG <N> ...` | 1 | no program or include of that name; nothing written |
+| `DELETED` (`MSAG`, request unchecked) | 1 | the class is gone; check the transport request before releasing it |
 | `DELETED (reconciled)`, `PARTIAL` (delete) | 1 | inspect the SAP state; read before retrying |
 | `ACTIVE (reconciled)` | 1 | file is active; verify with `read` |
 | `STOP: ...` | 2 | input, configuration, or guard |

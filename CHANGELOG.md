@@ -107,7 +107,11 @@ internal repository where that implementation was developed. See the
   class only for texts whose self-explanatory flag or long text a normal write would damage.
 - `create MSAG`, `abap_create_simulate` and `abap_create` support empty message classes with a
   description and package. Use deploy to add messages. See
-  [Message classes](docs/getting-started.md#message-classes) for both write operations.
+  [Message classes](docs/getting-started.md#message-classes) for the write operations.
+- [`delete MSAG:<NAME>`](docs/getting-started.md#delete-a-message-class), `abap_delete_simulate`
+  and `abap_delete` support deleting message classes. The simulation shows the message count
+  and warns about translations and long texts. The delete checks that the class is gone and,
+  if it was transportable, checks the transport request.
 - `where-used MSAG <CLASS>` lists the objects that use a message class, and `--message <NNN>` (3
   digits) searches for one message; the MCP tool `abap_where_used` takes `message` too. A class
   that does not exist is an error. A number that the class does not list in the logon language
@@ -208,6 +212,10 @@ internal repository where that implementation was developed. See the
 - ABAPReach no longer treats an [ABAP authorization error after sending a classrun POST over RFC](docs/deploy-safety.md#runner-authorization)
   as a refusal. The class may have run, so `run` reports `RUN_UNKNOWN`. Writes follow the same
   read-back checks as other uncertain runs.
+- On Ctrl-C after sending a DELETE, the CLI now prints the report and exits 130 for an ADT-only
+  source batch or a batch of two or more rows with at least one row that uses a temporary class.
+  A single DDIC, `TRAN` or `TEXT` row keeps its previous interrupt rules. This does not cover
+  `SIGKILL`.
 
 ## [0.19.1] - 2026-12-23
 
