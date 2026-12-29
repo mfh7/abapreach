@@ -1,9 +1,10 @@
 //! The transport gate report: the readers composed into one text with a final verdict.
 
-use crate::domain::Status;
+use crate::domain::{Outcome, Status};
 use crate::operation::atc::{check_variant, run_checked};
 use crate::operation::aunit::{
-    AunitTarget, ObjectRun, Scope, object_exists, resolve_scope, run_existing,
+    AunitTarget, ObjectRun, Scope, no_object_warning, object_block, object_exists, resolve_scope,
+    run_existing, summary_lines,
 };
 use crate::operation::quality::{QualityError, describe};
 use crate::operation::transport_check::{
@@ -20,6 +21,8 @@ use std::collections::BTreeSet;
 pub struct GateReport {
     pub text: String,
     pub passed: bool,
+    transport_lines: Vec<String>,
+    transport_state: String,
 }
 
 /// Runs the transport checks of `number` in order; any failed read is returned as is.
@@ -92,15 +95,14 @@ fn report(
         "SUMMARY: {} objects, {conflicts_count} conflicts, {key_count} key conflicts, {inactive_count} inactive",
         request.entries.len()
     ));
-    let not_checked_total = not_checked_count(not_checked.iter().map(String::as_str));
-    lines.push(format!(
-        "GATE: {} transport={transport} atc=skipped aunit=skipped notchecked={not_checked_total}",
-        if transport == "ok" { "PASS" } else { "FAIL" }
-    ));
+    let transport_lines = lines.clone();
+    let passed = gate_line(&mut lines, transport, "skipped", "skipped", 0, 0);
 
     GateReport {
         text: lines.join("\n"),
-        passed: transport == "ok",
+        passed,
+        transport_lines,
+        transport_state: transport.to_owned(),
     }
 }
 
@@ -136,7 +138,7 @@ pub struct AtcPlan {
 /// The plan of a request: the objects to check, its notes, the reason its scope was rejected, the
 /// ATC variant and the runs the caller wants.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct UnitPlan {
+pub struct GatePlan {
     pub targets: Vec<AunitTarget>,
     pub notes: Vec<String>,
     pub rejected: Option<String>,
@@ -147,12 +149,12 @@ pub struct UnitPlan {
 /// Step 1 of the gate: reads the objects of `number` and their notes, then checks the ATC variant
 /// once when ATC is wanted and there is an object to check. A rejected scope or variant stays in
 /// the plan so the report carries its reason.
-pub fn plan_unit(
+pub fn plan_checks(
     transport: &mut dyn SadtTransport,
     number: &str,
     variant: Option<&str>,
     runs: Runs,
-) -> Result<UnitPlan, QualityError> {
+) -> Result<GatePlan, QualityError> {
     let scope = Scope::parse(None, None, Some(number)).map_err(QualityError::rejected)?;
     let (targets, notes, rejected) = match resolve_scope(transport, &scope) {
         Ok((targets, notes)) => (targets, notes, None),
@@ -175,7 +177,7 @@ pub fn plan_unit(
         AtcPlan::default()
     };
 
-    Ok(UnitPlan {
+    Ok(GatePlan {
         targets,
         notes,
         rejected,
@@ -186,10 +188,10 @@ pub fn plan_unit(
 
 /// Step 2 of the gate: reads the existence of every object once, runs the wanted sections and
 /// returns the complete gate report with its verdict.
-pub fn run_unit(
+pub fn run_checks(
     transport: &mut dyn SadtTransport,
     transport_report: &GateReport,
-    plan: &UnitPlan,
+    plan: &GatePlan,
 ) -> GateReport {
     let (mut lines, transport_state) = report_head(transport_report, plan);
 
@@ -214,29 +216,29 @@ pub fn run_unit(
     let (aunit_lines, aunit, aunit_failed) = aunit_section(transport, plan, &existing);
     lines.extend(aunit_lines);
 
-    let not_checked_total = not_checked_count(lines.iter().map(String::as_str));
-    let passed = transport_state == "ok"
-        && atc != "failed"
-        && aunit != "failed"
-        && atc_failed == 0
-        && aunit_failed == 0;
-    lines.push(format!(
-        "GATE: {} transport={transport_state} atc={atc} aunit={aunit} notchecked={not_checked_total}",
-        if passed { "PASS" } else { "FAIL" }
-    ));
+    let passed = gate_line(
+        &mut lines,
+        transport_state,
+        &atc,
+        &aunit,
+        atc_failed,
+        aunit_failed,
+    );
 
     GateReport {
         text: lines.join("\n"),
         passed,
+        transport_lines: transport_report.transport_lines.clone(),
+        transport_state: transport_report.transport_state.clone(),
     }
 }
 
 /// The gate report of a run whose session could not be opened: the transport section and the
 /// plan notes stand, and each wanted section fails with the open error unless the plan already
 /// rejected it.
-pub fn run_unit_refused_open(
+pub fn run_checks_refused_open(
     transport_report: &GateReport,
-    plan: &UnitPlan,
+    plan: &GatePlan,
     error: &str,
 ) -> GateReport {
     let (mut lines, transport_state) = report_head(transport_report, plan);
@@ -245,23 +247,20 @@ pub fn run_unit_refused_open(
     let (aunit_lines, aunit) = aunit_refused_section(plan, error);
     lines.extend(aunit_lines);
 
-    let not_checked_total = not_checked_count(lines.iter().map(String::as_str));
-    let passed = transport_state == "ok" && atc != "failed" && aunit != "failed";
-    lines.push(format!(
-        "GATE: {} transport={transport_state} atc={atc} aunit={aunit} notchecked={not_checked_total}",
-        if passed { "PASS" } else { "FAIL" }
-    ));
+    let passed = gate_line(&mut lines, transport_state, &atc, &aunit, 0, 0);
 
     GateReport {
         text: lines.join("\n"),
         passed,
+        transport_lines: transport_report.transport_lines.clone(),
+        transport_state: transport_report.transport_state.clone(),
     }
 }
 
 /// The transport section of a report and the plan notes that it does not already print.
-fn report_head<'a>(transport_report: &'a GateReport, plan: &UnitPlan) -> (Vec<String>, &'a str) {
-    let transport_lines = transport_section(transport_report);
-    let transport_state = transport_state(transport_report);
+fn report_head<'a>(transport_report: &'a GateReport, plan: &GatePlan) -> (Vec<String>, &'a str) {
+    let transport_lines = transport_report.transport_lines.clone();
+    let transport_state = transport_report.transport_state.as_str();
     let known: BTreeSet<String> = transport_lines.iter().cloned().collect();
     let mut lines = transport_lines;
     let mut printed = BTreeSet::new();
@@ -283,7 +282,7 @@ enum Existence {
 
 fn atc_section(
     transport: &mut dyn SadtTransport,
-    plan: &UnitPlan,
+    plan: &GatePlan,
     existing: &[(AunitTarget, Existence)],
 ) -> (Vec<String>, String, usize) {
     let mut lines = Vec::new();
@@ -293,8 +292,7 @@ fn atc_section(
     }
 
     if let Some(reason) = plan.rejected.as_ref().or(plan.atc.rejected.as_ref()) {
-        lines.push("== ATC ==".to_owned());
-        lines.push(format!("REJECTED: {reason}"));
+        lines.extend(rejected_section("ATC", reason));
 
         return (lines, "failed".to_owned(), 0);
     }
@@ -317,9 +315,17 @@ fn atc_section(
     }
 
     if runs.is_empty() {
-        lines.push("W: no PROG, CLAS or FUGR object (Z/Y) to check".to_owned());
+        if existing.is_empty() {
+            lines.push(no_object_warning("check"));
 
-        return (lines, "skipped".to_owned(), 0);
+            return (lines, "skipped".to_owned(), 0);
+        }
+
+        return (
+            rejected_section("ATC", "no ATC check variant was checked; nothing was run"),
+            "failed".to_owned(),
+            0,
+        );
     }
 
     let (token, failed) = section_summary(&mut lines, &runs, false);
@@ -327,7 +333,7 @@ fn atc_section(
     (lines, token, failed)
 }
 
-fn atc_refused_section(plan: &UnitPlan, error: &str) -> (Vec<String>, String) {
+fn atc_refused_section(plan: &GatePlan, error: &str) -> (Vec<String>, String) {
     if !plan.runs.atc {
         return (Vec::new(), "skipped".to_owned());
     }
@@ -337,27 +343,21 @@ fn atc_refused_section(plan: &UnitPlan, error: &str) -> (Vec<String>, String) {
         .or(plan.atc.rejected.as_deref())
         .unwrap_or(error);
 
-    (
-        vec!["== ATC ==".to_owned(), format!("REJECTED: {reason}")],
-        "failed".to_owned(),
-    )
+    (rejected_section("ATC", reason), "failed".to_owned())
 }
 
-fn aunit_refused_section(plan: &UnitPlan, error: &str) -> (Vec<String>, String) {
+fn aunit_refused_section(plan: &GatePlan, error: &str) -> (Vec<String>, String) {
     if !plan.runs.aunit {
         return (Vec::new(), "skipped".to_owned());
     }
     let reason = plan.rejected.as_deref().unwrap_or(error);
 
-    (
-        vec!["== AUNIT ==".to_owned(), format!("REJECTED: {reason}")],
-        "failed".to_owned(),
-    )
+    (rejected_section("AUNIT", reason), "failed".to_owned())
 }
 
 fn aunit_section(
     transport: &mut dyn SadtTransport,
-    plan: &UnitPlan,
+    plan: &GatePlan,
     existing: &[(AunitTarget, Existence)],
 ) -> (Vec<String>, String, usize) {
     let mut lines = Vec::new();
@@ -367,8 +367,7 @@ fn aunit_section(
     }
 
     if let Some(reason) = &plan.rejected {
-        lines.push("== AUNIT ==".to_owned());
-        lines.push(format!("REJECTED: {reason}"));
+        lines.extend(rejected_section("AUNIT", reason));
 
         return (lines, "failed".to_owned(), 0);
     }
@@ -386,7 +385,7 @@ fn aunit_section(
     }
 
     if runs.is_empty() {
-        lines.push("W: no PROG, CLAS or FUGR object (Z/Y) to test".to_owned());
+        lines.push(no_object_warning("test"));
 
         return (lines, "skipped".to_owned(), 0);
     }
@@ -403,32 +402,44 @@ fn section_summary(
     runs: &[(AunitTarget, ObjectRun)],
     unit: bool,
 ) -> (String, usize) {
-    let failed = runs.iter().filter(|(_, run)| !run.passed).count();
     lines.push(if unit { "== AUNIT ==" } else { "== ATC ==" }.to_owned());
     for (target, run) in runs {
-        lines.push(format!("== {target} =="));
-        lines.extend(run.lines.iter().cloned());
-        if unit {
-            lines.push(format!(
-                "AUNIT: {}",
-                if run.passed { "ACTIVE" } else { "REJECTED" }
-            ));
-        }
+        object_block(lines, target, run, true, unit);
     }
-    lines.push(format!(
-        "SUMMARY: {} OK, {failed} FAILED",
-        runs.len() - failed
-    ));
-    for (target, run) in runs {
-        if !run.passed {
-            lines.push(format!("FAILED {target}: {}", run.reason));
-        }
-    }
+    let failed = summary_lines(lines, runs);
 
     (format!("{}ok/{failed}failed", runs.len() - failed), failed)
 }
 
-fn atc_object_run(outcome: crate::domain::Outcome) -> ObjectRun {
+/// The header and rejection line of a section that did not run.
+fn rejected_section(name: &str, reason: &str) -> Vec<String> {
+    vec![format!("== {name} =="), format!("REJECTED: {reason}")]
+}
+
+/// Pushes the final `GATE:` line and returns the verdict it prints.
+fn gate_line(
+    lines: &mut Vec<String>,
+    transport_state: &str,
+    atc: &str,
+    aunit: &str,
+    atc_failed: usize,
+    aunit_failed: usize,
+) -> bool {
+    let not_checked_total = not_checked_count(lines.iter().map(String::as_str));
+    let passed = transport_state == "ok"
+        && atc != "failed"
+        && aunit != "failed"
+        && atc_failed == 0
+        && aunit_failed == 0;
+    lines.push(format!(
+        "GATE: {} transport={transport_state} atc={atc} aunit={aunit} notchecked={not_checked_total}",
+        if passed { "PASS" } else { "FAIL" }
+    ));
+
+    passed
+}
+
+fn atc_object_run(outcome: Outcome) -> ObjectRun {
     let lines: Vec<String> = outcome.stdout.lines().map(str::to_owned).collect();
     let passed = outcome.status == Some(Status::Active);
     let reason = lines
@@ -451,32 +462,6 @@ fn failed_reason(reason: String) -> ObjectRun {
         passed: false,
         reason,
     }
-}
-
-/// The transport section of a report, up to and including its `SUMMARY:` line.
-fn transport_section(report: &GateReport) -> Vec<String> {
-    let mut lines = Vec::new();
-    for line in report.text.lines() {
-        lines.push(line.to_owned());
-        if line.starts_with("SUMMARY: ") {
-            break;
-        }
-    }
-    lines
-}
-
-/// The transport token of the gate line of a transport report.
-fn transport_state(report: &GateReport) -> &str {
-    report
-        .text
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix("GATE: "))
-        .and_then(|rest| {
-            rest.split_whitespace()
-                .find_map(|part| part.strip_prefix("transport="))
-        })
-        .unwrap_or("fail")
 }
 
 /// The object key of a `NOT-CHECKED` line: `R3TR ` right after `NOT-CHECKED ` is ignored, so the

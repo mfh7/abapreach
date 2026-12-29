@@ -417,6 +417,48 @@ pub(crate) struct ObjectRun {
     pub(crate) reason: String,
 }
 
+/// Prints the block of one object: its optional header, its lines and its AUNIT status line.
+pub(crate) fn object_block(
+    lines: &mut Vec<String>,
+    target: &AunitTarget,
+    run: &ObjectRun,
+    header: bool,
+    unit: bool,
+) {
+    if header {
+        lines.push(format!("== {target} =="));
+    }
+    lines.extend(run.lines.iter().cloned());
+    if unit {
+        lines.push(format!(
+            "AUNIT: {}",
+            if run.passed { "ACTIVE" } else { "REJECTED" }
+        ));
+    }
+}
+
+/// Prints the `SUMMARY:` line and the `FAILED` lines of a batch and returns the failed count.
+pub(crate) fn summary_lines(lines: &mut Vec<String>, runs: &[(AunitTarget, ObjectRun)]) -> usize {
+    let failed = runs.iter().filter(|(_, run)| !run.passed).count();
+
+    lines.push(format!(
+        "SUMMARY: {} OK, {failed} FAILED",
+        runs.len() - failed
+    ));
+    for (target, run) in runs {
+        if !run.passed {
+            lines.push(format!("FAILED {target}: {}", run.reason));
+        }
+    }
+
+    failed
+}
+
+/// The warning of a batch with no object to run: `check` for ATC, `test` for ABAP Unit.
+pub(crate) fn no_object_warning(verb: &str) -> String {
+    format!("W: no PROG, CLAS or FUGR object (Z/Y) to {verb}")
+}
+
 /// Whether the object exists: 200 is `true` and 404 is `false`, unless the session is
 /// stateless. Any other status, a transport error or a refused logon is an error.
 pub(crate) fn object_exists(
@@ -769,11 +811,11 @@ pub fn run_targets(
     notes: &[String],
 ) -> Result<Outcome, QualityError> {
     let mut lines: Vec<String> = notes.to_vec();
-    let mut failed: Vec<(&AunitTarget, String)> = Vec::new();
+    let mut runs: Vec<(AunitTarget, ObjectRun)> = Vec::new();
 
     if targets.is_empty() {
-        lines.push("W: no PROG, CLAS or FUGR object (Z/Y) to test".to_owned());
-        lines.push("SUMMARY: 0 OK, 0 FAILED".to_owned());
+        lines.push(no_object_warning("test"));
+        summary_lines(&mut lines, &runs);
 
         return Ok(Outcome {
             status: Some(Status::Rejected),
@@ -784,10 +826,6 @@ pub fn run_targets(
     }
 
     for target in targets {
-        if batch {
-            lines.push(format!("== {target} =="));
-        }
-
         let run = match run_object(transport, target) {
             Ok(run) => run,
             Err(error) if !batch => return Err(error),
@@ -798,30 +836,15 @@ pub fn run_targets(
             },
         };
 
-        lines.extend(run.lines);
-        lines.push(format!(
-            "AUNIT: {}",
-            if run.passed { "ACTIVE" } else { "REJECTED" }
-        ));
-
-        if !run.passed {
-            failed.push((target, run.reason));
-        }
+        object_block(&mut lines, target, &run, batch, true);
+        runs.push((target.clone(), run));
     }
 
     if batch {
-        lines.push(format!(
-            "SUMMARY: {} OK, {} FAILED",
-            targets.len() - failed.len(),
-            failed.len()
-        ));
-
-        for (target, reason) in &failed {
-            lines.push(format!("FAILED {target}: {reason}"));
-        }
+        summary_lines(&mut lines, &runs);
     }
 
-    let passed = failed.is_empty();
+    let passed = runs.iter().all(|(_, run)| run.passed);
 
     Ok(Outcome {
         status: Some(if passed {

@@ -904,7 +904,7 @@ pub(crate) fn run_gate(
                             return with_session_notes(gate_transport_error(error), warnings, note);
                         }
                     };
-                let planned = gate::plan_unit(&mut session, &number, variant, runs);
+                let planned = gate::plan_checks(&mut session, &number, variant, runs);
                 let warnings: Vec<String> = session.warnings().to_vec();
                 let note = end_session(&mut session);
                 let plan = match planned {
@@ -919,7 +919,7 @@ pub(crate) fn run_gate(
                 };
 
                 if plan.targets.is_empty() {
-                    let report = gate::run_unit(&mut session, &transport_report, &plan);
+                    let report = gate::run_checks(&mut session, &transport_report, &plan);
 
                     return with_session_notes(gate_report_attempt(report), warnings, note);
                 }
@@ -930,7 +930,7 @@ pub(crate) fn run_gate(
 
             match open() {
                 Ok(mut second) => {
-                    let report = gate::run_unit(&mut *second, &transport_report, &plan);
+                    let report = gate::run_checks(&mut *second, &transport_report, &plan);
                     let second_note = end_session(&mut *second);
                     let attempt = with_session_notes(gate_report_attempt(report), warnings, note);
 
@@ -938,7 +938,7 @@ pub(crate) fn run_gate(
                 }
                 Err(error) => {
                     let report =
-                        gate::run_unit_refused_open(&transport_report, &plan, &error.to_string());
+                        gate::run_checks_refused_open(&transport_report, &plan, &error.to_string());
 
                     with_session_notes(gate_report_attempt(report), warnings, note)
                 }

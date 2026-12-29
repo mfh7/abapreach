@@ -4,7 +4,7 @@ use crate::adt::reference_text;
 use crate::backend::Failure;
 use crate::domain::{Outcome, Status};
 use crate::operation::aunit::{
-    AunitTarget, Scope, clean, columns, object_exists, preview, resolve_scope,
+    AunitTarget, Scope, clean, columns, no_object_warning, object_exists, preview, resolve_scope,
 };
 use crate::operation::quality::{QualityError, check_client};
 use crate::transport::{Request, Response, SadtTransport, TransportError};
@@ -225,7 +225,7 @@ fn run_targets(
     if kept.is_empty() {
         let mut lines = notes;
 
-        lines.push("W: no PROG, CLAS or FUGR object (Z/Y) to check".to_owned());
+        lines.push(no_object_warning("check"));
 
         return Ok(Outcome {
             status: Some(Status::Rejected),

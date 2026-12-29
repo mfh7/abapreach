@@ -1,8 +1,9 @@
-//! The MCP read tools of the 0.18.0 commands: `abap_sql`, `abap_search`, `abap_where_used`,
-//! `abap_dumps` and `abap_dump`, and `abap_ping`, plus `abap_transport_check`. Each one runs the operation of its CLI command, so every check
-//! (the grammar, `read_table_denied`, the dump owner rule, the admission of the transport) is the
-//! one of the CLI and nothing is decided here. The text is what the CLI prints; the structured
-//! result carries its fields. `abap_ping` prints the instance name in clear, like `ping`.
+//! The MCP read tools of the CLI commands: `abap_sql`, `abap_search`, `abap_where_used`,
+//! `abap_dumps`, `abap_dump`, `abap_ping` and `abap_transport_check`. Each one runs the operation
+//! of its CLI command, so every check (the grammar, `read_table_denied`, the dump owner rule, the
+//! admission of the transport) is the one of the CLI and nothing is decided here. The text is what
+//! the CLI prints; the structured result carries its fields. `abap_ping` prints the instance name
+//! in clear, like `ping`.
 //!
 //! The tools expose no `backend` argument, like the other MCP read tools: the router picks it.
 
