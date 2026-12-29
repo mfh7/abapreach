@@ -236,12 +236,24 @@ fn run_targets(
     }
 
     let variant = check_variant(transport, variant)?;
-    let sent = transport.request(worklist_request(&variant));
+
+    run_checked(transport, &kept, &variant, &notes)
+}
+
+/// Runs one checked variant over `targets`: one worklist, one run, one worklist read and the
+/// report. The caller has already checked the variant and read the objects.
+pub(crate) fn run_checked(
+    transport: &mut dyn SadtTransport,
+    targets: &[AunitTarget],
+    variant: &str,
+    notes: &[String],
+) -> Result<Outcome, QualityError> {
+    let sent = transport.request(worklist_request(variant));
     let body = reply_body(sent, "creating the ATC worklist")?;
     let id = parse_worklist_id(&body).map_err(|error| {
         QualityError::rejected(format!("cannot read the ATC worklist id: {error}"))
     })?;
-    let sent = transport.request_within(run_request(&id, &kept), RUN_TIMEOUT);
+    let sent = transport.request_within(run_request(&id, targets), RUN_TIMEOUT);
     let body = reply_body(sent, "the ATC run")?;
     let reply = parse_run_reply(&body).map_err(|error| {
         QualityError::rejected(format!("cannot read the ATC run reply: {error}"))
@@ -270,7 +282,7 @@ fn run_targets(
         QualityError::rejected(format!("cannot read the ATC worklist: {error}"))
     })?;
 
-    Ok(report(&reply, &worklist, &notes))
+    Ok(report(&reply, &worklist, notes))
 }
 
 /// The worklist id of a plain-text reply: 32 ASCII letters or digits, surrounding white space

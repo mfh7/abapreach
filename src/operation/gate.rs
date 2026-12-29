@@ -1,5 +1,7 @@
 //! The transport gate report: the readers composed into one text with a final verdict.
 
+use crate::domain::Status;
+use crate::operation::atc::{check_variant, run_checked};
 use crate::operation::aunit::{
     AunitTarget, ObjectRun, Scope, object_exists, resolve_scope, run_existing,
 };
@@ -102,40 +104,88 @@ fn report(
     }
 }
 
-/// The ABAP Unit plan of a request: the objects to test, its notes and the reason its scope was
-/// rejected.
+/// Which checks of a request the gate runs: ABAP Test Cockpit, ABAP Unit, or both.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Runs {
+    pub atc: bool,
+    pub aunit: bool,
+}
+
+impl Runs {
+    pub const ATC: Self = Self {
+        atc: true,
+        aunit: false,
+    };
+    pub const AUNIT: Self = Self {
+        atc: false,
+        aunit: true,
+    };
+    pub const BOTH: Self = Self {
+        atc: true,
+        aunit: true,
+    };
+}
+
+/// The ATC part of a plan: the checked variant, or the reason its check was rejected.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AtcPlan {
+    pub variant: Option<String>,
+    pub rejected: Option<String>,
+}
+
+/// The plan of a request: the objects to check, its notes, the reason its scope was rejected, the
+/// ATC variant and the runs the caller wants.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnitPlan {
     pub targets: Vec<AunitTarget>,
     pub notes: Vec<String>,
     pub rejected: Option<String>,
+    pub atc: AtcPlan,
+    pub runs: Runs,
 }
 
-/// Step 1 of the unit section: reads the objects of `number` and their notes. A rejected scope
-/// stays in the plan so the report carries its reason.
+/// Step 1 of the gate: reads the objects of `number` and their notes, then checks the ATC variant
+/// once when ATC is wanted and there is an object to check. A rejected scope or variant stays in
+/// the plan so the report carries its reason.
 pub fn plan_unit(
     transport: &mut dyn SadtTransport,
     number: &str,
+    variant: Option<&str>,
+    runs: Runs,
 ) -> Result<UnitPlan, QualityError> {
     let scope = Scope::parse(None, None, Some(number)).map_err(QualityError::rejected)?;
+    let (targets, notes, rejected) = match resolve_scope(transport, &scope) {
+        Ok((targets, notes)) => (targets, notes, None),
+        Err(QualityError::Rejected(reason)) => (Vec::new(), Vec::new(), Some(reason)),
+        Err(error @ QualityError::Failed { .. }) => return Err(error),
+    };
+    let atc = if runs.atc && rejected.is_none() && !targets.is_empty() {
+        match check_variant(transport, variant) {
+            Ok(name) => AtcPlan {
+                variant: Some(name),
+                rejected: None,
+            },
+            Err(QualityError::Rejected(reason)) => AtcPlan {
+                variant: None,
+                rejected: Some(reason),
+            },
+            Err(error @ QualityError::Failed { .. }) => return Err(error),
+        }
+    } else {
+        AtcPlan::default()
+    };
 
-    match resolve_scope(transport, &scope) {
-        Ok((targets, notes)) => Ok(UnitPlan {
-            targets,
-            notes,
-            rejected: None,
-        }),
-        Err(QualityError::Rejected(reason)) => Ok(UnitPlan {
-            targets: Vec::new(),
-            notes: Vec::new(),
-            rejected: Some(reason),
-        }),
-        Err(error @ QualityError::Failed { .. }) => Err(error),
-    }
+    Ok(UnitPlan {
+        targets,
+        notes,
+        rejected,
+        atc,
+        runs,
+    })
 }
 
-/// Step 2 of the unit section: reads the existence of every object once, runs the ones that
-/// exist, and returns the complete gate report with the unit section and its verdict.
+/// Step 2 of the gate: reads the existence of every object once, runs the wanted sections and
+/// returns the complete gate report with its verdict.
 pub fn run_unit(
     transport: &mut dyn SadtTransport,
     transport_report: &GateReport,
@@ -153,59 +203,191 @@ pub fn run_unit(
         lines.push(note.clone());
     }
 
-    let no_object = "W: no PROG, CLAS or FUGR object (Z/Y) to test";
-    let (aunit, failed) = if let Some(reason) = &plan.rejected {
-        lines.push("== AUNIT ==".to_owned());
-        lines.push(format!("REJECTED: {reason}"));
-        ("failed".to_owned(), 1)
-    } else if plan.targets.is_empty() {
-        lines.push(no_object.to_owned());
-        ("skipped".to_owned(), 0)
-    } else {
-        let (runs, missing) = unit_runs(transport, &plan.targets);
-        for target in &missing {
-            let line = format!("NOT-CHECKED {target}");
-            if !lines.contains(&line) {
-                lines.push(line);
-            }
-        }
-        if runs.is_empty() {
-            lines.push(no_object.to_owned());
-            ("skipped".to_owned(), 0)
-        } else {
-            let failed = runs.iter().filter(|(_, run)| !run.passed).count();
-            lines.push("== AUNIT ==".to_owned());
-            for (target, run) in &runs {
-                lines.push(format!("== {target} =="));
-                lines.extend(run.lines.iter().cloned());
-                lines.push(format!(
-                    "AUNIT: {}",
-                    if run.passed { "ACTIVE" } else { "REJECTED" }
-                ));
-            }
-            lines.push(format!(
-                "SUMMARY: {} OK, {failed} FAILED",
-                runs.len() - failed
-            ));
-            for (target, run) in &runs {
-                if !run.passed {
-                    lines.push(format!("FAILED {target}: {}", run.reason));
+    let mut existing = Vec::new();
+    if plan.rejected.is_none() && (plan.runs.atc || plan.runs.aunit) {
+        for target in &plan.targets {
+            match object_exists(transport, target) {
+                Ok(true) => existing.push((target.clone(), Existence::Yes)),
+                Ok(false) => {
+                    let line = format!("NOT-CHECKED {target}");
+                    if !lines.contains(&line) {
+                        lines.push(line);
+                    }
                 }
+                Err(error) => existing.push((target.clone(), Existence::Failed(describe(&error)))),
             }
-            (format!("{}ok/{failed}failed", runs.len() - failed), failed)
         }
-    };
+    }
+
+    let (atc_lines, atc, atc_failed) = atc_section(transport, plan, &existing);
+    lines.extend(atc_lines);
+    let (aunit_lines, aunit, aunit_failed) = aunit_section(transport, plan, &existing);
+    lines.extend(aunit_lines);
 
     let not_checked_total = not_checked_count(lines.iter().map(String::as_str));
-    let passed = transport_state == "ok" && failed == 0;
+    let passed = transport_state == "ok"
+        && atc != "failed"
+        && aunit != "failed"
+        && atc_failed == 0
+        && aunit_failed == 0;
     lines.push(format!(
-        "GATE: {} transport={transport_state} atc=skipped aunit={aunit} notchecked={not_checked_total}",
+        "GATE: {} transport={transport_state} atc={atc} aunit={aunit} notchecked={not_checked_total}",
         if passed { "PASS" } else { "FAIL" }
     ));
 
     GateReport {
         text: lines.join("\n"),
         passed,
+    }
+}
+
+/// What the shared existence read says about one target.
+enum Existence {
+    Yes,
+    Failed(String),
+}
+
+fn atc_section(
+    transport: &mut dyn SadtTransport,
+    plan: &UnitPlan,
+    existing: &[(AunitTarget, Existence)],
+) -> (Vec<String>, String, usize) {
+    let mut lines = Vec::new();
+
+    if !plan.runs.atc {
+        return (lines, "skipped".to_owned(), 0);
+    }
+
+    if let Some(reason) = plan.rejected.as_ref().or(plan.atc.rejected.as_ref()) {
+        lines.push("== ATC ==".to_owned());
+        lines.push(format!("REJECTED: {reason}"));
+
+        return (lines, "failed".to_owned(), 0);
+    }
+
+    let mut runs = Vec::new();
+    if let Some(variant) = plan.atc.variant.as_deref() {
+        for (target, state) in existing {
+            let run = match state {
+                Existence::Yes => {
+                    match run_checked(transport, std::slice::from_ref(target), variant, &[]) {
+                        Ok(outcome) => atc_object_run(outcome),
+                        Err(error) => failed_run(&error),
+                    }
+                }
+                Existence::Failed(reason) => failed_reason(reason.clone()),
+            };
+
+            runs.push((target.clone(), run));
+        }
+    }
+
+    if runs.is_empty() {
+        lines.push("W: no PROG, CLAS or FUGR object (Z/Y) to check".to_owned());
+
+        return (lines, "skipped".to_owned(), 0);
+    }
+
+    let (token, failed) = section_summary(&mut lines, &runs, false);
+
+    (lines, token, failed)
+}
+
+fn aunit_section(
+    transport: &mut dyn SadtTransport,
+    plan: &UnitPlan,
+    existing: &[(AunitTarget, Existence)],
+) -> (Vec<String>, String, usize) {
+    let mut lines = Vec::new();
+
+    if !plan.runs.aunit {
+        return (lines, "skipped".to_owned(), 0);
+    }
+
+    if let Some(reason) = &plan.rejected {
+        lines.push("== AUNIT ==".to_owned());
+        lines.push(format!("REJECTED: {reason}"));
+
+        return (lines, "failed".to_owned(), 0);
+    }
+
+    let mut runs = Vec::new();
+    for (target, state) in existing {
+        let run = match state {
+            Existence::Yes => {
+                run_existing(transport, target).unwrap_or_else(|error| failed_run(&error))
+            }
+            Existence::Failed(reason) => failed_reason(reason.clone()),
+        };
+
+        runs.push((target.clone(), run));
+    }
+
+    if runs.is_empty() {
+        lines.push("W: no PROG, CLAS or FUGR object (Z/Y) to test".to_owned());
+
+        return (lines, "skipped".to_owned(), 0);
+    }
+
+    let (token, failed) = section_summary(&mut lines, &runs, true);
+
+    (lines, token, failed)
+}
+
+/// Prints the header, blocks, summary and failure lines of one section; `unit` adds the AUNIT
+/// status line of each block. Returns the gate token and the count of failed objects.
+fn section_summary(
+    lines: &mut Vec<String>,
+    runs: &[(AunitTarget, ObjectRun)],
+    unit: bool,
+) -> (String, usize) {
+    let failed = runs.iter().filter(|(_, run)| !run.passed).count();
+    lines.push(if unit { "== AUNIT ==" } else { "== ATC ==" }.to_owned());
+    for (target, run) in runs {
+        lines.push(format!("== {target} =="));
+        lines.extend(run.lines.iter().cloned());
+        if unit {
+            lines.push(format!(
+                "AUNIT: {}",
+                if run.passed { "ACTIVE" } else { "REJECTED" }
+            ));
+        }
+    }
+    lines.push(format!(
+        "SUMMARY: {} OK, {failed} FAILED",
+        runs.len() - failed
+    ));
+    for (target, run) in runs {
+        if !run.passed {
+            lines.push(format!("FAILED {target}: {}", run.reason));
+        }
+    }
+
+    (format!("{}ok/{failed}failed", runs.len() - failed), failed)
+}
+
+fn atc_object_run(outcome: crate::domain::Outcome) -> ObjectRun {
+    let lines: Vec<String> = outcome.stdout.lines().map(str::to_owned).collect();
+    let passed = outcome.status == Some(Status::Active);
+    let reason = lines
+        .iter()
+        .rev()
+        .find(|line| line.starts_with("ATC: "))
+        .cloned()
+        .unwrap_or_else(|| "REJECTED".to_owned());
+
+    ObjectRun {
+        lines,
+        passed,
+        reason,
+    }
+}
+
+fn failed_reason(reason: String) -> ObjectRun {
+    ObjectRun {
+        lines: Vec::new(),
+        passed: false,
+        reason,
     }
 }
 
@@ -250,37 +432,6 @@ fn not_checked_count<'a>(lines: impl Iterator<Item = &'a str>) -> usize {
         .len()
 }
 
-/// One existence read per target first, then the run of each existing object in target order.
-/// Targets that do not exist are returned apart as notes, not runs.
-fn unit_runs(
-    transport: &mut dyn SadtTransport,
-    targets: &[AunitTarget],
-) -> (Vec<(AunitTarget, ObjectRun)>, Vec<AunitTarget>) {
-    let exists: Vec<_> = targets
-        .iter()
-        .map(|target| object_exists(transport, target))
-        .collect();
-    let mut runs = Vec::new();
-    let mut missing = Vec::new();
-
-    for (target, exists) in targets.iter().zip(exists) {
-        match exists {
-            Ok(true) => runs.push((
-                target.clone(),
-                run_existing(transport, target).unwrap_or_else(|error| failed_run(&error)),
-            )),
-            Ok(false) => missing.push(target.clone()),
-            Err(error) => runs.push((target.clone(), failed_run(&error))),
-        }
-    }
-
-    (runs, missing)
-}
-
 fn failed_run(error: &QualityError) -> ObjectRun {
-    ObjectRun {
-        lines: Vec::new(),
-        passed: false,
-        reason: describe(error),
-    }
+    failed_reason(describe(error))
 }

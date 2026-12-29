@@ -4,7 +4,7 @@ mod common;
 
 use abapreach::backend::Failure;
 use abapreach::operation::dictionary::PreviewError;
-use abapreach::operation::gate::{plan_unit, run_unit, transport_gate};
+use abapreach::operation::gate::{GateReport, Runs, UnitPlan, plan_unit, run_unit, transport_gate};
 use abapreach::operation::read_table::CLI_MAX_ROWS;
 use abapreach::operation::transport_check::CheckError;
 use abapreach::policy::Policies;
@@ -312,7 +312,7 @@ fn gate_prints_the_unit_section_after_the_transport_section_and_counts_each_obje
         ),
         sheet("NAME SUBC", &["ZGATE_A|1", "ZGATE_B|1", "ZGATE_C|1"]),
     ]);
-    let plan = plan_unit(&mut plan_transport, TR).unwrap();
+    let plan = plan_unit(&mut plan_transport, TR, None, Runs::AUNIT).unwrap();
     plan_transport.assert_finished();
 
     let mut run_transport = ScriptedTransport::replies(vec![
@@ -395,8 +395,10 @@ fn gate_skips_the_unit_section_with_a_warning_when_no_object_can_run() {
         sheet("TRKORR", &["DEVK900001"]),
         sheet("PGMID OBJECT OBJ_NAME", &["R3TR|INTF|ZIF_GATE"]),
     ]);
-    let plan = plan_unit(&mut plan_transport, TR).unwrap();
+    let plan = plan_unit(&mut plan_transport, TR, None, Runs::BOTH).unwrap();
     plan_transport.assert_finished();
+    assert_eq!(calls_with(&plan_transport, "/atc/"), 0);
+    assert_eq!(calls_with(&plan_transport, "SCICHKV_HD"), 0);
 
     let mut run_transport = ScriptedTransport::replies(Vec::new());
     let report = run_unit(&mut run_transport, &transport_report, &plan);
@@ -407,6 +409,7 @@ fn gate_skips_the_unit_section_with_a_warning_when_no_object_can_run() {
         after_summary(&report.text),
         [
             "NOT-CHECKED INTF ZIF_GATE",
+            "W: no PROG, CLAS or FUGR object (Z/Y) to check",
             "W: no PROG, CLAS or FUGR object (Z/Y) to test",
             "GATE: PASS transport=ok atc=skipped aunit=skipped notchecked=1",
         ]
@@ -449,7 +452,7 @@ fn gate_counts_unrunnable_and_missing_objects_as_not_checked_and_passes() {
         ),
         sheet("NAME SUBC", &["ZGATE_A|1", "ZGATE_GONE|1"]),
     ]);
-    let plan = plan_unit(&mut plan_transport, TR).unwrap();
+    let plan = plan_unit(&mut plan_transport, TR, None, Runs::AUNIT).unwrap();
     plan_transport.assert_finished();
 
     let mut run_transport =
@@ -497,7 +500,7 @@ fn gate_counts_unrunnable_and_missing_objects_as_not_checked_and_passes() {
         sheet("PGMID OBJECT OBJ_NAME", &["R3TR|PROG|ZGATE_GONE"]),
         sheet("NAME SUBC", &["ZGATE_GONE|1"]),
     ]);
-    let plan = plan_unit(&mut plan_transport, TR).unwrap();
+    let plan = plan_unit(&mut plan_transport, TR, None, Runs::AUNIT).unwrap();
     plan_transport.assert_finished();
 
     let mut run_transport = ScriptedTransport::replies(vec![Ok(Response::text(404, ""))]);
@@ -565,21 +568,225 @@ fn gate_fails_the_unit_section_of_a_request_over_the_object_cap_without_a_run() 
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
         plan_replies.push(sheet("NAME SUBC", &entries));
     }
-    let mut plan_transport = ScriptedTransport::replies(plan_replies);
-    let plan = plan_unit(&mut plan_transport, TR).unwrap();
-    plan_transport.assert_finished();
+    for (runs, expected) in [
+        (
+            Runs::BOTH,
+            vec![
+                "== ATC ==",
+                "REJECTED: 101 objects found; a batch runs at most 100: narrow the package or request",
+                "== AUNIT ==",
+                "REJECTED: 101 objects found; a batch runs at most 100: narrow the package or request",
+                "GATE: FAIL transport=ok atc=failed aunit=failed notchecked=0",
+            ],
+        ),
+        (
+            Runs::AUNIT,
+            vec![
+                "== AUNIT ==",
+                "REJECTED: 101 objects found; a batch runs at most 100: narrow the package or request",
+                "GATE: FAIL transport=ok atc=skipped aunit=failed notchecked=0",
+            ],
+        ),
+    ] {
+        let mut plan_transport = ScriptedTransport::replies(plan_replies.clone());
+        let plan = plan_unit(&mut plan_transport, TR, None, runs).unwrap();
+        plan_transport.assert_finished();
+        assert_eq!(calls_with(&plan_transport, "SCICHKV_HD"), 0);
 
-    let mut run_transport = ScriptedTransport::replies(Vec::new());
+        let mut run_transport = ScriptedTransport::replies(Vec::new());
+        let report = run_unit(&mut run_transport, &transport_report, &plan);
+        run_transport.assert_finished();
+        assert!(run_transport.calls.is_empty());
+
+        assert_eq!(after_summary(&report.text), expected);
+        assert!(!report.passed);
+    }
+}
+
+fn calls_with(transport: &ScriptedTransport, part: &str) -> usize {
+    transport
+        .calls
+        .iter()
+        .filter(|call| call.uri.contains(part))
+        .count()
+}
+
+fn program_transport_report(names: &[&str]) -> GateReport {
+    let rows: Vec<String> = names
+        .iter()
+        .map(|name| format!("DEVK900001|R3TR|PROG|{name}"))
+        .collect();
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let mut replies = request_rows(&rows);
+    replies.extend(query("TADIR", "OBJ_NAME", names));
+    replies.extend(join(&[]));
+    replies.extend(join(&[]));
+    replies.extend(query("E071K", K6, &[]));
+    replies.extend(query("E071", T2, &[]));
+    replies.extend(query("E071K_STR", L5, &[]));
+    replies.extend(query("DWINACTIV", DWINACTIV, &[]));
+    let mut transport = ScriptedTransport::replies(replies);
+    let report = transport_gate(&mut transport, TR, &Policies::default()).unwrap();
+    transport.assert_finished();
+    report
+}
+
+fn program_plan(
+    names: &[&str],
+    variant: &str,
+    variant_rows: &[&str],
+    runs: Runs,
+) -> (UnitPlan, ScriptedTransport) {
+    let e071: Vec<String> = names
+        .iter()
+        .map(|name| format!("R3TR|PROG|{name}"))
+        .collect();
+    let e071: Vec<&str> = e071.iter().map(String::as_str).collect();
+    let trdir: Vec<String> = names.iter().map(|name| format!("{name}|1")).collect();
+    let trdir: Vec<&str> = trdir.iter().map(String::as_str).collect();
+    let mut plan_transport = ScriptedTransport::replies(vec![
+        sheet("TRKORR", &["DEVK900001"]),
+        sheet("PGMID OBJECT OBJ_NAME", &e071),
+        sheet("NAME SUBC", &trdir),
+        sheet("CHECKVNAME CIUSER", variant_rows),
+    ]);
+    let plan = plan_unit(&mut plan_transport, TR, Some(variant), runs).unwrap();
+    plan_transport.assert_finished();
+    (plan, plan_transport)
+}
+
+const ATC_ID_A: &str = "00000000000000000000000000000001";
+const ATC_ID_B: &str = "00000000000000000000000000000002";
+
+fn atc_run_reply(id: &str, stats: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><atcworklist:worklistRun xmlns:atcworklist="http://www.sap.com/adt/atc/worklist"><atcworklist:worklistId>{id}</atcworklist:worklistId><atcworklist:infos><atcinfo:info xmlns:atcinfo="http://www.sap.com/adt/atc/info"><atcinfo:type>FINDING_STATS</atcinfo:type><atcinfo:description>{stats}</atcinfo:description></atcinfo:info></atcworklist:infos></atcworklist:worklistRun>"#
+    )
+}
+
+fn atc_worklist(id: &str, findings: &str) -> String {
+    let objects = if findings.is_empty() {
+        "<atcworklist:objects/>".to_owned()
+    } else {
+        format!(
+            r#"<atcworklist:objects><atcobject:object adtcore:type="PROG" adtcore:name="ZGATE_B" xmlns:atcobject="http://www.sap.com/adt/atc/object" xmlns:adtcore="http://www.sap.com/adt/core"><atcobject:findings>{findings}</atcobject:findings></atcobject:object></atcworklist:objects>"#
+        )
+    };
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><atcworklist:worklist atcworklist:id="{id}" atcworklist:objectSetIsComplete="true" xmlns:atcworklist="http://www.sap.com/adt/atc/worklist">{objects}</atcworklist:worklist>"#
+    )
+}
+
+const ONE_PRIORITY_1_FINDING: &str = r#"<atcfinding:finding atcfinding:priority="1" atcfinding:location="/sap/bc/adt/programs/programs/zgate_b/source/main#name=START;start=1" atcfinding:checkTitle="Check" atcfinding:messageTitle="Message" xmlns:atcfinding="http://www.sap.com/adt/atc/finding"/>"#;
+
+#[test]
+fn gate_runs_atc_once_per_object_and_fails_on_a_priority_1_finding() {
+    let transport_report = program_transport_report(&["ZGATE_A", "ZGATE_B"]);
+    let (plan, plan_transport) =
+        program_plan(&["ZGATE_A", "ZGATE_B"], "ZVAR", &["ZVAR|"], Runs::ATC);
+    assert_eq!(calls_with(&plan_transport, "SCICHKV_HD"), 1);
+
+    let mut run_transport = ScriptedTransport::replies(vec![
+        ok(""),
+        ok(""),
+        ok(ATC_ID_A),
+        ok(atc_run_reply(ATC_ID_A, "0,0,0")),
+        ok(atc_worklist(ATC_ID_A, "")),
+        ok(ATC_ID_B),
+        ok(atc_run_reply(ATC_ID_B, "1,0,0")),
+        ok(atc_worklist(ATC_ID_B, ONE_PRIORITY_1_FINDING)),
+    ]);
     let report = run_unit(&mut run_transport, &transport_report, &plan);
     run_transport.assert_finished();
-    assert!(run_transport.calls.is_empty());
+    assert_eq!(calls_with(&run_transport, "SCICHKV_HD"), 0);
+    assert_eq!(calls_with(&run_transport, "/atc/worklists?"), 2);
+    assert_eq!(calls_with(&run_transport, "/atc/runs?"), 2);
 
     assert_eq!(
         after_summary(&report.text),
         [
+            "== ATC ==",
+            "== PROG ZGATE_A ==",
+            "ATC: 0 findings (0 priority 1, 0 priority 2, 0 priority 3)",
+            "== PROG ZGATE_B ==",
+            "1 PROG ZGATE_B START:1 Check: Message",
+            "ATC: 1 findings (1 priority 1, 0 priority 2, 0 priority 3)",
+            "SUMMARY: 1 OK, 1 FAILED",
+            "FAILED PROG ZGATE_B: ATC: 1 findings (1 priority 1, 0 priority 2, 0 priority 3)",
+            "GATE: FAIL transport=ok atc=1ok/1failed aunit=skipped notchecked=0",
+        ]
+    );
+    assert!(!report.passed);
+}
+
+#[test]
+fn gate_counts_an_object_whose_atc_run_fails_and_runs_the_next() {
+    let transport_report = program_transport_report(&["ZGATE_A", "ZGATE_B"]);
+    let (plan, _) = program_plan(&["ZGATE_A", "ZGATE_B"], "ZVAR", &["ZVAR|"], Runs::BOTH);
+
+    let mut run_transport = ScriptedTransport::replies(vec![
+        ok(""),
+        ok(""),
+        ok(ATC_ID_A),
+        Ok(Response::text(500, "")),
+        ok(ATC_ID_B),
+        ok(atc_run_reply(ATC_ID_B, "0,0,0")),
+        ok(atc_worklist(ATC_ID_B, "")),
+        ok(ONE_METHOD),
+        ok(ONE_METHOD),
+    ]);
+    let report = run_unit(&mut run_transport, &transport_report, &plan);
+    run_transport.assert_finished();
+
+    let atc_at = report.text.find("== ATC ==").unwrap();
+    let aunit_at = report.text.find("== AUNIT ==").unwrap();
+    assert!(atc_at < aunit_at);
+    assert_eq!(
+        after_summary(&report.text),
+        [
+            "== ATC ==",
+            "== PROG ZGATE_A ==",
+            "== PROG ZGATE_B ==",
+            "ATC: 0 findings (0 priority 1, 0 priority 2, 0 priority 3)",
+            "SUMMARY: 1 OK, 1 FAILED",
+            "FAILED PROG ZGATE_A: the ATC run answered HTTP 500",
             "== AUNIT ==",
-            "REJECTED: 101 objects found; a batch runs at most 100: narrow the package or request",
-            "GATE: FAIL transport=ok atc=skipped aunit=failed notchecked=0",
+            "== PROG ZGATE_A ==",
+            "TESTS: 1 methods, 0 alerts",
+            "AUNIT: ACTIVE",
+            "== PROG ZGATE_B ==",
+            "TESTS: 1 methods, 0 alerts",
+            "AUNIT: ACTIVE",
+            "SUMMARY: 2 OK, 0 FAILED",
+            "GATE: FAIL transport=ok atc=1ok/1failed aunit=2ok/0failed notchecked=0",
+        ]
+    );
+    assert!(!report.passed);
+}
+
+#[test]
+fn gate_fails_atc_for_an_unknown_variant_and_still_runs_the_unit_tests() {
+    let transport_report = program_transport_report(&["ZGATE_A"]);
+    let (plan, _) = program_plan(&["ZGATE_A"], "ZNONE", &[], Runs::BOTH);
+
+    let mut run_transport = ScriptedTransport::replies(vec![ok(""), ok(ONE_METHOD)]);
+    let report = run_unit(&mut run_transport, &transport_report, &plan);
+    run_transport.assert_finished();
+    assert_eq!(calls_with(&run_transport, "/atc/worklists"), 0);
+    assert_eq!(calls_with(&run_transport, "/atc/runs"), 0);
+
+    assert_eq!(
+        after_summary(&report.text),
+        [
+            "== ATC ==",
+            "REJECTED: the ATC check variant ZNONE has no global row in SCICHKV_HD; nothing was run",
+            "== AUNIT ==",
+            "== PROG ZGATE_A ==",
+            "TESTS: 1 methods, 0 alerts",
+            "AUNIT: ACTIVE",
+            "SUMMARY: 1 OK, 0 FAILED",
+            "GATE: FAIL transport=ok atc=failed aunit=1ok/0failed notchecked=0",
         ]
     );
     assert!(!report.passed);
