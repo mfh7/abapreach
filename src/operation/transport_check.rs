@@ -307,6 +307,21 @@ fn simple_owner(object: &str, name: &str) -> Option<Owner> {
     })
 }
 
+/// The message class a `LIMU` message entry belongs to. `MSAD` names the class directly; a
+/// `MESS` name drops its trailing three-digit message number when it has one.
+fn message_class_owner(object: &str, name: &str) -> Option<Owner> {
+    let cut = match object {
+        "MSAD" => None,
+        "MESS" => {
+            let count = name.chars().count();
+            let numbered = count >= 3 && name.chars().skip(count - 3).all(|c| c.is_ascii_digit());
+            numbered.then(|| name.chars().take(count - 3).collect::<String>())
+        }
+        _ => return None,
+    };
+    simple_owner("MSAG", cut.as_deref().unwrap_or(name).trim_end())
+}
+
 /// Names the `R3TR` object each own entry of `request` belongs to. The lookups run in the order
 /// `TFDIR`, `TLIBG` and then `TADIR` per object type; only owners that `TADIR` holds count.
 pub fn owners(
@@ -379,17 +394,9 @@ pub fn owners(
                     function_names.insert(name.to_owned());
                 }
             }
-            "MESS" => {
-                let count = name.chars().count();
-                if count > 3 {
-                    let cut: String = name.chars().take(count - 3).collect();
-                    let id = cut.trim_end();
-                    if is_name(id) {
-                        found[at] = Some(Owner {
-                            object: "MSAG".to_owned(),
-                            name: id.to_owned(),
-                        });
-                    }
+            "MSAD" | "MESS" => {
+                if let Some(owner) = message_class_owner(object, name) {
+                    found[at] = Some(owner);
                 }
             }
             "WAPP" => {
@@ -617,11 +624,7 @@ pub(crate) fn mapped_owner(
         }
         "FUNC" if name.chars().count() <= 30 => modules.get(name).map(|g| owner_of("FUGR", g)),
         "FUNC" => None,
-        "MESS" if name.chars().count() > 3 => {
-            let cut: String = name.chars().take(name.chars().count() - 3).collect();
-            simple_owner("MSAG", cut.trim_end())
-        }
-        "MESS" => None,
+        "MSAD" | "MESS" => message_class_owner(object, name),
         "WAPP" => simple_owner("WAPA", name.chars().take(30).collect::<String>().trim()),
         "DOMD" => simple_owner("DOMA", name),
         "DTED" => simple_owner("DTEL", name),

@@ -408,6 +408,39 @@ fn owners_place_each_own_entry_on_its_object() {
 }
 
 #[test]
+fn owners_place_limu_msad_and_limu_mess_with_and_without_a_number_on_their_message_class() {
+    let request = request(vec![
+        entry("LIMU", "MSAD", "ZMSAD_ONE"),
+        entry("LIMU", "MESS", "ZMESS_ONE001"),
+        entry("LIMU", "MESS", "ZMESS_TWO"),
+    ]);
+    let mut transport = ScriptedTransport::replies(vec![
+        dd02l("TADIR"),
+        rows(&[("OBJ_NAME", &["ZMESS_ONE", "ZMESS_TWO", "ZMSAD_ONE"])]),
+    ]);
+
+    let result = owners(&mut transport, &request, &Policies::default()).unwrap();
+
+    assert_eq!(
+        result.parts,
+        [
+            part("MESS", "ZMESS_ONE001", "MSAG", "ZMESS_ONE"),
+            part("MESS", "ZMESS_TWO", "MSAG", "ZMESS_TWO"),
+            part("MSAD", "ZMSAD_ONE", "MSAG", "ZMSAD_ONE"),
+        ]
+    );
+    assert!(result.whole.is_empty() && result.not_checked.is_empty());
+    assert!(result.incomplete.is_empty());
+    assert_eq!(
+        freestyle_bodies(&transport),
+        [
+            "SELECT OBJ_NAME FROM TADIR WHERE PGMID = 'R3TR' AND OBJECT = 'MSAG' AND OBJ_NAME IN ( 'ZMESS_ONE', 'ZMESS_TWO', 'ZMSAD_ONE' )"
+        ]
+    );
+    transport.assert_finished();
+}
+
+#[test]
 fn owners_print_every_unplaced_entry_as_not_checked() {
     let request = request(vec![
         entry("R3TR", "TABU", "ZTAB"),
@@ -686,6 +719,26 @@ fn conflicts_of_an_own_part_find_the_same_part_and_the_whole_object_but_no_sibli
         ]
     );
     assert!(result.lines.iter().all(|line| !line.contains(&sibling)));
+    assert!(result.not_checked.is_empty() && result.incomplete.is_empty());
+}
+
+#[test]
+fn conflicts_report_msad_and_unnumbered_mess_rows_of_other_requests() {
+    let request = request(vec![entry("R3TR", "MSAG", "ZMSGOBJ")]);
+    let mut replies = tadir(&["ZMSGOBJ"]);
+    replies.extend(join![]);
+    replies.extend(join![
+        frow("LIMU", "MSAD", "ZMSGOBJ"),
+        frow("LIMU", "MESS", "ZMSGOBJ"),
+    ]);
+    let result = run_bodies(&request, replies).0;
+    assert_eq!(
+        result.lines,
+        [
+            oline(("MSAG", "ZMSGOBJ"), "LIMU MESS ZMSGOBJ"),
+            oline(("MSAG", "ZMSGOBJ"), "LIMU MSAD ZMSGOBJ"),
+        ]
+    );
     assert!(result.not_checked.is_empty() && result.incomplete.is_empty());
 }
 
