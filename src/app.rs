@@ -3653,6 +3653,8 @@ fn delete_runner_attempt(
         .noted(note);
     }
 
+    let _write = (!simulate && targets.len() >= 2).then(|| cancel.hold_write());
+
     let context = Context {
         conn: &connection.id,
         user: &connection.user,
@@ -3686,7 +3688,7 @@ fn delete_runner_attempt(
         .with_class_reuse()
         .with_owner(owner)
         .with_announce(announce_on_stderr);
-        let mut outcome = runner.guarded(targets, |runner| {
+        let outcome = runner.guarded(targets, |runner| {
             let mut outcome = {
                 let mut mixed = RunnerBatch::new(&mut adt, runner);
 
@@ -3706,10 +3708,6 @@ fn delete_runner_attempt(
             outcome
         });
 
-        // A Ctrl-C after the batch's last check is deferred while the guard is held: still 130.
-        if cancel.is_set() {
-            outcome.exit = 130;
-        }
         (
             outcome,
             batch_unsent_failure(&runner, &adt),
@@ -3717,6 +3715,11 @@ fn delete_runner_attempt(
         )
     };
     let note = end_session(transport);
+
+    // A Ctrl-C after the batch's last check, its logoff included, still ends 130.
+    if cancel.is_set() {
+        outcome.exit = 130;
+    }
 
     if let Some((failure, message)) = unsent {
         if !cancel.is_set() {

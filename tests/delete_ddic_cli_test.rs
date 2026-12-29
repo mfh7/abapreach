@@ -7,7 +7,7 @@
 mod common;
 
 use abapreach::config::Connection;
-use abapreach::operation::deploy::CancelFlag;
+use abapreach::operation::deploy::{CancelFlag, InterruptAction};
 use abapreach::operation::locks::OwnLock;
 use abapreach::operation::unlock::{UnlockPlan, WARNING};
 use abapreach::transport::TransportError;
@@ -1887,4 +1887,331 @@ fn a_dead_adt_host_runs_the_unlock_over_rfc_or_ends_with_its_cause() {
     );
     assert_eq!(sap.borrow().posts, 0, "no classrun POST");
     assert_eq!(sessions.rfc_calls, 0, "no RFC session");
+}
+
+// A mixed batch with one ADT row and one runner row, and a two-row runner batch, under Ctrl-C.
+
+const PROG_URI: &str = "/sap/bc/adt/programs/programs/zdeladt";
+const PROG_LOCK: &str =
+    "<DATA><LOCK_HANDLE>a/b+c=</LOCK_HANDLE><CORRNR></CORRNR><IS_LOCAL>X</IS_LOCAL></DATA>";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InterruptAt {
+    Never,
+    FreshGet,
+    BatchClose,
+}
+
+/// A stateful ADT fake for the `PROG` row `PROG_URI`; every other request goes to the runner
+/// fake. A fresh session sees the program gone, and the DELETE reply is lost.
+struct ProgAdt {
+    inner: Box<dyn SadtTransport>,
+    batch: bool,
+    at: InterruptAt,
+    cancel: CancelFlag,
+    actions: Rc<RefCell<Vec<InterruptAction>>>,
+}
+
+impl ProgAdt {
+    fn prog_reply(&self, request: &Request) -> Option<Result<Response, TransportError>> {
+        let path = request.uri.split('?').next().unwrap_or_default();
+        let method = request.method.as_str();
+
+        let reply = match (method, path) {
+            ("GET", PROG_URI) if self.batch => Response::text(
+                200,
+                "<x xmlns:adtcore=\"http://www.sap.com/adt/core\" \
+                     adtcore:responsible=\"OWNER\">\
+                     <adtcore:packageRef adtcore:name=\"$TMP\"/></x>",
+            ),
+            ("GET", PROG_URI) => Response::text(404, ""),
+            ("GET", "/sap/bc/adt/programs/programs/zdeladt/source/main") => {
+                Response::text(200, "REPORT zdeladt.")
+            }
+            ("GET", "/sap/bc/adt/programs/programs/zdeladt/source/main/versions") => {
+                Response::text(200, "<feed xmlns=\"http://www.w3.org/2005/Atom\"/>")
+            }
+            ("POST", "/sap/bc/adt/repository/informationsystem/usageReferences") => Response::text(
+                200,
+                "<usageReferences:usageReferenceResult xmlns:usageReferences=\"u\"/>",
+            ),
+            ("POST", PROG_URI) if request.uri.contains("_action=LOCK") => {
+                Response::text(200, PROG_LOCK)
+            }
+            ("DELETE", PROG_URI) => {
+                return Some(Err(TransportError::PostSendUncertain(
+                    "reply lost".to_owned(),
+                )));
+            }
+            _ => return None,
+        };
+
+        Some(Ok(reply))
+    }
+}
+
+impl SadtTransport for ProgAdt {
+    fn request(&mut self, request: Request) -> Result<Response, TransportError> {
+        if self.at == InterruptAt::FreshGet
+            && !self.batch
+            && request.method == "GET"
+            && request.uri == PROG_URI
+        {
+            self.actions.borrow_mut().push(self.cancel.on_interrupt());
+        }
+
+        match self.prog_reply(&request) {
+            Some(reply) => reply,
+            None => self.inner.request(request),
+        }
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        if self.at == InterruptAt::BatchClose && self.batch {
+            self.actions.borrow_mut().push(self.cancel.on_interrupt());
+        }
+
+        self.inner.close()
+    }
+
+    // The fake answers the intercepted stateful calls itself, so the wrapped HTTP transport
+    // never sees their context cookie.
+    fn stateful_supported(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    fn supports_request_timeout(&self) -> bool {
+        self.inner.supports_request_timeout()
+    }
+
+    fn request_within(
+        &mut self,
+        request: Request,
+        _limit: Duration,
+    ) -> Result<Response, TransportError> {
+        self.request(request)
+    }
+}
+
+/// Factories that mark the router's first ADT session as the batch session and wrap every ADT
+/// session in [`ProgAdt`].
+struct InterruptSessions {
+    sap: Shared,
+    cancel: CancelFlag,
+    at: InterruptAt,
+    actions: Rc<RefCell<Vec<InterruptAction>>>,
+    adt_calls: usize,
+    rfc_calls: usize,
+}
+
+impl Factories for InterruptSessions {
+    fn adt(&mut self, _: &Connection) -> Opened {
+        self.adt_calls += 1;
+        let batch = self.adt_calls == 1;
+
+        Ok(Box::new(ProgAdt {
+            inner: http_session(&self.sap)?,
+            batch,
+            at: self.at,
+            cancel: self.cancel.clone(),
+            actions: self.actions.clone(),
+        }))
+    }
+
+    fn rfc(&mut self, _: &Connection) -> Opened {
+        self.rfc_calls += 1;
+
+        rfc_session(&self.sap)
+    }
+
+    fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
+        panic!("a delete probes no library")
+    }
+
+    fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> {
+        panic!("a delete pings nothing")
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        self.cancel.clone()
+    }
+}
+
+fn run_delete_interrupt(sessions: &mut InterruptSessions, directory: &Path, args: &[&str]) -> Exit {
+    let mut full = vec!["abapreach".to_owned(), "delete".to_owned()];
+
+    full.extend(args.iter().map(|argument| (*argument).to_owned()));
+    full.extend(["--conn".to_owned(), "DEV_100".to_owned()]);
+    run(full, env(directory, false), sessions)
+}
+
+fn dtel_delete_replies(sap: &Shared) {
+    let hash = HASH.to_owned();
+
+    sap.borrow_mut().reply_with = Some(Box::new(move |source: &str| {
+        let nonce = nonce_of(source);
+
+        if payload_mode(source) == "DELETE_SIM" {
+            output(
+                &nonce,
+                "DELETE_SIM",
+                &[
+                    format!("FACT:PACKAGE:{}", hex("$TMP")),
+                    format!("FACT:AUTHOR:{}", hex("DEVUSER")),
+                    format!("FACT:REQUEST:{}", hex("-")),
+                    format!("FACT:HASH:{}", hex(&hash)),
+                ],
+                "SIMULATED_OK",
+            )
+        } else {
+            output(&nonce, "DELETE", &[], "DELETED")
+        }
+    }));
+}
+
+#[test]
+fn ctrl_c_after_a_lost_adt_delete_reply_beside_one_runner_row_prints_the_status_and_exits_130() {
+    for at_close in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let plan_arg = directory.path().join("plan.json").display().to_string();
+        let sap = sap_with(true);
+
+        dtel_delete_replies(&sap);
+
+        let cancel = CancelFlag::new();
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let mut simulated_sessions = InterruptSessions {
+            sap: sap.clone(),
+            cancel: cancel.clone(),
+            at: InterruptAt::Never,
+            actions: actions.clone(),
+            adt_calls: 0,
+            rfc_calls: 0,
+        };
+        let simulated = run_delete_interrupt(
+            &mut simulated_sessions,
+            directory.path(),
+            &[
+                "--simulate",
+                "PROG:ZDELADT",
+                "DTEL:ZDELDTEL",
+                "--plan",
+                &plan_arg,
+            ],
+        );
+
+        assert_eq!(
+            simulated.code, 0,
+            "at_close={at_close}: {} {}",
+            simulated.stdout, simulated.stderr
+        );
+        assert!(actions.borrow().is_empty(), "at_close={at_close}");
+
+        let mut sessions = InterruptSessions {
+            sap: sap.clone(),
+            cancel: cancel.clone(),
+            at: if at_close {
+                InterruptAt::BatchClose
+            } else {
+                InterruptAt::FreshGet
+            },
+            actions: actions.clone(),
+            adt_calls: 0,
+            rfc_calls: 0,
+        };
+        let exit = run_delete_interrupt(
+            &mut sessions,
+            directory.path(),
+            &["PROG:ZDELADT", "DTEL:ZDELDTEL", "--plan", &plan_arg],
+        );
+
+        assert_eq!(
+            exit.code, 130,
+            "at_close={at_close}: {} {}",
+            exit.stdout, exit.stderr
+        );
+        assert_eq!(
+            *actions.borrow(),
+            [InterruptAction::Deferred],
+            "at_close={at_close}"
+        );
+        assert!(
+            exit.stdout.contains("DELETED (reconciled)"),
+            "at_close={at_close}: {}",
+            exit.stdout
+        );
+        assert!(
+            exit.stdout.contains("SKIPPED DTEL"),
+            "at_close={at_close}: {}",
+            exit.stdout
+        );
+        assert_eq!(sessions.rfc_calls, 0, "at_close={at_close}");
+    }
+}
+
+#[test]
+fn ctrl_c_at_the_logoff_of_a_two_row_runner_delete_prints_both_rows_and_exits_130() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan_arg = directory.path().join("plan.json").display().to_string();
+    let sap = sap_with(true);
+
+    dtel_delete_replies(&sap);
+
+    let cancel = CancelFlag::new();
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let mut simulated_sessions = InterruptSessions {
+        sap: sap.clone(),
+        cancel: cancel.clone(),
+        at: InterruptAt::Never,
+        actions: actions.clone(),
+        adt_calls: 0,
+        rfc_calls: 0,
+    };
+    let simulated = run_delete_interrupt(
+        &mut simulated_sessions,
+        directory.path(),
+        &[
+            "--simulate",
+            "DTEL:ZDELONE",
+            "DTEL:ZDELTWO",
+            "--plan",
+            &plan_arg,
+        ],
+    );
+
+    assert_eq!(
+        simulated.code, 0,
+        "{} {}",
+        simulated.stdout, simulated.stderr
+    );
+    assert!(actions.borrow().is_empty());
+
+    let mut sessions = InterruptSessions {
+        sap: sap.clone(),
+        cancel: cancel.clone(),
+        at: InterruptAt::BatchClose,
+        actions: actions.clone(),
+        adt_calls: 0,
+        rfc_calls: 0,
+    };
+    let exit = run_delete_interrupt(
+        &mut sessions,
+        directory.path(),
+        &["DTEL:ZDELONE", "DTEL:ZDELTWO", "--plan", &plan_arg],
+    );
+
+    assert_eq!(exit.code, 130, "{} {}", exit.stdout, exit.stderr);
+    assert_eq!(*actions.borrow(), [InterruptAction::Deferred]);
+    assert_eq!(
+        exit.stdout.matches("DELETE: DELETED").count(),
+        2,
+        "{}",
+        exit.stdout
+    );
+    assert!(
+        exit.stdout.contains("== DTEL ZDELONE ==") && exit.stdout.contains("== DTEL ZDELTWO =="),
+        "{}",
+        exit.stdout
+    );
+    assert_eq!(sessions.rfc_calls, 0);
 }
