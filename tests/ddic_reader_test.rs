@@ -19,7 +19,7 @@ use abapreach::transport::rfc::{
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
 use common::preview;
 use serde_json::Value;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -71,6 +71,7 @@ struct FakeApi {
     module_missing: bool,
     call_error: Option<TransportError>,
     calls: Option<Rc<Cell<usize>>>,
+    shared: Option<Rc<RefCell<Vec<Recorded>>>>,
 }
 
 impl FakeApi {
@@ -84,11 +85,17 @@ impl FakeApi {
             module_missing: false,
             call_error: None,
             calls: None,
+            shared: None,
         }
     }
 
     fn with_calls(mut self, calls: Rc<Cell<usize>>) -> Self {
         self.calls = Some(calls);
+        self
+    }
+
+    fn with_shared(mut self, shared: Rc<RefCell<Vec<Recorded>>>) -> Self {
+        self.shared = Some(shared);
         self
     }
 
@@ -299,7 +306,11 @@ impl FunctionApi for FakeApi {
         &mut self,
         name: &str,
     ) -> Result<Option<TypedFunction>, TransportError> {
-        self.recorded.push(Recorded::Describe(name.to_owned()));
+        let recorded = Recorded::Describe(name.to_owned());
+        self.recorded.push(recorded.clone());
+        if let Some(shared) = &self.shared {
+            shared.borrow_mut().push(recorded);
+        }
         if self.module_missing {
             return Ok(None);
         }
@@ -318,7 +329,11 @@ impl FunctionApi for FakeApi {
     }
 
     fn call_function_typed(&mut self, call: &TypedCall) -> Result<TypedResult, TransportError> {
-        self.recorded.push(Recorded::Call(call.clone()));
+        let recorded = Recorded::Call(call.clone());
+        self.recorded.push(recorded.clone());
+        if let Some(shared) = &self.shared {
+            shared.borrow_mut().push(recorded);
+        }
         if let Some(calls) = &self.calls {
             calls.set(calls.get() + 1);
         }
@@ -1236,6 +1251,84 @@ fn export_reader_reads_two_objects_on_one_probe() {
     }
     assert_eq!(probes.get(), 1);
     assert_eq!(calls.get(), 3);
+}
+
+#[test]
+fn export_reader_reads_the_pool_of_the_owner_program() {
+    let recorded = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&recorded);
+    let mut reader = ExportReader::new("EN", move || {
+        passed_probe(FakeApi::new(fixture(TEXT_JSON)).with_shared(sink))
+    });
+    let mut transport = PreviewTransport::new(vec![
+        row_reply("CLSNAME", Some("ZCL_DEMO")),
+        row_reply("NAME", Some("ZCL_DEMO======================CP")),
+        row_reply("PROGNAME", None),
+    ]);
+
+    let RunnerRead::Read { lines, hash } =
+        reader.read_text_of(&mut transport, "ZCL_DEMO", Some(Owner::Clas))
+    else {
+        panic!("the class text pool is not a read");
+    };
+
+    assert_eq!(lines.join("\n") + "\n", TEXT_XML);
+    assert_eq!(hash, TEXT_HASH);
+    assert_eq!(
+        transport.statements,
+        vec![
+            "SELECT CLSNAME FROM SEOCLASS WHERE CLSNAME = 'ZCL_DEMO'",
+            "SELECT NAME FROM TRDIR WHERE NAME = 'ZCL_DEMO======================CP'",
+            "SELECT PROGNAME FROM REPOTEXT WHERE PROGNAME = 'ZCL_DEMO======================CP' AND R3STATE = 'I'",
+        ]
+    );
+    let recorded = recorded.borrow();
+    assert!(
+        recorded.iter().any(|entry| {
+            matches!(
+                entry,
+                Recorded::Call(call)
+                    if call.function == TEXT_FUNCTION
+                        && call.inputs.iter().any(|(name, value)| {
+                            name == "PROGRAM_NAME"
+                                && matches!(value, TypedValue::Text(program)
+                                    if program == "ZCL_DEMO======================CP")
+                        })
+            )
+        }),
+        "the text module call has no class pool program: {recorded:?}"
+    );
+}
+
+#[test]
+fn export_reader_text_lookup_failure_is_failed_or_ends_the_run() {
+    let mut transport = PreviewTransport::new(vec![Ok(Response::text(500, ""))]);
+    let mut reader = ExportReader::new("EN", || passed_probe(FakeApi::new(fixture(TEXT_JSON))));
+    let result = reader.read_text_of(&mut transport, "ZPROG", Some(Owner::Prog));
+    assert!(
+        matches!(&result, RunnerRead::Unavailable(reason) if reason.contains("HTTP 500")),
+        "the HTTP 500 lookup is not unavailable: {result:?}"
+    );
+
+    let mut transport = PreviewTransport::new(vec![Ok(Response::text(409, ""))]);
+    let mut reader = ExportReader::new("EN", || passed_probe(FakeApi::new(fixture(TEXT_JSON))));
+    let result = reader.read_text_of(&mut transport, "ZPROG", Some(Owner::Prog));
+    assert!(
+        matches!(&result, RunnerRead::Failed(message) if message.contains("HTTP 409")),
+        "the HTTP 409 lookup is not failed: {result:?}"
+    );
+
+    let mut transport = PreviewTransport::new(vec![Ok(Response::text(401, ""))]);
+    let mut reader = ExportReader::new("EN", || passed_probe(FakeApi::new(fixture(TEXT_JSON))));
+    let result = reader.read_text_of(&mut transport, "ZPROG", Some(Owner::Prog));
+    assert!(
+        matches!(
+            &result,
+            RunnerRead::End(error)
+                if error.failure == Failure::Authorization && error.message.contains("HTTP 401")
+        ),
+        "the HTTP 401 lookup does not end the run: {result:?}"
+    );
 }
 
 #[test]

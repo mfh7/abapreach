@@ -189,21 +189,22 @@ pub fn collect_with(
     text: bool,
     runner: Option<&mut RunnerSource<'_>>,
 ) -> Result<Collected, CollectError> {
-    collect_from(session, package, logon, policies, text, runner)
+    collect_from(session, package, logon, policies, text, runner, None)
 }
 
 /// `collect_with` with the RFC reader of `export_package_with_reader`: each listed `DTEL`, `DOMA`,
-/// `TABL` and `TTYP` name is asked once in listing order. It asks no text pool and has no text
-/// option until text pools come over RFC.
+/// `TABL` and `TTYP` name is asked once in listing order. With `text`, each listed `PROG`, each
+/// `CLAS` and every function group name has its text pool read through `read_text_of` on the
+/// export session; a failed session open after such a call ends the collection.
 pub fn collect_with_reader(
     session: &mut RenewingSession<'_>,
     package: &str,
     logon: &mut MasterLogon<'_>,
     policies: &Policies,
+    text: bool,
     reader: &mut ExportReader<'_>,
 ) -> Result<Collected, CollectError> {
-    let mut source = |kind: Kind, name: &str, _owner: Option<Owner>| reader.read(kind, name);
-    collect_from(session, package, logon, policies, false, Some(&mut source))
+    collect_from(session, package, logon, policies, text, None, Some(reader))
 }
 
 /// The shared body of `collect_with` and `collect_with_reader`.
@@ -213,7 +214,8 @@ fn collect_from(
     logon: &mut MasterLogon<'_>,
     policies: &Policies,
     text: bool,
-    runner: Option<&mut RunnerSource<'_>>,
+    mut runner: Option<&mut RunnerSource<'_>>,
+    mut reader: Option<&mut ExportReader<'_>>,
 ) -> Result<Collected, CollectError> {
     let listing = package::list(session, package, policies).map_err(CollectError::List)?;
     let text_owners = if text {
@@ -231,7 +233,7 @@ fn collect_from(
         warnings: Vec::new(),
     };
     let mut refused_languages: BTreeMap<String, String> = BTreeMap::new();
-    let has_source = runner.is_some();
+    let has_source = runner.is_some() || reader.is_some();
 
     for failed in &listing.failed {
         collected.failed.insert(
@@ -338,7 +340,7 @@ fn collect_from(
         }
     }
 
-    if let Some(source) = runner {
+    if has_source {
         for (object_type, names) in &listing.ddic {
             let kind = ddic_kind(object_type);
             for name in names {
@@ -355,7 +357,14 @@ fn collect_from(
                         continue;
                     }
                 };
-                match source(kind, name, None) {
+                let outcome = if let Some(source) = runner.as_deref_mut() {
+                    source(kind, name, None)
+                } else if let Some(reader) = reader.as_deref_mut() {
+                    reader.read(kind, name)
+                } else {
+                    unreachable!("a source was checked")
+                };
+                match outcome {
                     RunnerRead::Read { lines, hash } => {
                         collected.files.push((file.clone(), source_bytes(&lines)));
                         collected
@@ -382,7 +391,22 @@ fn collect_from(
                         continue;
                     }
                 };
-                match source(Kind::Text, name, Some(*owner)) {
+                let outcome = if let Some(reader) = reader.as_deref_mut() {
+                    let result = reader.read_text_of(session, name, Some(*owner));
+                    if let Some(error) = session.failed_open() {
+                        return Err(CollectError::Read(ReadError {
+                            failure: Failure::from(error),
+                            message: error.to_string(),
+                            stop: false,
+                        }));
+                    }
+                    result
+                } else if let Some(source) = runner.as_deref_mut() {
+                    source(Kind::Text, name, Some(*owner))
+                } else {
+                    unreachable!("a source was checked")
+                };
+                match outcome {
                     RunnerRead::Read { lines, hash } => {
                         collected.files.push((file.clone(), source_bytes(&lines)));
                         collected
@@ -518,8 +542,9 @@ pub fn export_package_with(
 }
 
 /// `export_package_with` with the RFC reader of `export_package_with_reader`: each listed `DTEL`,
-/// `DOMA`, `TABL` and `TTYP` name is read over RFC, with no text pool. The manifest keeps `format`
-/// 1, `runner` false and `text` false.
+/// `DOMA`, `TABL` and `TTYP` name is read over RFC and, with `text`, each text pool is read
+/// through the reader. The manifest keeps `format` 1 and `runner` false, and `text` is true
+/// exactly when the text option is set.
 #[allow(clippy::too_many_arguments)]
 pub fn export_package_with_reader(
     session: &mut RenewingSession<'_>,
@@ -530,13 +555,14 @@ pub fn export_package_with_reader(
     exported_at: &str,
     logon: &mut MasterLogon<'_>,
     policies: &Policies,
+    text: bool,
     reader: &mut ExportReader<'_>,
 ) -> Result<Exported, ExportError> {
     let folder = mirror::folder(dir, package, force).map_err(ExportError::Folder)?;
-    let collected = collect_with_reader(session, package, logon, policies, reader)
+    let collected = collect_with_reader(session, package, logon, policies, text, reader)
         .map_err(ExportError::Collect)?;
 
-    write_export(folder, package, conn, exported_at, collected, false, false)
+    write_export(folder, package, conn, exported_at, collected, false, text)
 }
 
 /// Writes the collected package below `folder` with its manifest, whose `runner` and `text` flags

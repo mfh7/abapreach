@@ -17,6 +17,10 @@ use abapreach::operation::payload::Kind;
 use abapreach::operation::read_ddic::RunnerRead;
 use abapreach::operation::session_renewal::RenewingSession;
 use abapreach::policy::Policies;
+use abapreach::transport::rfc::{
+    AbapType, Direction, FieldType, FunctionApi, FunctionCall, FunctionInfo, FunctionResult,
+    TypedCall, TypedFunction, TypedParameter, TypedResult, TypedValue,
+};
 use abapreach::transport::{Response, TransportError};
 use common::{ScriptedTransport, preview};
 use std::cell::Cell;
@@ -55,6 +59,98 @@ fn package_replies(tail: Vec<Reply>) -> ScriptedTransport {
     let mut replies = vec![dd02l("TDEVC"), tdevc(&[("ZPKG", "")]), dd02l("TADIR")];
     replies.extend(tail);
     ScriptedTransport::replies(replies)
+}
+
+struct TextApi;
+
+fn text_scalar(name: &str, length: u32) -> TypedParameter {
+    TypedParameter {
+        name: name.to_owned(),
+        direction: Direction::Import,
+        abap_type: AbapType::Char,
+        length,
+        decimals: 0,
+        optional: false,
+        fields: Vec::new(),
+    }
+}
+
+fn text_description() -> TypedFunction {
+    TypedFunction {
+        name: "RPY_PROGRAM_READ".to_owned(),
+        parameters: vec![
+            text_scalar("PROGRAM_NAME", 40),
+            text_scalar("LANGUAGE", 1),
+            text_scalar("ONLY_TEXTS", 1),
+            TypedParameter {
+                name: "TEXTELEMENTS".to_owned(),
+                direction: Direction::Tables,
+                abap_type: AbapType::Table,
+                length: 0,
+                decimals: 0,
+                optional: false,
+                fields: vec![
+                    FieldType {
+                        name: "ID".to_owned(),
+                        abap_type: AbapType::Char,
+                        length: 1,
+                        decimals: 0,
+                    },
+                    FieldType {
+                        name: "KEY".to_owned(),
+                        abap_type: AbapType::Char,
+                        length: 1,
+                        decimals: 0,
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+impl FunctionApi for TextApi {
+    fn describe_function(&mut self, _: &str) -> Result<Option<FunctionInfo>, TransportError> {
+        panic!("the text reader does not call describe_function")
+    }
+
+    fn describe_function_types(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<TypedFunction>, TransportError> {
+        match name {
+            "RPY_PROGRAM_READ" => Ok(Some(text_description())),
+            other => panic!("the text reader described an unexpected module {other}"),
+        }
+    }
+
+    fn call_function(&mut self, _: &FunctionCall) -> Result<FunctionResult, TransportError> {
+        panic!("the text reader does not call call_function")
+    }
+
+    fn call_function_typed(&mut self, call: &TypedCall) -> Result<TypedResult, TransportError> {
+        match call.function.as_str() {
+            "RFC_SYSTEM_INFO" => Ok(TypedResult {
+                outputs: vec![(
+                    "RFCSI_EXPORT".to_owned(),
+                    TypedValue::Structure(vec![(
+                        "RFCSAPRL".to_owned(),
+                        TypedValue::Text("758".to_owned()),
+                    )]),
+                )],
+            }),
+            "RPY_PROGRAM_READ" => Ok(TypedResult {
+                outputs: vec![("TEXTELEMENTS".to_owned(), TypedValue::Table(Vec::new()))],
+            }),
+            other => panic!("the text reader called an unexpected module {other}"),
+        }
+    }
+}
+
+fn text_probe() -> RfcProbe {
+    RfcProbe {
+        ping: Ok(()),
+        function: Some(Ok(Box::new(TextApi))),
+    }
 }
 
 fn run(
@@ -123,6 +219,7 @@ fn run_with_reader(
     transport: &mut ScriptedTransport,
     package: &str,
     dir: &Path,
+    text: bool,
     reader: &mut ExportReader<'_>,
 ) -> Result<Exported, ExportError> {
     let mut open: Box<Opener<'_>> =
@@ -145,6 +242,7 @@ fn run_with_reader(
         "2026-01-01T00:00:00Z",
         &mut logon,
         &Policies::default(),
+        text,
         reader,
     )
 }
@@ -433,7 +531,8 @@ fn export_with_a_reader_that_cannot_log_on_skips_ddic_and_probes_once() {
             }
         });
 
-        let exported = run_with_reader(&mut transport, "ZPKG", dir.path(), &mut reader).unwrap();
+        let exported =
+            run_with_reader(&mut transport, "ZPKG", dir.path(), false, &mut reader).unwrap();
 
         assert!(exported.passed);
         assert!(!exported.manifest.runner);
@@ -451,6 +550,125 @@ fn export_with_a_reader_that_cannot_log_on_skips_ddic_and_probes_once() {
         assert_eq!(transport.calls.len(), 4);
         transport.assert_finished();
     }
+}
+
+#[test]
+fn export_with_a_reader_skips_text_pools_and_marks_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut transport =
+        package_replies(vec![tadir(&[("PROG", "ZPROG_A")]), ok("REPORT zprog_a.\n")]);
+    let mut reader = ExportReader::new("EN", || RfcProbe {
+        ping: Err(TransportError::Authorization("sentinel_denied".to_owned())),
+        function: None,
+    });
+
+    let exported = run_with_reader(&mut transport, "ZPKG", dir.path(), true, &mut reader).unwrap();
+
+    assert!(exported.manifest.text);
+    assert!(!exported.manifest.runner);
+    assert_eq!(
+        exported.manifest.skipped,
+        BTreeMap::from([(
+            "TEXT ZPROG_A PROG".to_owned(),
+            "not read over RFC without --runner (authorization failed: sentinel_denied)".to_owned(),
+        )])
+    );
+    assert_eq!(transport.calls.len(), 5);
+    assert!(
+        transport.calls.iter().all(|call| {
+            !String::from_utf8_lossy(&call.body).contains("TRDIR")
+                && !String::from_utf8_lossy(&call.body).contains("REPOTEXT")
+        }),
+        "an owner preview was sent"
+    );
+    transport.assert_finished();
+}
+
+#[test]
+fn export_with_a_reader_writes_the_text_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut transport = package_replies(vec![
+        tadir(&[("PROG", "ZPROG_A")]),
+        ok("REPORT zprog_a.\n"),
+        ok(preview(&[("NAME", &[Some("ZPROG_A")])])),
+        ok(preview(&[("PROGNAME", &[])])),
+    ]);
+    let mut reader = ExportReader::new("EN", text_probe);
+
+    let exported = run_with_reader(&mut transport, "ZPKG", dir.path(), true, &mut reader).unwrap();
+
+    assert!(exported.manifest.text);
+    assert!(!exported.manifest.runner);
+    let entry = exported
+        .manifest
+        .objects
+        .get("TEXT ZPROG_A PROG")
+        .expect("the text pool object");
+    assert_eq!(entry.file, "zprog_a.prog.text.xml");
+    let folder = dir.path().join("zpkg");
+    let xml = fs::read_to_string(folder.join("zprog_a.prog.text.xml")).unwrap();
+    assert!(xml.lines().any(|line| line == "   <TPOOL/>"), "{xml}");
+    assert_eq!(transport.calls.len(), 7);
+    transport.assert_finished();
+}
+
+#[test]
+fn export_with_a_reader_ends_the_run_when_a_renewal_fails_in_a_text_lookup() {
+    let names: Vec<String> = (1..=12).map(|index| format!("ZP{index:02}")).collect();
+    let rows: Vec<(&str, &str)> = names.iter().map(|name| ("PROG", name.as_str())).collect();
+    let mut replies = vec![
+        dd02l("TDEVC"),
+        tdevc(&[("ZPKG", "")]),
+        dd02l("TADIR"),
+        tadir(&rows),
+    ];
+    replies.extend((0..12).map(|_| ok("REPORT zp.\n")));
+    let mut transport = ScriptedTransport::replies(replies);
+    let opener_calls = Cell::new(0usize);
+    let refusal = TransportError::Protocol("renewal refused".to_owned());
+    let mut open: Box<Opener<'_>> = Box::new({
+        let opener_calls = &opener_calls;
+        let refusal = refusal.clone();
+        move || {
+            opener_calls.set(opener_calls.get() + 1);
+            Err(refusal.clone())
+        }
+    });
+    let mut session = RenewingSession::new(&mut transport, &mut *open);
+    let mut language: Box<LanguageOpener<'_>> =
+        Box::new(|_| Err(TransportError::Protocol("not used".to_owned())));
+    let mut logon = MasterLogon {
+        backend: BackendKind::AdtHttp,
+        language: "EN",
+        open: &mut *language,
+    };
+    let mut reader = ExportReader::new("EN", text_probe);
+    let dir = tempfile::tempdir().unwrap();
+
+    let error = export_package_with_reader(
+        &mut session,
+        "ZPKG",
+        dir.path(),
+        false,
+        "DEV_100",
+        "2026-01-01T00:00:00Z",
+        &mut logon,
+        &Policies::default(),
+        true,
+        &mut reader,
+    )
+    .unwrap_err();
+    drop(session);
+
+    let ExportError::Collect(CollectError::Read(read)) = &error else {
+        panic!("expected a read error: {error:?}");
+    };
+    assert_eq!(read.failure, Failure::Validation);
+    assert_eq!(read.message, refusal.to_string());
+    assert_eq!(opener_calls.get(), 1);
+    assert_eq!(transport.calls.len(), 16);
+    assert!(!dir.path().join("zpkg").exists());
+    transport.assert_finished();
 }
 
 #[test]

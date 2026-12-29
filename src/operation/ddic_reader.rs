@@ -6,8 +6,10 @@ use crate::backend::Failure;
 use crate::cli::Owner;
 use crate::hash::{source_hash, validate_name_within};
 use crate::operation::ddic_xml::{Part, doma_xml, dtel_xml, tabl_xml, text_xml, ttyp_xml};
+use crate::operation::export::fatal;
 use crate::operation::language::sap_language;
 use crate::operation::payload::Kind;
+use crate::operation::read::ReadError;
 use crate::operation::read_ddic::RunnerRead;
 use crate::operation::read_table::{ReadTableError, fetch};
 use crate::operation::transport_check::sapl_program;
@@ -217,6 +219,58 @@ impl<'a> ExportReader<'a> {
                 hash: source.hash,
             },
             Err(reason) => RunnerRead::Unavailable(reason),
+        }
+    }
+
+    /// Reads the text pool of `name` whose owner program is looked up on `transport`, then reads
+    /// that program's pool over the one handle. A stored failure answers `Unavailable` without a
+    /// request on `transport`; a fatal owner lookup failure ends the run.
+    pub fn read_text_of(
+        &mut self,
+        transport: &mut dyn SadtTransport,
+        name: &str,
+        owner: Option<Owner>,
+    ) -> RunnerRead {
+        if let Some(reason) = &self.stopped {
+            return RunnerRead::Unavailable(reason.clone());
+        }
+        if self.api.is_none()
+            && let Err(reason) = self.start()
+        {
+            self.stopped = Some(reason.clone());
+            return RunnerRead::Unavailable(reason);
+        }
+        match text_program(transport, name, owner) {
+            TextProgram::Program(program) => {
+                let key = self.key.as_deref().expect("a started reader has a key");
+                let api = self
+                    .api
+                    .as_deref_mut()
+                    .expect("a started reader has a handle");
+                let outcome = describe(api, TEXT_FUNCTION).and_then(|description| {
+                    read_text_prepared(api, &program, key.to_owned(), description)
+                });
+                match outcome {
+                    Ok(source) => RunnerRead::Read {
+                        lines: source.rows,
+                        hash: source.hash,
+                    },
+                    Err(reason) => RunnerRead::Unavailable(reason),
+                }
+            }
+            TextProgram::Unavailable(reason) => RunnerRead::Unavailable(reason),
+            TextProgram::Failed { failure, message } => {
+                let error = ReadError {
+                    failure,
+                    message,
+                    stop: false,
+                };
+                if fatal(&error) {
+                    RunnerRead::End(error)
+                } else {
+                    RunnerRead::Failed(error.message)
+                }
+            }
         }
     }
 
@@ -438,6 +492,17 @@ pub fn read_text(
     lang: &str,
 ) -> Result<DdicSource, String> {
     let (key, description) = described_module(api, lang, TEXT_FUNCTION)?;
+    read_text_prepared(api, program, key, description)
+}
+
+/// Reads the active text pool of `program` through a described `TEXT_FUNCTION` module and its
+/// connection language `key`.
+fn read_text_prepared(
+    api: &mut dyn FunctionApi,
+    program: &str,
+    key: String,
+    description: TypedFunction,
+) -> Result<DdicSource, String> {
     require_parameters(&description, TEXT_FUNCTION, &TEXT_INPUTS, &TEXT_OUTPUTS)?;
 
     let call = TypedCall {
