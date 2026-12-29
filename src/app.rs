@@ -828,8 +828,8 @@ pub(crate) fn run_transport_log(
     )
 }
 
-/// The stdout line of a gate run that failed without a report: exit 1, empty stdout. A script
-/// that reads the last stdout line must see a FAIL.
+/// The last stdout line of a gate run that failed without a report. A script that reads the last
+/// stdout line must see a FAIL, even after the backend and reason lines of an RFC run.
 const GATE_INCOMPLETE: &str = "GATE: FAIL transport=incomplete atc=skipped aunit=skipped";
 
 /// `gate`: the transport report and its verdict. The request number and the run policy are
@@ -858,8 +858,13 @@ pub(crate) fn run_gate(
         Err(message) => return stop(message),
     };
 
+    let operation = if runs.atc || runs.aunit {
+        OperationKind::GateRun
+    } else {
+        OperationKind::Gate
+    };
     let exit = route(
-        OperationKind::Gate,
+        operation,
         backend,
         false,
         connection,
@@ -932,22 +937,23 @@ pub(crate) fn run_gate(
                     with_session_notes(attempt, Vec::new(), second_note)
                 }
                 Err(error) => {
-                    let attempt = Attempt {
-                        fallback_allowed: false,
-                        ..Attempt::failed(error.to_string(), Failure::from(&error))
-                    };
+                    let report =
+                        gate::run_unit_refused_open(&transport_report, &plan, &error.to_string());
 
-                    with_session_notes(attempt, warnings, note)
+                    with_session_notes(gate_report_attempt(report), warnings, note)
                 }
             }
         },
     );
 
-    if exit.code == 1 && exit.stdout.is_empty() {
-        return Exit {
-            stdout: GATE_INCOMPLETE.to_owned(),
-            ..exit
+    if exit.code == 1 && !exit.stdout.lines().any(|line| line.starts_with("GATE: ")) {
+        let stdout = if exit.stdout.is_empty() {
+            GATE_INCOMPLETE.to_owned()
+        } else {
+            format!("{}\n{GATE_INCOMPLETE}", exit.stdout)
         };
+
+        return Exit { stdout, ..exit };
     }
 
     exit
@@ -4331,6 +4337,7 @@ fn probes_stateless(operation: OperationKind) -> bool {
             | OperationKind::Activate
             | OperationKind::Aunit
             | OperationKind::Atc
+            | OperationKind::GateRun
     )
 }
 

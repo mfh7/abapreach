@@ -191,17 +191,7 @@ pub fn run_unit(
     transport_report: &GateReport,
     plan: &UnitPlan,
 ) -> GateReport {
-    let transport_lines = transport_section(transport_report);
-    let transport_state = transport_state(transport_report);
-    let known: BTreeSet<String> = transport_lines.iter().cloned().collect();
-    let mut lines = transport_lines;
-    let mut printed = BTreeSet::new();
-    for note in &plan.notes {
-        if known.contains(note) || !printed.insert(note.clone()) {
-            continue;
-        }
-        lines.push(note.clone());
-    }
+    let (mut lines, transport_state) = report_head(transport_report, plan);
 
     let mut existing = Vec::new();
     if plan.rejected.is_none() && (plan.runs.atc || plan.runs.aunit) {
@@ -239,6 +229,50 @@ pub fn run_unit(
         text: lines.join("\n"),
         passed,
     }
+}
+
+/// The gate report of a run whose session could not be opened: the transport section and the
+/// plan notes stand, and each wanted section fails with the open error unless the plan already
+/// rejected it.
+pub fn run_unit_refused_open(
+    transport_report: &GateReport,
+    plan: &UnitPlan,
+    error: &str,
+) -> GateReport {
+    let (mut lines, transport_state) = report_head(transport_report, plan);
+    let (atc_lines, atc) = atc_refused_section(plan, error);
+    lines.extend(atc_lines);
+    let (aunit_lines, aunit) = aunit_refused_section(plan, error);
+    lines.extend(aunit_lines);
+
+    let not_checked_total = not_checked_count(lines.iter().map(String::as_str));
+    let passed = transport_state == "ok" && atc != "failed" && aunit != "failed";
+    lines.push(format!(
+        "GATE: {} transport={transport_state} atc={atc} aunit={aunit} notchecked={not_checked_total}",
+        if passed { "PASS" } else { "FAIL" }
+    ));
+
+    GateReport {
+        text: lines.join("\n"),
+        passed,
+    }
+}
+
+/// The transport section of a report and the plan notes that it does not already print.
+fn report_head<'a>(transport_report: &'a GateReport, plan: &UnitPlan) -> (Vec<String>, &'a str) {
+    let transport_lines = transport_section(transport_report);
+    let transport_state = transport_state(transport_report);
+    let known: BTreeSet<String> = transport_lines.iter().cloned().collect();
+    let mut lines = transport_lines;
+    let mut printed = BTreeSet::new();
+    for note in &plan.notes {
+        if known.contains(note) || !printed.insert(note.clone()) {
+            continue;
+        }
+        lines.push(note.clone());
+    }
+
+    (lines, transport_state)
 }
 
 /// What the shared existence read says about one target.
@@ -291,6 +325,34 @@ fn atc_section(
     let (token, failed) = section_summary(&mut lines, &runs, false);
 
     (lines, token, failed)
+}
+
+fn atc_refused_section(plan: &UnitPlan, error: &str) -> (Vec<String>, String) {
+    if !plan.runs.atc {
+        return (Vec::new(), "skipped".to_owned());
+    }
+    let reason = plan
+        .rejected
+        .as_deref()
+        .or(plan.atc.rejected.as_deref())
+        .unwrap_or(error);
+
+    (
+        vec!["== ATC ==".to_owned(), format!("REJECTED: {reason}")],
+        "failed".to_owned(),
+    )
+}
+
+fn aunit_refused_section(plan: &UnitPlan, error: &str) -> (Vec<String>, String) {
+    if !plan.runs.aunit {
+        return (Vec::new(), "skipped".to_owned());
+    }
+    let reason = plan.rejected.as_deref().unwrap_or(error);
+
+    (
+        vec!["== AUNIT ==".to_owned(), format!("REJECTED: {reason}")],
+        "failed".to_owned(),
+    )
 }
 
 fn aunit_section(

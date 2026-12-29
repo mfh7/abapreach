@@ -33,15 +33,31 @@ const CONFIG_ADT_ONLY: &str =
     r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"]}]}"#;
 const CONFIG_RUN_OFF: &str = r#"{"policies":{"run":"off"},"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"}}]}"#;
 
-struct Shared(Script);
+struct Shared {
+    script: Script,
+    stateful: Option<bool>,
+}
+
+impl Shared {
+    fn new(script: Script) -> Self {
+        Self {
+            script,
+            stateful: None,
+        }
+    }
+}
 
 impl SadtTransport for Shared {
     fn request(&mut self, request: Request) -> Reply {
-        self.0.borrow_mut().request(request)
+        self.script.borrow_mut().request(request)
     }
 
     fn close(&mut self) -> Result<(), TransportError> {
-        self.0.borrow_mut().close()
+        self.script.borrow_mut().close()
+    }
+
+    fn stateful_supported(&self) -> Option<bool> {
+        self.stateful
     }
 }
 
@@ -51,6 +67,7 @@ struct Fake {
     adt: VecDeque<Result<Vec<Reply>, TransportError>>,
     rfc: VecDeque<Result<Vec<Reply>, TransportError>>,
     shared_adt: Option<Script>,
+    adt_stateful: Option<bool>,
     adt_opened: usize,
     rfc_opened: usize,
     adt_sessions: Vec<Script>,
@@ -62,6 +79,7 @@ impl Fake {
             adt: VecDeque::new(),
             rfc: VecDeque::new(),
             shared_adt: Some(Rc::new(RefCell::new(ScriptedTransport::replies(replies)))),
+            adt_stateful: None,
             adt_opened: 0,
             rfc_opened: 0,
             adt_sessions: Vec::new(),
@@ -73,6 +91,7 @@ impl Fake {
             adt: adt.into(),
             rfc: VecDeque::new(),
             shared_adt: None,
+            adt_stateful: None,
             adt_opened: 0,
             rfc_opened: 0,
             adt_sessions: Vec::new(),
@@ -83,11 +102,15 @@ impl Fake {
 impl Factories for Fake {
     fn adt(&mut self, _: &Connection) -> abapreach::Opened {
         self.adt_opened += 1;
+        let stateful = self.adt_stateful;
 
         if let Some(script) = &self.shared_adt {
             self.adt_sessions.push(Rc::clone(script));
 
-            return Ok(Box::new(Shared(Rc::clone(script))));
+            return Ok(Box::new(Shared {
+                script: Rc::clone(script),
+                stateful,
+            }));
         }
 
         match self.adt.pop_front() {
@@ -95,7 +118,7 @@ impl Factories for Fake {
                 let script = Rc::new(RefCell::new(ScriptedTransport::replies(replies)));
                 self.adt_sessions.push(Rc::clone(&script));
 
-                Ok(Box::new(Shared(script)))
+                Ok(Box::new(Shared { script, stateful }))
             }
             Some(Err(error)) => Err(error),
             None => panic!("unexpected ADT open"),
@@ -106,7 +129,7 @@ impl Factories for Fake {
         self.rfc_opened += 1;
 
         match self.rfc.pop_front() {
-            Some(Ok(replies)) => Ok(Box::new(Shared(Rc::new(RefCell::new(
+            Some(Ok(replies)) => Ok(Box::new(Shared::new(Rc::new(RefCell::new(
                 ScriptedTransport::replies(replies),
             ))))),
             Some(Err(error)) => Err(error),
@@ -661,4 +684,161 @@ fn gate_renews_the_session_after_16_previews_and_never_retries_a_refused_logon()
     assert_eq!(fake.adt_sessions[0].borrow().calls.len(), 16);
     assert_eq!(fake.adt_sessions[0].borrow().closes, 1);
     fake.adt_sessions[0].borrow().assert_finished();
+}
+
+fn one_program_replies(with_atc: bool) -> Vec<Reply> {
+    let mut replies = vec![client("C")];
+    replies.extend(request_rows(&["DEVK900001|R3TR|PROG|ZGATE_A"]));
+    replies.extend(query("TADIR", "OBJ_NAME", &["ZGATE_A"]));
+    replies.extend(join(&[]));
+    replies.extend(join(&[]));
+    replies.extend(query("E071K", K6, &[]));
+    replies.extend(query("E071", "TRKORR OBJ_NAME", &[]));
+    replies.extend(query("E071K_STR", L5, &[]));
+    replies.extend(query("DWINACTIV", "OBJECT OBJ_NAME UNAME", &[]));
+    replies.extend([
+        sheet("TRKORR", &["DEVK900001"]),
+        sheet("PGMID OBJECT OBJ_NAME", &["R3TR|PROG|ZGATE_A"]),
+        sheet("NAME SUBC", &["ZGATE_A|1"]),
+    ]);
+    if with_atc {
+        replies.push(ok(ATC_CUSTOMIZING));
+        replies.push(ok(preview(&[
+            ("CHECKVNAME", &[Some("DEFAULT")]),
+            ("CIUSER", &[None]),
+        ])));
+    }
+    replies
+}
+
+#[test]
+fn gate_with_a_run_wanted_leaves_a_stateless_http_session_for_rfc() {
+    let replies = one_program_replies(true);
+    assert_eq!(replies.len(), 28);
+    let first: Vec<Reply> = replies[..16].to_vec();
+    let second: Vec<Reply> = replies[16..].to_vec();
+    let run_replies = vec![
+        ok(""),
+        ok(ATC_ID),
+        ok(atc_run_reply(ATC_ID, "0,0,0")),
+        ok(atc_worklist(ATC_ID)),
+        ok(ONE_METHOD),
+    ];
+    let mut fake = Fake::scripts(vec![Ok(vec![client("C")])]);
+    fake.adt_stateful = Some(false);
+    fake.rfc = VecDeque::from([Ok(first), Ok(second), Ok(run_replies)]);
+    let exit = go(&[TR], CONFIG_OFF, &mut fake);
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    let mut lines = exit.stdout.lines();
+    assert_eq!(lines.next(), Some("backend: rfc"));
+    assert_eq!(
+        lines.next(),
+        Some("reason: fallback to RFC: ADT HTTP session is stateless on this release")
+    );
+    assert_eq!(
+        exit.stdout.lines().last(),
+        Some("GATE: PASS transport=ok atc=1ok/0failed aunit=1ok/0failed notchecked=0")
+    );
+    assert_eq!(fake.adt_opened, 1);
+    assert_eq!(fake.rfc_opened, 3);
+    let adt = fake.adt_sessions[0].borrow();
+    assert_eq!(adt.calls.len(), 1);
+    assert!(adt.calls[0].uri.contains("ddicEntityName=T000"));
+    assert!(
+        adt.calls
+            .iter()
+            .all(|call| !call.uri.contains("/atc/") && !call.uri.contains("/abapunit/")),
+        "ADT got a run request"
+    );
+    adt.assert_finished();
+}
+
+#[test]
+fn gate_does_not_repeat_on_rfc_after_a_failed_run_request() {
+    let replies = one_program_replies(false);
+    assert_eq!(replies.len(), 26);
+    let first: Vec<Reply> = replies[..16].to_vec();
+    let second: Vec<Reply> = replies[16..].to_vec();
+    let run_replies = vec![
+        ok(""),
+        Err(TransportError::PreSendConnectivity("no route".to_owned())),
+    ];
+    let mut fake = Fake::scripts(vec![Ok(first), Ok(second), Ok(run_replies)]);
+    let exit = go(&[TR, "--no-atc"], CONFIG_OFF, &mut fake);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(fake.rfc_opened, 0);
+    assert_eq!(fake.adt_opened, 3);
+    assert!(
+        exit.stdout
+            .contains("FAILED PROG ZGATE_A: pre-send connectivity failure: no route"),
+        "{}",
+        exit.stdout
+    );
+    assert_eq!(
+        exit.stdout.lines().last(),
+        Some("GATE: FAIL transport=ok atc=skipped aunit=0ok/1failed notchecked=0")
+    );
+}
+
+#[test]
+fn gate_with_a_run_wanted_over_rfc_ends_a_refused_productive_client_with_the_incomplete_line() {
+    let mut fake = Fake::scripts(Vec::new());
+    fake.rfc = VecDeque::from([Ok(vec![client("P")])]);
+    let exit = go(&[TR, "--backend", "rfc"], CONFIG_OFF, &mut fake);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert_eq!(
+        exit.stdout,
+        "backend: rfc\nreason: explicit --backend\nGATE: FAIL transport=incomplete atc=skipped aunit=skipped"
+    );
+    assert!(
+        exit.stderr
+            .contains("REJECTED: client 100 is productive (T000 CCCATEGORY P); nothing was sent"),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(fake.adt_opened, 0);
+    assert_eq!(fake.rfc_opened, 1);
+}
+
+#[test]
+fn gate_prints_the_transport_section_when_the_run_session_cannot_open() {
+    let replies = one_program_replies(true);
+    let first: Vec<Reply> = replies[..16].to_vec();
+    let second: Vec<Reply> = replies[16..].to_vec();
+    let mut fake = Fake::scripts(vec![
+        Ok(first),
+        Ok(second),
+        Err(TransportError::Authorization("logon refused".to_owned())),
+    ]);
+    let exit = go(&[TR], CONFIG_OFF, &mut fake);
+
+    assert_eq!(exit.code, 1, "{}", exit.stderr);
+    assert!(exit.stdout.contains("== TRANSPORT =="), "{}", exit.stdout);
+    let rejected = "REJECTED: authorization failed: logon refused";
+    let atc_at = exit.stdout.find("== ATC ==").unwrap_or_default();
+    let aunit_at = exit.stdout.find("== AUNIT ==").unwrap_or_default();
+    assert!(atc_at < aunit_at, "{}", exit.stdout);
+    assert!(
+        exit.stdout[atc_at..aunit_at].contains(rejected),
+        "{}",
+        exit.stdout
+    );
+    assert!(
+        exit.stdout[aunit_at..].contains(rejected),
+        "{}",
+        exit.stdout
+    );
+    assert_eq!(
+        exit.stdout.lines().last(),
+        Some("GATE: FAIL transport=ok atc=failed aunit=failed notchecked=0")
+    );
+    assert_eq!(fake.adt_opened, 3);
+    assert_eq!(fake.rfc_opened, 0);
+    assert_eq!(fake.adt_sessions.len(), 2);
+    for session in &fake.adt_sessions {
+        session.borrow().assert_finished();
+    }
 }
