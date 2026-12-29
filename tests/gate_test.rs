@@ -413,3 +413,174 @@ fn gate_skips_the_unit_section_with_a_warning_when_no_object_can_run() {
     );
     assert!(report.passed);
 }
+
+#[test]
+fn gate_counts_unrunnable_and_missing_objects_as_not_checked_and_passes() {
+    // Case 1: a held interface, a passing program and a program that is not in TADIR.
+    let mut replies = request_rows(&[
+        "DEVK900001|R3TR|INTF|ZIF_GATE",
+        "DEVK900001|R3TR|PROG|ZGATE_A",
+        "DEVK900001|R3TR|PROG|ZGATE_GONE",
+    ]);
+    replies.extend(query("TADIR", "OBJ_NAME", &["ZIF_GATE"]));
+    replies.extend(query("TADIR", "OBJ_NAME", &["ZGATE_A"]));
+    // object_conflicts: one named scan per owner type (INTF, PROG) and one pattern scan.
+    replies.extend(join(&[]));
+    replies.extend(join(&[]));
+    replies.extend(join(&[]));
+    replies.extend(query("E071K", K6, &[]));
+    replies.extend(query("E071", T2, &[]));
+    replies.extend(query("E071K_STR", L5, &[]));
+    replies.extend(query("DWINACTIV", DWINACTIV, &[]));
+
+    let mut transport = ScriptedTransport::replies(replies);
+    let transport_report = transport_gate(&mut transport, TR, &Policies::default()).unwrap();
+    transport.assert_finished();
+
+    let mut plan_transport = ScriptedTransport::replies(vec![
+        sheet("TRKORR", &["DEVK900001"]),
+        sheet(
+            "PGMID OBJECT OBJ_NAME",
+            &[
+                "R3TR|INTF|ZIF_GATE",
+                "R3TR|PROG|ZGATE_A",
+                "R3TR|PROG|ZGATE_GONE",
+            ],
+        ),
+        sheet("NAME SUBC", &["ZGATE_A|1", "ZGATE_GONE|1"]),
+    ]);
+    let plan = plan_unit(&mut plan_transport, TR).unwrap();
+    plan_transport.assert_finished();
+
+    let mut run_transport =
+        ScriptedTransport::replies(vec![ok(""), Ok(Response::text(404, "")), ok(ONE_METHOD)]);
+    let report = run_unit(&mut run_transport, &transport_report, &plan);
+    run_transport.assert_finished();
+
+    assert!(report.text.contains("NOT-CHECKED R3TR PROG ZGATE_GONE"));
+    assert!(report.text.contains("NOT-CHECKED INTF ZIF_GATE"));
+    assert!(report.text.contains("NOT-CHECKED PROG ZGATE_GONE"));
+    assert!(!report.text.contains("== PROG ZGATE_GONE =="));
+    assert!(
+        report
+            .text
+            .ends_with("GATE: PASS transport=ok atc=skipped aunit=1ok/0failed notchecked=2")
+    );
+    assert_eq!(
+        after_summary(&report.text),
+        [
+            "NOT-CHECKED INTF ZIF_GATE",
+            "NOT-CHECKED PROG ZGATE_GONE",
+            "== AUNIT ==",
+            "== PROG ZGATE_A ==",
+            "TESTS: 1 methods, 0 alerts",
+            "AUNIT: ACTIVE",
+            "SUMMARY: 1 OK, 0 FAILED",
+            "GATE: PASS transport=ok atc=skipped aunit=1ok/0failed notchecked=2",
+        ]
+    );
+    assert!(report.passed);
+
+    // Case 2: the request holds only the missing program.
+    let mut replies = request_rows(&["DEVK900001|R3TR|PROG|ZGATE_GONE"]);
+    replies.extend(query("TADIR", "OBJ_NAME", &[]));
+    replies.extend(query("E071K", K6, &[]));
+    replies.extend(query("E071", T2, &[]));
+    replies.extend(query("E071K_STR", L5, &[]));
+
+    let mut transport = ScriptedTransport::replies(replies);
+    let transport_report = transport_gate(&mut transport, TR, &Policies::default()).unwrap();
+    transport.assert_finished();
+
+    let mut plan_transport = ScriptedTransport::replies(vec![
+        sheet("TRKORR", &["DEVK900001"]),
+        sheet("PGMID OBJECT OBJ_NAME", &["R3TR|PROG|ZGATE_GONE"]),
+        sheet("NAME SUBC", &["ZGATE_GONE|1"]),
+    ]);
+    let plan = plan_unit(&mut plan_transport, TR).unwrap();
+    plan_transport.assert_finished();
+
+    let mut run_transport = ScriptedTransport::replies(vec![Ok(Response::text(404, ""))]);
+    let report = run_unit(&mut run_transport, &transport_report, &plan);
+    run_transport.assert_finished();
+
+    assert!(!report.text.contains("== AUNIT =="));
+    assert_eq!(
+        after_summary(&report.text),
+        [
+            "NOT-CHECKED PROG ZGATE_GONE",
+            "W: no PROG, CLAS or FUGR object (Z/Y) to test",
+            "GATE: PASS transport=ok atc=skipped aunit=skipped notchecked=1",
+        ]
+    );
+    assert!(report.passed);
+}
+
+#[test]
+fn gate_fails_the_unit_section_of_a_request_over_the_object_cap_without_a_run() {
+    let names: Vec<String> = (1..=101).map(|index| format!("ZGATE_{index:03}")).collect();
+    let rows: Vec<String> = names
+        .iter()
+        .map(|name| format!("DEVK900001|R3TR|PROG|{name}"))
+        .collect();
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let mut replies = request_rows(&rows);
+
+    // owners reads TADIR in chunks of 30 names.
+    for chunk in names.chunks(30) {
+        let chunk: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        replies.extend(query("TADIR", "OBJ_NAME", &chunk));
+    }
+    // object_conflicts: 4 named scans of 30 names and 6 pattern scans of 20 patterns.
+    for _ in 0..4 {
+        replies.extend(join(&[]));
+    }
+    for _ in 0..6 {
+        replies.extend(join(&[]));
+    }
+    replies.extend(query("E071K", K6, &[]));
+    replies.extend(query("E071", T2, &[]));
+    replies.extend(query("E071K_STR", L5, &[]));
+    // inactive_objects reads DWINACTIV in chunks of 20 patterns.
+    for _ in 0..6 {
+        replies.extend(query("DWINACTIV", DWINACTIV, &[]));
+    }
+
+    let mut transport = ScriptedTransport::replies(replies);
+    let transport_report = transport_gate(&mut transport, TR, &Policies::default()).unwrap();
+    transport.assert_finished();
+
+    let e071_rows: Vec<String> = names
+        .iter()
+        .map(|name| format!("R3TR|PROG|{name}"))
+        .collect();
+    let e071_rows: Vec<&str> = e071_rows.iter().map(String::as_str).collect();
+    let mut plan_replies = vec![
+        sheet("TRKORR", &["DEVK900001"]),
+        sheet("PGMID OBJECT OBJ_NAME", &e071_rows),
+    ];
+    // includes_among reads TRDIR in chunks of 30 names.
+    for chunk in names.chunks(30) {
+        let entries: Vec<String> = chunk.iter().map(|name| format!("{name}|1")).collect();
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+        plan_replies.push(sheet("NAME SUBC", &entries));
+    }
+    let mut plan_transport = ScriptedTransport::replies(plan_replies);
+    let plan = plan_unit(&mut plan_transport, TR).unwrap();
+    plan_transport.assert_finished();
+
+    let mut run_transport = ScriptedTransport::replies(Vec::new());
+    let report = run_unit(&mut run_transport, &transport_report, &plan);
+    run_transport.assert_finished();
+    assert!(run_transport.calls.is_empty());
+
+    assert_eq!(
+        after_summary(&report.text),
+        [
+            "== AUNIT ==",
+            "REJECTED: 101 objects found; a batch runs at most 100: narrow the package or request",
+            "GATE: FAIL transport=ok atc=skipped aunit=failed notchecked=0",
+        ]
+    );
+    assert!(!report.passed);
+}
