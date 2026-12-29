@@ -410,11 +410,11 @@ pub fn probe_session(
 
 /// The outcome of one object.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct ObjectRun {
-    lines: Vec<String>,
-    passed: bool,
+pub(crate) struct ObjectRun {
+    pub(crate) lines: Vec<String>,
+    pub(crate) passed: bool,
     /// The reason of a failure, for the batch summary.
-    reason: String,
+    pub(crate) reason: String,
 }
 
 /// Whether the object exists: 200 is `true` and 404 is `false`, unless the session is
@@ -459,6 +459,17 @@ pub(crate) fn object_exists(
     Ok(true)
 }
 
+/// The result of an object that does not exist.
+pub(crate) fn missing_run(target: &AunitTarget) -> ObjectRun {
+    let reason = format!("{target} does not exist");
+
+    ObjectRun {
+        lines: vec![format!("REJECTED: {reason}")],
+        passed: false,
+        reason,
+    }
+}
+
 /// The existence read and the run of one object. A failure of the request itself is an error;
 /// an object that does not exist, or alerts, are a result.
 fn run_object(
@@ -466,15 +477,17 @@ fn run_object(
     target: &AunitTarget,
 ) -> Result<ObjectRun, QualityError> {
     if !object_exists(transport, target)? {
-        let reason = format!("{target} does not exist");
-
-        return Ok(ObjectRun {
-            lines: vec![format!("REJECTED: {reason}")],
-            passed: false,
-            reason,
-        });
+        return Ok(missing_run(target));
     }
 
+    run_existing(transport, target)
+}
+
+/// The run of one object whose existence was already read.
+pub(crate) fn run_existing(
+    transport: &mut dyn SadtTransport,
+    target: &AunitTarget,
+) -> Result<ObjectRun, QualityError> {
     let response = transport
         .request(run_request(target))
         .map_err(|error| QualityError::from_transport(&error))?;

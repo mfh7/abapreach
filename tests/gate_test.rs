@@ -4,7 +4,7 @@ mod common;
 
 use abapreach::backend::Failure;
 use abapreach::operation::dictionary::PreviewError;
-use abapreach::operation::gate::transport_gate;
+use abapreach::operation::gate::{plan_unit, run_unit, transport_gate};
 use abapreach::operation::read_table::CLI_MAX_ROWS;
 use abapreach::operation::transport_check::CheckError;
 use abapreach::policy::Policies;
@@ -254,4 +254,162 @@ fn gate_returns_the_error_of_a_failed_read_and_no_report() {
         CheckError::Unusable("the reply has no TABKEY column".to_owned())
     );
     transport.assert_finished();
+}
+
+const ONE_METHOD: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<aunit:runResult xmlns:aunit="http://www.sap.com/adt/aunit" xmlns:adtcore="http://www.sap.com/adt/core">
+  <program adtcore:name="ZGATE_A">
+    <testClasses>
+      <testClass adtcore:name="LTCL_ONE">
+        <testMethods>
+          <testMethod adtcore:name="FIRST" executionTime="0" unit="s"/>
+        </testMethods>
+      </testClass>
+    </testClasses>
+  </program>
+</aunit:runResult>"#;
+
+/// The lines of `text` after the first `SUMMARY:` line.
+fn after_summary(text: &str) -> Vec<&str> {
+    text.lines()
+        .skip_while(|line| !line.starts_with("SUMMARY: "))
+        .skip(1)
+        .collect()
+}
+
+#[test]
+fn gate_prints_the_unit_section_after_the_transport_section_and_counts_each_object() {
+    let mut replies = request_rows(&[
+        "DEVK900001|R3TR|PROG|ZGATE_A",
+        "DEVK900001|R3TR|PROG|ZGATE_B",
+        "DEVK900001|R3TR|PROG|ZGATE_C",
+    ]);
+    replies.extend(query(
+        "TADIR",
+        "OBJ_NAME",
+        &["ZGATE_A", "ZGATE_B", "ZGATE_C"],
+    ));
+    replies.extend(join(&[]));
+    replies.extend(join(&[]));
+    replies.extend(query("E071K", K6, &[]));
+    replies.extend(query("E071", T2, &[]));
+    replies.extend(query("E071K_STR", L5, &[]));
+    replies.extend(query("DWINACTIV", DWINACTIV, &[]));
+
+    let mut transport = ScriptedTransport::replies(replies);
+    let transport_report = transport_gate(&mut transport, TR, &Policies::default()).unwrap();
+    transport.assert_finished();
+
+    let mut plan_transport = ScriptedTransport::replies(vec![
+        sheet("TRKORR", &["DEVK900001"]),
+        sheet(
+            "PGMID OBJECT OBJ_NAME",
+            &[
+                "R3TR|PROG|ZGATE_A",
+                "R3TR|PROG|ZGATE_B",
+                "R3TR|PROG|ZGATE_C",
+            ],
+        ),
+        sheet("NAME SUBC", &["ZGATE_A|1", "ZGATE_B|1", "ZGATE_C|1"]),
+    ]);
+    let plan = plan_unit(&mut plan_transport, TR).unwrap();
+    plan_transport.assert_finished();
+
+    let mut run_transport = ScriptedTransport::replies(vec![
+        ok(""),
+        ok(""),
+        Ok(Response::text(500, "")),
+        ok(ONE_METHOD),
+        Ok(Response::text(500, "")),
+    ]);
+    let report = run_unit(&mut run_transport, &transport_report, &plan);
+    run_transport.assert_finished();
+
+    let calls: Vec<(String, String)> = run_transport
+        .calls
+        .iter()
+        .map(|call| (call.method.clone(), call.uri.clone()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (
+                "GET".to_owned(),
+                "/sap/bc/adt/programs/programs/zgate_a".to_owned()
+            ),
+            (
+                "GET".to_owned(),
+                "/sap/bc/adt/programs/programs/zgate_b".to_owned()
+            ),
+            (
+                "GET".to_owned(),
+                "/sap/bc/adt/programs/programs/zgate_c".to_owned()
+            ),
+            (
+                "POST".to_owned(),
+                "/sap/bc/adt/abapunit/testruns".to_owned()
+            ),
+            (
+                "POST".to_owned(),
+                "/sap/bc/adt/abapunit/testruns".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        after_summary(&report.text),
+        [
+            "== AUNIT ==",
+            "== PROG ZGATE_A ==",
+            "TESTS: 1 methods, 0 alerts",
+            "AUNIT: ACTIVE",
+            "== PROG ZGATE_B ==",
+            "REJECTED: the ABAP Unit run of PROG ZGATE_B answered HTTP 500",
+            "AUNIT: REJECTED",
+            "== PROG ZGATE_C ==",
+            "AUNIT: REJECTED",
+            "SUMMARY: 1 OK, 2 FAILED",
+            "FAILED PROG ZGATE_B: the ABAP Unit run of PROG ZGATE_B answered HTTP 500",
+            "FAILED PROG ZGATE_C: reading PROG ZGATE_C answered HTTP 500",
+            "GATE: FAIL transport=ok atc=skipped aunit=1ok/2failed notchecked=0",
+        ]
+    );
+    assert!(!report.passed);
+}
+
+#[test]
+fn gate_skips_the_unit_section_with_a_warning_when_no_object_can_run() {
+    let mut replies = request_rows(&["DEVK900001|R3TR|INTF|ZIF_GATE"]);
+    replies.extend(query("TADIR", "OBJ_NAME", &["ZIF_GATE"]));
+    replies.extend(join(&[]));
+    replies.extend(join(&[]));
+    replies.extend(query("E071K", K6, &[]));
+    replies.extend(query("E071", T2, &[]));
+    replies.extend(query("E071K_STR", L5, &[]));
+    replies.extend(query("DWINACTIV", DWINACTIV, &[]));
+
+    let mut transport = ScriptedTransport::replies(replies);
+    let transport_report = transport_gate(&mut transport, TR, &Policies::default()).unwrap();
+    transport.assert_finished();
+
+    let mut plan_transport = ScriptedTransport::replies(vec![
+        sheet("TRKORR", &["DEVK900001"]),
+        sheet("PGMID OBJECT OBJ_NAME", &["R3TR|INTF|ZIF_GATE"]),
+    ]);
+    let plan = plan_unit(&mut plan_transport, TR).unwrap();
+    plan_transport.assert_finished();
+
+    let mut run_transport = ScriptedTransport::replies(Vec::new());
+    let report = run_unit(&mut run_transport, &transport_report, &plan);
+    run_transport.assert_finished();
+    assert!(run_transport.calls.is_empty());
+
+    assert_eq!(
+        after_summary(&report.text),
+        [
+            "NOT-CHECKED INTF ZIF_GATE",
+            "W: no PROG, CLAS or FUGR object (Z/Y) to test",
+            "GATE: PASS transport=ok atc=skipped aunit=skipped notchecked=1",
+        ]
+    );
+    assert!(report.passed);
 }
