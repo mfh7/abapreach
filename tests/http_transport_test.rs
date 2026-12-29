@@ -634,6 +634,9 @@ fn connect_error_is_pre_send() {
 #[test]
 fn connect_phase_failure_is_pre_send_for_reads_and_writes() {
     for request in [Request::get("/x"), Request::put("/x", b"body".to_vec())] {
+        // 8000 ms: the connect deadline is 0.75 of this limit. On some macOS hosts closing a
+        // socket with a pending connect blocks for about 1 s, so with a short limit the whole
+        // limit fires before the connect error is returned.
         let mut transport = HttpTransport::connect(config("http://192.0.2.1:9/", 8000)).unwrap();
 
         let error = transport.request(request).unwrap_err();

@@ -1,5 +1,6 @@
 //! The arguments of a typed function call, read from a JSON file and checked against the
 //! description before anything is sent.
+
 use crate::transport::rfc::{
     AbapType, Direction, MAX_CALL_ROWS, MAX_TYPED_STRING, TypedCall, TypedFunction, TypedParameter,
     TypedValue,
@@ -12,9 +13,11 @@ use Direction::{Changing, Export, Import, Tables};
 use serde::Deserialize;
 use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use std::fmt;
+
 /// The most characters of a numeric text; repeats the private `MAX_TYPED_NUMERIC` of
 /// `src/transport/rfc.rs`.
 const MAX_TYPED_NUMERIC: usize = 64;
+
 /// A JSON value that keeps every object entry, so a repeated key is not lost.
 enum Json {
     Text(String),
@@ -24,33 +27,44 @@ enum Json {
     Object(Vec<(String, Json)>),
     Other,
 }
+
 struct JsonVisitor;
+
 impl<'de> Visitor<'de> for JsonVisitor {
     type Value = Json;
+
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a JSON value")
     }
+
     fn visit_bool<E>(self, _: bool) -> Result<Json, E> {
         Ok(Json::Other)
     }
+
     fn visit_i64<E>(self, value: i64) -> Result<Json, E> {
         Ok(Json::Integer(value.to_string()))
     }
+
     fn visit_u64<E>(self, value: u64) -> Result<Json, E> {
         Ok(Json::Integer(value.to_string()))
     }
+
     fn visit_f64<E>(self, _: f64) -> Result<Json, E> {
         Ok(Json::Float)
     }
+
     fn visit_str<E>(self, value: &str) -> Result<Json, E> {
         Ok(Json::Text(value.to_owned()))
     }
+
     fn visit_string<E>(self, value: String) -> Result<Json, E> {
         Ok(Json::Text(value))
     }
+
     fn visit_unit<E>(self) -> Result<Json, E> {
         Ok(Json::Other)
     }
+
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
         let mut items = Vec::new();
         while let Some(item) = seq.next_element::<Json>()? {
@@ -58,6 +72,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
         }
         Ok(Json::Array(items))
     }
+
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
         let mut entries = Vec::new();
         while let Some(key) = map.next_key::<String>()? {
@@ -67,11 +82,13 @@ impl<'de> Visitor<'de> for JsonVisitor {
         Ok(Json::Object(entries))
     }
 }
+
 impl<'de> Deserialize<'de> for Json {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(JsonVisitor)
     }
 }
+
 /// Reads the bytes of a JSON arguments file and checks it against the function description.
 /// Returns the given inputs and every output in description order; an error names the section,
 /// parameter or field, never its value.
@@ -140,6 +157,7 @@ pub fn typed_call(function: &TypedFunction, arguments: &[u8]) -> Result<TypedCal
         outputs: outputs.map(|p| p.name.clone()).collect(),
     })
 }
+
 fn section_of(direction: Direction) -> Option<&'static str> {
     match direction {
         Import => Some("IMPORTING"),
@@ -148,9 +166,11 @@ fn section_of(direction: Direction) -> Option<&'static str> {
         _ => None,
     }
 }
+
 fn is_output(direction: Direction) -> bool {
     matches!(direction, Export | Changing | Tables)
 }
+
 fn find_given<'a>(sections: &'a [(&str, &'a [(String, Json)])], name: &str) -> Option<&'a Json> {
     sections
         .iter()
@@ -158,6 +178,7 @@ fn find_given<'a>(sections: &'a [(&str, &'a [(String, Json)])], name: &str) -> O
         .find(|(key, _)| key == name)
         .map(|(_, value)| value)
 }
+
 fn check_duplicates(value: &Json) -> Result<(), String> {
     match value {
         Json::Object(entries) => {
@@ -173,6 +194,7 @@ fn check_duplicates(value: &Json) -> Result<(), String> {
     }
     Ok(())
 }
+
 pub(crate) fn check_parameter_type(parameter: &TypedParameter) -> Result<(), String> {
     let name = &parameter.name;
     if matches!(parameter.abap_type, OtherType(_)) {
@@ -193,6 +215,7 @@ pub(crate) fn check_parameter_type(parameter: &TypedParameter) -> Result<(), Str
     }
     Ok(())
 }
+
 fn parameter_value(parameter: &TypedParameter, value: &Json) -> Result<TypedValue, String> {
     let name = &parameter.name;
     match parameter.abap_type {
@@ -221,6 +244,7 @@ fn parameter_value(parameter: &TypedParameter, value: &Json) -> Result<TypedValu
         abap_type => leaf_value(name, abap_type, parameter.length, value),
     }
 }
+
 fn fields_value(
     parameter: &TypedParameter,
     entries: &[(String, Json)],
@@ -241,6 +265,7 @@ fn fields_value(
     }
     Ok(fields)
 }
+
 fn leaf_value(
     label: &str,
     abap_type: AbapType,
@@ -287,6 +312,7 @@ fn leaf_value(
     }
     Ok(converted)
 }
+
 fn hex_bytes(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;

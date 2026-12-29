@@ -1647,10 +1647,8 @@ fn eligible_rfc_read(command: &Command, connection: &Connection) -> bool {
 }
 
 /// The command name a connection with `write: off` refuses, or `None` when the command sends no
-/// repository write. A CLI `read` of DTEL, DOMA, TABL, TTYP or TEXT over RFC is the one exception:
-/// it reaches the reader first, and `read_ddic::read_cli` refuses it only when the reader is
-/// unavailable. The match names every `Command` variant: a new command must be classified here to
-/// compile.
+/// repository write. The match names every `Command` variant: a new command must be classified here
+/// to compile.
 fn write_off_refusal(command: &Command) -> Option<String> {
     match command {
         Command::Deploy {
@@ -4041,8 +4039,8 @@ fn create_with_extension(
 
 /// A delete batch with an extension type: its rows run on the extension's backend, the other
 /// objects over the ADT backend the router picks, and the plan records the backend of every
-/// object. A real delete is pinned to the backend its plan names, so nothing falls back between
-/// simulate and delete.
+/// object. A real delete is pinned to a named `--backend` before the backend its plan names, and a
+/// mismatch stops at the plan check, so nothing falls back between simulate and delete.
 #[allow(clippy::too_many_arguments)]
 fn delete_with_extension(
     targets: &[DeleteTarget],

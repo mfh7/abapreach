@@ -1,4 +1,4 @@
-//! The XML rows of a DDIC object read over RFC, in the form today's runner writes.
+//! The XML rows of a DDIC object read over RFC, in the form the runner writes them.
 
 use crate::transport::rfc::{AbapType, FieldType, TypedParameter, TypedValue};
 
@@ -162,7 +162,7 @@ pub fn doma_xml(dd01v: Part<'_>, dd07v: Part<'_>) -> Result<Vec<String>, String>
     Ok(envelope("LCL_OBJECT_DOMA", values))
 }
 
-/// Builds the XML rows of a table or structure and its index tables.
+/// Builds the XML rows of a table or structure.
 pub fn tabl_xml(parts: [Part<'_>; 7]) -> Result<Vec<String>, String> {
     let [dd02v, dd09l, dd03p, dd05m, dd08v, dd35v, dd36m] = parts;
 

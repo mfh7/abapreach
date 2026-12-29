@@ -1,4 +1,4 @@
-//! `read TRAN` through the data preview: TSTC, TSTCT and TADIR by SELECT ((D-1194)).
+//! `read TRAN` through the data preview: TSTC, TSTCT and TADIR by SELECT.
 use crate::app::{Attempt, Exit, Factories, end_session, route, stop};
 use crate::backend::{BackendKind, Failure, OperationKind};
 use crate::config::Connection;
@@ -11,15 +11,17 @@ use crate::operation::runner_tran::{self, TranRead};
 use crate::operation::sql;
 use crate::transport::SadtTransport;
 use std::path::Path;
+
 pub enum Fallback<'a> {
     Class,
-    /// CLI `--no-write`: the NOTE on stderr, then today's STOP, exit 2.
+    /// CLI `--no-write`: the NOTE on stderr, then the STOP of `--no-write`, exit 2.
     NoWrite,
     /// CLI connection with `write: off`: the NOTE, then the policy STOP.
     WriteOff(&'a str),
-    /// MCP with `mcp_write: off`: today's refusal text for the connection id.
+    /// MCP with `mcp_write: off`: the refusal text for the connection id.
     Off(&'a str),
 }
+
 pub fn read(
     connection: &Connection,
     explicit: Option<BackendKind>,
@@ -91,6 +93,7 @@ pub fn read(
         )),
     }
 }
+
 fn join(blocks: &[&str]) -> String {
     blocks
         .iter()
@@ -99,6 +102,7 @@ fn join(blocks: &[&str]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
 /// `Refused`, `Rejected` and `Failed` with `Validation` (for example HTTP 403) fall back; a 401,
 /// a connectivity failure or a lost reply ends the read.
 fn classify(error: PreviewError, refused: &mut Option<String>) -> Attempt {
@@ -125,6 +129,7 @@ fn classify(error: PreviewError, refused: &mut Option<String>) -> Attempt {
         PreviewError::Failed { failure, message } => Attempt::failed(message, failure),
     }
 }
+
 fn column<'a>(data: &'a TableData, name: &str) -> Result<Vec<&'a str>, PreviewError> {
     let index = data.column(name).ok_or_else(|| PreviewError::Failed {
         failure: Failure::Validation,
@@ -136,11 +141,13 @@ fn column<'a>(data: &'a TableData, name: &str) -> Result<Vec<&'a str>, PreviewEr
         .map(|row| row[index].trim_matches(' '))
         .collect())
 }
+
 fn first(data: &TableData, name: &str) -> Result<String, PreviewError> {
     Ok(column(data, name)?
         .first()
         .map_or(String::new(), |value| (*value).to_owned()))
 }
+
 fn error(message: String) -> Outcome {
     Outcome {
         status: None,
@@ -149,6 +156,7 @@ fn error(message: String) -> Outcome {
         stderr: format!("ERROR: {message}"),
     }
 }
+
 fn preview(
     transport: &mut dyn SadtTransport,
     connection: &Connection,

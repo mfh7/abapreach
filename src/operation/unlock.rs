@@ -1,11 +1,17 @@
 //! The plan, snippet and per-row outcome of `unlock`: own SM12 entries that match a name.
+
 use crate::domain::Outcome;
 use crate::operation::locks::{OwnLock, date_text, printable, time_text};
 use crate::operation::run::{RunResult, Verdict};
 use crate::operation::run_snippet::MAX_LINE;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+/// The warning printed with every unlock result: the holder may still work and may still write;
+/// SAP does not tell it.
 pub const WARNING: &str = "W: the session or run that holds the lock may still be working and may still write; SAP does not tell it. The lock may also come from an editor you still have open.";
+
+/// A saved unlock plan: the connection id, the name and the matching own locks.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnlockPlan {
@@ -13,7 +19,10 @@ pub struct UnlockPlan {
     pub name: String,
     pub rows: Vec<OwnLock>,
 }
+
 impl UnlockPlan {
+    /// Loads a plan file, checks that it is for `conn` and `name` and that every row is safe to
+    /// quote.
     pub fn load(path: &Path, conn: &str, name: &str) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("plan file cannot be read: {}: {error}", path.display()))?;
@@ -27,12 +36,16 @@ impl UnlockPlan {
         };
         Err(format!("plan file {}: {reason}", path.display()))
     }
+
+    /// Writes the plan as pretty JSON to `path`.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
         std::fs::write(path, json)
             .map_err(|error| format!("plan file cannot be written: {}: {error}", path.display()))
     }
 }
+
+/// The plan, printed text, row errors, exit code and warning of one unlock run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnlockResult {
     pub plan: UnlockPlan,
@@ -41,6 +54,7 @@ pub struct UnlockResult {
     pub exit_code: i32,
     pub warning: &'static str,
 }
+
 fn row_fields(row: &OwnLock) -> [(&'static str, &str); 10] {
     [
         ("GNAME", &row.gname),
@@ -55,10 +69,12 @@ fn row_fields(row: &OwnLock) -> [(&'static str, &str); 10] {
         ("GTTIME", &row.gttime),
     ]
 }
+
 fn literal_ok(field: &str, value: &str) -> bool {
     let used: usize = value.chars().map(|c| if c == '\'' { 2 } else { 1 }).sum();
     !value.chars().any(char::is_control) && used <= MAX_LINE - 13 - field.chars().count()
 }
+
 fn row_refusal(row: &OwnLock) -> Option<String> {
     let (field, _) = row_fields(row)
         .into_iter()
@@ -67,6 +83,7 @@ fn row_refusal(row: &OwnLock) -> Option<String> {
     let name = format!("row {} {}", printable(&row.gname), printable(&row.garg));
     Some(format!("{name}: {field} is not a safe literal"))
 }
+
 fn row_line(row: &OwnLock) -> String {
     let (date, time) = (
         date_text(&printable(&row.gtdate)),
@@ -79,12 +96,16 @@ fn row_line(row: &OwnLock) -> String {
         printable(&row.gmode)
     )
 }
+
 pub(crate) fn check_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err("unlock needs a non-blank name; it would plan every own lock".to_owned());
     }
     Ok(())
 }
+
+/// Builds the unlock result for the own locks whose argument contains `name`, ASCII
+/// case-insensitively; a row that is not a safe literal becomes an error.
 pub fn plan(conn: &str, name: &str, rows: Vec<OwnLock>) -> Result<UnlockResult, String> {
     check_name(name)?;
     let needle = name.to_ascii_lowercase();
@@ -120,6 +141,7 @@ pub fn plan(conn: &str, name: &str, rows: Vec<OwnLock>) -> Result<UnlockResult, 
 const FIELD_NAMES: [&str; 10] = [
     "gname", "garg", "gmode", "gusr", "gusrvb", "gobj", "gclient", "guname", "gtdate", "gttime",
 ];
+
 const FIRST_READ_FAILED: &str = "UNLOCK_FIRST_READ_FAILED";
 
 fn quoted(value: &str) -> String {

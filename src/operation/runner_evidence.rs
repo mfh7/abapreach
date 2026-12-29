@@ -413,8 +413,9 @@ pub fn classrun_interface(transport: &mut dyn SadtTransport) -> Result<bool, Str
 }
 
 /// Whether `TADIR` still holds a row for the runner class, from one preview. `Err` is the reason
-/// it could not be read, starting with `TADIR`. The delete of a class can leave the row behind
-/// when no source is left, so the class `GET` alone does not prove the cleanup.
+/// it could not be read: an error from the read starts with `TADIR`, a refused name has no prefix.
+/// The delete of a class can leave the row behind when no source is left, so the class `GET` alone
+/// does not prove the cleanup.
 pub fn runner_directory_row(
     transport: &mut dyn SadtTransport,
     runner: &str,
@@ -476,7 +477,8 @@ fn pool_name(runner: &str) -> String {
 /// The directory entry of `name` under the object type `object` (`CLAS` or `PROG`), from one
 /// `TADIR` preview. `None` is no row, `Some(true)` a row flagged `DELFLAG = X`, and `Some(false)`
 /// any other row. Only `OBJ_NAME` in the reply is checked; a missing `DELFLAG` column is a live
-/// row. `Err` is the reason it could not be read, starting with `TADIR`.
+/// row. `Err` is the reason it could not be read: an error from the read starts with `TADIR`, a
+/// refused name has no prefix.
 pub fn directory_entry(
     transport: &mut dyn SadtTransport,
     object: &str,
@@ -514,7 +516,8 @@ pub fn directory_entry(
 /// The directory row of `name` under the object type `object` (`CLAS` or `PROG`), from one
 /// preview. [`runner_directory_row`] matches on `OBJ_NAME` alone, so a class and a program of the
 /// same name answer for each other; this read names the type. A row flagged `DELFLAG = X` counts as
-/// no row. `Err` is the reason it could not be read, starting with `TADIR`.
+/// no row. `Err` is the reason it could not be read: an error from the read starts with `TADIR`, a
+/// refused name has no prefix.
 pub fn directory_row(
     transport: &mut dyn SadtTransport,
     object: &str,
@@ -526,7 +529,7 @@ pub fn directory_row(
 /// Whether `TADIR` still holds an interface row for `name`, from one preview. Unlike
 /// [`directory_row`], the whole key must match, so a row of another type or PGMID is a read that
 /// cannot tell, never evidence. A row flagged `DELFLAG = X` counts as no row. `Err` is the reason
-/// it could not be read, starting with `TADIR`.
+/// it could not be read: an error from the read starts with `TADIR`, a refused name has no prefix.
 pub fn interface_directory_row(
     transport: &mut dyn SadtTransport,
     name: &str,
@@ -576,7 +579,7 @@ pub fn class_row(transport: &mut dyn SadtTransport, name: &str) -> Result<bool, 
 
 /// Whether `REPOSRC` still holds a source row of the program `name`, from one preview: the row an
 /// inactive-only program keeps after its `TRDIR` row is gone. `Err` is the reason it could not be
-/// read, starting with `REPOSRC`.
+/// read: an error from the read starts with `REPOSRC`, a refused name has no prefix.
 pub fn program_source_rows(transport: &mut dyn SadtTransport, name: &str) -> Result<bool, String> {
     let upper = name.to_ascii_uppercase();
     let name = literal_within(&upper, 40)?;

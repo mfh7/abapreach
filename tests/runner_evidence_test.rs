@@ -774,7 +774,7 @@ fn an_unreadable_out_type_stops_and_a_lost_connection_is_passed_on() {
     ));
 }
 
-// --- the reads of a program without a TADIR row (issue #46) --------------------------------------
+// The reads of a program without a TADIR row.
 
 fn read_program<T>(
     replies: Vec<Result<Response, TransportError>>,

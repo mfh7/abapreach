@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 /// The standard function module that lists enqueue entries.
 pub const ENQUEUE_READ: &str = "ENQUEUE_READ";
+
 /// Its exporting table.
 const ENQ: &str = "ENQ";
 
@@ -187,6 +188,7 @@ fn table_rows(result: &TypedResult) -> Result<&Vec<Vec<(String, TypedValue)>>, T
     }
 }
 
+/// One enqueue entry of the logon user, with every field `ENQUEUE_READ` returns.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "UPPERCASE", deny_unknown_fields)]
 pub struct OwnLock {
@@ -201,6 +203,9 @@ pub struct OwnLock {
     pub gtdate: String,
     pub gttime: String,
 }
+
+/// The logon user's enqueue entries, in SAP's order. `ENQUEUE_READ` without inputs returns only
+/// the logon user's entries in the logon client.
 pub fn list_own(api: &mut dyn FunctionApi) -> Result<Vec<OwnLock>, TransportError> {
     let call = TypedCall {
         function: ENQUEUE_READ.to_owned(),

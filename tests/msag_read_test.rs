@@ -43,24 +43,40 @@ use std::rc::Rc;
 use std::time::Duration;
 
 const SECRET_REJECTED: &str = "REJECTED: payload contains a configured secret";
+
 const NOTE_RFC_SWITCH: &str = "NOTE: ADT HTTP keeps no stateful session; using RFC SADT";
+
 const NOTE_NEEDS_RFC: &str = "NOTE: ADT HTTP keeps no stateful session; deploy needs --backend rfc";
+
 const NOTE_NO_RFC: &str =
     "NOTE: ADT HTTP keeps no stateful session; deploy needs an RFC connection, none is configured";
+
 const NOTE_DELETE_NEEDS_RFC: &str = "NOTE: ADT HTTP keeps no stateful session; delete needs RFC: simulate the delete again (command line: with --backend rfc)";
+
 const NOTE_DELETE_NO_RFC: &str =
     "NOTE: ADT HTTP keeps no stateful session; delete needs an RFC connection, none is configured";
+
 const DELETE_NEEDS_RFC: &str = "ADT HTTP keeps no stateful session; delete needs RFC: simulate the delete again (command line: with --backend rfc)";
+
 const DELETE_NEEDS_NO_RFC: &str =
     "ADT HTTP keeps no stateful session; delete needs an RFC connection, none is configured";
+
 const STOP_CHANGED: &str = "STOP: the message class, its translations or its long texts changed since the first read: nothing was written";
+
 const CHANGED_LINE: &str = r#"changed 001: "Old" -> "New""#;
+
 const TR: &str = "DEVK900001";
+
 const STOP_NO_REQUEST: &str = "STOP: the object is not local but the lock returned no transport request; pass --tr <request> to add the object to a modifiable request of yours";
+
 type Reply = Result<Response, TransportError>;
+
 type Opened = Result<Box<dyn SadtTransport>, TransportError>;
+
 type OpenHook = Box<dyn Fn(&CancelFlag)>;
+
 type RequestHook = Box<dyn Fn(&Request)>;
+
 #[derive(Clone, Default)]
 struct Log {
     calls: Rc<RefCell<Vec<Request>>>,
@@ -68,6 +84,7 @@ struct Log {
     adt: Rc<RefCell<Vec<Option<String>>>>,
     rfc: Rc<RefCell<Vec<String>>>,
 }
+
 struct Session {
     replies: VecDeque<Reply>,
     log: Log,
@@ -76,6 +93,7 @@ struct Session {
     fail_close: bool,
     on_request: Option<RequestHook>,
 }
+
 impl SadtTransport for Session {
     fn request(&mut self, request: Request) -> Reply {
         let dokil = String::from_utf8_lossy(&request.body).contains("FROM DOKIL");
@@ -88,6 +106,7 @@ impl SadtTransport for Session {
         self.log.calls.borrow_mut().push(request);
         self.replies.pop_front().expect("request without a reply")
     }
+
     fn close(&mut self) -> Result<(), TransportError> {
         self.log.closes.set(self.log.closes.get() + 1);
         if self.fail_close {
@@ -95,15 +114,18 @@ impl SadtTransport for Session {
         }
         Ok(())
     }
+
     fn stateful_supported(&self) -> Option<bool> {
         self.stateful
     }
 }
+
 struct Recorded {
     inner: Box<dyn SadtTransport>,
     log: Log,
     cancel_on_inactive: Option<CancelFlag>,
 }
+
 impl SadtTransport for Recorded {
     fn request(&mut self, request: Request) -> Reply {
         self.log.calls.borrow_mut().push(request.clone());
@@ -115,14 +137,17 @@ impl SadtTransport for Recorded {
         }
         self.inner.request(request)
     }
+
     fn close(&mut self) -> Result<(), TransportError> {
         self.log.closes.set(self.log.closes.get() + 1);
         self.inner.close()
     }
+
     fn stateful_supported(&self) -> Option<bool> {
         self.inner.stateful_supported()
     }
 }
+
 #[derive(Default)]
 struct Fake {
     adt: VecDeque<Opened>,
@@ -132,6 +157,7 @@ struct Fake {
     /// Called with the cancel flag whenever a session opens.
     on_open: Option<OpenHook>,
 }
+
 impl Factories for Fake {
     fn adt(&mut self, c: &Connection) -> Opened {
         self.log.adt.borrow_mut().push(c.http_language.clone());
@@ -144,6 +170,7 @@ impl Factories for Fake {
             ))
         })
     }
+
     fn rfc(&mut self, c: &Connection) -> Opened {
         self.log.rfc.borrow_mut().push(c.lang.clone());
         if let Some(hook) = &self.on_open {
@@ -155,24 +182,30 @@ impl Factories for Fake {
             ))
         })
     }
+
     fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
         unreachable!("no library")
     }
+
     fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> {
         unreachable!("no ping")
     }
+
     fn cancel(&self) -> CancelFlag {
         self.cancel.clone()
     }
 }
+
 struct Rig {
     fake: Fake,
     env: BTreeMap<String, String>,
     dir: tempfile::TempDir,
 }
+
 fn make_rig(policies: &str) -> Rig {
     make_rig_rfc(policies, true)
 }
+
 fn make_rig_rfc(policies: &str, with_rfc: bool) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.json");
@@ -198,10 +231,12 @@ fn make_rig_rfc(policies: &str, with_rfc: bool) -> Rig {
         ]),
     }
 }
+
 impl Rig {
     fn session(&self, replies: Vec<Reply>) -> Opened {
         self.session_stateful(replies, None)
     }
+
     fn session_stateful(&self, replies: Vec<Reply>, stateful: Option<bool>) -> Opened {
         Ok(Box::new(Session {
             replies: replies.into(),
@@ -212,10 +247,12 @@ impl Rig {
             on_request: None,
         }))
     }
+
     fn adt(&mut self, reply: Reply) {
         let s = self.session(vec![reply]);
         self.fake.adt.push_back(s);
     }
+
     fn runner_sessions(&mut self, sap: &Shared, sessions: usize) {
         for _ in 0..sessions {
             let opened = http_session(sap).map(|inner| {
@@ -228,6 +265,7 @@ impl Rig {
             self.fake.adt.push_back(opened);
         }
     }
+
     fn runner_sessions_cancelling_on_inactive_get(&mut self, sap: &Shared, sessions: usize) {
         for _ in 0..sessions {
             let cancel = self.fake.cancel.clone();
@@ -241,26 +279,32 @@ impl Rig {
             self.fake.adt.push_back(opened);
         }
     }
+
     fn rfc(&mut self, reply: Reply) {
         let s = self.session(vec![reply]);
         self.fake.rfc.push_back(s);
     }
+
     fn adt_replies(&mut self, replies: Vec<Reply>) {
         let s = self.session(replies);
         self.fake.adt.push_back(s);
     }
+
     fn adt_replies_stateful(&mut self, replies: Vec<Reply>, stateful: Option<bool>) {
         let s = self.session_stateful(replies, stateful);
         self.fake.adt.push_back(s);
     }
+
     fn rfc_replies(&mut self, replies: Vec<Reply>) {
         let s = self.session(replies);
         self.fake.rfc.push_back(s);
     }
+
     fn rfc_replies_stateful(&mut self, replies: Vec<Reply>, stateful: Option<bool>) {
         let s = self.session_stateful(replies, stateful);
         self.fake.rfc.push_back(s);
     }
+
     fn cancel_on_open(&mut self, nth: usize) {
         let opens = Rc::new(Cell::new(0));
         self.fake.on_open = Some(Box::new(move |cancel: &CancelFlag| {
@@ -270,21 +314,26 @@ impl Rig {
             }
         }));
     }
+
     fn cli(&mut self, args: &[&str]) -> Exit {
         let mut argv = vec!["abapreach".to_owned()];
         argv.extend(args.iter().map(|arg| (*arg).to_owned()));
         run(argv, self.env.clone(), &mut self.fake)
     }
+
     fn config(&self) -> Config {
         Config::load(ConfigPaths::from_env(&self.env).unwrap(), &self.env).unwrap()
     }
+
     fn read(&mut self, arguments: Value) -> ToolResult {
         let mut tools = ReadTools::new(self.config(), self.env.clone(), &mut self.fake);
         tools.call("abap_read_source", arguments.as_object().unwrap())
     }
+
     fn write(&mut self, name: &str, arguments: Value) -> ToolResult {
         self.write_with_limits(name, arguments, Limits::default())
     }
+
     fn write_with_limits(&mut self, name: &str, arguments: Value, limits: Limits) -> ToolResult {
         let mut tools = McpTools::new(
             ReadTools::new(self.config(), self.env.clone(), &mut self.fake),
@@ -293,6 +342,7 @@ impl Rig {
         .with_limits(limits);
         tools.call(name, arguments.as_object().unwrap())
     }
+
     fn write_with_gate(&mut self, gate: RecordingGate, name: &str, arguments: Value) -> ToolResult {
         let mut tools = McpTools::new(
             ReadTools::new(self.config(), self.env.clone(), &mut self.fake),
@@ -300,6 +350,7 @@ impl Rig {
         );
         tools.call(name, arguments.as_object().unwrap())
     }
+
     fn simulate_then_deploy(
         &mut self,
         arguments: Value,
@@ -320,6 +371,7 @@ impl Rig {
         let second = tools.call("abap_deploy", deploy.as_object().unwrap());
         (first, second)
     }
+
     fn simulate_then_create(
         &mut self,
         arguments: Value,
@@ -340,30 +392,37 @@ impl Rig {
         let second = tools.call("abap_create", create.as_object().unwrap());
         (first, second)
     }
+
     fn out(&self) -> PathBuf {
         self.dir.path().join("zmsg.msag.xml")
     }
+
     fn none_opened(&self) -> bool {
         self.fake.log.adt.borrow().is_empty() && self.fake.log.rfc.borrow().is_empty()
     }
 }
+
 fn msg(number: &str, text: &str) -> String {
     format!(r#"<mc:messages mc:msgno="{number}" mc:msgtext="{text}"/>"#)
 }
+
 fn reply_xml(name: &str, language: &str, master: &str, messages: &str) -> String {
     format!(
         r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="{name}" adtcore:description="Text" adtcore:language="{language}" adtcore:masterLanguage="{master}">{messages}</mc:messageClass>"#
     )
 }
+
 fn class_with_package(text: &str) -> String {
     let messages = flagged("001", text, "false");
     format!(
         r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:description="Text" adtcore:language="EN" adtcore:masterLanguage="EN"><adtcore:packageRef adtcore:name="ZPKG"/>{messages}</mc:messageClass>"#
     )
 }
+
 fn class_of(rows: &[(&str, &str, &str)]) -> String {
     class_named("Text", rows)
 }
+
 fn class_named(description: &str, rows: &[(&str, &str, &str)]) -> String {
     let messages: String = rows
         .iter()
@@ -373,11 +432,13 @@ fn class_named(description: &str, rows: &[(&str, &str, &str)]) -> String {
         r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:description="{description}" adtcore:language="EN" adtcore:masterLanguage="EN"><adtcore:packageRef adtcore:name="ZPKG"/>{messages}</mc:messageClass>"#
     )
 }
+
 fn reply_with_package(package: &str) -> String {
     format!(
         r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:description="Text" adtcore:language="EN" adtcore:masterLanguage="EN">{package}</mc:messageClass>"#
     )
 }
+
 #[test]
 fn a_message_class_reply_gives_its_package_name() {
     let named = reply_with_package(r#"<adtcore:packageRef adtcore:name="ZPKG"/>"#);
@@ -390,9 +451,11 @@ fn a_message_class_reply_gives_its_package_name() {
     let empty = reply_with_package(r#"<adtcore:packageRef adtcore:name=""/>"#);
     assert_eq!(parse_message_class(&empty).unwrap().package, None);
 }
+
 fn ok(body: impl AsRef<str>) -> Reply {
     Ok(Response::text(200, body))
 }
+
 fn dd02l(table: &str) -> Reply {
     ok(common::preview(&[
         ("TABNAME", &[Some(table)]),
@@ -400,25 +463,31 @@ fn dd02l(table: &str) -> Reply {
         ("VIEWCLASS", &[None]),
     ]))
 }
+
 fn statement(table: &str, reply: Reply) -> Vec<Reply> {
     vec![dd02l(table), reply]
 }
+
 fn empty(columns: &[&str]) -> Reply {
     let none: &[Option<&str>] = &[];
     let columns: Vec<(&str, &[Option<&str>])> = columns.iter().map(|name| (*name, none)).collect();
     ok(common::preview(&columns))
 }
+
 fn w_line(t: &str, o: &str, f: &str, l: &str, n: &str) -> String {
     format!(
         "W: not in the file: translations {t}, numbers only in other languages {o}, self-explanatory flags {f}, long texts {l}, numbers that are not 3 digits {n}"
     )
 }
+
 fn zero_line() -> String {
     w_line("0", "0", "0", "0", "0")
 }
+
 fn rendered(xml: &str) -> abapreach::operation::msag::MsagFile {
     render(&parse_message_class(xml).unwrap()).unwrap()
 }
+
 fn msag_xml(name: &str, master: &str, rows: &[(&str, &str)]) -> String {
     let class = MessageClass {
         name: name.to_owned(),
@@ -439,6 +508,7 @@ fn msag_xml(name: &str, master: &str, rows: &[(&str, &str)]) -> String {
 
     render(&class).unwrap().lines.join("\n")
 }
+
 fn write_msag(rig: &Rig, name: &str, text: &str) -> String {
     let path = rig.dir.path().join(name);
     fs::write(&path, text).unwrap();
@@ -449,11 +519,13 @@ fn t100_rows(numbers: &[&str]) -> Reply {
     let cells: Vec<Option<&str>> = numbers.iter().map(|number| Some(*number)).collect();
     ok(common::preview(&[("MSGNR", &cells)]))
 }
+
 fn t100u_rows(rows: &[(&str, &str)]) -> Reply {
     let numbers: Vec<Option<&str>> = rows.iter().map(|(number, _)| Some(*number)).collect();
     let flags: Vec<Option<&str>> = rows.iter().map(|(_, flag)| Some(*flag)).collect();
     ok(common::preview(&[("MSGNR", &numbers), ("SELFDEF", &flags)]))
 }
+
 fn dokil_rows(rows: &[(&str, &str, &str, &str)]) -> Reply {
     let objects: Vec<Option<&str>> = rows.iter().map(|(object, ..)| Some(*object)).collect();
     let languages: Vec<Option<&str>> = rows.iter().map(|(_, langu, ..)| Some(*langu)).collect();
@@ -466,6 +538,7 @@ fn dokil_rows(rows: &[(&str, &str, &str, &str)]) -> Reply {
         ("SELFDEF", &flags),
     ]))
 }
+
 fn doc_header_rows(rows: &[(&str, &str, &str)]) -> Reply {
     let objects: Vec<Option<&str>> = rows.iter().map(|(object, ..)| Some(*object)).collect();
     let languages: Vec<Option<&str>> = rows.iter().map(|(_, langu, _)| Some(*langu)).collect();
@@ -476,6 +549,7 @@ fn doc_header_rows(rows: &[(&str, &str, &str)]) -> Reply {
         ("DOKSTATE", &states),
     ]))
 }
+
 fn doc_line_rows(rows: &[(&str, &str, &str)]) -> Reply {
     let objects: Vec<Option<&str>> = rows.iter().map(|(object, ..)| Some(*object)).collect();
     let languages: Vec<Option<&str>> = rows.iter().map(|(_, langu, _)| Some(*langu)).collect();
@@ -486,6 +560,7 @@ fn doc_line_rows(rows: &[(&str, &str, &str)]) -> Reply {
         ("CNT", &counts),
     ]))
 }
+
 fn translation_rows(rows: &[(&str, &str, &str)]) -> Reply {
     let numbers: Vec<Option<&str>> = rows.iter().map(|(number, ..)| Some(*number)).collect();
     let languages: Vec<Option<&str>> = rows
@@ -499,6 +574,7 @@ fn translation_rows(rows: &[(&str, &str, &str)]) -> Reply {
         ("TEXT", &texts),
     ]))
 }
+
 fn evidence_replies(
     headers: &[(&str, &str, &str)],
     lines: &[(&str, &str, &str)],
@@ -513,6 +589,7 @@ fn evidence_replies(
 
     replies
 }
+
 fn evidence_for_one() -> Vec<Reply> {
     evidence_replies(&[], &[], &[], &[("001", "1")])
 }
@@ -522,6 +599,7 @@ fn flagged(number: &str, text: &str, flag: &str) -> String {
         r#"<mc:messages mc:msgno="{number}" mc:msgtext="{text}" mc:selfexplainatory="{flag}"/>"#
     )
 }
+
 fn parsed(master: &str, description: &str, rows: &[(&str, &str)]) -> ParsedFile {
     ParsedFile {
         master_language: master.to_owned(),
@@ -532,9 +610,11 @@ fn parsed(master: &str, description: &str, rows: &[(&str, &str)]) -> ParsedFile 
             .collect(),
     }
 }
+
 fn connect(rig: &Rig) -> Connection {
     rig.config().resolve("DEV_100", &rig.env).unwrap()
 }
+
 fn sha256(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
@@ -555,6 +635,7 @@ impl WriteGate for RecordingGate {
         Err("no deploy in this test".to_owned())
     }
 }
+
 fn simulate_http(
     rig: &mut Rig,
     live: &str,
@@ -569,6 +650,7 @@ fn simulate_http(
     let connection = connect(rig);
     simulate(&connection, &mut rig.fake, None, "ZMSG", file, base)
 }
+
 fn lookup_ok_for_one() -> Vec<Reply> {
     let mut replies = Vec::new();
     replies.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
@@ -579,6 +661,7 @@ fn lookup_ok_for_one() -> Vec<Reply> {
     ));
     replies
 }
+
 fn lock_reply(handle: &str, local: bool, corrnr: &str) -> Reply {
     let flag = if local { "X" } else { "" };
     let body = format!(
@@ -586,6 +669,7 @@ fn lock_reply(handle: &str, local: bool, corrnr: &str) -> Reply {
     );
     ok(body)
 }
+
 fn open_request(tr: &str, status: &str, owner: &str) -> Reply {
     let no_strkorr: Option<&str> = None;
     ok(common::preview(&[
@@ -596,6 +680,7 @@ fn open_request(tr: &str, status: &str, owner: &str) -> Reply {
         ("AS4USER", &[Some(owner)]),
     ]))
 }
+
 fn e070_rows(rows: &[(&str, &str)]) -> Reply {
     let trkorr: Vec<Option<&str>> = rows.iter().map(|row| Some(row.0)).collect();
     let strkorr: Vec<Option<&str>> = rows.iter().map(|row| Some(row.1)).collect();
@@ -604,6 +689,7 @@ fn e070_rows(rows: &[(&str, &str)]) -> Reply {
         ("STRKORR", &strkorr),
     ]))
 }
+
 fn e071_rows(rows: &[(&str, &str, &str)]) -> Reply {
     let pgmid: Vec<Option<&str>> = rows.iter().map(|row| Some(row.0)).collect();
     let object: Vec<Option<&str>> = rows.iter().map(|row| Some(row.1)).collect();
@@ -614,28 +700,33 @@ fn e071_rows(rows: &[(&str, &str, &str)]) -> Reply {
         ("OBJ_NAME", &names),
     ]))
 }
+
 fn proof_steps(e070: Reply, e071: Reply) -> Vec<Reply> {
     let mut replies = long_texts(&[]);
     replies.extend(statement("E070", e070));
     replies.extend(statement("E071", e071));
     replies
 }
+
 fn recording_steps(e070: Reply, e071: Reply) -> Vec<Reply> {
     let mut replies = statement("E070", e070);
     replies.extend(statement("E071", e071));
     replies
 }
+
 fn a_replies(live: &str) -> Vec<Reply> {
     let mut r = vec![ok(live)];
     r.extend(lookup_ok_for_one());
     r
 }
+
 fn b_replies(lock: Reply, live: &str) -> Vec<Reply> {
     let mut r = vec![lock, ok(live)];
     r.extend(lookup_ok_for_one());
     r.push(ok(""));
     r
 }
+
 fn b_write_replies(lock: Reply, live: &str, put: Reply, back: Reply) -> Vec<Reply> {
     let mut r = vec![lock, ok(live)];
     r.extend(lookup_ok_for_one());
@@ -644,9 +735,11 @@ fn b_write_replies(lock: Reply, live: &str, put: Reply, back: Reply) -> Vec<Repl
     r.push(ok(""));
     r
 }
+
 fn long_texts(rows: &[(&str, &str, &str, &str)]) -> Vec<Reply> {
     statement("DOKIL", dokil_rows(rows))
 }
+
 fn lookup_with(changed: bool, rows: &[(&str, &str, &str, &str)]) -> Vec<Reply> {
     let mut r = Vec::new();
     r.extend(statement("T100", empty(&["MSGNR", "SPRSL"])));
@@ -656,6 +749,7 @@ fn lookup_with(changed: bool, rows: &[(&str, &str, &str, &str)]) -> Vec<Reply> {
     r.extend(long_texts(rows));
     r
 }
+
 fn deleted_lookup(rows: &[(&str, &str, &str, &str)]) -> Vec<Reply> {
     let mut r = lookup_with(false, rows);
     r.extend(statement(
@@ -664,6 +758,7 @@ fn deleted_lookup(rows: &[(&str, &str, &str, &str)]) -> Vec<Reply> {
     ));
     r
 }
+
 fn deleted_other_id_lookup() -> Vec<Reply> {
     let mut r = lookup_with(false, &[]);
     r.extend(statement(
@@ -678,6 +773,7 @@ fn deleted_other_id_lookup() -> Vec<Reply> {
     ));
     r
 }
+
 fn deploy_call(
     rig: &mut Rig,
     file: &ParsedFile,
@@ -687,6 +783,7 @@ fn deploy_call(
     let connection = connect(rig);
     deploy(&connection, &mut rig.fake, backend, "ZMSG", file, None, tr)
 }
+
 fn rfc_deploy(live: &str, file: &ParsedFile, b: Vec<Reply>) -> (Rig, Exit) {
     let mut rig = make_rig("{}");
     rig.rfc_replies(a_replies(live));
@@ -694,22 +791,27 @@ fn rfc_deploy(live: &str, file: &ParsedFile, b: Vec<Reply>) -> (Rig, Exit) {
     let exit = deploy_call(&mut rig, file, Some(BackendKind::RfcSadt), None);
     (rig, exit)
 }
+
 fn logged(rig: &Rig) -> Vec<Request> {
     rig.fake.log.calls.borrow().clone()
 }
+
 fn assert_exit(exit: &Exit, code: i32, stderr: &str) {
     assert_eq!(exit.code, code, "{exit:?}");
     assert_eq!(exit.stderr, stderr, "{exit:?}");
 }
+
 fn has(calls: &[Request], part: &str) -> bool {
     calls.iter().any(|call| call.uri.contains(part))
 }
+
 fn simulate_replies(rig: &mut Rig, live: &str) {
     rig.adt(ok(live));
     let mut replies = vec![ok(live)];
     replies.extend(lookup_ok_for_one());
     rig.adt_replies(replies);
 }
+
 #[allow(clippy::too_many_arguments)]
 fn deploy_replies(
     rig: &mut Rig,
@@ -730,12 +832,14 @@ fn deploy_replies(
     }
     rig.adt_replies(proof);
 }
+
 fn many_live(count: usize) -> String {
     let messages: String = (0..count)
         .map(|number| flagged(&format!("{number:03}"), &format!("Old {number}"), "false"))
         .collect();
     reply_xml("ZMSG", "EN", "EN", &messages)
 }
+
 fn many_file(count: usize) -> ParsedFile {
     let messages: Vec<FileMessage> = (0..count)
         .map(|number| FileMessage(format!("{number:03}"), format!("New {number}")))
@@ -746,6 +850,7 @@ fn many_file(count: usize) -> ParsedFile {
         messages,
     }
 }
+
 fn changed_replies(count: usize) -> Vec<Reply> {
     let chunks = count.div_ceil(100);
     let mut replies = Vec::new();
@@ -761,6 +866,7 @@ fn changed_replies(count: usize) -> Vec<Reply> {
     }
     replies
 }
+
 fn added_replies(count: usize) -> Vec<Reply> {
     let chunks = count.div_ceil(100);
     let mut replies = Vec::new();
@@ -775,6 +881,7 @@ fn added_replies(count: usize) -> Vec<Reply> {
     }
     replies
 }
+
 fn select_count(calls: &[Request]) -> usize {
     calls
         .iter()
@@ -791,6 +898,7 @@ fn read_cli(rig: &mut Rig) -> (Exit, PathBuf) {
         out,
     )
 }
+
 fn assert_failed(exit: &Exit, out: &Path, fragments: &[&str]) {
     assert_ne!(exit.code, 0, "{exit:?}");
     assert!(!out.exists(), "{} was written", out.display());
@@ -799,6 +907,7 @@ fn assert_failed(exit: &Exit, out: &Path, fragments: &[&str]) {
         assert!(text.contains(f), "{f:?} missing in {text}");
     }
 }
+
 #[test]
 fn read_msag_writes_the_file_from_a_second_session_in_the_master_language() {
     let mut rig = make_rig("{}");
@@ -849,6 +958,7 @@ fn read_msag_writes_the_file_from_a_second_session_in_the_master_language() {
     assert_eq!(calls[1].uri, calls[0].uri);
     assert_eq!(rig.fake.log.closes.get(), 2);
 }
+
 #[test]
 fn rfc_uses_one_session_when_the_logon_language_is_the_master_language() {
     let mut rig = make_rig("{}");
@@ -902,6 +1012,7 @@ fn rfc_uses_one_session_when_the_logon_language_is_the_master_language() {
     assert_eq!(exit.stderr, zero_line());
     assert!(out.exists());
 }
+
 #[test]
 fn a_wrong_reply_language_or_master_language_or_refused_logon_writes_no_file() {
     let d = || ok(reply_xml("ZMSG", "EN", "DE", ""));
@@ -973,6 +1084,7 @@ fn a_wrong_reply_language_or_master_language_or_refused_logon_writes_no_file() {
     assert_failed(&exit, &out, &["DE", "refused"]);
     assert_eq!(rig.fake.log.adt.borrow().len(), 2);
 }
+
 #[test]
 fn an_unknown_message_class_writes_no_file() {
     for first in [
@@ -987,6 +1099,7 @@ fn an_unknown_message_class_writes_no_file() {
         assert_eq!(rig.fake.log.closes.get(), 1);
     }
 }
+
 #[test]
 fn the_source_options_are_refused_before_connect_for_msag() {
     let cases: [(&[&str], &str); 8] = [
@@ -1041,6 +1154,7 @@ fn the_source_options_are_refused_before_connect_for_msag() {
         assert!(rig.none_opened());
     }
 }
+
 #[test]
 fn deploy_msag_without_simulate_checks_the_options_and_the_file_before_connect() {
     let mut rig = make_rig("{}");
@@ -1072,6 +1186,7 @@ fn deploy_msag_without_simulate_checks_the_options_and_the_file_before_connect()
     assert_eq!(exit.stderr, "STOP: --include is only valid for CLAS");
     assert!(rig.none_opened());
 }
+
 #[test]
 fn deploy_msag_writes_the_class_and_sends_tr_from_the_command_line() {
     let live = class_with_package("Old");
@@ -1119,6 +1234,7 @@ fn deploy_msag_writes_the_class_and_sends_tr_from_the_command_line() {
     );
     assert!(has(&calls, "_action=LOCK"));
 }
+
 #[test]
 fn deploy_msag_passes_base_and_backend_to_the_write() {
     let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
@@ -1152,6 +1268,7 @@ fn deploy_msag_passes_base_and_backend_to_the_write() {
     assert!(!has(&calls, "_action=LOCK"));
     assert!(!has(&calls, "PUT"));
 }
+
 #[test]
 fn msag_simulate_and_deploy_accept_only_z_and_y_names() {
     let z_live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Same", "false"));
@@ -1227,6 +1344,7 @@ fn msag_simulate_and_deploy_accept_only_z_and_y_names() {
     assert_eq!(exit.stderr, refused);
     assert!(rig.none_opened());
 }
+
 #[test]
 fn deploy_msag_simulate_refuses_each_foreign_option_before_connect() {
     let cases: [(&[&str], &str); 6] = [
@@ -1259,6 +1377,7 @@ fn deploy_msag_simulate_refuses_each_foreign_option_before_connect() {
         assert!(rig.none_opened());
     }
 }
+
 #[test]
 fn deploy_msag_simulate_refuses_a_bad_name_or_file_before_connect() {
     let mut rig = make_rig("{}");
@@ -1290,6 +1409,7 @@ fn deploy_msag_simulate_refuses_a_bad_name_or_file_before_connect() {
         assert!(rig.none_opened());
     }
 }
+
 #[test]
 fn deploy_msag_simulate_upper_cases_the_name_and_passes_the_result_through() {
     let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "false"));
@@ -1357,6 +1477,7 @@ fn deploy_msag_simulate_upper_cases_the_name_and_passes_the_result_through() {
     assert!(rig.fake.log.adt.borrow().is_empty());
     assert_eq!(rig.fake.log.rfc.borrow().as_slice(), &["EN"]);
 }
+
 #[test]
 fn msag_is_refused_by_every_other_command_and_write_tool() {
     let cli_cases: [(&[&str], &str); 2] = [
@@ -1393,6 +1514,7 @@ fn msag_is_refused_by_every_other_command_and_write_tool() {
     }
     assert!(rig.none_opened());
 }
+
 #[test]
 fn abap_read_source_reads_msag_without_the_write_tools_with_the_cli_hash() {
     let first = reply_xml("ZMSG", "EN", "DE", &msg("001", "First"));
@@ -1656,6 +1778,7 @@ fn the_dokil_select_for_deletions_has_no_id_or_typ_filter() {
         "SELECT object, langu, dokstate, selfdef FROM dokil WHERE id = 'NA' AND typ = 'E' AND object IN ('ZMSG001', 'ZMSG002')"
     );
 }
+
 #[test]
 fn an_adt_http_reply_in_another_language_names_the_master_language() {
     let first = reply_xml("ZMSG", "EN", "PL", &msg("001", "One"));
@@ -2906,6 +3029,7 @@ fn msag_deploy_writes_one_put_under_the_lock_and_reads_it_back() {
         assert!(calls[unlock].uri.ends_with("lockHandle=h%2B1%2F%3D"));
     }
 }
+
 #[test]
 fn msag_deploy_sends_no_put_when_the_lock_session_is_stateless_or_the_reply_names_no_package() {
     let live = class_with_package("Old");
@@ -2937,6 +3061,7 @@ fn msag_deploy_sends_no_put_when_the_lock_session_is_stateless_or_the_reply_name
     assert!(logged(&rig).last().unwrap().uri.contains("_action=UNLOCK"));
     assert_eq!(rig.fake.log.closes.get(), 2);
 }
+
 #[test]
 fn msag_deploy_reports_rejected_when_the_read_back_equals_the_first_read() {
     let live = class_with_package("Old");
@@ -2977,6 +3102,7 @@ fn msag_deploy_reports_rejected_when_the_read_back_equals_the_first_read() {
         assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
     }
 }
+
 #[test]
 fn msag_deploy_reconciles_a_refused_or_lost_put_that_applied() {
     let live = class_with_package("Old");
@@ -3033,6 +3159,7 @@ fn msag_deploy_reconciles_a_refused_or_lost_put_that_applied() {
     );
     assert_eq!(calls.iter().filter(|call| call.method == "PUT").count(), 1);
 }
+
 #[test]
 fn msag_deploy_reports_partial_when_the_read_back_differs_or_fails() {
     let live = class_with_package("Old");
@@ -3099,6 +3226,7 @@ fn msag_deploy_reports_partial_when_the_read_back_differs_or_fails() {
     assert_eq!(rig.fake.log.closes.get(), 2);
     assert!(has(&logged(&rig), "_action=UNLOCK"));
 }
+
 #[test]
 fn msag_deploy_reports_a_put_that_was_not_sent() {
     let live = class_with_package("Old");
@@ -3125,6 +3253,7 @@ fn msag_deploy_reports_a_put_that_was_not_sent() {
     assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
     assert_eq!(rig.fake.log.closes.get(), 3);
 }
+
 #[test]
 fn msag_deploy_finishes_the_read_back_when_cancelled_after_the_put() {
     let live = class_with_package("Old");
@@ -3152,6 +3281,7 @@ fn msag_deploy_finishes_the_read_back_when_cancelled_after_the_put() {
     assert_eq!(rig.fake.log.closes.get(), 4);
     assert!(logged(&rig).last().unwrap().uri.contains("_action=UNLOCK"));
 }
+
 #[test]
 fn msag_deploy_over_stateless_http_goes_to_rfc_and_locks_there() {
     let live = class_with_package("Old");
@@ -3181,6 +3311,7 @@ fn msag_deploy_over_stateless_http_goes_to_rfc_and_locks_there() {
     assert!(calls[..2].iter().all(|c| c.method == "GET") && has(&calls[2..], "_action=LOCK"));
     assert_eq!(calls.iter().filter(|call| call.method == "PUT").count(), 1);
 }
+
 #[test]
 fn msag_deploy_sends_no_lock_after_a_finished_first_session() {
     let old = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
@@ -3228,6 +3359,7 @@ fn msag_deploy_sends_no_lock_after_a_finished_first_session() {
         assert!(!has(&logged(&rig), "_action=LOCK"));
     }
 }
+
 #[test]
 fn msag_deploy_over_stateless_http_stops_before_the_lock_when_pinned_or_without_rfc() {
     let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
@@ -3251,6 +3383,7 @@ fn msag_deploy_over_stateless_http_stops_before_the_lock_when_pinned_or_without_
         assert!(!has(&logged(&rig), "_action=LOCK"));
     }
 }
+
 #[test]
 fn abap_deploy_msag_over_a_session_turned_stateless_says_to_simulate_again() {
     let stop = "STOP: ADT HTTP keeps no stateful session; simulate again";
@@ -3299,6 +3432,7 @@ fn abap_deploy_msag_over_a_session_turned_stateless_says_to_simulate_again() {
     assert!(!has(&logged(&rig), "_action=LOCK"));
     assert!(!logged(&rig).iter().any(|call| call.method == "PUT"));
 }
+
 #[test]
 fn msag_deploy_unlocks_when_the_class_changed_under_the_lock() {
     let live = reply_xml("ZMSG", "DE", "DE", &flagged("001", "Old", "false"));
@@ -3334,6 +3468,7 @@ fn msag_deploy_unlocks_when_the_class_changed_under_the_lock() {
     assert_exit(&exit, 2, STOP_CHANGED);
     assert!(has(&logged(&rig), "_action=UNLOCK"));
 }
+
 #[test]
 fn msag_deploy_reports_a_lock_not_taken_or_not_released() {
     let live = class_with_package("Old");
@@ -3376,6 +3511,7 @@ fn msag_deploy_reports_a_lock_not_taken_or_not_released() {
     assert_eq!(calls.iter().filter(|call| call.method == "PUT").count(), 1);
     assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
 }
+
 #[test]
 fn msag_deploy_cancelled_before_the_lock_sends_no_lock() {
     let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
@@ -3441,6 +3577,7 @@ fn msag_deploy_checks_the_request_of_the_lock_or_tr_in_a_third_session() {
         assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
     }
 }
+
 #[test]
 fn msag_deploy_refuses_a_bad_request_choice_and_unlocks() {
     let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
@@ -3474,6 +3611,7 @@ fn msag_deploy_refuses_a_bad_request_choice_and_unlocks() {
         assert!(!exit.stdout.contains("transport request"));
     }
 }
+
 #[test]
 fn msag_deploy_refuses_an_invalid_tr_before_connect_and_an_invalid_lock_request() {
     let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
@@ -3501,6 +3639,7 @@ fn msag_deploy_refuses_an_invalid_tr_before_connect_and_an_invalid_lock_request(
     let calls = logged(&rig);
     assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
 }
+
 #[test]
 fn msag_deploy_unlocks_when_the_request_fails_its_check_or_its_session_does_not_open() {
     let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
@@ -3542,6 +3681,7 @@ fn msag_deploy_unlocks_when_the_request_fails_its_check_or_its_session_does_not_
     assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
     assert!(!exit.stdout.contains("transport request"));
 }
+
 #[test]
 fn msag_deploy_cancelled_under_the_lock_unlocks() {
     let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
@@ -3559,6 +3699,7 @@ fn msag_deploy_cancelled_under_the_lock_unlocks() {
     assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
     assert!(!exit.stdout.contains("transport request"));
 }
+
 #[test]
 fn msag_deploy_cancelled_while_the_lock_session_opens_sends_no_lock() {
     let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
@@ -3578,6 +3719,7 @@ fn msag_deploy_cancelled_while_the_lock_session_opens_sends_no_lock() {
     assert_eq!(rig.fake.log.closes.get(), 2);
     assert!(!has(&logged(&rig), "_action=LOCK"));
 }
+
 #[test]
 fn msag_deploy_sends_no_lock_when_the_lock_session_does_not_open() {
     let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
@@ -3599,6 +3741,7 @@ fn msag_deploy_sends_no_lock_when_the_lock_session_does_not_open() {
     assert_eq!(rig.fake.log.closes.get(), 1);
     assert!(!has(&logged(&rig), "_action=LOCK"));
 }
+
 #[test]
 fn msag_deploy_stops_on_an_unreadable_lock_reply() {
     let live = reply_xml("ZMSG", "EN", "EN", &flagged("001", "Old", "false"));
@@ -3903,6 +4046,7 @@ fn msag_deploy_stops_when_a_long_text_row_changes_under_the_lock() {
     assert!(calls.last().unwrap().uri.contains("_action=UNLOCK"));
     assert_eq!(rig.fake.log.rfc.borrow().len(), 2);
 }
+
 #[test]
 fn msag_deploy_accepts_a_request_that_records_the_class() {
     let live = class_with_package("Old");
@@ -3939,6 +4083,7 @@ fn msag_deploy_accepts_a_request_that_records_the_class() {
     );
     assert!(bodies.contains(&query), "{bodies:?}");
 }
+
 #[test]
 fn msag_deploy_accepts_limu_mess_for_every_added_changed_and_deleted_number() {
     let live = class_of(&[("001", "Old", "false"), ("002", "Gone", "false")]);
@@ -3975,6 +4120,7 @@ fn msag_deploy_accepts_limu_mess_for_every_added_changed_and_deleted_number() {
     assert_exit(&exit, 0, "");
     assert!(exit.stdout.ends_with(&want), "{}", exit.stdout);
 }
+
 #[test]
 fn msag_deploy_reports_partial_when_a_number_is_not_recorded() {
     let live = class_of(&[]);
@@ -4065,6 +4211,7 @@ fn msag_deploy_reports_partial_when_a_number_is_not_recorded() {
     assert_exit(&exit, 1, "");
     assert_eq!(exit.stdout, want);
 }
+
 #[test]
 fn msag_deploy_reports_the_request_not_checked() {
     let live = class_with_package("Old");
@@ -4137,6 +4284,7 @@ fn msag_deploy_reports_the_request_not_checked() {
     assert_eq!(exit.stdout, want);
     assert!(e071_bodies(&rig).is_empty());
 }
+
 #[test]
 fn msag_deploy_checks_neither_long_texts_nor_request_after_a_failed_session() {
     let live = class_with_package("Old");
@@ -4202,6 +4350,7 @@ fn msag_deploy_checks_neither_long_texts_nor_request_after_a_failed_session() {
             .any(|body| body.contains("STRKORR =") || body.contains("FROM E071"))
     );
 }
+
 #[test]
 fn msag_deploy_reads_no_request_when_the_read_back_differs() {
     let live = class_with_package("Old");
@@ -4406,20 +4555,24 @@ fn msag_deploy_reads_the_request_for_a_description_only_plan() {
 }
 
 struct NoWait;
+
 impl Clock for NoWait {
     fn wait(&mut self, _: Duration, _: &dyn Fn() -> bool) -> bool {
         panic!("a successful run does not wait");
     }
+
     fn elapsed(&self) -> Duration {
         Duration::ZERO
     }
 }
 
 struct ReadyClock;
+
 impl Clock for ReadyClock {
     fn wait(&mut self, _: Duration, _: &dyn Fn() -> bool) -> bool {
         true
     }
+
     fn elapsed(&self) -> Duration {
         Duration::ZERO
     }
@@ -5751,6 +5904,7 @@ fn msag_deploy_warns_when_the_rows_after_the_write_cannot_be_read() {
     );
     assert_eq!(message_class_put_and_unlock_calls(&rig), (0, 1));
 }
+
 macro_rules! create_call {
     ($rig:expr, $backend:expr, $name:expr, $description:expr, $package:expr, $tr:expr, $simulate:expr) => {{
         let c = connect(&$rig);
@@ -5766,24 +5920,30 @@ macro_rules! create_call {
         )
     }};
 }
+
 const CANCELED_AFTER: &str = "CANCELED: interrupted during the create POST; result follows";
+
 const CANCELED_BEFORE: &str = "CANCELED: interrupted before the create POST: nothing was written";
+
 fn message_class_posts(rig: &Rig) -> Vec<Request> {
     logged(rig)
         .into_iter()
         .filter(|call| call.method == "POST" && call.uri.starts_with("/sap/bc/adt/messageclass"))
         .collect()
 }
+
 fn created(package: &str) -> Reply {
     ok(reply_with_package(&format!(
         r#"<adtcore:packageRef adtcore:name="{package}"/>"#
     )))
 }
+
 fn class_reply(description: &str, master_language: &str, package: &str) -> Reply {
     ok(format!(
         r#"<mc:messageClass xmlns:mc="http://www.sap.com/adt/MessageClass" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="ZMSG" adtcore:description="{description}" adtcore:language="EN" adtcore:masterLanguage="{master_language}"><adtcore:packageRef adtcore:name="{package}"/></mc:messageClass>"#
     ))
 }
+
 fn absent_rig() -> Rig {
     let mut rig = make_rig("{}");
     rig.adt_replies_stateful(
@@ -5792,6 +5952,7 @@ fn absent_rig() -> Rig {
     );
     rig
 }
+
 #[test]
 fn msag_create_posts_once_and_reads_back_in_a_new_session() {
     let mut rig = absent_rig();
@@ -5821,6 +5982,7 @@ fn msag_create_posts_once_and_reads_back_in_a_new_session() {
     );
     assert_eq!(message_class_posts(&rig).len(), 1);
 }
+
 #[test]
 fn msag_create_refuses_bad_input_before_any_session() {
     let cases = [
@@ -5851,6 +6013,7 @@ fn msag_create_refuses_bad_input_before_any_session() {
         assert!(rig.none_opened(), "{name}");
     }
 }
+
 #[test]
 fn msag_create_refuses_an_existing_class() {
     let mut rig = make_rig("{}");
@@ -5864,6 +6027,7 @@ fn msag_create_refuses_an_existing_class() {
     assert!(exit.stdout.starts_with("backend: adt\n"));
     assert!(message_class_posts(&rig).is_empty());
 }
+
 #[test]
 fn msag_create_checks_the_request_and_sends_it() {
     let mut rig = make_rig("{}");
@@ -5902,6 +6066,7 @@ fn msag_create_checks_the_request_and_sends_it() {
     );
     assert!(message_class_posts(&rig).is_empty());
 }
+
 fn request_create_rig(back: Vec<Reply>) -> Rig {
     let mut rig = make_rig("{}");
     rig.adt_replies_stateful(
@@ -5915,6 +6080,7 @@ fn request_create_rig(back: Vec<Reply>) -> Rig {
     rig.adt_replies(back);
     rig
 }
+
 fn settled_request_rig(back: Vec<Reply>) -> Rig {
     let mut rig = make_rig("{}");
     rig.adt_replies_stateful(
@@ -5928,6 +6094,7 @@ fn settled_request_rig(back: Vec<Reply>) -> Rig {
     rig.adt_replies(back);
     rig
 }
+
 #[test]
 fn msag_create_records_only_r3tr_msag_in_the_request() {
     let mut proof = vec![created("ZPKG")];
@@ -5978,6 +6145,7 @@ fn msag_create_records_only_r3tr_msag_in_the_request() {
     assert_eq!(message_class_posts(&rig).len(), 1);
     assert_eq!(rig.fake.log.closes.get(), 2);
 }
+
 #[test]
 fn msag_create_adds_the_request_check_to_a_settled_create() {
     let mut back = vec![created("ZPKG")];
@@ -6043,6 +6211,7 @@ fn msag_create_adds_the_request_check_to_a_settled_create() {
     assert!(!exit.stdout.contains("not recorded in the request"));
     assert_eq!(message_class_posts(&rig).len(), 1);
 }
+
 #[test]
 fn msag_create_simulate_sends_no_post() {
     let mut rig = make_rig("{}");
@@ -6072,6 +6241,7 @@ fn msag_create_simulate_sends_no_post() {
             .contains("WILL CREATE MSAG ZMSG in package ZPKG (request DEVK900001)")
     );
 }
+
 #[test]
 fn abap_create_msag_creates_the_class_with_the_token_of_the_simulate() {
     let mut rig = make_rig(r#"{"mcp_write":"token"}"#);
@@ -6097,6 +6267,7 @@ fn abap_create_msag_creates_the_class_with_the_token_of_the_simulate() {
     );
     assert_eq!(message_class_posts(&rig).len(), 1);
 }
+
 #[test]
 fn abap_create_msag_reports_a_create_that_is_not_active() {
     // A different package read back is PARTIAL.
@@ -6134,6 +6305,7 @@ fn abap_create_msag_reports_a_create_that_is_not_active() {
     assert!(result.structured.get("plan_token").is_none());
     assert!(message_class_posts(&rig).is_empty());
 }
+
 #[test]
 fn abap_create_msag_refuses_a_token_for_other_arguments_before_connect() {
     let arguments = json!({
@@ -6164,6 +6336,7 @@ fn abap_create_msag_refuses_a_token_for_other_arguments_before_connect() {
         assert!(message_class_posts(&rig).is_empty(), "{key}");
     }
 }
+
 #[test]
 fn abap_create_msag_under_confirm_refuses_a_client_that_cannot_ask() {
     let mut rig = make_rig(r#"{"mcp_write":"confirm"}"#);
@@ -6182,6 +6355,7 @@ fn abap_create_msag_under_confirm_refuses_a_client_that_cannot_ask() {
     assert_eq!(rig.fake.log.adt.borrow().len(), 1);
     assert!(message_class_posts(&rig).is_empty());
 }
+
 #[test]
 fn abap_create_msag_refuses_bad_arguments_before_any_connection() {
     let cases = [
@@ -6212,6 +6386,7 @@ fn abap_create_msag_refuses_bad_arguments_before_any_connection() {
         assert!(rig.none_opened(), "{arguments}");
     }
 }
+
 #[test]
 fn abap_create_msag_refuses_a_description_that_holds_a_secret() {
     let secret = "q\"uote";
@@ -6235,6 +6410,7 @@ fn abap_create_msag_refuses_a_description_that_holds_a_secret() {
     assert_eq!(executed.text, SECRET_REJECTED);
     assert!(rig.none_opened());
 }
+
 #[test]
 fn abap_create_msag_leaves_a_secret_read_back_out_of_the_difference() {
     let secret = "q\"uote";
@@ -6272,6 +6448,7 @@ fn abap_create_msag_leaves_a_secret_read_back_out_of_the_difference() {
         }
     }
 }
+
 #[test]
 fn msag_create_command_creates_the_class() {
     let mut rig = absent_rig();
@@ -6295,6 +6472,7 @@ fn msag_create_command_creates_the_class() {
     );
     assert_eq!(message_class_posts(&rig).len(), 1);
 }
+
 #[test]
 fn msag_create_command_passes_request_and_backend_to_the_simulate() {
     let mut rig = make_rig("{}");
@@ -6346,6 +6524,7 @@ fn msag_create_command_passes_request_and_backend_to_the_simulate() {
     assert!(exit.stdout.starts_with("backend: rfc\n"), "{}", exit.stdout);
     assert!(message_class_posts(&rig).is_empty());
 }
+
 #[test]
 fn msag_create_command_refuses_before_any_connection() {
     let mut rig = make_rig("{}");
@@ -6387,6 +6566,7 @@ fn msag_create_command_refuses_before_any_connection() {
     assert_eq!(exit.stderr, "STOP: FILE does not apply to MSAG");
     assert!(rig.none_opened());
 }
+
 #[test]
 fn msag_create_read_back_decides_the_result() {
     let mut rig = absent_rig();
@@ -6434,6 +6614,7 @@ fn msag_create_read_back_decides_the_result() {
         exit.stdout
     );
 }
+
 #[test]
 fn msag_create_settles_an_uncertain_post_by_one_read() {
     // A lost reply, then the class is found with another package.
@@ -6503,6 +6684,7 @@ fn msag_create_settles_an_uncertain_post_by_one_read() {
     assert_eq!(rig.fake.log.closes.get(), 1);
     assert!(rig.fake.log.rfc.borrow().is_empty());
 }
+
 #[test]
 fn msag_create_reports_a_failed_read_back_as_partial() {
     let mut rig = absent_rig();
@@ -6523,6 +6705,7 @@ fn msag_create_reports_a_failed_read_back_as_partial() {
     assert_eq!(rig.fake.log.adt.borrow().len(), 2);
     assert_eq!(rig.fake.log.closes.get(), 2);
 }
+
 #[test]
 fn msag_create_never_repeats_or_confirms_a_failed_post() {
     // A 4xx other than 401 is rejected with the SAP message.
@@ -6601,6 +6784,7 @@ fn msag_create_never_repeats_or_confirms_a_failed_post() {
     // The fake logs a request before it answers, so the log holds the refused ADT attempt.
     assert_eq!(message_class_posts(&rig).len(), 2);
 }
+
 #[test]
 fn msag_create_holds_ctrl_c_over_the_write() {
     let mut rig = absent_rig();
@@ -6643,6 +6827,7 @@ fn msag_create_holds_ctrl_c_over_the_write() {
     assert_eq!(message_class_posts(&rig).len(), 1);
     assert_eq!(rig.fake.log.closes.get(), 2);
 }
+
 fn stateless_http_adt(rig: &mut Rig) {
     let inner = Session {
         replies: [404, 200, 200].map(|s| Ok(Response::empty(s))).into(),
@@ -6656,6 +6841,7 @@ fn stateless_http_adt(rig: &mut Rig) {
         .adt
         .push_back(Ok(Box::new(HttpTransport::wrapping(inner))));
 }
+
 #[test]
 fn msag_create_settles_stateless_http_before_the_post() {
     let mut rig = make_rig("{}");
@@ -6702,6 +6888,7 @@ fn msag_create_settles_stateless_http_before_the_post() {
     assert!(rig.fake.log.rfc.borrow().is_empty());
     assert!(message_class_posts(&rig).is_empty());
 }
+
 #[test]
 fn msag_create_unreachable_adt_read_falls_back_to_rfc() {
     let mut rig = make_rig("{}");
@@ -7192,6 +7379,7 @@ fn stateless_adt_reads(rig: &mut Rig, live: &str, usage: bool) {
 fn find_call(calls: &[Request], test: impl Fn(&Request) -> bool) -> usize {
     calls.iter().position(test).unwrap()
 }
+
 fn msag_delete_plan(rig: &mut Rig, live: &str) -> abapreach::operation::delete::Plan {
     msag_delete_reads(rig, live, true);
     let report = msag_delete_simulate(rig, "ZMSG", Some(TR));

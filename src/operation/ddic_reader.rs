@@ -162,8 +162,7 @@ pub struct DdicSource {
     pub hash: String,
 }
 
-/// The outcome of a DDIC read from an RFC probe: the read source, a refused logon, or the reason
-/// the read is unavailable.
+/// The outcome of a DDIC read from an RFC probe.
 #[derive(Debug)]
 pub enum RfcRead {
     Read(DdicSource),

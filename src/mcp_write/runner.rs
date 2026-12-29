@@ -1,11 +1,13 @@
 //! The MCP tools for the DDIC types (`DTEL`, `DOMA`, `TABL`, `TTYP`), `TRAN` (M6 Task 26) and the
 //! text pool (`TEXT`).
 //!
-//! These types run through a temporary class in `$TMP` (see `operation/runner.rs`), so every
-//! operation, `read` and the simulations included, is more than a read: it takes the single
-//! in-flight slot, and it is refused when the connection forbids MCP writes or has `write: off`.
-//! The tools call the same operations as the command line; this module only adapts arguments and
-//! results and binds the plan token.
+//! A DDIC or `TEXT` read goes over the RFC reader first when that applies, and a `TRAN` read
+//! through the data preview; only the fallback needs a temporary class in `$TMP` and is then
+//! refused when the connection forbids MCP writes or has `write: off`. The other operations run
+//! through a temporary class in `$TMP` (see `operation/runner.rs`), so they are more than a read
+//! and are refused when the connection forbids MCP writes or has `write: off`. Every operation
+//! takes the single in-flight slot. The tools call the same operations as the command line; this
+//! module only adapts arguments and results and binds the plan token.
 
 use super::{
     DdicPreview, Deadline, McpTools, Operation, Settled, Ticket, WithCancel, WriteGate, ask, bind,

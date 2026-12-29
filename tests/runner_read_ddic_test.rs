@@ -1092,7 +1092,7 @@ fn a_read_sends_at_most_the_preview_budget() {
     assert_eq!(done.sap.borrow().previews, 7);
 }
 
-// ---- reads over RFC --------------------------------------------------------------------------------
+// Reads over RFC.
 
 #[test]
 fn a_tabl_and_a_doma_read_over_rfc_write_the_file_without_a_class() {

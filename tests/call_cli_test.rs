@@ -46,18 +46,30 @@ const CONFIG: &str = concat!(
     r#"{"systemId":"DIRECT","host":"example.com","port":443,"clients":["100"],"#,
     r#""rfc":{"ashost":"example.com","sysnr":"00"},"policies":{"run":"direct"}}]}"#,
 );
+
 const DESCRIPTION: &str =
     "IMPORTING IV_TEXT CHAR 5 characters required\nEXPORTING EV_COUNT INT4 4 bytes";
+
 const SOURCE: &str = "FUNCTION ztest.\n* comment\nENDFUNCTION.\n";
+
 const SOURCE_HASH: &str = "3fd6afa557a3bfaf4bbc55e835e15678e263d8a31a6ef6aac2d95d0b2e5db45c";
+
 const ARGUMENTS: &str = r#"{"IMPORTING":{"IV_TEXT":"HELLO"}}"#;
+
 const ARGUMENTS_SHA: &str = "2c9eaec1a91727e6b7302a2c29955e7af0170ef9db75beed1439129cbf9972f9";
+
 const SECRET_REJECTED: &str = "REJECTED: payload contains a configured secret";
+
 const INTERRUPTED: &str = "I: interrupted; the call had finished before the reply was read";
+
 const CLOSE_NOTE: &str = "W: session close failed: protocol error: gone";
+
 const CLOSE_FIRST: &str = "W: session close failed: protocol error: first";
+
 const CLOSE_SECOND: &str = "W: session close failed: protocol error: second";
+
 const DONE: &str = "W: the job, its spool request and the XMI log entry stay in SAP";
+
 const SEARCH: &str = concat!(
     r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core">"#,
     r#"<adtcore:objectReference adtcore:type="FUGR/FF" adtcore:name="ZTEST" "#,
@@ -3049,6 +3061,7 @@ fn only_prompt(confirmer: &FakeConfirmer) -> String {
     assert_eq!(prompts.len(), 1);
     prompts.into_iter().next().unwrap()
 }
+
 fn assert_declined(exit: &Exit) {
     assert_eq!(exit.code, 1, "{}", exit.stderr);
     assert_eq!(exit.stdout, "");
@@ -3057,6 +3070,7 @@ fn assert_declined(exit: &Exit) {
         "REJECTED: call declined at the prompt; nothing was sent"
     );
 }
+
 fn write_off_argument_call(
     name: &str,
     args: &str,
@@ -3081,6 +3095,7 @@ fn write_off_argument_call(
     let exit = run_args_with_confirmer(&command, &mut fake, confirmer);
     (exit, fake, api)
 }
+
 #[test]
 fn write_off_without_a_terminal_stops_before_any_request() {
     let directory = tempfile::tempdir().unwrap();
@@ -3112,6 +3127,7 @@ fn write_off_without_a_terminal_stops_before_any_request() {
     assert_eq!(fake.counts, [0, 0, 0, 0]);
     assert!(confirmer.prompts().is_empty());
 }
+
 #[test]
 fn write_off_asks_with_run_plan_and_direct_and_write_on_does_not() {
     let confirmer = FakeConfirmer::new(true, false);
@@ -3168,6 +3184,7 @@ fn write_off_asks_with_run_plan_and_direct_and_write_on_does_not() {
     assert_eq!(exit.code, 0, "{}", exit.stderr);
     assert!(no_terminal.prompts().is_empty());
 }
+
 #[test]
 fn the_prompt_shows_the_system_the_user_the_module_and_every_argument() {
     let long = "A".repeat(240);
@@ -3195,6 +3212,7 @@ fn the_prompt_shows_the_system_the_user_the_module_and_every_argument() {
         )
     );
 }
+
 #[test]
 fn the_prompt_holds_no_secret_and_shows_hidden_characters_as_escapes() {
     let args = "{\r\n  \"IMPORTING\": {\r\n    \"IV_TEXT\": \
@@ -3222,6 +3240,7 @@ fn the_prompt_holds_no_secret_and_shows_hidden_characters_as_escapes() {
         assert!(!prompt.contains(hidden), "{hidden:?}: {prompt}");
     }
 }
+
 #[test]
 fn a_no_calls_nothing() {
     let confirmer = FakeConfirmer::new(true, false);
@@ -3232,6 +3251,7 @@ fn a_no_calls_nothing() {
     let state = api.0.borrow();
     assert_eq!(state.calls, 0);
 }
+
 #[test]
 fn a_yes_reads_the_facts_again_and_calls_once() {
     let directory = tempfile::tempdir().unwrap();
@@ -3276,6 +3296,7 @@ fn a_yes_reads_the_facts_again_and_calls_once() {
         }]
     );
 }
+
 #[test]
 fn a_change_after_the_yes_stops_without_a_call() {
     let mut changed = simulate_replies();

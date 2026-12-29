@@ -257,7 +257,10 @@ impl MsagWritten<'_> {
     }
 }
 
-/// Reads how the runner cycle ended into what was written and the `W:` notes of the run.
+/// Turns how the runner cycle ended into the outcome and the `W:` notes. A lost reply or a failed
+/// POST leaves the run unfinished with every asked number not done, because it may have run; a run
+/// that never started or was refused before writing has nothing written, with the line and code of
+/// its end.
 pub fn msag_result(asked: &[String], end: &RunnerEnd, nonce: &Nonce) -> (Outcome, Vec<String>) {
     match end {
         RunnerEnd::Posted(response) => {

@@ -52,7 +52,7 @@ pub struct Listing {
 
 /// Lists the objects of `package` through `TDEVC`, the `TADIR` rows in sorted pages and the
 /// `TFDIR` modules of its function groups. It opens nothing; the later command wraps the transport
-/// in a renewing session (`RenewingSession`, ticket 2d1b). Any failed or cut read gives `Err` and
+/// in a renewing session (`RenewingSession`). Any failed or cut read gives `Err` and
 /// no listing.
 pub fn list(
     transport: &mut dyn SadtTransport,

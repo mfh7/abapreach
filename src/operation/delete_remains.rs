@@ -201,7 +201,7 @@ impl<'a> RemainsDelete<'a> {
         }
         GateRow::NotFound
     }
-    /// The PROG gate: four previews, always all four, then the decision table of D-927 and D-1146.
+    /// The PROG gate: four previews, always all four, then the decision table.
     fn gate_program(&mut self, name: &str) -> GateRow {
         let directory = directory_entry(&mut *self.transport, "PROG", name);
         let states = program_source_states(&mut *self.transport, name);

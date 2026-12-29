@@ -22,7 +22,7 @@ fn numbers(plan: &Plan) -> BTreeSet<String> {
 }
 
 /// The most SELECT statements one SAP session takes of the message class simulate: the 13th has
-/// no temporary subroutine pool left (D-1103, D-1104).
+/// no temporary subroutine pool left.
 pub const SESSION_STATEMENTS: usize = 12;
 
 /// The SELECT statements `lookup` sends for this plan: one `T100` and one `DOKIL` statement per

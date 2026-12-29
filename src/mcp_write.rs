@@ -1046,8 +1046,8 @@ impl<'a, G: WriteGate> McpTools<'a, G> {
     ) -> Result<ToolResult, String> {
         let mut deadline = Deadline::start(self.limits.call);
         let type_text = required(arguments, "type")?;
-        // `TR` is CLI-only until D-2 lands the MCP half; `CreateKind::Tr` is part of the shared
-        // enum, so this refusal keeps the MCP create from recognizing it through the back door.
+        // `TR` is CLI-only; `CreateKind::Tr` is part of the shared enum, so this refusal keeps
+        // the MCP create from recognizing it through the back door.
         // It runs before the connection and policy checks so that they do not mask it.
         if type_text == "TR" {
             return Err("create TR is CLI-only; the MCP tool does not take it yet".to_owned());

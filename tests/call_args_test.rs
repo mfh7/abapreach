@@ -1,11 +1,13 @@
 //! `operation::call_args` on hand-built descriptions and argument bytes: the typed call it builds
 //! and every refusal. No transport, no disk.
+
 use AbapType::{Char, Int4, Other as OtherType, Packed, Raw, Structure, Table, XString};
 use Direction::{Changing, Export, Import, Tables};
 use abapreach::operation::call_args::typed_call;
 use abapreach::transport::rfc::{
     AbapType, Direction, FieldType, MAX_CALL_ROWS, TypedFunction, TypedParameter, TypedValue,
 };
+
 fn f(name: &str, abap_type: AbapType, length: u32) -> FieldType {
     FieldType {
         name: name.to_owned(),
@@ -14,6 +16,7 @@ fn f(name: &str, abap_type: AbapType, length: u32) -> FieldType {
         decimals: 0,
     }
 }
+
 fn p(
     name: &str,
     direction: Direction,
@@ -31,26 +34,31 @@ fn p(
         fields,
     }
 }
+
 fn req(parameter: TypedParameter) -> TypedParameter {
     TypedParameter {
         optional: false,
         ..parameter
     }
 }
+
 fn func(parameters: Vec<TypedParameter>) -> TypedFunction {
     TypedFunction {
         name: "YTEST".to_owned(),
         parameters,
     }
 }
+
 fn text(value: &str) -> TypedValue {
     TypedValue::Text(value.to_owned())
 }
+
 fn refuse(desc: &TypedFunction, arguments: &[u8], needle: &str) -> String {
     let error = typed_call(desc, arguments).unwrap_err();
     assert!(error.contains(needle), "{needle}: {error}");
     error
 }
+
 #[test]
 fn a_filled_file_becomes_a_typed_call() {
     let mut desc = func(vec![
@@ -100,6 +108,7 @@ fn a_filled_file_becomes_a_typed_call() {
     assert_eq!(call.function, "YTEST");
     assert!(call.inputs.is_empty() && call.outputs.is_empty());
 }
+
 #[test]
 fn a_key_other_than_the_three_sections_is_refused() {
     let desc = func(vec![p("IV_TEXT", Import, Char, 4, vec![])]);
@@ -108,6 +117,7 @@ fn a_key_other_than_the_three_sections_is_refused() {
         refuse(&desc, arguments.as_bytes(), key);
     }
 }
+
 #[test]
 fn a_repeated_key_is_refused() {
     let desc = func(vec![
@@ -126,6 +136,7 @@ fn a_repeated_key_is_refused() {
         "NAME",
     );
 }
+
 #[test]
 fn an_unknown_or_misplaced_name_is_refused() {
     let desc = func(vec![
@@ -137,6 +148,7 @@ fn an_unknown_or_misplaced_name_is_refused() {
     refuse(&desc, br#"{"CHANGING":{"IV_TEXT":"x"}}"#, "IV_TEXT");
     refuse(&desc, br#"{"IMPORTING":{"EV_OUT":"x"}}"#, "EV_OUT");
 }
+
 #[test]
 fn a_missing_required_input_is_refused() {
     let desc = func(vec![
@@ -151,6 +163,7 @@ fn a_missing_required_input_is_refused() {
     let no_table = br#"{"IMPORTING":{"IV_TEXT":"t"},"CHANGING":{"CV_CHANGE":"c"}}"#;
     refuse(&desc, no_table, "IT_ITEMS");
 }
+
 #[test]
 fn a_missing_table_parameter_says_how_to_give_an_empty_one() {
     let desc = func(vec![
@@ -167,6 +180,7 @@ fn a_missing_table_parameter_says_how_to_give_an_empty_one() {
     let error = refuse(&desc, no_text, "IV_TEXT");
     assert!(error.contains("parameter IV_TEXT is required"), "{error}");
 }
+
 #[test]
 fn a_value_of_the_wrong_shape_is_refused() {
     let desc = func(vec![
@@ -183,6 +197,7 @@ fn a_value_of_the_wrong_shape_is_refused() {
     );
     refuse(&desc, br#"{"IMPORTING":{"IT_ITEMS":"scalar"}}"#, "IT_ITEMS");
 }
+
 #[test]
 fn a_number_with_a_fraction_or_exponent_is_refused_with_the_text_hint() {
     let desc = func(vec![p("IV_NUM", Import, Packed, 8, vec![])]);
@@ -192,6 +207,7 @@ fn a_number_with_a_fraction_or_exponent_is_refused_with_the_text_hint() {
         assert!(error.contains("text"), "{value}: {error}");
     }
 }
+
 #[test]
 fn raw_and_xstring_take_hex_text() {
     let desc = func(vec![
@@ -215,6 +231,7 @@ fn raw_and_xstring_take_hex_text() {
     let number = refuse(&desc, br#"{"IMPORTING":{"IV_RAW":10}}"#, "IV_RAW");
     assert!(number.contains("hex"), "{number}");
 }
+
 #[test]
 fn a_nested_or_unknown_type_is_refused_even_as_an_output() {
     let unknown = func(vec![p("CV_ODD", Changing, OtherType(99), 4, vec![])]);
@@ -240,6 +257,7 @@ fn a_nested_or_unknown_type_is_refused_even_as_an_output() {
     )]);
     assert!(typed_call(&optional, b"{}").unwrap().inputs.is_empty());
 }
+
 #[test]
 fn a_value_over_its_limit_is_refused() {
     let desc = func(vec![
@@ -259,6 +277,7 @@ fn a_value_over_its_limit_is_refused() {
         assert!(error.contains("limit"), "{refused}: {error}");
     }
 }
+
 #[test]
 fn a_table_over_max_call_rows_is_refused() {
     let desc = func(vec![p(
@@ -279,6 +298,7 @@ fn a_table_over_max_call_rows_is_refused() {
     let error = refuse(&desc, arguments.as_bytes(), "IT_ROWS");
     assert!(error.contains("100000"), "{error}");
 }
+
 #[test]
 fn no_error_prints_a_value() {
     let desc = func(vec![

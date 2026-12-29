@@ -167,7 +167,7 @@ pub enum ClassState {
     Unchanged,
     /// Equal to the file, with no other difference.
     EqualsFile,
-    /// Anything else, including a flag, long text or request difference.
+    /// Anything else, including a flag or long text difference.
     Differs,
 }
 

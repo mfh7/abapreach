@@ -609,7 +609,7 @@ fn walk(
     Ok(())
 }
 
-/// The reason of an object the server does not have: unchecked, nothing is written (D-507 F1).
+/// The reason of an object the server does not have: unchecked, nothing is written.
 const MISSING: &str = "object does not exist";
 
 /// The largest reply body that is parsed and the most messages printed for one file. The reply
@@ -871,7 +871,7 @@ pub fn run(transport: &mut dyn SadtTransport, plan: &Plan) -> Result<Outcome, Qu
     Ok(finish(plan, checked))
 }
 
-/// Whether the source declares a program (`REPORT` or `PROGRAM`), which keeps today's program
+/// Whether the source declares a program (`REPORT` or `PROGRAM`), which keeps the program check
 /// path, rather than an include the server must locate.
 fn is_program_source(object: &CheckObject) -> bool {
     object
@@ -985,7 +985,7 @@ fn results(
         .iter()
         .find(|(status, _)| status == "notProcessed")
     {
-        // A missing class answers "Resource CLASS <name> does not exist." (probe T-172).
+        // A missing class answers "Resource CLASS <name> does not exist.".
         return if text.contains("does not exist") {
             unchecked(object, MISSING)
         } else {

@@ -45,7 +45,8 @@ pub fn function_name(name: &str) -> Result<String, String> {
 }
 
 /// Steps 1 and 2 of every `call` action: refuse a productive client and read `TFDIR-FMODE`.
-/// Tickets 3b to 3d call this again on the same session.
+/// The `describe` path and every active source check run this check, each on the transport it was
+/// given.
 pub fn check_remote_function(
     transport: &mut dyn SadtTransport,
     client: &str,
@@ -605,6 +606,7 @@ where
     )
 }
 
+/// Holds the interrupt guard while `send` runs.
 fn hold_run_guard(
     cancel: &CancelFlag,
     send: &mut dyn FnMut() -> Result<TypedResult, TransportError>,
@@ -613,6 +615,8 @@ fn hold_run_guard(
 
     send()
 }
+
+/// Appends `extra` to `note`, on a new line when `note` already has text.
 pub(crate) fn merge_note(note: &mut Option<String>, extra: Option<String>) {
     let Some(extra) = extra else { return };
     if let Some(existing) = note {
@@ -622,6 +626,8 @@ pub(crate) fn merge_note(note: &mut Option<String>, extra: Option<String>) {
         *note = Some(extra);
     }
 }
+
+/// Loads the plan file when one is given and refuses it when its arguments do not match.
 fn load_plan_for_call(
     plan: Option<&Path>,
     expected: &CallPlan,
@@ -633,6 +639,8 @@ fn load_plan_for_call(
     }
     Ok(Some(plan))
 }
+
+/// Reads the active source hash over RFC, with the session note of the close.
 fn read_facts(
     connection: &Connection,
     name: &str,
@@ -649,6 +657,8 @@ fn read_facts(
         Err(reason) => Err(with_note(stop_exit(reason), note)),
     }
 }
+
+/// Describes the function module and checks the arguments against that description.
 fn describe_and_type(
     connection: &Connection,
     name: &str,
@@ -675,6 +685,8 @@ fn describe_and_type(
     Ok((api, function, typed))
 }
 
+/// The confirmation prompt for a call: connection, module, hash and arguments with secrets
+/// scrubbed.
 fn prompt_text(
     connection: &Connection,
     name: &str,
@@ -709,6 +721,8 @@ fn prompt_text(
     lines.push(line("Call? [y/N] "));
     scrub(lines.join("\n"), &secrets)
 }
+
+/// Escapes dropped characters and Unicode line separators for the terminal prompt.
 pub(crate) fn escape_prompt(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
@@ -720,6 +734,7 @@ pub(crate) fn escape_prompt(text: &str) -> String {
     }
     escaped
 }
+
 pub(crate) fn finish_call(mut exit: Exit, interrupted: bool, note: Option<String>) -> Exit {
     if interrupted {
         if exit.code == 0 {

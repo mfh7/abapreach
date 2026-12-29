@@ -1,4 +1,4 @@
-//! Creating a transport request (`create TR`, issue #23, design note D v3).
+//! Creating a transport request (`create TR`).
 //!
 //! One POST, sent once by this function; only the HTTP transport's CSRF refresh sends it again,
 //! and only after a send that created nothing. The reply may be empty (measured on 7.58), so the

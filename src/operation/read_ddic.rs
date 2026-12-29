@@ -107,9 +107,9 @@ pub fn read(
 
 /// Where a CLI read goes when the RFC reader is unavailable.
 pub(crate) enum Fallback<'a> {
-    /// No guard: today's read through the temporary class.
+    /// No guard: the class read through the temporary class.
     Class,
-    /// `--no-write`: the NOTE, then today's STOP, exit 2.
+    /// `--no-write`: the NOTE, then the STOP of `--no-write`, exit 2.
     NoWrite,
     /// A `write: off` connection: the NOTE, then the policy STOP, exit 2.
     WriteOff(&'a str),
@@ -126,7 +126,7 @@ pub(crate) fn mcp_write_refusal_text(kind: Kind, connection: &str) -> String {
 /// The CLI and MCP entry of a DDIC `read`: a `DTEL`, `DOMA`, `TABL`, `TTYP` or `TEXT` read on a
 /// connection with `rfc`, when `--backend` is not `ADT` (MCP has no backend pin), tries the RFC
 /// reader first. A guard does not stop it before the reader; when the reader answers, the read is
-/// done without a class. Every other read is today's class read.
+/// done without a class. Every other read is the class read.
 pub(crate) fn read_cli(
     connection: &Connection,
     explicit: Option<BackendKind>,
@@ -353,8 +353,8 @@ fn write_rfc_read(
     }
 }
 
-/// Today's TADIR package preview on the backend the command picks. A failed open or preview is the
-/// reason of today's warning, never a failed read.
+/// The TADIR package preview on the backend the command picks. A failed open or preview is the
+/// reason of the warning, never a failed read.
 fn rfc_package(
     connection: &Connection,
     explicit: Option<BackendKind>,

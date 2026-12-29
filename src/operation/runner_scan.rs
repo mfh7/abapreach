@@ -40,8 +40,8 @@ pub const ALLOWED_FUNCTIONS: &[&str] = &[
 /// definition (the plan hash of `TRAN`), `CL_ABAP_TYPEDESCR` and `CL_ABAP_STRUCTDESCR` list the
 /// components of a DDIC structure so that a failed proof names the first difference, and
 /// `CX_ROOT` catches an unexpected exception; those are proven live in Task 12A.
-/// `CL_ADT_MESSAGE_CLASS_API` and `IF_ADT_MC_RES_CONTROLLER` are not proven live: the probe of
-/// D-1069 used them on release 758, and 740 and 750 stay unproven.
+/// `CL_ADT_MESSAGE_CLASS_API` and `IF_ADT_MC_RES_CONTROLLER` are not proven live: the probe used
+/// them on release 758, and 740 and 750 stay unproven.
 pub const ALLOWED_CLASSES: &[&str] = &[
     "CL_ABAP_CONV_IN_CE",
     "CL_ABAP_CONV_OUT_CE",
