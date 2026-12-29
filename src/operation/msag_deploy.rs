@@ -685,6 +685,7 @@ pub(crate) enum Recording {
 pub(crate) enum RecordingTarget<'a> {
     Plan(&'a Plan),
     Class,
+    Numbers(&'a BTreeSet<String>),
 }
 const PARTIAL_HEADER: &str = "PARTIAL: the message class still differs from the file after the PUT as listed below (flag and long text lines: before -> after); check with read before retrying";
 const PARTIAL_RUNNER_HEADER: &str = "PARTIAL: the message class still differs from the file after the runner as listed below (flag and long text lines: before -> after); check with read before retrying";
@@ -1051,6 +1052,7 @@ pub(crate) fn check_recording(
     let (numbers, description, class_only) = match target {
         RecordingTarget::Plan(plan) => (plan_numbers(plan), plan.description.is_some(), false),
         RecordingTarget::Class => (BTreeSet::new(), false, true),
+        RecordingTarget::Numbers(numbers) => (numbers.clone(), false, false),
     };
     let expected: BTreeMap<String, String> = numbers
         .iter()
@@ -1094,7 +1096,10 @@ pub(crate) fn check_recording(
         ));
     }
     let missing_description = description && !description_found;
-    if found.len() == numbers.len() && !missing_description {
+    if (!numbers.is_empty() || description_found)
+        && found.len() == numbers.len()
+        && !missing_description
+    {
         return Recording::Recorded;
     }
     let mut missing: Vec<String> = numbers

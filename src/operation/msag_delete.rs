@@ -51,8 +51,15 @@ pub struct MsagDelete<'a> {
     planned: Option<PlannedFacts>,
     token_backend: Option<BackendKind>,
     refused_stateless: bool,
-    reconcile_facts: Option<(BackendKind, String, Option<String>)>,
+    reconcile_facts: Option<ReconcileFacts>,
     skip_where_used: bool,
+}
+
+struct ReconcileFacts {
+    backend: BackendKind,
+    master: String,
+    request: Option<String>,
+    numbers: BTreeSet<String>,
 }
 
 struct PlannedFacts {
@@ -144,6 +151,7 @@ impl<'a> MsagDelete<'a> {
         name: &str,
         backend: BackendKind,
         master: &str,
+        numbers: &BTreeSet<String>,
     ) -> DeleteReply {
         let mut session =
             match open_language_session(backend, master, self.connection, self.factories) {
@@ -154,17 +162,24 @@ impl<'a> MsagDelete<'a> {
                     ));
                 }
             };
+        let target = if numbers.is_empty() {
+            RecordingTarget::Class
+        } else {
+            RecordingTarget::Numbers(numbers)
+        };
         let recording = check_recording(
             &mut *session,
             request,
             &name.to_ascii_uppercase(),
-            RecordingTarget::Class,
+            target,
             &self.connection.policies,
         );
         self.close_session(&mut *session);
         match recording {
             Recording::Recorded => DeleteReply::Deleted,
-            Recording::Missing(line) => DeleteReply::NotRecorded(line),
+            Recording::Missing(line) => {
+                DeleteReply::NotRecorded(line.strip_prefix("PARTIAL: ").unwrap_or(&line).to_owned())
+            }
             Recording::NotChecked(line) => {
                 DeleteReply::DeletedUnproven(line.strip_prefix("W: ").unwrap_or(&line).to_owned())
             }
@@ -243,13 +258,19 @@ impl DeleteBackend for MsagDelete<'_> {
     fn reconcile(&mut self, _kind: DeleteKind, name: &str) -> Reconcile {
         let cancel = self.factories.cancel();
         let _scope = cancel.hold_write();
-        let Some((backend, master, request)) = self.reconcile_facts.take() else {
+        let Some(ReconcileFacts {
+            backend,
+            master,
+            request,
+            numbers,
+        }) = self.reconcile_facts.take()
+        else {
             return Reconcile::Failed("the message class delete kept no backend".to_owned());
         };
         match self.probe(name, backend, &master) {
             Probe::Gone => {
                 if let Some(request) = request {
-                    match self.recording_reply(&request, name, backend, &master) {
+                    match self.recording_reply(&request, name, backend, &master, &numbers) {
                         DeleteReply::NotRecorded(text) | DeleteReply::DeletedUnproven(text) => {
                             self.pending_lines.push(format!("W: {text}"));
                         }
@@ -416,7 +437,12 @@ impl DeleteBackend for MsagDelete<'_> {
             };
             return DeleteReply::Rejected(reason.to_owned());
         }
-        self.reconcile_facts = Some((facts.backend, facts.master.clone(), None));
+        self.reconcile_facts = Some(ReconcileFacts {
+            backend: facts.backend,
+            master: facts.master.clone(),
+            request: None,
+            numbers: BTreeSet::new(),
+        });
         let mut session = match open_language_session(
             facts.backend,
             &facts.master,
@@ -449,7 +475,7 @@ impl DeleteBackend for MsagDelete<'_> {
             }
         };
         let handle = &held.handle;
-        let checked = (|| -> Result<(Planned, String), String> {
+        let checked = (|| -> Result<(Planned, String, BTreeSet<String>), String> {
             let class = fetch(&mut *session, name).map_err(|error| preview_reason(&error))?;
             check_language(&class, &facts.master, facts.backend)
                 .map_err(|error| preview_reason(&error))?;
@@ -468,9 +494,10 @@ impl DeleteBackend for MsagDelete<'_> {
                 return Err(NO_STATEFUL_SESSION.to_owned());
             }
             let package = class.package.as_deref().unwrap_or_default().to_owned();
-            Ok((planned, package))
+            let numbers = class.messages.iter().map(|m| m.number.clone()).collect();
+            Ok((planned, package, numbers))
         })();
-        let (planned, package) = match checked {
+        let (planned, package, numbers) = match checked {
             Ok(checked) => checked,
             Err(reason) => return self.refuse(&mut *session, &uri, handle, reason),
         };
@@ -494,8 +521,12 @@ impl DeleteBackend for MsagDelete<'_> {
                     {
                         return self.refuse(&mut *session, &uri, handle, reason);
                     }
-                    self.reconcile_facts =
-                        Some((facts.backend, facts.master.clone(), Some(request.clone())));
+                    self.reconcile_facts = Some(ReconcileFacts {
+                        backend: facts.backend,
+                        master: facts.master.clone(),
+                        request: Some(request.clone()),
+                        numbers: numbers.clone(),
+                    });
                     Route::Transportable(request)
                 }
                 Ok(None) => {
@@ -530,7 +561,13 @@ impl DeleteBackend for MsagDelete<'_> {
                 self.close_session(&mut *session);
                 let reply = self.read_back(name, facts.backend, &facts.master);
                 if let (Route::Transportable(request), DeleteReply::Deleted) = (&route, &reply) {
-                    return self.recording_reply(request, name, facts.backend, &facts.master);
+                    return self.recording_reply(
+                        request,
+                        name,
+                        facts.backend,
+                        &facts.master,
+                        &numbers,
+                    );
                 }
                 return reply;
             }

@@ -7910,6 +7910,41 @@ fn msag_delete_execute_checks_the_request_after_a_lost_delete_reply() {
         let calls = logged(&rig);
         assert_eq!(calls.iter().filter(|c| c.method == "DELETE").count(), 1);
     }
+    let two = delete_class_reply(
+        "ZPKG",
+        "DEVUSER",
+        "EN",
+        &[msg("001", "First"), msg("002", "Second")].join(""),
+    );
+    let mut rig = make_rig("{}");
+    msag_delete_reads(&mut rig, &two, true);
+    let simulated = msag_delete_simulate(&mut rig, "ZMSG", None);
+    assert_eq!(simulated.results[0].status, DeleteStatus::SimulatedOk);
+    let plan = simulated.plan.expect("plan");
+    rig.fake.log.calls.borrow_mut().clear();
+    msag_delete_reads(&mut rig, &two, false);
+    transport_locked(
+        &mut rig,
+        &two,
+        lock_reply("k72", false, TR),
+        Some(open_request(TR, "D", "user")),
+        vec![Err(TransportError::PostSendUncertain("timeout".into()))],
+    );
+    local_back(&mut rig, Ok(Response::text(404, "")), false, None);
+    rig.adt_replies(recording_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("LIMU", "MESS", "ZMSG001"), ("LIMU", "MESS", "ZMSG 002")]),
+    ));
+    let report = msag_delete_execute(&mut rig, "ZMSG", None, &plan);
+    assert_eq!(report.results[0].status, DeleteStatus::DeletedReconciled);
+    assert_eq!(report.outcome.exit, 1);
+    let out = &report.outcome.stdout;
+    assert!(out.contains("DELETED (reconciled)"), "{out}");
+    assert!(!out.contains(&format!("W: request {TR}")), "{out}");
+    assert!(
+        !out.contains(&format!("W: not recorded in the request {TR}")),
+        "{out}"
+    );
 }
 
 #[test]
@@ -8172,6 +8207,136 @@ fn msag_delete_execute_reports_partial_when_the_request_does_not_record_the_dele
         "{reason}"
     );
     assert!(!report.outcome.stdout.contains("status unknown"));
+}
+
+#[test]
+fn msag_delete_execute_accepts_limu_mess_for_every_message() {
+    let live = delete_class_reply(
+        "ZPKG",
+        "DEVUSER",
+        "EN",
+        &[msg("001", "First"), msg("002", "Second")].join(""),
+    );
+    let cases: Vec<(Reply, DeleteStatus, Option<String>)> = vec![
+        (
+            e071_rows(&[("LIMU", "MESS", "ZMSG001"), ("LIMU", "MESS", "ZMSG 002")]),
+            DeleteStatus::Deleted,
+            None,
+        ),
+        (
+            e071_rows(&[("LIMU", "MESS", "ZMSG001")]),
+            DeleteStatus::Partial,
+            Some(format!(
+                "not recorded in the request {TR} (neither R3TR MSAG ZMSG nor LIMU MESS for 002); check the request before releasing it"
+            )),
+        ),
+    ];
+    for (e071, status, reason) in cases {
+        let mut rig = make_rig("{}");
+        msag_delete_reads(&mut rig, &live, true);
+        let simulated = msag_delete_simulate(&mut rig, "ZMSG", None);
+        assert_eq!(simulated.results[0].status, DeleteStatus::SimulatedOk);
+        let plan = simulated.plan.expect("plan");
+        rig.fake.log.calls.borrow_mut().clear();
+        msag_delete_reads(&mut rig, &live, false);
+        transport_locked(
+            &mut rig,
+            &live,
+            lock_reply("k71", false, TR),
+            Some(open_request(TR, "D", "user")),
+            vec![Ok(Response::empty(204))],
+        );
+        local_back(&mut rig, Ok(Response::text(404, "")), false, None);
+        rig.adt_replies(recording_steps(e070_rows(&[(TR, "")]), e071));
+        let report = msag_delete_execute(&mut rig, "ZMSG", None, &plan);
+        assert_eq!(report.results[0].status, status);
+        if status == DeleteStatus::Deleted {
+            assert_eq!(report.outcome.exit, 0);
+            assert!(
+                report.outcome.stdout.contains("DELETED"),
+                "{}",
+                report.outcome.stdout
+            );
+        } else {
+            assert_eq!(report.outcome.exit, 1);
+            assert_eq!(report.results[0].reason, reason);
+            let reason = report.results[0].reason.as_deref().unwrap_or_default();
+            assert!(!reason.contains("PARTIAL: "), "{reason}");
+        }
+    }
+}
+
+#[test]
+fn msag_delete_execute_ignores_msad_and_a_bare_class_mess() {
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", &msg("001", "First"));
+    let mut rig = make_rig("{}");
+    msag_delete_reads(&mut rig, &live, true);
+    let simulated = msag_delete_simulate(&mut rig, "ZMSG", None);
+    assert_eq!(simulated.results[0].status, DeleteStatus::SimulatedOk);
+    let plan = simulated.plan.expect("plan");
+    rig.fake.log.calls.borrow_mut().clear();
+    msag_delete_reads(&mut rig, &live, false);
+    transport_locked(
+        &mut rig,
+        &live,
+        lock_reply("k73", false, TR),
+        Some(open_request(TR, "D", "user")),
+        vec![Ok(Response::empty(204))],
+    );
+    local_back(&mut rig, Ok(Response::text(404, "")), false, None);
+    rig.adt_replies(recording_steps(
+        e070_rows(&[(TR, "")]),
+        e071_rows(&[("LIMU", "MSAD", "ZMSG001"), ("LIMU", "MESS", "ZMSG")]),
+    ));
+    let report = msag_delete_execute(&mut rig, "ZMSG", None, &plan);
+    assert_eq!(report.results[0].status, DeleteStatus::Partial);
+    assert_eq!(report.outcome.exit, 1);
+    assert_eq!(
+        report.results[0].reason.as_deref(),
+        Some(
+            format!(
+                "not recorded in the request {TR} (neither R3TR MSAG ZMSG nor LIMU MESS for 001); check the request before releasing it"
+            )
+            .as_str()
+        )
+    );
+}
+
+#[test]
+fn msag_delete_execute_needs_the_class_entry_for_an_empty_class() {
+    let live = delete_class_reply("ZPKG", "DEVUSER", "EN", "");
+    let mut rig = make_rig("{}");
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    rig.adt_replies(vec![ok(&live), delete_usage_reply()]);
+    let simulated = msag_delete_simulate(&mut rig, "ZMSG", None);
+    assert_eq!(simulated.results[0].status, DeleteStatus::SimulatedOk);
+    let plan = simulated.plan.expect("plan");
+    rig.fake.log.calls.borrow_mut().clear();
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    rig.adt(ok(&live));
+    rig.adt_replies(vec![
+        lock_reply("k74", false, TR),
+        ok(&live),
+        open_request(TR, "D", "user"),
+        Ok(Response::empty(204)),
+    ]);
+    local_back(&mut rig, Ok(Response::text(404, "")), false, None);
+    rig.adt_replies(recording_steps(e070_rows(&[(TR, "")]), e071_rows(&[])));
+    let report = msag_delete_execute(&mut rig, "ZMSG", None, &plan);
+    assert_eq!(report.results[0].status, DeleteStatus::Partial);
+    assert_eq!(report.outcome.exit, 1);
+    assert_eq!(
+        report.results[0].reason.as_deref(),
+        Some(
+            format!(
+                "not recorded in the request {TR} (no R3TR MSAG ZMSG); check the request before releasing it"
+            )
+            .as_str()
+        )
+    );
 }
 
 #[test]
