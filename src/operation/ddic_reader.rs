@@ -30,7 +30,7 @@ const DTEL_FUNCTION: &str = "SRTT_GET_REMOTE_DTEL_DEF";
 /// The standard function module that returns the text pool of a program.
 const TEXT_FUNCTION: &str = "RPY_PROGRAM_READ";
 /// The system release whose reply layout the reader knows.
-const RELEASE: &str = "758";
+pub(crate) const RELEASE: &str = "758";
 /// The `RFCSI_EXPORT` field that holds the release.
 const RELEASE_FIELD: &str = "RFCSAPRL";
 const P_NAME: &str = "P_NAME";

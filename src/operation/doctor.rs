@@ -2,9 +2,10 @@ use crate::app::{Factories, RfcLibraryInfo, end_session};
 use crate::backend::BackendKind;
 use crate::config::{Connection, LocalCredentialsPermission, tls_warning};
 use crate::extension::{Registry, doctor_line};
+use crate::operation::ddic_reader::RELEASE;
 use crate::operation::doctor_runner::RunnerFacts;
 use crate::operation::ping::{self, SidCheck};
-use crate::policy::WritePolicy;
+use crate::policy::{RunPolicy, WritePolicy};
 use crate::transport::Request;
 use crate::transport::SadtTransport;
 use crate::transport::rfc::identity_report;
@@ -47,6 +48,14 @@ fn denied_label(tables: &[String]) -> String {
 struct AdtProbe {
     status: u16,
     stateful: Option<bool>,
+}
+
+/// The instance lines of the one reading that answered, whether its SID matched the configured
+/// one, and the release the reading reported (only the RFC reading reports one).
+struct InstanceReading {
+    lines: Vec<String>,
+    same_sid: bool,
+    release: Option<String>,
 }
 
 impl Doctor {
@@ -121,7 +130,7 @@ impl Doctor {
         let mut rfc_passed = false;
         let mut stateful = None;
         let mut runner = None;
-        let mut instance: Option<(Vec<String>, bool)> = None;
+        let mut instance: Option<InstanceReading> = None;
 
         match connection.adt {
             Some(_) => {
@@ -243,17 +252,56 @@ impl Doctor {
         } else {
             format!("capability deploy PROG: {deployed}")
         };
+        let release = instance
+            .as_ref()
+            .and_then(|reading| reading.release.as_deref());
+        let run_off = connection.policies.run == RunPolicy::Off;
+        let write_off = connection.policies.write == WritePolicy::Off;
+        let call_job = if run_off {
+            "none (run: off)"
+        } else if rfc_passed {
+            "RFC"
+        } else {
+            "none (no RFC path)"
+        };
+        let locks = if rfc_passed {
+            "RFC"
+        } else {
+            "none (no RFC path)"
+        };
+        let unlock = if run_off {
+            "none (run: off)"
+        } else if write_off {
+            "none (write: off)"
+        } else if rfc_passed {
+            "RFC"
+        } else {
+            "none (no RFC path)"
+        };
+        let ddic = if !rfc_passed {
+            "none (no RFC path)"
+        } else {
+            match release {
+                None => "unknown (release not read)",
+                Some(release) if release == RELEASE => "RFC",
+                Some(_) => "none (release)",
+            }
+        };
         lines.extend([
             format!("capability read PROG: {capabilities}"),
             deploy_line,
             format!("capability doctor: {capabilities}"),
+            format!("capability call and job: {call_job}"),
+            format!("capability locks: {locks}"),
+            format!("capability unlock --simulate: {unlock}"),
+            format!("capability DDIC and text pool reads without a temporary class: {ddic}"),
         ]);
 
         // The instance of the one session that answered: ADT when it did, else the SADT session;
         // a SID that differs from the configured `systemId` fails the doctor.
-        if let Some((instance_lines, same_sid)) = instance {
-            lines.extend(instance_lines);
-            passed &= same_sid;
+        if let Some(reading) = instance {
+            lines.extend(reading.lines);
+            passed &= reading.same_sid;
         }
 
         if let Some(warning) = tls_warning(connection) {
@@ -293,7 +341,7 @@ fn adt_probe(
     connection: &Connection,
     factories: &mut dyn Factories,
     runner: &mut Option<RunnerFacts>,
-    instance: &mut Option<(Vec<String>, bool)>,
+    instance: &mut Option<InstanceReading>,
 ) -> (Result<AdtProbe, String>, Option<String>) {
     let mut transport = match factories.adt(connection) {
         Ok(transport) => transport,
@@ -335,26 +383,32 @@ fn instance_lines(
     transport: &mut dyn SadtTransport,
     backend: BackendKind,
     connection: &Connection,
-) -> (Vec<String>, bool) {
+) -> InstanceReading {
     let secrets = connection.secrets();
 
     match ping::read(transport, backend, &secrets) {
         Ok(reading) => {
             let instance = reading.facts.masked_instance_line();
-
-            match reading.facts.check_sid(&connection.system_id, &secrets) {
+            let (lines, same_sid) = match reading.facts.check_sid(&connection.system_id, &secrets) {
                 SidCheck::Same => (vec![instance], true),
                 SidCheck::Mismatch(line) => (vec![instance, line], false),
                 SidCheck::Unchecked(line) => (vec![instance, line], true),
+            };
+
+            InstanceReading {
+                lines,
+                same_sid,
+                release: reading.facts.release,
             }
         }
-        Err(failure) => (
-            vec![
+        Err(failure) => InstanceReading {
+            lines: vec![
                 format!("instance unknown ({})", failure.reason),
                 format!("W: SID not checked: {}", failure.reason),
             ],
-            true,
-        ),
+            same_sid: true,
+            release: None,
+        },
     }
 }
 
@@ -364,7 +418,7 @@ fn runner_over_sadt(
     connection: &Connection,
     factories: &mut dyn Factories,
     notes: &mut Vec<String>,
-    instance: &mut Option<(Vec<String>, bool)>,
+    instance: &mut Option<InstanceReading>,
 ) -> RunnerFacts {
     let mut transport = match factories.rfc(connection) {
         Ok(transport) => transport,

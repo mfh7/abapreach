@@ -406,6 +406,10 @@ fn doctor_probes_both_backends_with_one_logon_each() {
             "capability read PROG: ADT HTTP, RFC SADT",
             "capability deploy PROG: ADT HTTP, RFC SADT",
             "capability doctor: ADT HTTP, RFC SADT",
+            "capability call and job: RFC",
+            "capability locks: RFC",
+            "capability unlock --simulate: RFC",
+            "capability DDIC and text pool reads without a temporary class: unknown (release not read)",
             "instance ***_HD1_00",
             WARNING,
         ]
@@ -513,6 +517,10 @@ fn an_rfc_only_connection_skips_the_adt_probe_and_reports_it() {
             "capability read PROG: RFC SADT",
             "capability deploy PROG: RFC SADT",
             "capability doctor: RFC SADT",
+            "capability call and job: RFC",
+            "capability locks: RFC",
+            "capability unlock --simulate: RFC",
+            "capability DDIC and text pool reads without a temporary class: none (release)",
             "instance ***_HD1_00",
         ]
         .join("\n")
@@ -672,6 +680,151 @@ fn assert_capability_lines(exit: &Exit, expected: [&str; 3]) {
     for line in expected {
         assert!(lines.contains(&line), "missing {line:?} in {}", exit.stdout);
     }
+}
+
+fn assert_doctor_gap_capability_lines(exit: &Exit, expected: [&str; 4]) {
+    let lines: Vec<&str> = exit.stdout.lines().collect();
+    let doctor = lines
+        .iter()
+        .position(|line| line.starts_with("capability doctor:"))
+        .expect("capability doctor line");
+
+    assert_eq!(lines[doctor + 1..doctor + 5], expected, "{}", exit.stdout);
+}
+
+/// An RFC-only doctor whose connection carries `policies` and whose `RFC_SYSTEM_INFO` reports
+/// `release`.
+fn rfc_doctor_with_policies(policies: &str, release: &str) -> Exit {
+    let directory = tempfile::tempdir().unwrap();
+    let config = format!(
+        concat!(
+            r#"{{"policies":{policies},"servers":[{{"systemId":"HD1","id":"QAS","clients":["100"],"#,
+            r#""rfc":{{"ashost":"example.com","sysnr":"02"}}}}]}}"#,
+        ),
+        policies = policies
+    );
+
+    fs::write(directory.path().join("connections.json"), config).unwrap();
+    let env = BTreeMap::from([
+        (
+            "ABAP_CONNECTIONS".to_owned(),
+            directory
+                .path()
+                .join("connections.json")
+                .display()
+                .to_string(),
+        ),
+        ("QAS_100_USER".to_owned(), "user".to_owned()),
+        ("QAS_100_PASS".to_owned(), "secret-pw".to_owned()),
+    ]);
+    let mut fake = Fake::default();
+
+    fake.library.push_back(library());
+    fake.ping.push_back(Ok(()));
+    fake.sadt.push_back(
+        shared(
+            ScriptedTransport::replies(runner_replies(
+                classrun_found(),
+                search_reply(&[]),
+                Vec::new(),
+            ))
+            .with_system_info(Ok(SystemInfo {
+                release: release.to_owned(),
+                ..common::system_info()
+            })),
+        )
+        .1,
+    );
+
+    run(
+        ["abapreach", "doctor", "--conn", "qas_100"]
+            .map(str::to_owned)
+            .to_vec(),
+        env,
+        &mut fake,
+    )
+}
+
+#[test]
+fn doctor_capabilities_name_rfc_on_release_758() {
+    let exit = rfc_doctor_with_policies("{}", "758");
+
+    assert_eq!(exit.code, 0, "{}", exit.stdout);
+    assert_doctor_gap_capability_lines(
+        &exit,
+        [
+            "capability call and job: RFC",
+            "capability locks: RFC",
+            "capability unlock --simulate: RFC",
+            "capability DDIC and text pool reads without a temporary class: RFC",
+        ],
+    );
+}
+
+#[test]
+fn doctor_capabilities_name_run_off() {
+    let exit = rfc_doctor_with_policies(r#"{"run":"off","write":"off"}"#, "758");
+
+    assert_eq!(exit.code, 0, "{}", exit.stdout);
+    assert_doctor_gap_capability_lines(
+        &exit,
+        [
+            "capability call and job: none (run: off)",
+            "capability locks: RFC",
+            "capability unlock --simulate: none (run: off)",
+            "capability DDIC and text pool reads without a temporary class: RFC",
+        ],
+    );
+}
+
+#[test]
+fn doctor_capabilities_under_write_off_refuse_only_unlock() {
+    let exit = rfc_doctor_with_policies(r#"{"write":"off"}"#, "758");
+
+    assert_eq!(exit.code, 0, "{}", exit.stdout);
+    assert_doctor_gap_capability_lines(
+        &exit,
+        [
+            "capability call and job: RFC",
+            "capability locks: RFC",
+            "capability unlock --simulate: none (write: off)",
+            "capability DDIC and text pool reads without a temporary class: RFC",
+        ],
+    );
+}
+
+#[test]
+fn doctor_capabilities_without_a_passed_ping_say_no_rfc_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut fake = Fake::default();
+
+    fake.adt.push_back(discovery());
+    fake.library.push_back(library());
+    fake.ping.push_back(Err(TransportError::PreSendConnectivity(
+        "no route".to_owned(),
+    )));
+
+    let exit = doctor(directory.path(), &mut fake);
+
+    assert_eq!(exit.code, 1);
+    assert_doctor_gap_capability_lines(
+        &exit,
+        [
+            "capability call and job: none (no RFC path)",
+            "capability locks: none (no RFC path)",
+            "capability unlock --simulate: none (no RFC path)",
+            "capability DDIC and text pool reads without a temporary class: none (no RFC path)",
+        ],
+    );
+    assert_eq!(
+        (
+            fake.adt_calls,
+            fake.library_calls,
+            fake.ping_calls,
+            fake.sadt_calls
+        ),
+        (1, 1, 1, 0)
+    );
 }
 
 #[test]
@@ -1964,7 +2117,7 @@ fn the_instance_line_follows_the_capability_lines_on_each_release() {
         let lines: Vec<&str> = exit.stdout.lines().collect();
         let capability = lines
             .iter()
-            .position(|line| *line == "capability doctor: ADT HTTP, RFC SADT")
+            .rposition(|line| line.starts_with("capability "))
             .unwrap();
 
         assert_eq!(exit.code, code, "{fixture}: {}", exit.stdout);
