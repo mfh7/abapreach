@@ -74,18 +74,21 @@ internal repository where that implementation was developed. See the
 - `abapreach export --package <PACKAGE> <DIR> [--force] [--no-text] [--runner] [--backend adt|rfc]`
   writes one package into `DIR/<package>`: programs and includes, interfaces, classes with their
   local includes, the function modules of its function groups in the ADT format, and message
-  classes. With `--runner` it also writes the DDIC types `DTEL`, `DOMA`, `TABL` and `TTYP` and text
-  pools of programs, classes and function groups through one temporary class in `$TMP`;
-  `--no-text` leaves the pools out. Subpackages, function group includes and other types are not
-  exported. The manifest `.abapreach-export.json` holds one hash per file. An existing folder is a
-  `STOP` unless `--force`; old files stay. Without `--runner` DDIC objects and text pools are
-  skipped as not read. CLI only. See [Export a package](docs/getting-started.md#export-a-package).
+  classes. Without `--runner`, it also reads `DTEL`, `DOMA`, `TABL`, `TTYP` and text pools of
+  programs, classes and function groups over RFC on `SAP_BASIS` 758 when RFC is configured and
+  `--backend adt` is not set. Unavailable entries are skipped. `--runner` reads these entries
+  through one temporary class in `$TMP`; `--no-text` leaves the pools out on either path.
+  Subpackages, function group includes and other types are not exported. The manifest
+  `.abapreach-export.json` holds one hash per file. An existing folder is a `STOP` unless
+  `--force`; old files stay. CLI only. See [Export a package](docs/getting-started.md#export-a-package).
 - `abapreach drift <DIR> [--pull] [--runner] [--backend adt|rfc]` compares an export folder with the
   live package and prints lines only for rows that are not `OK`, then the `SKIPPED` lines and
-  `DRIFT: <n> OK, ...`. Without `--runner`, DDIC objects and text pools in a folder exported with
-  `--runner` print `UNCHECKED`. `--runner` reads only the DDIC and text entries that the manifest
-  holds as files. `--pull` writes the live source into each `SAP` file and its new hash into the
-  manifest, and prints `PULLED`. A missing or unreadable manifest, or one from another
+  `DRIFT: <n> OK, ...`. It reads the DDIC and text entries that the manifest holds as files, using
+  the same RFC or class path as `export`. Without `--runner`, an entry still in SAP and on disk
+  is `UNCHECKED` if the RFC reader is disabled or the read is unavailable. On the RFC reader
+  path, stderr shows `NOTE: <n> entries not read over RFC without --runner (<reason>)` once per
+  reason. `--pull` writes the live content into each `SAP` file and its new hash into the manifest,
+  and prints `PULLED`. A missing or unreadable manifest, or one from another
   connection, is a `STOP` before any connection. Exit 0 when every row is `OK` or `PULLED`, 1
   otherwise or on `ERROR`, 2 on a `STOP`. CLI only. See
   [Compare an export with the system](docs/getting-started.md#compare-an-export-with-the-system).

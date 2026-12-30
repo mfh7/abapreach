@@ -927,11 +927,12 @@ manifest also gives one `W:` line, without listing files by name.
 - the function modules (`FUNC`) of the package's function groups, in the ADT format
 - message classes (`MSAG`)
 
-With `--runner` it also reads the DDIC types `DTEL`, `DOMA`, `TABL` and `TTYP`, and the text
-pools of the package's programs, classes and function groups. `--no-text` leaves the text pools
-out. Subpackages, function group includes and all other types are not exported. The object list
-comes from tables `TDEVC`, `TADIR` and `TFDIR` through the data preview. An unknown package, or a
-connection policy that denies one of those tables, is a `STOP` with exit 2.
+`export` also reads the DDIC types `DTEL`, `DOMA`, `TABL` and `TTYP` and the text pools of
+programs (`PROG`), classes (`CLAS`) and function groups (`FUGR`). It uses RFC or a temporary
+class as described below. `--no-text` leaves the text pools out. Subpackages, function group
+includes and all other types are not exported. The object list comes from tables `TDEVC`,
+`TADIR` and `TFDIR` through data preview. An unknown package, or a connection policy that denies
+one of those tables, is a `STOP` with exit 2.
 
 The files in the folder are:
 
@@ -954,19 +955,32 @@ Names are lower case and `/` in a name is written as `#`. The folder also holds
 connection and package, and the failed and skipped entries. `check DIR/<package>` checks the
 `.abap` files in the folder; it ignores the manifest and the XML files.
 
-Without `--runner`, neither `export` nor `drift` writes to SAP, and both stay allowed on a
-connection with `write: off`. With `--runner`, the DDIC objects and text pools are read through
-one temporary class in `$TMP` that the command creates and removes; when the package has nothing
-to read through it, no class is created. The system must allow repository changes and the user
-needs developer authorization for that class. On a connection with `write: off`,
+Without `--runner`, `export` and `drift` use RFC for DDIC objects and text pools when the
+connection has an `rfc` block and you have not passed `--backend adt`. This includes unpinned
+runs, `--backend rfc` and RFC-only connections. These reads use no temporary class, print no
+`RUNNER:` line and work with `write: off`. The RFC reader has the same limits as
+[`read`](#reading-without-a-temporary-class): it works only on `SAP_BASIS` 758, reads texts in
+`lang` and reads a data element only if its master language matches `lang`. Unlike `read`,
+`export` and `drift` do not fall back to a temporary class if the reader is unavailable. On this
+RFC path the export manifest has `runner: false`. It has `text: true` unless you pass
+`--no-text`, which sets `text: false`.
+
+With `--runner`, the command creates one temporary class in `$TMP` to read DDIC objects and
+text pools, then removes it. If there are no such entries to read, it creates no class. The
+system must allow repository changes and the user needs developer authorization for that class.
+On a connection with `write: off`,
 `export --runner` is refused before any connection opens:
 `STOP: export --runner is refused for <conn> (policy write: off)`.
 
 The command prints one `FAILED <key>: <reason>` line for each object that failed and one
 `SKIPPED` line for each group of entries it did not read:
 
-- `SKIPPED <TYPE> <n>: not read (export without --runner)` for DDIC objects, and for text pools
-  unless `--no-text`, when `--runner` is not given.
+- `SKIPPED <TYPE> <n>: not read (export without --runner)` for DDIC objects and text pools when
+  you omit `--runner` and either the connection has no `rfc` block or you pass `--backend adt`.
+  `--no-text` leaves text pools out of this count.
+- `SKIPPED <TYPE> <n>: not read over RFC without --runner (<reason>)` when the RFC reader cannot
+  read those entries. The manifest records each entry and its reason under `skipped`. These
+  skips do not change the exit code.
 - `SKIPPED <TYPE> <n>: no read for this type` for repository types the export does not read.
 - `SKIPPED FUGR <n>: function group includes are not exported` when the package has function
   groups.
@@ -983,23 +997,39 @@ The later objects whose reads did not run have the reason
 `FAILED <key>: <reason>` lines and records them under `failed` in `.abapreach-export.json`,
 alongside the entries for the files it wrote.
 
-A failed listing, a refused logon of the run or a lost connection that ends the whole attempt
-leaves no new file or manifest. A refused logon in the master language of a message class is
-only a `FAILED` line for that class; the other files are still written and the run exits 1.
+A failed listing, a refused logon on the main backend or a lost connection that ends the
+attempt leaves no new file or manifest for that attempt. A refused logon in the master language
+of a message class is only a `FAILED` line for that class; the other files are still written
+and the run exits 1.
+
+The RFC reader makes one logon attempt per run when it first needs to read a DDIC object or
+text pool. It does not retry that logon, even if the run switches backends. If that logon fails,
+all DDIC and text entries due to be read are unavailable; `export` still writes the source files.
+The reason `the RFC logon failed` can mean the RFC library is missing or the connection failed.
+Run `doctor` to tell them apart: look for `RFC library: not found: ...` or
+`RFC SADT probe: failed: ...`. A refused logon gives `authorization failed: ...` instead.
+
+Before reading a text pool over RFC, ABAPReach uses data preview on the run's backend to find
+its owner program. If SAP rejects the lookup (for example, HTTP 403 or 500), `export` reports
+`SKIPPED` with the reason and `drift` reports `UNCHECKED` with a `NOTE:` on stderr. Other
+non-fatal lookup failures (for example, HTTP 409) give `FAILED` in `export` and an `ERROR` row in
+`drift`. A lookup that gets HTTP 401, fails to connect before sending, or cannot confirm whether
+SAP received the request ends the attempt. The backend fallback rules below still apply.
 
 A message class file holds the master language only. Translations, long texts and
 self-explanatory flags are not in it; `read MSAG` counts them. When the export writes a message
 class, stderr has the warning
 `W: the files hold the master language only; translations, long texts and self-explanatory flags are not in them; read MSAG counts them`.
 
-Over ADT HTTP and RFC SADT, `export --runner` reads DDIC texts and text pools in the
+With or without `--runner`, `export` reads DDIC texts and text pools in the
 [connection's `lang`](#languages-and-read-back-after-a-write). When the export writes a DDIC
 object or a text pool, stderr has the warning
 `W: DDIC texts and text pools are in the logon language only`.
 
 Without `--backend`, the command uses ADT HTTP first when that path is configured and RFC SADT
 when ADT HTTP cannot connect; an RFC-only connection runs on RFC SADT. `--backend adt|rfc` pins
-one path, and a pinned path never falls back. Exit is 0 when no object failed, 1 when an object
+one path, and a pinned path never falls back. Without `--runner`, `--backend adt` also turns off
+the RFC reads of DDIC objects and text pools. Exit is 0 when no object failed, 1 when an object
 failed or the run ended in `ERROR`, and 2 on a `STOP`.
 
 With `--runner`, a signal gives exit 130. Otherwise, exit is 1 if `RUNNER_LEFTOVER` reports that
@@ -1023,8 +1053,8 @@ abapreach drift ./export/zproject --pull --runner --conn A4H_001
 
 `<DIR>` is the package folder itself, `DIR/<package>`, not its parent. A missing or unreadable
 manifest, or a manifest from another connection, is a `STOP` with exit 2 before any connection
-opens. `drift` lists the package again and reads each object. It compares the live source, the
-hash in the manifest and the file on disk. It prints a line only for rows that are not `OK`:
+opens. `drift` lists the package again and compares the live content, the hash in the manifest
+and the file on disk. It prints a line only for rows that are not `OK`:
 
 - `SAP <key>`: changed in SAP only.
 - `LOCAL <key>`: changed in the file only.
@@ -1040,20 +1070,25 @@ hash in the manifest and the file on disk. It prints a line only for rows that a
 After the rows come the same `SKIPPED` lines as in an export, then the summary
 `DRIFT: <n> OK, ...` with the counts of the other statuses that occur.
 
-Without `--runner`, `drift` reads only source objects and message classes. On a folder exported
-with `--runner`, each exported DDIC object and text pool that is still in SAP and still on disk
-prints `UNCHECKED <key>`, so the exit is 1. One that is gone from SAP (for a text pool, its owner
-is gone) is `MISSING-SAP`. A deleted file of an object still in SAP is `MISSING-LOCAL`.
+For DDIC objects and text pools, `drift` reads only the entries that the manifest holds as
+files and that are still in SAP. Without `--runner` it uses the same RFC reader as
+[`export`](#export-a-package).
+With `--runner` it uses one temporary class in `$TMP` when there are such entries. An entry that
+the export skipped is never compared. A new DDIC object in SAP is `NEW-SAP` and is not read.
+A new text pool has no row.
 
-`--runner` reads only the DDIC and text entries that the manifest holds as files, through one
-temporary class in `$TMP` when there are such entries. An entry that the export skipped is never
-compared, so export with `--runner` first when you want drift to compare DDIC objects and text
-pools. A DDIC object that is new in SAP is `NEW-SAP`, with or without `--runner`, and is not
-read. A text pool that is new in SAP is never `NEW-SAP`.
+If the RFC read is unavailable for an entry still in SAP and on disk, the row is `UNCHECKED`
+(exit 1).
+For these rows `drift` prints one line on stderr per distinct reason:
+`NOTE: <n> entries not read over RFC without --runner (<reason>)`.
+Without `--runner`, if you pass `--backend adt` or the connection has no `rfc` block, these
+entries are `UNCHECKED` without an RFC `NOTE:`. An entry gone from SAP (for a text pool, its
+owner is gone) is `MISSING-SAP`. A deleted file of an object still in SAP is `MISSING-LOCAL`.
 
-`--pull` writes the live source into each file whose row is `SAP` and its new hash into the
-manifest, and prints `PULLED <key>`. It changes nothing else. With `--runner`, a signal stops the
-run before any file changes.
+`--pull` handles DDIC objects and text pools the same way as source files. For each `SAP` row,
+it writes the live content to the file, updates the hash in the manifest and prints
+`PULLED <key>`. It changes nothing else. With `--runner`, a signal stops the run before any file
+changes.
 
 `drift` uses the same backends, runner rules and language rules as `export`. Without `--runner` it
 writes nothing in SAP and stays allowed on a connection with `write: off`. With `--runner` it

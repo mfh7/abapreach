@@ -315,16 +315,19 @@ new `.abapreach-export.json`, and `.rfc-export.json` is not read: `drift` on a f
 only `.rfc-export.json` stops because its manifest is missing.
 
 Function module files are in the ADT server-rendered format, as in difference 2, not the
-reference tooling's `*"` header format. `export` writes the DDIC objects `DTEL`, `DOMA`, `TABL`
-and `TTYP` and text pools only with `--runner`; without it they are skipped with
-`not read (export without --runner)`. `--runner` reads them through one temporary class in `$TMP`,
-so the system must allow repository changes and the user needs developer authorization. `DDLS`
-and `ENHO` objects are not exported; they count under `SKIPPED <TYPE> <n>: no read for this type`.
+reference tooling's `*"` header format. Without `--runner`, `export` reads `DTEL`, `DOMA`,
+`TABL`, `TTYP` and text pools over RFC on `SAP_BASIS` 758 when RFC is configured and
+`--backend adt` is not set. If RFC is not configured or you pin ADT, these entries are skipped
+with `not read (export without --runner)`. `--runner` reads them through one temporary class in
+`$TMP`, so the system must allow repository changes and the user needs developer authorization.
+`DDLS` and `ENHO` objects are not exported; they count under `SKIPPED <TYPE> <n>: no read for this type`.
 
-`drift` adds the `UNCHECKED` row that the reference tooling does not print: a manifest entry that
-the run could not read live, such as a DDIC object or text pool in a folder exported with
-`--runner` and compared without it, prints `UNCHECKED <key>`. `drift --pull` writes the live
-source into each `SAP` file and its hash into the manifest, and adds no `pulled_at` field.
+`drift` uses the same RFC or class path as `export` for DDIC and text files in the manifest.
+It adds a row that the reference tooling does not print: `UNCHECKED <key>` for a DDIC object or
+text pool still in SAP and on disk when the run has no reader or the read is unavailable.
+On the RFC path, `drift` reports the reasons in `NOTE:` lines on stderr. `drift --pull` writes
+live content to each `SAP` file and updates its hash in the manifest without adding a
+`pulled_at` field.
 Matrix: not exercised.
 
 ### 21. `call FUNC` against the reference `rfc-call` (0.20.0)

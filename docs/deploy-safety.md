@@ -663,7 +663,10 @@ See [MCP tools](mcp.md#tools) for tokens, confirmation, the refusal under `run: 
 This section covers data elements (`DTEL`), domains (`DOMA`), tables (`TABL`: transparent tables
 and structures), table types (`TTYP`), transaction codes (`TRAN`) and text pools (`TEXT`).
 [Eligible RFC reads and `TRAN` data previews](getting-started.md#ddic-objects-and-transaction-codes)
-can run without a class. On 7.50 and 7.40, DDIC and `TEXT` reads still use the temporary class.
+can run without a class. On 7.50 and 7.40, `read` needs the temporary class for DDIC and `TEXT`
+reads. Without `--runner` on those releases, `export` skips these entries and `drift` reports
+`UNCHECKED` for those still in SAP and on disk. See
+[Export a package](getting-started.md#export-a-package) for the RFC read limits.
 
 **Footprint.** Deploy, create, delete and their simulations use a temporary class in `$TMP`.
 A read that succeeds without a class prints no `RUNNER:` line. When ABAPReach uses a class, it

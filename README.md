@@ -201,9 +201,10 @@ runs over ADT HTTP only, and `locks`, `call`, `job` and `unlock --simulate`, whi
 ¹ DDIC, `TRAN` and `TEXT` writes and their simulations, `transport-log`, and `unlock` without
 `--simulate` use a runner: a temporary helper class ABAPReach creates in SAP in `$TMP`, runs and removes.
 `export --runner` and `drift --runner` use one class for the DDIC objects and text pools they
-read. Eligible DDIC and `TEXT` reads can use RFC without a class; `read TRAN` tries data preview
-first. See [DDIC read routes](docs/getting-started.md#ddic-objects-and-transaction-codes) and
-[temporary class requirements](docs/deploy-safety.md#ddic-and-tran).
+read. Without `--runner`, [`export` and `drift`](docs/getting-started.md#export-a-package) use
+RFC for eligible DDIC and text pool reads without a class, as `read` does. `read TRAN` tries
+data preview first. See [DDIC read routes](docs/getting-started.md#ddic-objects-and-transaction-codes)
+and [temporary class requirements](docs/deploy-safety.md#ddic-and-tran).
 A message class deploy uses a temporary class only for text changes that need it to preserve
 self-explanatory flags or long texts. See [Message class writes](docs/deploy-safety.md#message-classes).
 
