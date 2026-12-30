@@ -506,7 +506,7 @@ fn drift_command_reports_the_warnings_of_a_renewed_session() {
     let mut export_fake = Fake::adt_scripts(vec![first.clone(), second.clone()]);
     let exported = go(
         "export",
-        &["--package", "ZPKG", out_arg],
+        &["--package", "ZPKG", out_arg, "--no-text"],
         CONFIG_WRITE_OFF,
         directory.path(),
         &mut export_fake,

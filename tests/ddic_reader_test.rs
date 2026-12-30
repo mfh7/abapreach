@@ -6,15 +6,17 @@ mod common;
 use abapreach::app::RfcProbe;
 use abapreach::backend::{BackendKind, Failure};
 use abapreach::cli::Owner;
+use abapreach::config::Connection;
 use abapreach::hash::{local_source_lines, source_hash};
 use abapreach::operation::ddic_reader::{
     DdicSource, ExportReader, RfcRead, TextProgram, read_doma, read_dtel, read_from_probe,
     read_tabl, read_text, read_ttyp, text_program,
 };
 use abapreach::operation::delete_adt::Opener;
+use abapreach::operation::deploy::CancelFlag;
 use abapreach::operation::drift::{Compared, Status, compare_with_reader, report};
 use abapreach::operation::export::{CollectError, LanguageOpener, MasterLogon};
-use abapreach::operation::manifest::{Entry, Manifest};
+use abapreach::operation::manifest::{self, Entry, FILE, Manifest};
 use abapreach::operation::payload::Kind;
 use abapreach::operation::read_ddic::RunnerRead;
 use abapreach::operation::session_renewal::RenewingSession;
@@ -24,6 +26,7 @@ use abapreach::transport::rfc::{
     TypedCall, TypedFunction, TypedParameter, TypedResult, TypedValue,
 };
 use abapreach::transport::{Request, Response, SadtTransport, TransportError};
+use abapreach::{Exit, Factories, RfcLibraryInfo, run};
 use common::{ScriptedTransport, preview};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
@@ -1688,4 +1691,192 @@ fn drift_with_a_reader_text_lookup_failure_is_an_error_row_or_ends_the_compare()
         "{error:?}"
     );
     transport.assert_finished();
+}
+
+const CONFIG_WRITE_OFF: &str = r#"{"policies":{"write":"off"},"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"}}]}"#;
+const CONFIG_ADT_RFC: &str = r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"}}]}"#;
+
+struct CommandFake {
+    adt: VecDeque<ScriptedTransport>,
+    rfc: VecDeque<ScriptedTransport>,
+    parts: Vec<(TypedParameter, TypedValue)>,
+    probes: usize,
+    adt_opened: usize,
+    rfc_opened: usize,
+}
+
+impl CommandFake {
+    fn new(parts: Vec<(TypedParameter, TypedValue)>) -> Self {
+        Self {
+            adt: VecDeque::new(),
+            rfc: VecDeque::new(),
+            parts,
+            probes: 0,
+            adt_opened: 0,
+            rfc_opened: 0,
+        }
+    }
+}
+
+impl Factories for CommandFake {
+    fn adt(&mut self, _: &Connection) -> abapreach::Opened {
+        self.adt_opened += 1;
+        self.adt
+            .pop_front()
+            .map(|transport| Box::new(transport) as Box<dyn SadtTransport>)
+            .ok_or_else(|| TransportError::PreSendConnectivity("unexpected ADT open".to_owned()))
+    }
+
+    fn rfc(&mut self, _: &Connection) -> abapreach::Opened {
+        self.rfc_opened += 1;
+        self.rfc
+            .pop_front()
+            .map(|transport| Box::new(transport) as Box<dyn SadtTransport>)
+            .ok_or_else(|| TransportError::PreSendConnectivity("unexpected RFC open".to_owned()))
+    }
+
+    fn rfc_library(&mut self, _: &Connection) -> Result<RfcLibraryInfo, String> {
+        panic!("unexpected RFC library probe")
+    }
+
+    fn rfc_ping(&mut self, _: &Connection) -> Result<(), TransportError> {
+        panic!("unexpected RFC ping")
+    }
+
+    fn rfc_probe(&mut self, _: &Connection) -> RfcProbe {
+        self.probes += 1;
+        passed_probe(FakeApi::new(self.parts.clone()))
+    }
+
+    fn cancel(&self) -> CancelFlag {
+        CancelFlag::default()
+    }
+}
+
+fn go(
+    command: &str,
+    rest: &[&str],
+    config: &str,
+    directory: &Path,
+    fake: &mut CommandFake,
+) -> Exit {
+    let path = directory.join("connections.json");
+    fs::write(&path, config).unwrap();
+    let env = BTreeMap::from([
+        ("ABAP_CONNECTIONS".to_owned(), path.display().to_string()),
+        ("DEV_100_USER".to_owned(), "user".to_owned()),
+        ("DEV_100_PASS".to_owned(), "secret-pw".to_owned()),
+    ]);
+    let mut args: Vec<String> = ["abapreach", command]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    args.extend(rest.iter().map(|arg| (*arg).to_owned()));
+    args.extend(["--conn".to_owned(), "dev_100".to_owned()]);
+
+    run(args, env, fake)
+}
+
+fn dtel_and_text_parts() -> Vec<(TypedParameter, TypedValue)> {
+    let mut parts = fixture(DTEL_DTDOM_JSON);
+    parts.extend(fixture(TEXT_JSON));
+    parts
+}
+
+#[test]
+fn export_command_reads_ddic_and_text_over_rfc_without_a_runner() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let adt = package_replies(vec![
+        tadir(&[("DTEL", "ZDTEL"), ("PROG", "ZPROG")]),
+        ok("REPORT zprog.\n"),
+        row_reply("NAME", Some("ZPROG")),
+        row_reply("PROGNAME", None),
+    ]);
+    let mut fake = CommandFake::new(dtel_and_text_parts());
+    fake.adt.push_back(adt);
+
+    let exit = go(
+        "export",
+        &["--package", "ZPKG", out.to_str().unwrap()],
+        CONFIG_WRITE_OFF,
+        directory.path(),
+        &mut fake,
+    );
+
+    let folder = out.join("zpkg");
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(fake.probes, 1);
+    assert_eq!(fake.adt_opened, 1);
+    assert_eq!(fake.rfc_opened, 0);
+    assert_eq!(
+        fs::read(folder.join("zdtel.dtel.xml")).unwrap(),
+        DTEL_DTDOM_XML.as_bytes()
+    );
+    assert_eq!(
+        fs::read(folder.join("zprog.prog.text.xml")).unwrap(),
+        TEXT_XML.as_bytes()
+    );
+    let manifest = manifest::parse(&fs::read(folder.join(FILE)).unwrap()).unwrap();
+    assert!(!manifest.runner);
+    assert!(manifest.text);
+    assert_eq!(
+        manifest.objects["DTEL ZDTEL"].file, "zdtel.dtel.xml",
+        "{:?}",
+        manifest.objects
+    );
+    assert_eq!(
+        manifest.objects["TEXT ZPROG PROG"].file, "zprog.prog.text.xml",
+        "{:?}",
+        manifest.objects
+    );
+    assert!(manifest.skipped.is_empty(), "{:?}", manifest.skipped);
+}
+
+#[test]
+fn export_command_keeps_one_reader_across_the_backend_retry() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let adt = package_replies(vec![
+        tadir(&[("DTEL", "ZDTEL"), ("PROG", "ZPROG")]),
+        ok("REPORT zprog.\n"),
+        Err(TransportError::PreSendConnectivity("no route".to_owned())),
+    ]);
+    let rfc = package_replies(vec![
+        tadir(&[("DTEL", "ZDTEL"), ("PROG", "ZPROG")]),
+        ok("REPORT zprog.\n"),
+        row_reply("NAME", Some("ZPROG")),
+        row_reply("PROGNAME", None),
+    ]);
+    let mut fake = CommandFake::new(dtel_and_text_parts());
+    fake.adt.push_back(adt);
+    fake.rfc.push_back(rfc);
+
+    let exit = go(
+        "export",
+        &["--package", "ZPKG", out.to_str().unwrap()],
+        CONFIG_ADT_RFC,
+        directory.path(),
+        &mut fake,
+    );
+
+    let folder = out.join("zpkg");
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(fake.probes, 1);
+    assert_eq!(fake.adt_opened, 1);
+    assert_eq!(fake.rfc_opened, 1);
+    assert_eq!(
+        fs::read(folder.join("zdtel.dtel.xml")).unwrap(),
+        DTEL_DTDOM_XML.as_bytes()
+    );
+    assert_eq!(
+        fs::read(folder.join("zprog.prog.text.xml")).unwrap(),
+        TEXT_XML.as_bytes()
+    );
+    let manifest = manifest::parse(&fs::read(folder.join(FILE)).unwrap()).unwrap();
+    assert!(!manifest.runner);
+    assert!(manifest.objects.contains_key("DTEL ZDTEL"));
+    assert!(manifest.objects.contains_key("TEXT ZPROG PROG"));
 }

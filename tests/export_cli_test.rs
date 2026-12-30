@@ -24,6 +24,7 @@ use std::time::Duration;
 type Reply = Result<Response, TransportError>;
 
 const CONFIG_WRITE_OFF: &str = r#"{"policies":{"write":"off"},"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"}}]}"#;
+const CONFIG_WRITE_OFF_NO_RFC: &str = r#"{"policies":{"write":"off"},"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"]}]}"#;
 const CONFIG_ADT: &str =
     r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"]}]}"#;
 const CONFIG_ADT_RFC: &str = r#"{"servers":[{"systemId":"DEV","host":"example.com","port":443,"clients":["100"],"rfc":{"ashost":"example.com","sysnr":"00"}}]}"#;
@@ -428,7 +429,7 @@ fn export_command_writes_the_export_and_prints_the_lines() {
     let exit = go(
         "export",
         &["--package", "ZPKG", out_arg],
-        CONFIG_WRITE_OFF,
+        CONFIG_WRITE_OFF_NO_RFC,
         directory.path(),
         &mut fake,
     );
@@ -471,7 +472,7 @@ fn export_command_with_no_text_leaves_text_pools_out() {
     let exit = go(
         "export",
         &["--package", "ZPKG", out_arg, "--no-text"],
-        CONFIG_WRITE_OFF,
+        CONFIG_WRITE_OFF_NO_RFC,
         directory.path(),
         &mut fake,
     );
@@ -709,6 +710,38 @@ fn export_command_reads_a_message_class_in_its_master_language() {
 }
 
 #[test]
+fn export_command_with_backend_adt_opens_no_reader() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let out_arg = out.to_str().unwrap();
+    let mut fake = Fake::adt_scripts(vec![package_replies(vec![
+        tadir(&[("PROG", "ZPROG_A"), ("DTEL", "ZDTEL")]),
+        ok("REPORT zprog_a.\n"),
+    ])]);
+
+    let exit = go(
+        "export",
+        &["--package", "ZPKG", out_arg, "--backend", "adt"],
+        CONFIG_WRITE_OFF,
+        directory.path(),
+        &mut fake,
+    );
+
+    let folder = out.join("zpkg");
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(
+        exit.stdout,
+        format!(
+            "SKIPPED DTEL 1: not read (export without --runner)\nSKIPPED TEXT 1: not read (export without --runner)\nSUMMARY: 1 files, 0 failed, 2 skipped, folder {}",
+            folder.display()
+        )
+    );
+    assert_eq!(exit.stderr, "");
+    assert_eq!(fake.rfc_opened, 0);
+}
+
+#[test]
 fn export_command_with_backend_rfc_opens_rfc_only() {
     let directory = tempfile::tempdir().unwrap();
     let out = directory.path().join("out");
@@ -724,7 +757,14 @@ fn export_command_with_backend_rfc_opens_rfc_only() {
 
     let exit = go(
         "export",
-        &["--package", "ZPKG", out_arg, "--backend", "rfc"],
+        &[
+            "--package",
+            "ZPKG",
+            out_arg,
+            "--backend",
+            "rfc",
+            "--no-text",
+        ],
         CONFIG_WRITE_OFF,
         directory.path(),
         &mut fake,

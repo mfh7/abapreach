@@ -28,6 +28,7 @@ use crate::operation::check;
 use crate::operation::create::{CreateInput, CreateProg};
 use crate::operation::create_ddic::{self, DdicCreate};
 use crate::operation::create_tr::{self, CreateTrCli};
+use crate::operation::ddic_reader::ExportReader;
 use crate::operation::delete::{self, Context};
 use crate::operation::delete_adt::{AdtDelete, NO_STATEFUL_SESSION};
 use crate::operation::delete_ddic::{DdicDelete, DdicEnv, RunnerBatch, batch_unsent_failure};
@@ -2158,6 +2159,12 @@ fn execute(
             } else {
                 connection.clone()
             };
+            // One reader serves both attempts of the route, so a retry reuses its logon or its
+            // stored failure. It starts its probe at the first DDIC or text read.
+            let mut reader = (!runner && connection.rfc.is_some() && backend != Some(Backend::Adt))
+                .then(|| {
+                    ExportReader::new(&connection.lang, || shared.lend().rfc_probe(connection))
+                });
 
             route(
                 OperationKind::Export,
@@ -2235,18 +2242,33 @@ fn execute(
                     let mut open = || fresh();
                     let mut session = RenewingSession::new(transport, &mut open);
                     let read = with_master_logon(selection, connection, &shared, |logon| {
-                        export::export_package_with(
-                            &mut session,
-                            &package,
-                            &dir,
-                            force,
-                            &connection.id,
-                            &exported_at,
-                            logon,
-                            &connection.policies,
-                            !no_text,
-                            None,
-                        )
+                        if let Some(reader) = reader.as_mut() {
+                            export::export_package_with_reader(
+                                &mut session,
+                                &package,
+                                &dir,
+                                force,
+                                &connection.id,
+                                &exported_at,
+                                logon,
+                                &connection.policies,
+                                !no_text,
+                                reader,
+                            )
+                        } else {
+                            export::export_package_with(
+                                &mut session,
+                                &package,
+                                &dir,
+                                force,
+                                &connection.id,
+                                &exported_at,
+                                logon,
+                                &connection.policies,
+                                !no_text,
+                                None,
+                            )
+                        }
                     });
 
                     // The export writes nothing in SAP, so a failed close is only a note.
