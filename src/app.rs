@@ -2322,6 +2322,12 @@ fn execute(
             } else {
                 connection.clone()
             };
+            let use_reader = !runner && connection.rfc.is_some() && backend != Some(Backend::Adt);
+            // One reader serves both attempts of the route, so a retry reuses its logon or its
+            // stored failure. It starts its probe at the first DDIC or text read.
+            let mut reader = use_reader.then(|| {
+                ExportReader::new(&connection.lang, || shared.lend().rfc_probe(connection))
+            });
 
             route(
                 OperationKind::Drift,
@@ -2403,13 +2409,24 @@ fn execute(
                     let mut open = || fresh();
                     let mut session = RenewingSession::new(transport, &mut open);
                     let read = with_master_logon(selection, connection, &shared, |logon| {
-                        drift::compare(
-                            &mut session,
-                            &dir,
-                            manifest.clone(),
-                            logon,
-                            &connection.policies,
-                        )
+                        if let Some(reader) = reader.as_mut() {
+                            drift::compare_with_reader(
+                                &mut session,
+                                &dir,
+                                manifest.clone(),
+                                logon,
+                                &connection.policies,
+                                reader,
+                            )
+                        } else {
+                            drift::compare(
+                                &mut session,
+                                &dir,
+                                manifest.clone(),
+                                logon,
+                                &connection.policies,
+                            )
+                        }
                     });
 
                     // The drift writes nothing in SAP, so a failed close is only a note.
@@ -2419,6 +2436,13 @@ fn execute(
                         Ok(mut compared) => {
                             if pull {
                                 drift::pull(&dir, &mut compared);
+                            }
+                            let mut stderr = compared.live.warnings.clone();
+                            if use_reader {
+                                stderr.extend(drift::unchecked_notes(
+                                    &compared.rows,
+                                    &compared.live.skipped,
+                                ));
                             }
                             let report = drift::report(
                                 &compared.manifest,
@@ -2432,7 +2456,7 @@ fn execute(
                                     status: None,
                                     exit: if report.passed { 0 } else { 1 },
                                     stdout: report.lines.join("\n"),
-                                    stderr: compared.live.warnings.join("\n"),
+                                    stderr: stderr.join("\n"),
                                 },
                                 failure: None,
                                 fallback_allowed: false,

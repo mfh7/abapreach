@@ -1700,6 +1700,7 @@ struct CommandFake {
     adt: VecDeque<ScriptedTransport>,
     rfc: VecDeque<ScriptedTransport>,
     parts: Vec<(TypedParameter, TypedValue)>,
+    refused_probe: Option<String>,
     probes: usize,
     adt_opened: usize,
     rfc_opened: usize,
@@ -1711,6 +1712,7 @@ impl CommandFake {
             adt: VecDeque::new(),
             rfc: VecDeque::new(),
             parts,
+            refused_probe: None,
             probes: 0,
             adt_opened: 0,
             rfc_opened: 0,
@@ -1745,6 +1747,12 @@ impl Factories for CommandFake {
 
     fn rfc_probe(&mut self, _: &Connection) -> RfcProbe {
         self.probes += 1;
+        if let Some(reason) = &self.refused_probe {
+            return RfcProbe {
+                ping: Err(TransportError::Authorization(reason.clone())),
+                function: None,
+            };
+        }
         passed_probe(FakeApi::new(self.parts.clone()))
     }
 
@@ -1879,4 +1887,181 @@ fn export_command_keeps_one_reader_across_the_backend_retry() {
     assert!(!manifest.runner);
     assert!(manifest.objects.contains_key("DTEL ZDTEL"));
     assert!(manifest.objects.contains_key("TEXT ZPROG PROG"));
+}
+
+fn drift_entry_file(folder: &Path, file: &str, content: &str) -> Entry {
+    fs::write(folder.join(file), content).unwrap();
+    drift_entry(file, &source_hash(&local_source_lines(content)))
+}
+
+fn drift_command_folder(directory: &Path) -> std::path::PathBuf {
+    let folder = directory.join("zpkg");
+    fs::create_dir(&folder).unwrap();
+    let manifest = drift_manifest(BTreeMap::from([
+        (
+            "DTEL ZDTEL".to_owned(),
+            drift_entry_file(&folder, "zdtel.dtel.xml", "OLD DTEL\n"),
+        ),
+        (
+            "PROG ZPROG".to_owned(),
+            drift_entry_file(&folder, "zprog.prog.abap", "REPORT zprog.\n"),
+        ),
+        (
+            "TEXT ZPROG PROG".to_owned(),
+            drift_entry_file(&folder, "zprog.prog.text.xml", "OLD POOL\n"),
+        ),
+    ]));
+    manifest::save(&folder, &manifest).unwrap();
+    folder
+}
+
+#[test]
+fn drift_command_pulls_ddic_and_text_over_rfc_without_a_runner() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = drift_command_folder(directory.path());
+    let adt = package_replies(vec![
+        tadir(&[("DTEL", "ZDTEL"), ("PROG", "ZPROG")]),
+        ok("REPORT zprog.\n"),
+        row_reply("NAME", Some("ZPROG")),
+        row_reply("PROGNAME", None),
+    ]);
+    let mut fake = CommandFake::new(dtel_and_text_parts());
+    fake.adt.push_back(adt);
+
+    let exit = go(
+        "drift",
+        &[folder.to_str().unwrap(), "--pull"],
+        CONFIG_WRITE_OFF,
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(exit.stderr, "");
+    assert_eq!(
+        exit.stdout,
+        "PULLED DTEL ZDTEL\nPULLED TEXT ZPROG PROG\nDRIFT: 1 OK, 2 PULLED"
+    );
+    assert_eq!(fake.probes, 1);
+    assert_eq!(fake.adt_opened, 1);
+    assert_eq!(fake.rfc_opened, 0);
+    assert_eq!(
+        fs::read(folder.join("zdtel.dtel.xml")).unwrap(),
+        DTEL_DTDOM_XML.as_bytes()
+    );
+    assert_eq!(
+        fs::read(folder.join("zprog.prog.text.xml")).unwrap(),
+        TEXT_XML.as_bytes()
+    );
+    let saved = manifest::parse(&fs::read(folder.join(FILE)).unwrap()).unwrap();
+    assert_eq!(saved.objects["DTEL ZDTEL"].hash, DTEL_DTDOM_HASH);
+    assert_eq!(saved.objects["TEXT ZPROG PROG"].hash, TEXT_HASH);
+}
+
+#[test]
+fn drift_command_notes_why_entries_stay_unchecked() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = drift_command_folder(directory.path());
+    let adt = package_replies(vec![
+        tadir(&[("DTEL", "ZDTEL"), ("PROG", "ZPROG")]),
+        ok("REPORT zprog.\n"),
+    ]);
+    let mut fake = CommandFake::new(dtel_and_text_parts());
+    fake.refused_probe = Some("refused logon".to_owned());
+    fake.adt.push_back(adt);
+
+    let exit = go(
+        "drift",
+        &[folder.to_str().unwrap()],
+        CONFIG_WRITE_OFF,
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(
+        exit.stdout,
+        "UNCHECKED DTEL ZDTEL\nUNCHECKED TEXT ZPROG PROG\nDRIFT: 1 OK, 2 UNCHECKED"
+    );
+    assert_eq!(
+        exit.stderr,
+        "NOTE: 2 entries not read over RFC without --runner (authorization failed: refused logon)"
+    );
+    assert_eq!(fake.probes, 1);
+    assert_eq!(fake.adt_opened, 1);
+    assert_eq!(fake.rfc_opened, 0);
+}
+
+#[test]
+fn drift_command_keeps_one_reader_across_the_backend_retry() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = drift_command_folder(directory.path());
+    let adt = package_replies(vec![
+        tadir(&[("DTEL", "ZDTEL"), ("PROG", "ZPROG")]),
+        ok("REPORT zprog.\n"),
+        Err(TransportError::PreSendConnectivity("no route".to_owned())),
+    ]);
+    let rfc = package_replies(vec![
+        tadir(&[("DTEL", "ZDTEL"), ("PROG", "ZPROG")]),
+        ok("REPORT zprog.\n"),
+        row_reply("NAME", Some("ZPROG")),
+        row_reply("PROGNAME", None),
+    ]);
+    let mut fake = CommandFake::new(dtel_and_text_parts());
+    fake.adt.push_back(adt);
+    fake.rfc.push_back(rfc);
+
+    let exit = go(
+        "drift",
+        &[folder.to_str().unwrap(), "--pull"],
+        CONFIG_ADT_RFC,
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 0, "{}", exit.stderr);
+    assert_eq!(fake.probes, 1);
+    assert_eq!(fake.adt_opened, 1);
+    assert_eq!(fake.rfc_opened, 1);
+    assert_eq!(
+        fs::read(folder.join("zdtel.dtel.xml")).unwrap(),
+        DTEL_DTDOM_XML.as_bytes()
+    );
+    assert_eq!(
+        fs::read(folder.join("zprog.prog.text.xml")).unwrap(),
+        TEXT_XML.as_bytes()
+    );
+}
+
+#[test]
+fn drift_command_with_backend_adt_opens_no_reader() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().join("zpkg");
+    fs::create_dir(&folder).unwrap();
+    let manifest = drift_manifest(BTreeMap::from([(
+        "DTEL ZDTEL".to_owned(),
+        drift_entry_file(&folder, "zdtel.dtel.xml", "OLD DTEL\n"),
+    )]));
+    manifest::save(&folder, &manifest).unwrap();
+    let adt = package_replies(vec![tadir(&[("DTEL", "ZDTEL")])]);
+    let mut fake = CommandFake::new(dtel_and_text_parts());
+    fake.adt.push_back(adt);
+
+    let exit = go(
+        "drift",
+        &[folder.to_str().unwrap(), "--backend", "adt"],
+        CONFIG_ADT_RFC,
+        directory.path(),
+        &mut fake,
+    );
+
+    assert_eq!(exit.code, 1);
+    assert_eq!(
+        exit.stdout,
+        "UNCHECKED DTEL ZDTEL\nDRIFT: 0 OK, 1 UNCHECKED"
+    );
+    assert_eq!(exit.stderr, "");
+    assert_eq!(fake.probes, 0);
+    assert_eq!(fake.adt_opened, 1);
+    assert_eq!(fake.rfc_opened, 0);
 }

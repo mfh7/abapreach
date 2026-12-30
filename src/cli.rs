@@ -231,7 +231,10 @@ pub enum Command {
         #[arg(long)]
         conn: String,
     },
-    /// Compares a package export folder with the live system; --runner also compares DDIC objects and text pools
+    /// Compares a package export folder with the live system, with its DDIC objects and text pools
+    #[command(
+        after_help = "DDIC objects and text pools are read over RFC without a temporary class when the connection has RFC, --backend is not adt and the reader is available; they are UNCHECKED otherwise. --runner reads them through one temporary class in $TMP, which it creates and removes. Function group includes are not exported."
+    )]
     Drift {
         /// The export folder of one package
         dir: PathBuf,

@@ -454,6 +454,29 @@ pub fn report(
     }
 }
 
+/// The `NOTE` lines for the `Unchecked` rows of a reader compare, one per distinct reason in
+/// `skipped`. A row whose key is absent there is not counted. Every line passes through
+/// `printable`.
+pub fn unchecked_notes(rows: &[Row], skipped: &BTreeMap<String, String>) -> Vec<String> {
+    let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
+    for row in rows {
+        if row.status == Status::Unchecked
+            && let Some(reason) = skipped.get(&row.key)
+        {
+            *reasons.entry(reason.as_str()).or_default() += 1;
+        }
+    }
+
+    reasons
+        .into_iter()
+        .map(|(reason, count)| {
+            printable(&format!(
+                "NOTE: {count} entries not read over RFC without --runner ({reason})"
+            ))
+        })
+        .collect()
+}
+
 fn row_for(
     key: &str,
     manifest: &Manifest,
