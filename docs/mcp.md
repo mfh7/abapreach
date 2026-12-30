@@ -215,6 +215,11 @@ Read tools (always listed):
   without creating a temporary class. For source types that accept `lines`, it returns an
   excerpt and, since 0.18.0, the `hash` of the whole source: see
   [Deploy by edits](#deploy-by-edits-and-the-hash-of-a-partial-read-0180).
+  Like `read`, the reply prints `package <PACKAGE>` before `hash` for all supported types except
+  `MSAG`. If the package cannot be read, the reply includes `W: package not read: <reason>` without
+  failing the read. If the package value contains a configured secret, the tool omits the line
+  for `PROG` (including includes), `FUNC`, `CLAS` and `INTF`; masks the secret with `***` for
+  `DTEL`, `DOMA`, `TABL`, `TTYP` and `TEXT`; and rejects the entire read for `TRAN`.
 - `abap_read_table`: reads rows of one table through the ADT data preview, same as `read-table`.
   Arguments: `table`, `fields`, `where`, `rows` (default 100, maximum 1000).
 

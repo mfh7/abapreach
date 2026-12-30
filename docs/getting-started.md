@@ -561,6 +561,26 @@ answered, read on the session that passed (ADT HTTP, else RFC). On a release wit
 does not have the form `<host>_<SID>_<NN>`.
 See [Ping the system](#ping-the-system).
 
+`doctor` also reports four RFC capabilities. Each line shows one of the values listed after its colon:
+
+```text
+capability call and job: RFC | none (run: off) | none (no RFC path)
+capability locks: RFC | none (no RFC path)
+capability unlock --simulate: RFC | none (run: off) | none (write: off) | none (no RFC path)
+capability DDIC and text pool reads without a temporary class: RFC | unknown (release not read) | none (release) | none (no RFC path)
+```
+
+`RFC` means the connection has the RFC path. It does not tell you whether your SAP user has
+permission to use it. `none (no RFC path)` means the RFC probe did not pass; `none (release)`
+means the reported release is not 758.
+
+With `write: off`, `call` and `job submit` ask for confirmation on a terminal before they run.
+The `call and job` line still shows `RFC` if the RFC probe passed and `run` is not `off`.
+
+When the RFC probe passes, a successful ADT HTTP probe makes the DDIC and text pool line show
+`unknown (release not read)`: `doctor` uses the ADT information, which does not include the
+release. The read can still work.
+
 ## Read an existing program
 
 ```sh
@@ -574,10 +594,16 @@ content hash; do not substitute a hash produced by an unrelated file utility.
 
 Use `read <KIND> <NAME> <OUT> --version <id>` to [read an old version](#read-an-old-version).
 
+For `PROG` (including includes), `FUNC`, `CLAS`, `INTF`, `DTEL`, `DOMA`, `TABL`, `TTYP`,
+`TEXT` and `TRAN`, `read` prints `package <PACKAGE>` before `hash`. If the package cannot be
+read, the command still succeeds and prints `W: package not read: <reason>` on stderr instead.
+`read --version`, `dump` and `read MSAG` do not print a `package` line.
+
 The successful output has this shape (values below are illustrative):
 
 ```text
 42 lines -> ./ZDEMO.abap
+package ZDEMO_PACKAGE
 hash 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 ```
 
@@ -1173,9 +1199,9 @@ defaults to `$TMP`; a transportable package needs `--tr`.
 ./target/release/abapreach create PROG ZEXAMPLE_INC --subc I --text 'Demo include' --conn A4H_001
 ```
 
-An include is read, deployed and deleted under its own name, as `PROG`. Its checks and its activation
-need a main program as context. Give it with `--main`, or let ABAPReach use the one program that the
-include's main program list names:
+For an include of an ordinary program, use `PROG` and the include's own name to read, deploy or
+delete it. Simulation and deploy need a main program for the syntax check and activation. Pass it
+with `--main`, or leave the flag out when SAP lists only one main program:
 
 ```sh
 ./target/release/abapreach read PROG ZEXAMPLE_INC ./ZEXAMPLE_INC.abap --conn A4H_001
@@ -1183,15 +1209,25 @@ include's main program list names:
 ./target/release/abapreach delete --simulate PROG:ZEXAMPLE_INC --plan delete.plan --conn A4H_001
 ```
 
-- `--main` is only valid for a `PROG` include. On a program it stops with exit 2. Read needs no `--main`.
-- Deploy and simulate print `main <PROG>` with the program that was used. If the list names several
-  programs and no `--main` is given, the command stops with exit 2 and names them.
+- `--main` is only valid for a `PROG` include. On a program it stops with exit 2. `read` does not
+  need `--main` and checks the main program only if you supply one.
+- Deploy and simulate print `main <PROG>` with the main program they used. If SAP lists several
+  main programs and you omit `--main`, the command stops with exit 2 and names them.
 - A new include has no main program list yet, so its first simulate cannot run a syntax check. It
   prints `W: no syntax check before the first activation of a new include (main <PROG>)`; the
   contextual activation of the deploy is then the check. On the matrix systems this state did not
   arise live, so the warning path is covered by offline fixtures only.
 - A `delete` of a program deletes it before the includes of the same batch. SAP refuses to delete an
   include that a program still references.
+
+For a function group include, use `PROG <include>` to read, simulate or deploy. To simulate or
+deploy, pass the function pool as `--main SAPL<group>` (or `--main /NS/SAPL<group>` for a
+namespaced group). You can omit `--main` if the pool is the only main program SAP lists. When
+you pass it, the function group must exist and its active source must contain the `INCLUDE`
+statement. For an `L<group>U..` include, the statement names the group's `L<group>UXX`.
+
+Deploy and simulation refuse `L<group>U..` includes. SAP generates `L<group>UXX`; the others
+hold function modules, which you deploy with `deploy FUNC`.
 
 `create` with a FILE is accepted only for `PROG --subc 1`. It runs a simulate deploy after
 `CREATE: ACTIVE` and writes no source; the source is deployed afterwards with `deploy`. `create PROG
@@ -1514,7 +1550,9 @@ abapreach where-used FUNC ZEXAMPLE_FM --max 100 --conn A4H_001
 `TYPE` is `PROG`, `FUNC`, `FUGR`, `CLAS`, `INTF`, `DTEL`, `DOMA`, `TABL`, `TTYP` or `MSAG`.
 `--max` takes 1 to 5000 (default 200). `TRAN` stops with
 `where-used of TRAN is not supported: no ADT where-used path exists for a transaction`.
-A name of a type that goes through ADT has letters, digits and `_` only.
+For `PROG`, `FUNC`, `FUGR`, `CLAS`, `INTF` and `MSAG`, names can contain only letters, digits
+and `_`. A namespaced name stops with `a namespaced <TYPE> name is not supported yet: <name>`.
+DDIC types still accept namespaced names and use the cross-reference tables for them.
 
 For message classes, use `where-used MSAG <CLASS> [--message NNN]`. The class name can have up to
 20 characters, with no namespace, and does not have to start with `Z` or `Y`. The search uses ADT
@@ -1897,10 +1935,16 @@ goes on. An `aunit` batch without objects exits 1.
   program includes are skipped. `--tr` takes the request and its tasks: `R3TR` programs, classes and
   function groups, and the parts of a class (`LIMU METH`, `CPUB`, `CPRO`, `CPRI`, `CLSD`, `CINC`,
   `CDEF`, `CIMP`), which stand for the class. `LIMU FUNC` stands for its function group. `LIMU REPS`
-  and `REPT` stand for their class, function group or program. If an entry of those types cannot
-  be placed, it gets a `NOT-CHECKED` line. Only other `LIMU` parts count toward the `W:` line for
-  unmapped entries. A batch holds at most 100 objects on the CLI. The MCP tools `abap_aunit` and
-  `abap_atc` refuse batches of more than 60 objects so the confirmation form can show the full list.
+  and `REPT` stand for their class, function group or program. In a transport batch, `aunit`
+  reports `NOT-CHECKED INTF <name>`, `NOT-CHECKED DDLS <name>`, `NOT-CHECKED ENHO <name>` and
+  `NOT-CHECKED PROG <include>` for those entries. It also prints `NOT-CHECKED` for an object
+  without a plain `Z` or `Y` name or a `LIMU FUNC`, `LIMU REPS` or `LIMU REPT` entry it cannot map.
+  Only other `LIMU` parts count toward `W: N request entries (other LIMU parts) are not mapped
+  to an object`. If the request's `E071` read returns 5000 rows, the command stops with
+  `the E071 read returned 5000 rows and may be cut; nothing was run`. `abap_aunit` uses the same
+  transport rules for its `tr` argument. A batch holds at most 100 objects on the CLI. The MCP
+  tools `abap_aunit` and `abap_atc` refuse batches of more than 60 objects so the confirmation
+  form can show the full list.
 
 `atc` runs ABAP Test Cockpit checks by sending ADT requests over ADT HTTP or RFC SADT. It requires
 `--conn` and needs no plan file. Choose one `PROG`, `CLAS` or `FUGR` by name, a package, or a

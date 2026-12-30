@@ -18,6 +18,13 @@ internal repository where that implementation was developed. See the
 ## [Unreleased]
 
 ### Added
+- Read, simulate and deploy a function group include as `PROG <include>`. For simulation and
+  deploy, pass the function pool as `--main SAPL<group>` (or `--main /NS/SAPL<group>`), or omit
+  `--main` if SAP lists only that pool. Simulation and deploy refuse `L<group>U..` includes; use
+  `deploy FUNC` for function modules. See [Program includes](docs/getting-started.md#program-includes). (#57)
+- `doctor` reports four more RFC capabilities: `call and job`, `locks`, `unlock --simulate`, and
+  `DDIC and text pool reads without a temporary class`. See
+  [Check the connection](docs/getting-started.md#check-the-connection).
 - [`abapreach gate`](docs/getting-started.md#check-a-transport-request) checks a transport request
   for object conflicts, table key conflicts and inactive objects, then runs ATC and ABAP Unit
   unless skipped. It reports pass or fail without releasing the request. The MCP tool
@@ -146,6 +153,24 @@ internal repository where that implementation was developed. See the
   [MCP server](docs/mcp.md#mcp_run).
 
 ### Changed
+- When the active `TABL` definition differs from the file after deploy, stdout can show a unified
+  diff from `file` to `active` and `active hash <hash>` before `ACTIVE`. The run must return usable
+  active rows whose hash matches the reported result. MCP leaves both out if those rows contain a
+  configured secret. See [DDIC and TRAN](docs/deploy-safety.md#ddic-and-tran). (#44)
+- `read` and `abap_read_source` print `package <PACKAGE>` before `hash` for `PROG` (including
+  includes), `FUNC`, `CLAS`, `INTF`, `DTEL`, `DOMA`, `TABL`, `TTYP`, `TEXT` and `TRAN`. If the
+  package cannot be read, they warn without failing the read. See
+  [Read an existing program](docs/getting-started.md#read-an-existing-program) and
+  [MCP tools](docs/mcp.md#tools) for how the tool handles configured secrets. (#48)
+- `aunit --tr` and `abap_aunit` with `tr` resolve `LIMU FUNC`, `LIMU REPS` and `LIMU REPT` to
+  their owning objects. `NOT-CHECKED` names `INTF`, `DDLS`, `ENHO`, program includes, objects
+  without a plain `Z` or `Y` name, and those `LIMU` parts that cannot be mapped. The warning
+  count for unmapped entries covers only other `LIMU` parts. If the `E071` read returns 5000
+  rows, no tests run. See
+  [Inactive objects, activation and ABAP Unit](docs/getting-started.md#inactive-objects-activation-and-abap-unit).
+- `where-used` stops for namespaced `PROG`, `FUNC`, `FUGR`, `CLAS` and `INTF` names with
+  `a namespaced <TYPE> name is not supported yet: <name>` in place of the previous
+  `has no verified where-used path yet` wording. DDIC types are unchanged.
 - For DDIC, `TRAN` and `TEXT` operations that use a temporary class, ABAPReach now logs on over
   ADT HTTP in the server entry's `lang` (default `EN`) instead of the SAP user's default language.
   This applies to delete batches that use the class, `export --runner` and `drift --runner`.
@@ -212,6 +237,10 @@ internal repository where that implementation was developed. See the
   `mcp_run_allow`.
 
 ### Fixed
+- `abap_run` no longer cuts stdout before checking for configured secrets. In 0.19.1, the 1 MiB
+  cut could expose the start of a secret that crossed the limit. The tool now withholds all of
+  stdout if it contains a configured secret. Otherwise, the 1 MiB limit and the
+  `W: output cut at ...` note still apply.
 - ABAPReach no longer treats an [ABAP authorization error after sending a classrun POST over RFC](docs/deploy-safety.md#runner-authorization)
   as a refusal. The class may have run, so `run` reports `RUN_UNKNOWN`. Writes follow the same
   read-back checks as other uncertain runs.

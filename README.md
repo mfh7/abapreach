@@ -443,8 +443,8 @@ tools take `TEXT`; the delete tools do not. `abap_ping` returns an error if the 
 receives differs from the configured one.
 
 In 0.20.0: own locks (`locks` and `abap_locks`), [CLI `unlock`](docs/getting-started.md#remove-your-own-locks),
-`status`, `transport-log` and
-`abap_transport_log`, `fields`, `--backend` on `read-table`, `sql`, `search` and `where-used`,
+`status`, `transport-log` and `abap_transport_log`, `fields`, `--backend` on `read-table`, `sql`,
+`search`, `where-used` and `delete`, the [`write: off` connection setting](docs/getting-started.md#refuse-writes-on-a-connection),
 `read --no-write`, a data-preview read of `TRAN`, [RFC reads of DDIC and `TEXT` without a class](docs/getting-started.md#ddic-objects-and-transaction-codes),
 package export and drift (`export`, `drift`),
 [transport checks with ATC and ABAP Unit (`gate`)](docs/getting-started.md#check-a-transport-request),

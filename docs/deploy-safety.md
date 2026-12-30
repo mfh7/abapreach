@@ -200,16 +200,24 @@ created and left behind stays in SAP until someone removes it. Deleting objects 
 
 ## Program includes
 
-A program include (`PROG` with `--subc I`) is read, deployed and deleted as a `PROG` name. Its
-checkrun and activation need a main program as context, which is either `--main <PROG>` or the
-single program that the include's `mainprograms` lists.
+An include of an ordinary program (`PROG` with `--subc I`) is read, deployed and deleted as
+`PROG <include>`. For a function group include, use `PROG <include>` to read, simulate or deploy.
+Simulation and deploy need a main program for the syntax check and activation. Pass `--main`
+or let ABAPReach use the only main program SAP lists for the include.
 
-- Read needs no main. `--main` on a program is refused (`STOP`, exit 2).
-- Deploy and simulate print `main <PROG>`. More than one listed program with no `--main`, or none
-  listed with no `--main`, is a `STOP` with exit 2; the text names the programs found.
-- A given `--main` must exist as a program and its active source must hold the `INCLUDE <I>.`
-  statement. Otherwise the command stops with exit 2: `main program <P> does not exist as a program`
-  or `main program <P> does not contain the statement INCLUDE <I>.`.
+- `read` checks the main program only if you pass `--main`. The flag is refused on a program
+  that is not an include (`STOP`, exit 2).
+- Deploy and simulate print `main <PROG>`. If you omit `--main` and SAP lists none or more than one,
+  the command stops with exit 2 and names any main programs found.
+- For an ordinary program, `--main` must name an existing program whose active source contains the
+  `INCLUDE <I>.` statement. Otherwise the command stops with exit 2:
+  `main program <P> does not exist as a program` or
+  `main program <P> does not contain the statement INCLUDE <I>.`.
+- For a function group, use `--main SAPL<group>` or `--main /NS/SAPL<group>`. The group must
+  exist and its active source must contain the `INCLUDE` statement. For an `L<group>U..` include,
+  that statement names the group's `L<group>UXX`.
+- Deploy and simulation refuse `L<group>U..` includes. SAP generates `L<group>UXX`; the others
+  hold function modules, which you deploy with `deploy FUNC`.
 - The include is never activated without its main program as context. A standalone activation
   would skip the check, so the contextual activation is the check.
 - An include whose checkrun answers `notProcessed` is `REJECTED` (exit 1, `REJECTED: the check was
@@ -790,8 +798,13 @@ so the authorization refusal is covered only by offline fixtures.
 **Deploy.** Deploy of `DTEL`, `DOMA`, `TABL` and `TTYP` follows the sequence at the top of this guide:
 simulate with `--base`, review the diff, then deploy. After activation the file is compared with the
 active definition. The master language fields (`DTELMASTER`, `DOMMASTER`, `MASTERLANG`) do not fail
-that check when the file leaves them empty; SAP fills them, and the result carries the note
+that check when the file leaves them empty; SAP fills them, and stderr shows
 `W: active definition differs from the file (SAP canonical); run read again before the next edit`.
+
+For `TABL` only, when that warning appears, stdout shows a unified diff from `file` to `active`
+(if the diff is nonempty) and `active hash <hash>` before `ACTIVE`. ABAPReach adds neither if the
+run returns no usable rows for the active definition or if their hash does not match the result
+hash. An MCP deploy also leaves both out if those rows contain a configured secret.
 Read the object again before the next edit, so the file holds the canonical form.
 
 <a name="text-pool-deploy"></a>
