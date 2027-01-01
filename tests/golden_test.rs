@@ -108,6 +108,21 @@ const COMMANDS: [(&str, &[&str], bool); 38] = [
     ),
 ];
 
+#[cfg(unix)]
+#[test]
+fn help_runs_with_a_one_megabyte_stack() {
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -s 1008 && exec \"$1\" --help")
+        .arg("sh")
+        .arg(env!("CARGO_BIN_EXE_abapreach"))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(text(&output.stdout), golden("new", "help-top.txt"));
+}
+
 #[test]
 fn every_help_version_and_grammar_error_is_the_golden_text() {
     for (file, args, on_stdout) in COMMANDS {

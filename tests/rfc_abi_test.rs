@@ -164,7 +164,8 @@ fn connection_parameters_use_sdk_names_and_optional_saprouter() {
 
 #[test]
 fn installed_library_resolves_every_symbol_and_reports_a_version() {
-    // `load` no longer sets the trace environment; `main` does, before any thread exists.
+    // `load` no longer sets the trace environment; `run_main` does, while the main thread only
+    // waits in `join` and reads no environment, before `ctrlc` starts its handler.
     init_trace_environment();
 
     let Ok(library) = RfcLibrary::load(&Env::current()) else {

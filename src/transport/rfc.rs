@@ -287,13 +287,15 @@ pub fn trace_environment() -> (&'static str, String) {
     (RFC_TRACE_DIR_ENV, trace_directory().display().to_string())
 }
 
-/// Sets that variable. `set_var` is only sound while no other thread can read the environment,
-/// so `main` calls this first, before `ctrlc` starts its handler thread; `RfcLibrary::load` never
+/// Sets that variable. `set_var` is only sound while no other thread can read the environment.
+/// The main thread only waits in `join` and reads no environment, and no other thread exists
+/// before `ctrlc` starts its handler; `run_main` calls this first, and `RfcLibrary::load` never
 /// touches the environment itself.
 pub fn init_trace_environment() {
     let (name, directory) = trace_environment();
 
-    // Not thread safe by contract; the caller runs before any thread exists.
+    // Not thread safe by contract; the main thread only waits in `join` and reads no
+    // environment, and no other thread exists before `ctrlc` starts its handler.
     unsafe { std::env::set_var(name, &directory) };
     #[cfg(windows)]
     set_crt_environment(name, &directory);
