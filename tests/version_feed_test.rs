@@ -131,10 +131,7 @@ fn an_entry_carries_the_date_the_request_and_the_content() {
     assert_eq!(entry.author, "DEVUSER");
     assert_eq!(entry.updated, "2025-10-16T10:41:31Z");
     assert_eq!(entry.request, "HD1K900007");
-    assert_eq!(
-        entry.request_text,
-        "Second sample change"
-    );
+    assert_eq!(entry.request_text, "Second sample change");
     assert_eq!(
         entry.content,
         "/sap/bc/adt/functions/groups/zfg_demoapp/fmodules/zdemo_get_approver_sample/source/main/versions/20251016104131/00013/content"
